@@ -5183,3 +5183,23 @@ func TestBuildPlan_SorterWithoutFields_FullScanSorts(t *testing.T) {
 	_, isSortIter := plan.Root.(*SortIter)
 	assert.True(t, isSortIter, "root must be a SortIter, got %T", plan.Root)
 }
+
+// A set of points is rated by all its points: by the first alone, a set
+// whose first value is rare made the whole lookup look that small.
+func TestSelectivityForIndex_MultiPoint(t *testing.T) {
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	rare, common := mustParseBounds("a", `{"a":1}`)[0].Start, mustParseBounds("a", `{"a":2}`)[0].Start
+	for range 5 {
+		sk.Increment(0, rare)
+	}
+	for range 18000 {
+		sk.Increment(0, common)
+	}
+	idx := &CBOIndex{
+		Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}}, Sketch: sk,
+		Bounds: mustParseBounds("a", `{"a":{"$in":[1,2]}}`), PointLookup: true, BoundFields: 1,
+	}
+	assert.InDelta(t, 18005.0/20000, selectivityForIndex(idx, 20000), 1e-9)
+	idx.Bounds = mustParseBounds("a", `{"a":1}`)
+	assert.InDelta(t, 5.0/20000, selectivityForIndex(idx, 20000), 1e-9)
+}

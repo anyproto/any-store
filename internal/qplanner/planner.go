@@ -1556,11 +1556,17 @@ func selectivityForIndex(idx *CBOIndex, totalDocs float64) float64 {
 	// Use the sketch for any equality prefix: the level-(BoundFields-1) row holds
 	// the joint count for the first BoundFields fields, so a partial prefix on a
 	// compound index (e.g. a=x on (a,b)) gets a real estimate instead of the
-	// DefaultRangeSelectivity fallback. idx.Bounds[0].Start is the encoded prefix
-	// of exactly those fields.
+	// DefaultRangeSelectivity fallback. A bound's Start is the encoded prefix
+	// of exactly those fields, and a set of points ($in) matches the sum of
+	// its points, as the seek estimate counts them
+	// (estimateIndexDocsWithFieldSel): rated by its first point alone, a set
+	// whose first value is rare made the whole range look that small.
 	if idx.PointLookup && idx.Sketch != nil && idx.BoundFields >= 1 &&
 		idx.BoundFields <= idx.Sketch.NumLevels() {
-		est := idx.Sketch.Estimate(idx.BoundFields-1, idx.Bounds[0].Start)
+		var est uint64
+		for _, b := range idx.Bounds {
+			est += idx.Sketch.Estimate(idx.BoundFields-1, b.Start)
+		}
 		p := float64(est) / totalDocs
 		if p <= 0 {
 			p = 0.0001
