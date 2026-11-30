@@ -2025,10 +2025,9 @@ func buildIndexSeekChain(params *PlanParams, idx *CBOIndex, needFilter, needSort
 				Tx:  params.Tx,
 				Ns:  params.DataNs,
 			},
-			Sorter:          params.Sorter,
-			Buf:             params.Buf,
-			TopK:            sortTopK(params),
-			PartiallySorted: idx.PartialSort,
+			Sorter: params.Sorter,
+			Buf:    params.Buf,
+			TopK:   sortTopK(params),
 		}
 	}
 
