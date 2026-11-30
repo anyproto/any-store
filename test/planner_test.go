@@ -3725,3 +3725,41 @@ func TestPlannerRegression_EqualitySelectivityStoredSpace(t *testing.T) {
 		assert.Contains(t, explain.Sql, "-> Limit(5)", "%s: %s", q, explain.Sql)
 	}
 }
+
+// A verb that does not sort plans without the sort's fields. An unbounded
+// Update selects its rows by the filter alone: it reads the filter's bounds,
+// not the wider range an index order over array data would need.
+func TestSortlessVerb_KeepsFilterBounds(t *testing.T) {
+	const n = 2000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "sortless")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"tags"}}))
+	var vals []*anyenc.Value
+	matching := 0
+	for i := range n {
+		tags := "" // missing: a null entry below every number
+		if i%20 == 0 {
+			tags = fmt.Sprintf(`,"tags":[%d,3]`, i%7)
+			matching++
+		}
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","name":"n%04d"%s}`, i, n-i, tags)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	qplannerEnableCounters(t)
+	for _, sort := range [][]any{sortArgs("tags"), sortArgs("tags", "name"), sortArgs("-tags", "name")} {
+		pipeperf.Reset()
+		res, err := coll.Find(`{"tags":{"$lt":5}}`).Sort(sort...).Update(ctx, `{"$inc":{"hit":1}}`)
+		require.NoError(t, err, "sort=%v", sort)
+		require.Equal(t, matching, res.Modified, "sort=%v", sort)
+		// The seek over the filter's bounds: with the bounds opened for an
+		// order, a scan of the collection was the cheaper plan.
+		walked := qplannerSnapshot().Planner.IndexYields
+		assert.Positive(t, walked, "sort=%v", sort)
+		assert.LessOrEqual(t, walked, uint64(2*matching), "sort=%v: %d index entries walked", sort, walked)
+
+		count, err := coll.Find(`{"tags":{"$lt":5}}`).Sort(sort...).Count(ctx)
+		require.NoError(t, err, "sort=%v", sort)
+		require.Equal(t, matching, count, "sort=%v", sort)
+	}
+}

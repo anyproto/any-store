@@ -477,21 +477,22 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 			return nil, nil, err
 		}
 	}
-	sortFields := q.sortFields()
+	// sorter is q.sort or nil (writeSorter). A plan that sorts nothing has
+	// no sort fields: its candidates carry no order to keep, and none has
+	// its bounds opened for one (gateCandidate).
+	var sortFields []query.SortField
+	if sorter != nil {
+		sortFields = q.sortFields()
+	}
 	br := q.buildBoundsResult(idxs, btx, totalDocs, sorter != nil, sortFields)
 	cboIndexes := q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, totalDocs, sortFields)
-	// sorter is q.sort or nil (writeSorter), so its fields are these.
-	var planSortFields []query.SortField
-	if sorter != nil {
-		planSortFields = sortFields
-	}
 	plan = qplanner.BuildPlan(&qplanner.PlanParams{
 		Ctx:         ctx,
 		Tx:          btx,
 		DataNs:      s.ns,
 		Filter:      q.cond,
 		Sorter:      sorter,
-		SortFields:  planSortFields,
+		SortFields:  sortFields,
 		IDBounds:    idBounds,
 		PrimaryKey:  q.c.primaryKey,
 		Limit:       int(q.limit),
@@ -1130,7 +1131,11 @@ func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual q
 		return false, err
 	}
 	if len(idxs) > 0 {
-		sortFields := q.sortFields()
+		// As in compilePlan: no sort fields for a plan that sorts nothing.
+		var sortFields []query.SortField
+		if needSort {
+			sortFields = q.sortFields()
+		}
 		br := q.buildBoundsResult(idxs, btx, params.TotalDocs, needSort, sortFields)
 		params.Indexes = q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, params.TotalDocs, sortFields)
 		params.FieldBounds = &br
