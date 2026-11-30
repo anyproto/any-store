@@ -64,7 +64,7 @@ type CanonicalKeyDedupIter struct {
 	// dropped — or, with the continuation on the other side, emitted twice.
 
 	keyBuf []byte          // reusable encode buffer for min/max comparison
-	best   []byte          // reusable buffer for the canonical element
+	best   []byte          // reusable buffer for the canonical element's key and its 0x01 (elect)
 	leaves []anyenc.Leaf   // scratch: the field path's leaf set
 	vals   []*anyenc.Value // scratch: the election candidates (elements)
 	wholes []*anyenc.Value // scratch: the doc's whole-array entries
@@ -145,11 +145,19 @@ func (it *CanonicalKeyDedupIter) isCanonical(fieldVal []byte) bool {
 	}
 	// Nothing hits the bounds — upstream shouldn't have emitted this doc,
 	// but pass through conservatively.
-	return len(it.best) == 0 || bytes.Equal(fieldVal, it.best)
+	return len(it.best) == 0 || bytes.Equal(fieldVal, it.best[:len(it.best)-1])
 }
 
 // elect leaves the min (forward) / max (reverse) in-bounds candidate's key
-// in it.best, empty when none is in bounds.
+// in it.best, followed by the 0x01 it is compared under, empty when none is
+// in bounds.
+//
+// Candidates are compared as the index orders their entries: as the least
+// key each can have, enc(elem)‖0x01 (see Bounds above). The bare encodings
+// order differently where one continues the other across a NUL: inverted,
+// enc("ab") is a prefix of enc("ab\x00") and sorts below it, while every
+// entry of "ab" continues with a docId byte >= 0x01 and sorts above the
+// entries of "ab\x00", which continue with 0x00.
 func (it *CanonicalKeyDedupIter) elect(cands []*anyenc.Value) {
 	it.best = it.best[:0]
 	noBounds := len(it.Bounds) == 0
@@ -161,13 +169,9 @@ func (it *CanonicalKeyDedupIter) elect(cands []*anyenc.Value) {
 		} else {
 			it.keyBuf = item.MarshalTo(it.keyBuf[:0])
 		}
-		if !noBounds {
-			it.keyBuf = append(it.keyBuf, 0x01)
-			in := it.Bounds.Contains(it.keyBuf)
-			it.keyBuf = it.keyBuf[:len(it.keyBuf)-1]
-			if !in {
-				continue
-			}
+		it.keyBuf = append(it.keyBuf, 0x01)
+		if !noBounds && !it.Bounds.Contains(it.keyBuf) {
+			continue
 		}
 		if len(it.best) == 0 {
 			it.best = append(it.best[:0], it.keyBuf...)

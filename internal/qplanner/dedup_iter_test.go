@@ -1,7 +1,9 @@
 package qplanner
 
 import (
+	"bytes"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -552,6 +554,61 @@ func TestCanonicalKeyDedupIter_Coverage_ReverseExclusiveBounds(t *testing.T) {
 	_, docId2, _, err := it.Next()
 	require.NoError(t, err)
 	assert.Nil(t, docId2, "'b' must be skipped as non-canonical in reverse")
+}
+
+// The canonical element is the one whose entry the scan meets first, in the
+// order the index stores the entries. On a descending field the encoding of
+// "ab" is a prefix of that of "ab\x00" and sorts below it bare, while the
+// entries of "ab" sort above those of "ab\x00".
+func TestCanonicalKeyDedupIter_NulContinuation(t *testing.T) {
+	a := &anyenc.Arena{}
+	short, long := a.NewString("ab"), a.NewString("ab\x00")
+	arr := a.NewArray()
+	arr.SetArrayItem(0, short)
+	arr.SetArrayItem(1, long)
+	doc := a.NewObject()
+	doc.Set("id", a.NewString("p1"))
+	doc.Set("tags", arr)
+
+	for _, fieldReverse := range []bool{false, true} {
+		key := func(v *anyenc.Value) []byte {
+			var k []byte
+			if fieldReverse {
+				k = anyenc.Tuple(nil).AppendInverted(v)
+			} else {
+				k = v.MarshalTo(nil)
+			}
+			return append(k, "p1"...)
+		}
+		// The document's two entries in stored order.
+		entries := [][]byte{key(short), key(long)}
+		slices.SortFunc(entries, bytes.Compare)
+		for _, reverse := range []bool{false, true} {
+			name := fmt.Sprintf("fieldReverse=%v reverse=%v", fieldReverse, reverse)
+			scan := slices.Clone(entries)
+			if reverse {
+				slices.Reverse(scan)
+			}
+			plan := &Plan{}
+			it := &CanonicalKeyDedupIter{
+				Source: &fakeIter{plan: plan, hits: []fakeHit{
+					{key: scan[0], docId: []byte("p1"), doc: doc},
+					{key: scan[1], docId: []byte("p1"), doc: doc},
+				}},
+				Plan:         plan,
+				FieldPath:    []string{"tags"},
+				Reverse:      reverse,
+				FieldReverse: fieldReverse,
+			}
+			got, docId, _, err := it.Next()
+			require.NoError(t, err, name)
+			require.NotNil(t, docId, name)
+			assert.Equal(t, scan[0], got, "%s: the first entry the scan meets is the canonical one", name)
+			_, docId, _, err = it.Next()
+			require.NoError(t, err, name)
+			assert.Nil(t, docId, "%s: the document is emitted once", name)
+		}
+	}
 }
 
 // TestDocDedup_HashSetStress exercises the consumer-side DocDedup helper
