@@ -14,6 +14,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/pipeperf"
+	"github.com/anyproto/any-store/v2/query"
 )
 
 // Every index key ends with the document's primary key, so a sort that
@@ -801,4 +802,33 @@ func TestSortPk_TextCoverLookup(t *testing.T) {
 	require.NoError(t, err)
 	t.Logf("wide $in: %s", iteratorLine(t, ex))
 	assert.NotContains(t, ex.Plan, "FtsProbeScan(u)")
+}
+
+// A sort field named like the primary key that reads another path is not the
+// key: neither the scan's own order nor an index's key suffix stands in for
+// its sort.
+func TestSortPk_PathIsNotTheKey(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkpath")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":"A","a":1,"x":9}`),
+		anyenc.MustParseJson(`{"id":"Z","a":1,"x":0}`)))
+	other := func() query.Sort { return &query.SortField{Field: "id", Path: []string{"x"}} }
+	for name, tc := range map[string]struct {
+		q      anystore.Query
+		sorted bool
+		want   string
+	}{
+		"the key":             {coll.Find(nil).Sort("id").Limit(1), false, "A"},
+		"another path":        {coll.Find(nil).Sort(other()).Limit(1), true, "Z"},
+		"behind an index":     {coll.Find(nil).Sort("a", "id").Limit(1), false, "A"},
+		"another, behind one": {coll.Find(nil).Sort("a", other()).Limit(1).IndexHint(anystore.IndexHint{IndexName: "a", Boost: 1_000_000_000}), true, "Z"},
+	} {
+		ex, err := tc.q.Explain(ctx)
+		require.NoError(t, err, name)
+		assert.Equal(t, tc.sorted, strings.Contains(iteratorLine(t, ex), "TopK(1"), "%s: %s", name, ex.Plan)
+		assert.Equal(t, []string{tc.want}, collectIdsString(t, tc.q), name)
+	}
 }

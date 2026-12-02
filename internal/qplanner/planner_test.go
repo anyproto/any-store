@@ -5262,3 +5262,32 @@ func TestBuildPlan_ScoresOfAStream(t *testing.T) {
 		assert.Equal(t, tc.latest, plan.Scores != nil && plan.Scores.Latest, tc.name)
 	}
 }
+
+// A sort field matches an index field it reads the same way: by name, and by
+// path when it carries one.
+func TestIndexSortMatch_Path(t *testing.T) {
+	nested := &IndexInfo{FieldNames: []string{"a.b", "c"}, FieldPaths: [][]string{{"a", "b"}, {"c"}}}
+	for _, tc := range []struct {
+		name           string
+		sort           []query.SortField
+		exact, partial bool
+	}{
+		{name: "the index's path", sort: []query.SortField{{Field: "a.b", Path: []string{"a", "b"}}, {Field: "c", Path: []string{"c"}}}, exact: true},
+		{name: "no path", sort: []query.SortField{{Field: "a.b"}, {Field: "c"}}, exact: true},
+		{name: "a literal key of that name", sort: []query.SortField{{Field: "a.b", Path: []string{"a.b"}}, {Field: "c", Path: []string{"c"}}}},
+		{name: "another path behind the first", sort: []query.SortField{{Field: "a.b", Path: []string{"a", "b"}}, {Field: "c", Path: []string{"x", "c"}}}, partial: true},
+		{name: "the primary key", sort: []query.SortField{{Field: "a.b", Path: []string{"a", "b"}}, {Field: "c", Path: []string{"c"}}, {Field: "id", Path: []string{"id"}}}, exact: true},
+		{name: "a path that is not the primary key's", sort: []query.SortField{{Field: "a.b", Path: []string{"a", "b"}}, {Field: "c", Path: []string{"c"}}, {Field: "id", Path: []string{"x", "id"}}}, partial: true},
+	} {
+		exact, partial, _ := IndexSortMatch(nested, tc.sort, 0)
+		assert.Equal(t, tc.exact, exact, tc.name)
+		assert.Equal(t, tc.partial, partial, tc.name)
+	}
+	// The same for the scan's own order: a field named like the primary key
+	// that reads another path is not the key.
+	assert.True(t, sortsByPk(query.SortField{Field: "id"}, "id"))
+	assert.True(t, sortsByPk(query.SortField{Field: "id", Path: []string{"id"}}, "id"))
+	assert.False(t, sortsByPk(query.SortField{Field: "id", Path: []string{"x"}}, "id"))
+	assert.False(t, sortsByPk(query.SortField{Field: "id", Path: []string{"id", "x"}}, "id"))
+	assert.False(t, sortsByPk(query.SortField{Field: "uuid", Path: []string{"id"}}, "id"))
+}

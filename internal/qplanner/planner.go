@@ -477,7 +477,7 @@ func BuildPlan(params *PlanParams) *Plan {
 		if pk == "" {
 			pk = "id"
 		}
-		if len(fields) > 0 && fields[0].Field == pk {
+		if len(fields) > 0 && sortsByPk(fields[0], pk) {
 			fullScanNeedSort = false
 		}
 	}
@@ -1685,7 +1685,7 @@ func buildFullScanChain(params *PlanParams, needFilter, needSort bool) Iterator 
 		if pk == "" {
 			pk = "id"
 		}
-		if len(fields) > 0 && fields[0].Field == pk {
+		if len(fields) > 0 && sortsByPk(fields[0], pk) {
 			idSorted = true
 			fsi := &FullScanIter{
 				Source: &CursorSource{
@@ -3549,10 +3549,15 @@ func IndexSortMatch(idx *IndexInfo, sortFields []query.SortField, equalityPrefix
 			}
 			onPk := ii == len(idx.FieldNames)
 			if onPk {
-				if sf.Field != pk {
+				if !sortsByPk(sf, pk) {
 					break
 				}
-			} else if idx.FieldNames[ii] != sf.Field {
+			} else if idx.FieldNames[ii] != sf.Field ||
+				(len(sf.Path) > 0 && ii < len(idx.FieldPaths) && !slices.Equal(sf.Path, idx.FieldPaths[ii])) {
+				// The sort reads the document along Path: a field named
+				// alike that it reaches another way is not the index's. A
+				// field that carries no path, as a custom sorter may
+				// declare it, is matched by its name.
 				break
 			}
 			// Reverse-flagged fields are stored bitwise-inverted (index.go
@@ -3601,6 +3606,12 @@ func IndexSortMatch(idx *IndexInfo, sortFields []query.SortField, equalityPrefix
 		return true, false, bestStart
 	}
 	return false, true, bestStart
+}
+
+// sortsByPk reports whether the sort field is the primary key: named as it
+// and, when it carries a path, reading that one field.
+func sortsByPk(sf query.SortField, pk string) bool {
+	return sf.Field == pk && (len(sf.Path) == 0 || (len(sf.Path) == 1 && sf.Path[0] == pk))
 }
 
 // coveringFilterFields identifies non-bound index fields that have equality
