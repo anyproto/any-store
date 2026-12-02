@@ -1151,6 +1151,54 @@ func TestFtsPipeline_ScorePrimaryKey(t *testing.T) {
 	}
 }
 
+// A sorted $text result carries its relevance in the document, as an
+// unsorted one does: over the full-text index, and over a probe of another.
+func TestFtsPipeline_SortedDocScore(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "sortedscore")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"g"}},
+		anystore.IndexInfo{Fields: []string{"h", "_score"}}))
+	var vals []*anyenc.Value
+	for i := range 60 {
+		// Some documents store a value under the name.
+		stored := `"_score":999,`
+		if i%2 == 0 {
+			stored = ""
+		}
+		// The relevance differs from document to document.
+		body := strings.Repeat("alpha ", 1+i%4) + strings.Repeat("beta ", 1+i%7)
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d",%s"g":%d,"h":%d,"k":%d,"body":%q}`, i, stored, i%5, i%5, 60-i, body)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	for name, q := range map[string]anystore.Query{
+		"driver, no sort":    coll.Find(`{"$text":{"$search":"alpha"}}`).Limit(4),
+		"driver, sorted":     coll.Find(`{"$text":{"$search":"alpha"}}`).Sort("k").Limit(4),
+		"probe seek":         coll.Find(`{"$text":{"$search":"alpha"},"g":1}`).Sort("k").Limit(4).IndexHint(anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000}),
+		"probe scan":         coll.Find(`{"$text":{"$search":"alpha"}}`).Sort("g", "k").Limit(4).IndexHint(anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000}),
+		"over a score index": coll.Find(`{"$text":{"$search":"alpha"},"h":1}`).Sort("k").Limit(4).IndexHint(anystore.IndexHint{IndexName: "h,_score", Boost: 1_000_000_000}),
+		"sorted by score":    coll.Find(`{"$text":{"$search":"alpha"},"h":1}`).Sort("h", "-_score").Limit(4).IndexHint(anystore.IndexHint{IndexName: "h,_score", Boost: 1_000_000_000}),
+	} {
+		it, err := q.Iter(ctx)
+		require.NoError(t, err, name)
+		rows, scores := 0, map[float64]bool{}
+		for it.Next() {
+			rows++
+			d, err := it.Doc()
+			require.NoError(t, err, name)
+			require.Positive(t, it.Score(), name)
+			assert.Equal(t, it.Score(), d.Value().GetFloat64("_score"), name)
+			scores[it.Score()] = true
+		}
+		require.NoError(t, it.Err(), name)
+		require.NoError(t, it.Close(), name)
+		assert.Equal(t, 4, rows, name)
+		assert.Greater(t, len(scores), 1, "%s: the rows differ in relevance", name)
+	}
+}
+
 // An index that holds a stored _score behind other fields serves a $text
 // query that does not read _score: its leading fields bound the scan.
 func TestFtsPipeline_ScoreIndexPrefix(t *testing.T) {

@@ -274,6 +274,13 @@ func (pi *planIterator) Doc() (Doc, error) {
 				doc.Set(qplanner.DistanceField, pi.distArena.NewNumberFloat64(d))
 			}
 		}
+		// The synthetic _score of a sorted $text result, likewise.
+		if pi.plan.Scores != nil {
+			if sc, ok := pi.plan.Scores.Get(pi.docId); ok {
+				pi.distArena.Reset()
+				doc.Set(qplanner.ScoreField, pi.distArena.NewNumberFloat64(sc))
+			}
+		}
 	}
 	return pi.qb.coll.newItem(doc)
 }
