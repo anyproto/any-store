@@ -1693,6 +1693,10 @@ func (q *collQuery) gateCandidate(cboIdx qplanner.CBOIndex, idx *index, br *qpla
 //     its global min is <= that element, hence also in bounds.
 //   - descending selects the global MAX: symmetrically, only an upper cut
 //     (a bound with an End) can exclude it; a lower-only bound is safe.
+//   - either way the bound must hold no whole-array key
+//     (qplanner.HoldsArrayKeys): the filters of the query package clamp an
+//     ordering op to its operand's type bracket, a filter of the caller's own
+//     may bound one side alone.
 //
 // Bounds here are the field's logical (plain-space) bounds from the channel
 // the candidate was built from: which side a cut sits on is what the ordered
@@ -1714,6 +1718,12 @@ func sortRunNeedsScalarProof(idx *qplanner.CBOIndex, sortFields []query.SortFiel
 			if sf.Reverse && len(b.End) > 0 {
 				return true
 			}
+		}
+		// The safe side's argument is about elements: a bound that holds
+		// whole-array keys admits a document through that entry alone, its
+		// elements outside, and the document surfaces there.
+		if qplanner.HoldsArrayKeys(bs) {
+			return true
 		}
 	}
 	return false

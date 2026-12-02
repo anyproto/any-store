@@ -2792,6 +2792,18 @@ func OrderKeeping(bs query.Bounds, reverse bool) bool {
 	return true
 }
 
+// HoldsArrayKeys reports whether a bound of bs cuts the field's range and
+// still selects whole-array keys: a document then surfaces at its whole-array
+// entry where no element of it lies inside, whatever side the cut is on.
+func HoldsArrayKeys(bs query.Bounds) bool {
+	for _, b := range bs {
+		if (len(b.Start) > 0 || len(b.End) > 0) && coversArrayBracket(b) {
+			return true
+		}
+	}
+	return false
+}
+
 // coversArrayBracket reports whether a bound in ascending value space selects
 // whole-array keys: its range reaches the TypeArray tag from below or starts
 // inside the bracket, and ends past the bracket's first key.

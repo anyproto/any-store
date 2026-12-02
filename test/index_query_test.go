@@ -4740,3 +4740,71 @@ func TestIndex_ConjunctionUnderAKeyKeepsItsResidual(t *testing.T) {
 	assert.Equal(t, (n+2)/3, count)
 	assert.Equal(t, []string{"d000"}, collectIdsString(t, some().Sort("g", "k").Limit(1)))
 }
+
+// oneSided is a filter of the caller's own: it matches what cond matches
+// and bounds its field on one side, by start, closed unless open, or by end.
+type oneSided struct {
+	cond       query.Filter
+	field      string
+	start, end []byte
+	open       bool
+}
+
+func (f oneSided) Ok(v *anyenc.Value, b *syncpool.DocBuffer) bool { return f.cond.Ok(v, b) }
+func (f oneSided) IndexBounds(field string, bs query.Bounds) query.Bounds {
+	if field != f.field {
+		return bs
+	}
+	return append(bs, query.Bound{Start: f.start, End: f.end, StartInclude: len(f.start) > 0 && !f.open})
+}
+func (f oneSided) String() string { return "oneSided" }
+
+// A document is in a bound through any of its entries, its whole-array entry
+// included, while a sort orders it by its least or greatest element. A bound
+// that holds whole-array keys and cuts the elements off orders no sort over
+// array data, on whichever side it is open.
+func TestCustomFilter_OneSidedBoundOverArrays(t *testing.T) {
+	arrays := query.MustParseCondition(`{"g":{"$type":"array"}}`)
+	// The least array and the least object: whole values, as a bound's
+	// endpoints are.
+	emptyArray := anyenc.MustParseJson(`[]`).MarshalTo(nil)
+	emptyObject := anyenc.MustParseJson(`{}`).MarshalTo(nil)
+	for _, tc := range []struct {
+		name  string
+		docs  []string
+		own   oneSided
+		sort  string
+		order []string
+	}{{
+		// Numbers sort before arrays: the bound from the first array on
+		// holds the whole arrays, none of their elements.
+		name: "open above",
+		docs: []string{`{"id":"a","g":[2,3],"k":1}`, `{"id":"b","g":[1,100],"k":1}`, `{"id":"c","g":[4,50],"k":1}`},
+		own:  oneSided{cond: arrays, field: "g", start: emptyArray},
+		sort: "-g", order: []string{"b", "c", "a"},
+	}, {
+		// Objects sort behind arrays: the bound up to the last array holds
+		// the whole arrays, none of their elements.
+		name: "open below",
+		docs: []string{`{"id":"a","g":[{"x":1},{"x":9}],"k":1}`, `{"id":"b","g":[{"x":2},{"x":0}],"k":1}`, `{"id":"c","g":[{"x":3},{"x":5}],"k":1}`},
+		own:  oneSided{cond: arrays, field: "g", end: emptyObject},
+		sort: "g", order: []string{"b", "a", "c"},
+	}} {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "onesided")
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"g"}}))
+		for _, doc := range tc.docs {
+			require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(doc)))
+		}
+		for _, sort := range [][]any{sortArgs(tc.sort), sortArgs(tc.sort, "k")} {
+			name := fmt.Sprintf("%s %v", tc.name, sort)
+			assert.Equal(t, tc.order, collectIdsString(t, coll.Find(tc.own).Sort(sort...)), name)
+			assert.Equal(t, tc.order[:1], collectIdsString(t, coll.Find(tc.own).Sort(sort...).Limit(1)), name)
+		}
+		res, err := coll.Find(tc.own).Sort(tc.sort, "k").Limit(1).Delete(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.Matched, tc.name)
+		assert.Equal(t, tc.order[1:], collectIdsString(t, coll.Find(tc.own).Sort(tc.sort)), tc.name)
+	}
+}

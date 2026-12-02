@@ -5362,3 +5362,29 @@ func TestCountFilterFieldPreds_ThroughOr(t *testing.T) {
 		assert.Equal(t, tc.want, countFilterFieldPreds(tc.filter, "h"), name)
 	}
 }
+
+// A bound that cuts a field's range and still selects whole-array keys
+// admits a document through that entry alone, its elements outside.
+func TestHoldsArrayKeys(t *testing.T) {
+	arr, obj := []byte{byte(anyenc.TypeArray)}, []byte{byte(anyenc.TypeArray) + 1}
+	num := anyenc.AppendAnyValue(nil, 5)
+	for _, tc := range []struct {
+		name  string
+		bound query.Bound
+		want  bool
+	}{
+		{"no cut", query.Bound{}, false},
+		{"numbers up to a value", query.Bound{End: num, EndInclude: true}, false},
+		{"from a number, open above", query.Bound{Start: num, StartInclude: true}, true},
+		{"a number's own bracket", mustParseBounds("a", `{"a":{"$gte":5}}`)[0], false},
+		{"the array bracket", mustParseBounds("a", `{"a":{"$type":"array"}}`)[0], true},
+		{"from the first array, open above", query.Bound{Start: arr, StartInclude: true}, true},
+		{"up to the last array, open below", query.Bound{End: obj}, true},
+		{"up to the first array, open below", query.Bound{End: arr}, false},
+		{"from the first object, open above", query.Bound{Start: obj, StartInclude: true}, false},
+	} {
+		assert.Equal(t, tc.want, HoldsArrayKeys(query.Bounds{tc.bound}), tc.name)
+	}
+	assert.False(t, HoldsArrayKeys(nil))
+	assert.True(t, HoldsArrayKeys(query.Bounds{{End: num, EndInclude: true}, {Start: arr, StartInclude: true}}))
+}
