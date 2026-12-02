@@ -229,13 +229,16 @@ func buildTextPlan(params *PlanParams) *Plan {
 
 		// ---- Probe along a sort-covering index scan --------------------
 		// The scan streams in final order, so with a LIMIT only
-		// (L+O)/(pass rate) entries are visited and probed.
+		// (L+O)/(pass rate) entries are visited and probed. An index that
+		// orders the leading sort fields streams the groups a group-wise
+		// sort finishes, and the scan reads on to the end of the last one.
 		if needSort {
 			for i := range params.Indexes {
 				idx := &params.Indexes[i]
 				// A cover lookup drains its point probes in bound order: it
 				// is the seek candidate above, never an ordered scan.
-				if !idx.ExactSort || idx.coverLookup() {
+				grouped := idx.sortGroupFields() > 0
+				if !(idx.ExactSort || grouped) || idx.coverLookup() {
 					continue
 				}
 				if !sparseIndexComplete(idx, params.Filter) {
@@ -259,16 +262,29 @@ func buildTextPlan(params *PlanParams) *Plan {
 				// on a fan-out index, as in the ordinary index scan.
 				scanPop, perDoc := scanFanOut(idx, totalDocs, scanPop)
 				s := scanPop
+				group := 0.0
 				if params.Limit > 0 {
 					s = limitN / (scanSel * selText) * perDoc
-					if s > scanPop {
+					if grouped {
+						s, group = groupScan(params, idx, s, scanPop, perDoc)
+					} else if s > scanPop {
 						s = scanPop
 					}
 					if s < 1 {
 						s = 1
 					}
+				} else if grouped {
+					_, group = groupScan(params, idx, 0, scanPop, perDoc)
 				}
 				cost := s*(CostIndexSeek+probeDocCost) + s*selText*(CostDocFetch+CostFilter)
+				// Each bound of the scan is sought, as in the ordinary scan.
+				cost += float64(max(len(idx.Bounds)-1, 0)) * CostIndexSeek
+				if grouped {
+					// The entries that pass the probe and the residual
+					// reach the sort.
+					pass := selText * scanSel
+					cost += groupSortCost(s*pass, group*pass, float64(sortTopK(params)))
+				}
 				cands = append(cands, textCandidate{
 					name: idx.candidateName("FtsProbeScan"), idx: idx,
 					cost: cost, estRows: s * selText * scanSel, kind: textPlanProbeScan,
@@ -375,8 +391,8 @@ func collectFieldSelectivity(params *PlanParams, totalDocs float64, buf []fieldS
 // buildTextProbePlan assembles the chosen probe chain:
 //
 //	rank:   driver -> FtsProbe(rank) -> Fetch -> ScoreInject -> [Filter] -> [Limit]
-//	stream: driver -> [dedup] -> FtsProbe -> Fetch -> ScoreInject -> [Filter]
-//	        -> [CanonicalDedup] -> [Sort] -> [Limit]
+//	stream: driver -> [GroupStop] -> [dedup] -> FtsProbe -> Fetch -> ScoreInject
+//	        -> [Filter] -> [CanonicalDedup] -> [Sort] -> [Limit]
 //
 // CountOnly with a driver-covered residual skips everything after the probe
 // (no document is ever fetched).
@@ -387,6 +403,7 @@ func buildTextProbePlan(params *PlanParams, cand *textCandidate, rankMode bool) 
 
 	var root Iterator
 	var canonicalWrap func(Iterator) Iterator
+	var stop *GroupStop
 	indexName := params.Fts.IndexName
 
 	countCovered := false
@@ -436,6 +453,13 @@ func buildTextProbePlan(params *PlanParams, cand *textCandidate, rankMode bool) 
 				PointLookup:  idx.PointLookup,
 				FullKeyBound: idx.fullKeyPointBound(),
 				ScalarProven: idx.ScalarProven,
+			}
+			// A group-wise sort under a LIMIT ends the scan with its last
+			// group, as in the ordinary chains: the probe passes on the
+			// entry it was handed, so the stop still sees the admitted row's.
+			if fields := groupStopFields(params, idx); needSort && fields > 0 {
+				stop = &GroupStop{Source: root, Fields: fields, Whole: fields == len(idx.Info.FieldNames)}
+				root = stop
 			}
 			// Compound multikey dedup below the probe (same placement as the
 			// ordinary chains); single-field dups keep their canonical dedup
@@ -496,14 +520,21 @@ func buildTextProbePlan(params *PlanParams, cand *textCandidate, rankMode bool) 
 			root = canonicalWrap(root)
 		}
 		// A cover lookup yields its point probes in bound order, so like the
-		// ordinary seek chain it never stands in for the sort.
+		// ordinary seek chain it never stands in for the sort. An index that
+		// orders the leading sort fields leaves the sort its groups.
 		if needSort && (cand.idx == nil || !cand.idx.ExactSort || cand.idx.coverLookup()) {
+			groupFields := 0
+			if cand.idx != nil {
+				groupFields = cand.idx.sortGroupFields()
+			}
 			root = &SortIter{
-				Source: root,
-				Data:   dataCS,
-				Sorter: params.Sorter,
-				Buf:    params.Buf,
-				TopK:   sortTopK(params),
+				Source:      root,
+				Data:        dataCS,
+				Sorter:      params.Sorter,
+				Buf:         params.Buf,
+				TopK:        sortTopK(params),
+				GroupFields: groupFields,
+				Stop:        stop,
 			}
 		}
 	}

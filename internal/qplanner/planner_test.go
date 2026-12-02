@@ -2,10 +2,13 @@ package qplanner
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -2271,6 +2274,17 @@ func TestFormatScanDetails(t *testing.T) {
 		assert.Contains(t, s, "[limit-optimized]")
 		// hasLimit is a display-only flag; the numerical total must not change.
 		total := 12*CostIndexSeek + 12*CostDocFetch + 12*CostFilter
+		assert.True(t, strings.HasSuffix(s, fmt.Sprintf("= %.1f", total)),
+			"unexpected total in %q", s)
+	})
+	// A scan that tests filter fields on the key reads its entries in
+	// sequence and fetches the share that passes: the terms it is priced by.
+	t.Run("covered", func(t *testing.T) {
+		s := formatScanSortDetails(20, CostDocFetch, false, 6, true, 0.25)
+		assert.Contains(t, s, fmt.Sprintf("20×read(%g)", CostSeqRead))
+		assert.Contains(t, s, fmt.Sprintf("5×fetch(%g)", CostDocFetch))
+		assert.Contains(t, s, "sort=6.0")
+		total := 20*CostSeqRead + 5*CostDocFetch + 20*CostFilter + 6
 		assert.True(t, strings.HasSuffix(s, fmt.Sprintf("= %.1f", total)),
 			"unexpected total in %q", s)
 	})
@@ -4893,6 +4907,28 @@ func TestCBOIndex_CandidateName(t *testing.T) {
 	assert.Equal(t, "IndexScan(tags)[ordered]", idx.candidateName("IndexScan"))
 }
 
+// A driver plan named after one candidate of its report marks that
+// candidate alone, also when the index's ordered second candidate, whose
+// name continues it, costs the same.
+func TestExplainString_OneChosenAmongNamesakes(t *testing.T) {
+	for _, chosen := range []string{"FtsProbeSeek(m)", "FtsProbeSeek(m)[ordered]"} {
+		plan := &Plan{Name: chosen, Cost: 687.8, IndexName: "m", Explain: ExplainInfo{
+			TotalDocs: 400, Selectivity: 0.2,
+			Candidates: []CandidatePlan{
+				{Name: "FtsProbeSeek(m)", Cost: 687.8, EstRows: 85},
+				{Name: "FtsProbeSeek(m)[ordered]", Cost: 687.8, EstRows: 85},
+				{Name: "FtsSearch", Cost: 900},
+			},
+		}}
+		out := plan.ExplainString()
+		assert.Equal(t, 1, strings.Count(out, "[chosen]"), out)
+		assert.Contains(t, out, fmt.Sprintf("%-25s cost=%-10.1f est_rows=85  [chosen]", chosen, 687.8), out)
+	}
+	// A plan whose name is no candidate's keeps the match by name part.
+	plan := &Plan{Name: "KnnProbe", Cost: 5, Explain: ExplainInfo{Candidates: []CandidatePlan{{Name: "KnnProbe(vec)", Cost: 5}}}}
+	assert.Equal(t, 1, strings.Count(plan.ExplainString(), "[chosen]"))
+}
+
 func TestLeadInBound(t *testing.T) {
 	numKey := func(v int) []byte { return []byte(mustParseBounds("a", fmt.Sprintf(`{"a":%d}`, v))[0].Start) }
 	open := query.Bounds{{}}
@@ -4901,12 +4937,12 @@ func TestLeadInBound(t *testing.T) {
 	lo, hi := numKey(10), numKey(100)
 	unrated := func(query.Bound) (float64, bool) { return 0, false }
 
-	gap, ok := leadInBound(open, pick, true, 3, unrated)
+	gap, ok := leadInBound(open, pick, true, false, 3, unrated)
 	require.True(t, ok)
 	assert.Equal(t, hi, []byte(gap.Start), "a reverse scan enters above the pick's End")
 	assert.Empty(t, gap.End)
 
-	gap, ok = leadInBound(open, pick, false, 3, unrated)
+	gap, ok = leadInBound(open, pick, false, false, 3, unrated)
 	require.True(t, ok)
 	assert.Empty(t, gap.Start)
 	assert.Equal(t, lo, []byte(gap.End), "a forward scan enters below the pick's Start")
@@ -4924,32 +4960,98 @@ func TestLeadInBound(t *testing.T) {
 			return 0, false
 		}
 	}
-	gap, ok = leadInBound(open, in, true, 3, count(map[int]float64{50: 10}))
+	gap, ok = leadInBound(open, in, true, false, 3, count(map[int]float64{50: 10}))
 	require.True(t, ok)
 	assert.Equal(t, numKey(50), []byte(gap.Start), "50 alone meets the need")
-	gap, ok = leadInBound(open, in, true, 3, count(map[int]float64{50: 1, 20: 1, 5: 1}))
+	gap, ok = leadInBound(open, in, true, false, 3, count(map[int]float64{50: 1, 20: 1, 5: 1}))
 	require.True(t, ok)
 	assert.Equal(t, numKey(5), []byte(gap.Start), "the walk must reach 5 for three rows")
-	gap, ok = leadInBound(open, in, false, 3, count(map[int]float64{5: 2, 20: 2}))
+	gap, ok = leadInBound(open, in, false, false, 3, count(map[int]float64{5: 2, 20: 2}))
 	require.True(t, ok)
 	assert.Equal(t, numKey(20), []byte(gap.End), "5 then 20 meet the need going up")
-	gap, ok = leadInBound(open, in, false, 3, unrated)
+	// The bounds are visited in scan order whatever order they come in: a
+	// sorted list in its own, read once.
+	shuffled := query.Bounds{in[2], in[0], in[1]}
+	require.True(t, in.SortedDisjoint())
+	require.False(t, shuffled.SortedDisjoint())
+	for _, reverse := range []bool{false, true} {
+		for _, n := range []map[int]float64{{50: 10}, {50: 1, 20: 1, 5: 1}, {5: 2, 20: 2}, {20: 1}, {}} {
+			want, wok := leadInBound(open, in, reverse, false, 3, count(n))
+			got, gok := leadInBound(open, shuffled, reverse, false, 3, count(n))
+			assert.Equal(t, wok, gok, "reverse=%v counts=%v", reverse, n)
+			assert.Equal(t, want, got, "reverse=%v counts=%v", reverse, n)
+		}
+	}
+	var long query.Bounds
+	for v := range 5000 {
+		long = append(long, query.Bound{Start: numKey(2 * v), End: numKey(2 * v), StartInclude: true, EndInclude: true})
+	}
+	require.True(t, long.SortedDisjoint())
+	none := func(query.Bound) (float64, bool) { return 0, true }
+	gap, ok = leadInBound(open, long, false, false, 3, none)
+	require.True(t, ok)
+	assert.Equal(t, numKey(2*4999), []byte(gap.End), "no point holds a row: the walk crosses them all")
+	gap, ok = leadInBound(open, long, true, false, 3, none)
+	require.True(t, ok)
+	assert.Equal(t, numKey(0), []byte(gap.Start))
+	// A long list out of order is put in order: the same walk.
+	mixed := append(query.Bounds(nil), long...)
+	for i, j := 100, 3999; i < j; i, j = i+1, j-1 {
+		mixed[i], mixed[j] = mixed[j], mixed[i]
+	}
+	require.False(t, mixed.SortedDisjoint())
+	each := func(query.Bound) (float64, bool) { return 1, true }
+	for _, reverse := range []bool{false, true} {
+		want, wok := leadInBound(open, long, reverse, false, 3, each)
+		got, gok := leadInBound(open, mixed, reverse, false, 3, each)
+		require.True(t, wok && gok)
+		assert.Equal(t, want, got, "reverse=%v", reverse)
+	}
+	gap, _ = leadInBound(open, mixed, false, false, 3, each)
+	assert.Equal(t, numKey(4), []byte(gap.End), "the third point going up")
+	gap, _ = leadInBound(open, mixed, true, false, 3, each)
+	assert.Equal(t, numKey(2*4997), []byte(gap.Start), "the third point going down")
+	// A long list in the opposite order is sorted once, not searched for
+	// the nearest point one by one.
+	var many query.Bounds
+	for v := 40000; v > 0; v-- {
+		many = append(many, query.Bound{Start: numKey(v), End: numKey(v), StartInclude: true, EndInclude: true})
+	}
+	gap, ok = leadInBound(open, many, false, false, 3, none)
+	require.True(t, ok)
+	assert.Equal(t, numKey(40000), []byte(gap.End))
+	// A type bracket's edge comes before a point of its type, a NUL-led
+	// string's included: the walk ends at the edge, which est cannot rate,
+	// not at the point behind it.
+	strEdge := mustParseBounds("a", `{"a":{"$lt":"\u0000b"}}`)
+	require.Len(t, strEdge, 1)
+	require.True(t, strEdge[0].StartIsTypeEdge())
+	nul := anyenc.AppendAnyValue(nil, "\x00z")
+	point := query.Bound{Start: nul, End: nul, StartInclude: true, EndInclude: true}
+	rated := func(b query.Bound) (float64, bool) { return 50, bytes.Equal(b.Start, b.End) }
+	for _, list := range []query.Bounds{{strEdge[0], point}, {point, strEdge[0]}} {
+		gap, ok = leadInBound(open, list, false, false, 1, rated)
+		require.True(t, ok)
+		assert.Equal(t, []byte(strEdge[0].Start), []byte(gap.End))
+	}
+
+	gap, ok = leadInBound(open, in, false, false, 3, unrated)
 	require.True(t, ok)
 	assert.Equal(t, numKey(5), []byte(gap.End), "an unrated point ends the walk at itself")
 
 	// A type-bracket edge is a cut too: the stretch past it holds other
 	// types, which the pick excludes.
-	gap, ok = leadInBound(open, mustParseBounds("a", `{"a":{"$gte":10}}`), true, 3, unrated)
+	gap, ok = leadInBound(open, mustParseBounds("a", `{"a":{"$gte":10}}`), true, false, 3, unrated)
 	require.True(t, ok)
 	assert.True(t, len(gap.Start) == 1, "the string-bracket edge")
 	// A pick open on the entry side has nothing to skip.
-	_, ok = leadInBound(open, query.Bounds{{Start: lo, StartInclude: true}}, true, 3, unrated)
+	_, ok = leadInBound(open, query.Bounds{{Start: lo, StartInclude: true}}, true, false, 3, unrated)
 	assert.False(t, ok)
-	_, ok = leadInBound(open, query.Bounds{{End: hi, EndInclude: true}}, false, 3, unrated)
+	_, ok = leadInBound(open, query.Bounds{{End: hi, EndInclude: true}}, false, false, 3, unrated)
 	assert.False(t, ok)
-	_, ok = leadInBound(nil, pick, true, 3, unrated)
+	_, ok = leadInBound(nil, pick, true, false, 3, unrated)
 	assert.False(t, ok)
-	_, ok = leadInBound(open, nil, true, 3, unrated)
+	_, ok = leadInBound(open, nil, true, false, 3, unrated)
 	assert.False(t, ok)
 }
 
@@ -5186,83 +5288,6 @@ func TestBuildPlan_OffsetWithoutLimit_SelectiveSeekWins(t *testing.T) {
 	}
 }
 
-// TestBuildPlan_SorterWithoutFields_FullScanSorts: a sorter that declares no
-// fields (a textScore sort on a non-$text query) still gets its SortIter.
-func TestBuildPlan_SorterWithoutFields_FullScanSorts(t *testing.T) {
-	plan := BuildPlan(&PlanParams{
-		Filter:    query.All{},
-		Sorter:    &sortFieldStub{},
-		TotalDocs: 100,
-	})
-	assert.Equal(t, "FullScan", plan.Name)
-	_, isSortIter := plan.Root.(*SortIter)
-	assert.True(t, isSortIter, "root must be a SortIter, got %T", plan.Root)
-}
-
-// A set of points is rated by all its points: by the first alone, a set
-// whose first value is rare made the whole lookup look that small.
-func TestSelectivityForIndex_MultiPoint(t *testing.T) {
-	sk := NewIndexSketch(DefaultSketchSize, 1)
-	rare, common := mustParseBounds("a", `{"a":1}`)[0].Start, mustParseBounds("a", `{"a":2}`)[0].Start
-	for range 5 {
-		sk.Increment(0, rare)
-	}
-	for range 18000 {
-		sk.Increment(0, common)
-	}
-	idx := &CBOIndex{
-		Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}}, Sketch: sk,
-		Bounds: mustParseBounds("a", `{"a":{"$in":[1,2]}}`), PointLookup: true, BoundFields: 1,
-	}
-	assert.InDelta(t, 18005.0/20000, selectivityForIndex(idx, 20000), 1e-9)
-	idx.Bounds = mustParseBounds("a", `{"a":1}`)
-	assert.InDelta(t, 5.0/20000, selectivityForIndex(idx, 20000), 1e-9)
-}
-
-// A sidecar that keeps the value set last and no other, for a plan that
-// reads each row's value before the next one's is set.
-func TestFloatSidecar_Latest(t *testing.T) {
-	s := &FloatSidecar{Latest: true}
-	_, ok := s.Get([]byte("a"))
-	assert.False(t, ok)
-	for i := range 1000 {
-		key := []byte(fmt.Sprintf("doc%04d", i))
-		s.Set(key, float64(i))
-		v, ok := s.Get(key)
-		require.True(t, ok)
-		require.Equal(t, float64(i), v)
-	}
-	_, ok = s.Get([]byte("doc0000"))
-	assert.False(t, ok, "an earlier row's value is gone")
-	assert.Nil(t, s.klen, "no table is built")
-	assert.LessOrEqual(t, cap(s.last), 64)
-}
-
-// A $text plan that orders nothing and feeds no public iterator reads each
-// row's score once, as the row comes: its sidecar keeps that one. The public
-// iterator and a sort read scores again later, and keep them all.
-func TestBuildPlan_ScoresOfAStream(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		spec   FtsQuerySpec
-		sorted bool
-		latest bool
-	}{
-		{"a write that orders nothing", FtsQuerySpec{NeedScores: true}, false, true},
-		{"the public iterator", FtsQuerySpec{NeedScores: true, Ranked: true}, false, false},
-		{"a sorted write", FtsQuerySpec{NeedScores: true}, true, false},
-		{"no score read", FtsQuerySpec{}, false, false},
-	} {
-		params := &PlanParams{Fts: &tc.spec, TotalDocs: 100, Filter: query.MustParseCondition(`{"g":1}`)}
-		if tc.sorted {
-			params.Sorter = mustParseSort("g")
-		}
-		plan := BuildPlan(params)
-		require.NotNil(t, plan, tc.name)
-		assert.Equal(t, tc.latest, plan.Scores != nil && plan.Scores.Latest, tc.name)
-	}
-}
-
 // A sort field matches an index field it reads the same way: by name, and by
 // path when it carries one.
 func TestIndexSortMatch_Path(t *testing.T) {
@@ -5292,75 +5317,1924 @@ func TestIndexSortMatch_Path(t *testing.T) {
 	assert.False(t, sortsByPk(query.SortField{Field: "uuid", Path: []string{"id"}}, "id"))
 }
 
-// The rate of a filter with its conditions on one field left out: what the
-// scan inside the primary-key bounds meets. An index that holds the field
-// does not rate them; where nothing else is rated the default stands.
-func TestSelectivityExcept(t *testing.T) {
-	const total = 10000
-	sk := NewIndexSketch(DefaultSketchSize, 1)
-	for i := range total {
-		v := 0
-		if i%50 == 0 {
-			v = 1
+// IndexSortMatchCount reports how many leading sort fields the index orders:
+// the fields a group-wise sort groups by when the match is partial.
+func TestIndexSortMatchCount(t *testing.T) {
+	sf := func(fields ...string) []query.SortField {
+		out := make([]query.SortField, len(fields))
+		for i, f := range fields {
+			out[i] = query.SortField{Field: strings.TrimPrefix(f, "-"), Reverse: strings.HasPrefix(f, "-")}
 		}
-		sk.Increment(0, anyenc.AppendAnyValue(nil, v))
+		return out
 	}
-	x := &IndexInfo{Name: "x", FieldNames: []string{"x"}}
-	idK := &IndexInfo{Name: "id,k", FieldNames: []string{"id", "k"}}
-	build := func(filter query.Filter) ([]CBOIndex, *BoundsResult) {
-		br := &BoundsResult{}
-		br.Build([]*IndexInfo{x, idK}, filter)
-		xb, _, _ := br.Lookup("x")
-		ib, _, _ := br.Lookup("id")
-		return []CBOIndex{
-			{Info: x, Sketch: sk, Bounds: xb, BoundFields: min(len(xb), 1), PointLookup: len(xb) > 0},
-			{Info: idK, Bounds: ib, BoundFields: min(len(ib), 1)},
-		}, br
-	}
-	for name, tc := range map[string]struct {
-		filter string
-		all    float64 // with the key's conditions
-		rest   float64 // without them
+	ab := &IndexInfo{FieldNames: []string{"a", "b"}}
+	for _, tc := range []struct {
+		name           string
+		idx            *IndexInfo
+		sort           []query.SortField
+		eq             int
+		exact, partial bool
+		start, matched int
 	}{
-		"the key alone":          {`{"id":{"$gte":"d5"}}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
-		"the key and a point":    {`{"id":{"$gte":"d5"},"x":1}`, DefaultRangeSelectivity * 0.02, 0.02},
-		"a point alone":          {`{"x":1}`, 0.02, 0.02},
-		"an unindexed field":     {`{"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
-		"the key and that field": {`{"id":{"$gte":"d5"},"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		{name: "one of two", idx: &IndexInfo{FieldNames: []string{"a"}}, sort: sf("a", "name"), partial: true, matched: 1},
+		{name: "two of three", idx: ab, sort: sf("a", "b", "name"), partial: true, matched: 2},
+		{name: "second field free", idx: ab, sort: sf("a", "name"), partial: true, matched: 1},
+		{name: "after an equality prefix", idx: ab, sort: sf("b", "name"), eq: 1, partial: true, start: 1, matched: 1},
+		{name: "opposite direction", idx: ab, sort: sf("-a", "-b", "name"), partial: true, matched: 2},
+		{name: "mixed directions end the run", idx: ab, sort: sf("a", "-b", "name"), partial: true, matched: 1},
+		{name: "primary key in the other direction", idx: &IndexInfo{FieldNames: []string{"a"}}, sort: sf("-a", "id"), partial: true, matched: 1},
+		{name: "whole sort", idx: ab, sort: sf("a", "b"), exact: true, matched: 2},
+		{name: "primary key ends the sort", idx: ab, sort: sf("a", "b", "id", "name"), exact: true, matched: 4},
+		{name: "no match", idx: ab, sort: sf("name", "a")},
 	} {
-		filter := query.MustParseCondition(tc.filter)
-		idxs, br := build(filter)
-		assert.InDelta(t, tc.all, calculateSelectivity(filter, idxs, total, br), tc.all/10, name)
-		assert.InDelta(t, tc.rest, selectivityExcept(filter, idxs, total, br, "id"), tc.rest/10, name)
+		exact, partial, start, matched := IndexSortMatchCount(tc.idx, tc.sort, tc.eq)
+		assert.Equal(t, tc.exact, exact, tc.name)
+		assert.Equal(t, tc.partial, partial, tc.name)
+		assert.Equal(t, tc.start, start, tc.name)
+		assert.Equal(t, tc.matched, matched, tc.name)
 	}
-	// A filter on the key alone, as the $text plan asks: every candidate
-	// the bounds admit passes it.
-	assert.True(t, onlyField(query.MustParseCondition(`{"id":{"$gte":"a","$lt":"b"}}`), "id"))
-	assert.True(t, onlyField(query.MustParseCondition(`{"$and":[{"id":{"$gte":"a"}},{"id":{"$in":["b","c"]}}]}`), "id"))
-	assert.False(t, onlyField(query.MustParseCondition(`{"id":"a","x":1}`), "id"))
-	assert.False(t, onlyField(query.MustParseCondition(`{"$or":[{"id":"a"},{"id":"b"}]}`), "id"))
-	assert.False(t, onlyField(query.And{}, "id"))
 }
 
-// A conjunction under a disjunction widens as any other: the count of a
-// key's predicates is that of its fullest branch.
-func TestCountFilterFieldPreds_ThroughOr(t *testing.T) {
-	eq := func(v int) query.Filter {
-		return query.MustParseCondition(fmt.Sprintf(`{"x":%d}`, v)).(query.Key).Filter
-	}
-	key := func(f query.Filter) query.Filter { return query.Key{Path: []string{"h"}, Filter: f} }
-	for name, tc := range map[string]struct {
-		filter query.Filter
+// A partial match groups by the fields it matched, and not at all when the
+// seek runs as point probes, which come back in bound order.
+func TestCBOIndex_SortGroupFields(t *testing.T) {
+	info := &IndexInfo{Name: "a", FieldNames: []string{"a"}}
+	assert.Zero(t, (&CBOIndex{Info: info}).sortGroupFields())
+	assert.Zero(t, (&CBOIndex{Info: info, ExactSort: true, SortMatched: 1}).sortGroupFields())
+	assert.Equal(t, 2, (&CBOIndex{Info: info, PartialSort: true, SortMatched: 2}).sortGroupFields())
+	assert.Equal(t, 1, (&CBOIndex{Info: info, PartialSort: true}).sortGroupFields(), "a hand-built candidate")
+	unique := &IndexInfo{Name: "u", FieldNames: []string{"u"}, Unique: true}
+	assert.Zero(t, (&CBOIndex{
+		Info: unique, PartialSort: true, SortMatched: 1,
+		Bounds: mustParseBounds("u", `{"u":{"$in":[1,2]}}`), PointLookup: true, BoundFields: 1,
+	}).sortGroupFields(), "a cover lookup")
+}
+
+// A partial match counts under a standard sort only: a sort that holds a
+// custom sorter, wherever it stands, is sorted whole.
+func TestDropCustomSortMatches(t *testing.T) {
+	info := &IndexInfo{Name: "ab", FieldNames: []string{"a", "b"}}
+	a, name := query.MustParseSort("a"), query.MustParseSort("name")
+	custom := &sortFieldStub{fields: []query.SortField{{Field: "b"}}}
+	for _, tc := range []struct {
+		name   string
+		sorter query.Sort
 		want   int
 	}{
-		"a point":                     {key(eq(1)), 1},
-		"two alternatives":            {key(query.Or{eq(1), eq(2)}), 1},
-		"a conjunction in a branch":   {key(query.Or{query.And{eq(1), eq(2)}}), 2},
-		"the fullest of two branches": {key(&query.Or{eq(1), query.And{eq(1), eq(2), eq(3)}}), 3},
-		"a conjunction of two keys":   {query.And{key(eq(1)), key(query.Or{eq(2), eq(3)})}, 2},
+		{name: "standard", sorter: query.MustParseSort("a", "b", "name"), want: 2},
+		{name: "standard nested", sorter: query.Sorts{query.Sorts{a, query.MustParseSort("b")}, name}, want: 2},
+		{name: "custom after the match", sorter: query.Sorts{a, query.MustParseSort("b"), custom}},
+		{name: "custom inside the match", sorter: query.Sorts{a, custom, name}},
+		{name: "custom first", sorter: query.Sorts{custom, name}},
+		{name: "custom alone", sorter: &sortFieldStub{fields: []query.SortField{{Field: "a"}, {Field: "name"}}}},
+		{name: "no sorter"},
 	} {
-		assert.Equal(t, tc.want, countFilterFieldPreds(tc.filter, "h"), name)
+		params := &PlanParams{Sorter: tc.sorter, Indexes: []CBOIndex{
+			{Info: info, PartialSort: true, SortMatched: 2},
+			{Info: info, ExactSort: true, SortMatched: 3},
+		}}
+		dropCustomSortMatches(params)
+		assert.Equal(t, tc.want, params.Indexes[0].sortGroupFields(), tc.name)
+		assert.Equal(t, tc.want > 0, params.Indexes[0].PartialSort, tc.name)
+		assert.True(t, params.Indexes[1].ExactSort, "%s: an exact match is left alone", tc.name)
+		assert.Equal(t, uint8(3), params.Indexes[1].SortMatched, tc.name)
 	}
+}
+
+// The sort of n rows in groups of g costs as many small sorts, and holds one
+// group: far below one sort of n, and equal to it for a single group but for
+// the rows held.
+func TestGroupSortCost(t *testing.T) {
+	const n = 20000.0
+	assert.InDelta(t, 1.0, groupSortCost(n, 1, 0), 1e-9, "groups of one row sort nothing")
+	assert.InDelta(t, n/5*sortCost(5)+5, groupSortCost(n, 5, 0), 1e-6)
+	assert.InDelta(t, inMemorySortCost(n, 0), groupSortCost(n, n, 0), 1e-6, "one group is the whole sort")
+	assert.InDelta(t, inMemorySortCost(n, 50), groupSortCost(n, 2*n, 50), 1e-6, "a group is no larger than the rows")
+	assert.Less(t, groupSortCost(n, 1000, 0), inMemorySortCost(n, 0))
+	assert.InDelta(t, n/1000*boundedSortCost(1000, 50)+50, groupSortCost(n, 1000, 50), 1e-6, "the LIMIT's heap bounds each group")
+}
+
+// groupScan sizes the groups from what is exact, then from the sketch, then
+// from SQLite's defaults, and under a LIMIT reads to the end of the group
+// that holds the last needed row, plus the row that ends it.
+func TestGroupScan(t *testing.T) {
+	const pop = 20000.0
+	params := &PlanParams{}
+	partial := func(info *IndexInfo, sk *IndexSketch, matched uint8) *CBOIndex {
+		return &CBOIndex{Info: info, Sketch: sk, PartialSort: true, SortMatched: matched}
+	}
+	single := &IndexInfo{Name: "m", FieldNames: []string{"m"}}
+
+	t.Run("sketch", func(t *testing.T) {
+		idx := partial(single, groupSketch(20000, 5, 0), 1)
+		rows, group := groupScan(params, idx, 50, pop, 1)
+		assert.InEpsilon(t, 5, group, 0.2)
+		assert.InDelta(t, 51, rows, 6)
+		rows, group = groupScan(params, idx, 0, pop, 1)
+		assert.Equal(t, pop, rows, "no LIMIT reads the whole range")
+		assert.InEpsilon(t, 5, group, 0.2)
+	})
+	t.Run("groups larger than the need", func(t *testing.T) {
+		rows, group := groupScan(params, partial(single, groupSketch(20000, 1000, 0), 1), 50, pop, 1)
+		assert.InEpsilon(t, 1000, group, 0.2)
+		assert.InDelta(t, group+1, rows, 1e-6)
+	})
+	t.Run("one value", func(t *testing.T) {
+		rows, group := groupScan(params, partial(single, groupSketch(0, 1, 20000), 1), 50, pop, 1)
+		assert.Equal(t, pop, group)
+		assert.Equal(t, pop, rows, "the limit's rows cost the whole group")
+	})
+	t.Run("a narrower range caps the group", func(t *testing.T) {
+		rows, group := groupScan(params, partial(single, groupSketch(20000, 1000, 0), 1), 50, 300, 1)
+		assert.Equal(t, 300.0, group)
+		assert.Equal(t, 300.0, rows)
+	})
+	t.Run("unique full key", func(t *testing.T) {
+		unique := &IndexInfo{Name: "u", FieldNames: []string{"u"}, Unique: true}
+		rows, group := groupScan(params, partial(unique, mockSketch(900), 1), 50, pop, 1)
+		assert.Equal(t, 1.0, group)
+		assert.Equal(t, 51.0, rows)
+		// A prefix of a unique compound key is no key.
+		uab := &IndexInfo{Name: "uab", FieldNames: []string{"a", "b"}, Unique: true}
+		_, group = groupScan(params, partial(uab, nil, 1), 50, pop, 1)
+		assert.Equal(t, 10.0, group)
+	})
+	t.Run("a pinned prefix is one group", func(t *testing.T) {
+		ab := &IndexInfo{Name: "ab", FieldNames: []string{"a", "b"}}
+		idx := partial(ab, groupSketch(20000, 5, 0), 1)
+		idx.Bounds, idx.PointLookup, idx.BoundFields = mustParseBounds("a", `{"a":3}`), true, 1
+		rows, group := groupScan(params, idx, 50, 1000, 1)
+		assert.Equal(t, 1000.0, group)
+		assert.Equal(t, 1000.0, rows)
+		// The group runs past the pinned field: the bounds do not pin it.
+		idx.SortMatchStart = 1
+		_, group = groupScan(params, idx, 50, 1000, 1)
+		assert.Less(t, group, 1000.0)
+	})
+	t.Run("no statistics", func(t *testing.T) {
+		for groupEnd, want := range map[uint8]float64{1: 10, 2: 9, 5: 6, 6: 5, 9: 5} {
+			wide := &IndexInfo{Name: "w", FieldNames: make([]string, 9)}
+			_, group := groupScan(params, partial(wide, nil, groupEnd), 50, pop, 1)
+			assert.Equal(t, want, group, "fields=%d", groupEnd)
+			// A sketch with no entry count is no statistics either.
+			_, group = groupScan(params, partial(wide, mockSketch(7), groupEnd), 50, pop, 1)
+			assert.Equal(t, want, group, "fields=%d", groupEnd)
+		}
+		rows, _ := groupScan(params, partial(single, nil, 1), 50, pop, 1)
+		assert.Equal(t, 51.0, rows)
+		rows, _ = groupScan(params, partial(single, nil, 1), 55, pop, 1)
+		assert.Equal(t, 61.0, rows)
+	})
+}
+
+// groupTree is an index tree and its sketch over one field: counts[i]
+// entries of values[i], the field stored inverted when desc, each key the
+// field followed by a docId, as an index stores it.
+func groupTree(t *testing.T, desc bool, values []any, counts []int) (*btree.ReadTx, *btree.Namespace, *IndexSketch) {
+	t.Helper()
+	return groupTreeIDs(t, desc, values, counts, func(doc int) string { return fmt.Sprintf("d%05d", doc) })
+}
+
+// groupTreeIDs is groupTree with the docId of each entry given.
+func groupTreeIDs(t *testing.T, desc bool, values []any, counts []int, id func(doc int) string) (*btree.ReadTx, *btree.Namespace, *IndexSketch) {
+	t.Helper()
+	db, err := btree.Open(filepath.Join(t.TempDir(), "group.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("idx")
+	require.NoError(t, err)
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	doc := 0
+	for i, v := range values {
+		field := anyenc.AppendAnyValue(nil, v)
+		if desc {
+			field = anyenc.Tuple(nil).AppendInverted(anyenc.MustParse(field))
+		}
+		for range counts[i] {
+			key := anyenc.AppendAnyValue(append([]byte(nil), field...), id(doc))
+			doc++
+			require.NoError(t, wtx.Put(ns, key, IndexValueScalar))
+			sk.Increment(0, field)
+		}
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+	return rtx, ns, sk
+}
+
+// groupScanOn prices the group-wise scan of a single-field index tree for
+// a need, over the bounds cond gives it.
+func groupScanOn(rtx *btree.ReadTx, ns *btree.Namespace, sk *IndexSketch, info *IndexInfo, sort, cond string, need, pop float64) (rows, group float64) {
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(sort, "name")}
+	idx := &CBOIndex{Info: info, Reverse: info.Reverse, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, ScalarProven: true}
+	if cond != "" {
+		idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds(info.FieldNames[0], cond)), 1
+	}
+	return groupScan(params, idx, need, pop, 1)
+}
+
+// probeOn is a probe of the tree with leaves to read.
+func probeOn(t *testing.T, rtx *btree.ReadTx, ns *btree.Namespace, leaves int) *groupProbe {
+	t.Helper()
+	p := &groupProbe{budget: probeBudget{Context: context.Background(), left: leaves * leafBytes}}
+	p.src = CursorSource{Ctx: &p.budget, Tx: rtx, Ns: ns}
+	p.cur = p.src.NewCursor()
+	t.Cleanup(p.cur.Close)
+	return p
+}
+
+// Under a LIMIT groupScan locates the limit's last row on the tree: the
+// heavy value when the scan starts there, the limit's rows and one more when
+// it starts at the distinct values.
+func TestGroupScan_FirstGroup(t *testing.T) {
+	const heavy, light = 1400, 600
+	// Value 0 in heavy entries, then light distinct values.
+	values, counts := []any{0}, []int{heavy}
+	for v := 1; v <= light; v++ {
+		values, counts = append(values, v), append(counts, 1)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	scan := func(sort string, cond string, pop float64) (rows, group float64) {
+		return groupScanOn(rtx, ns, sk, info, sort, cond, 50, pop)
+	}
+	const all = heavy + light
+	// A group past groupCount entries is sized by its sketch bucket, which
+	// a few of the distinct values share.
+	const shape = 0.01
+
+	rows, group := scan("v", "", all)
+	assert.InEpsilon(t, heavy+1, rows, shape, "ascending: the limit's rows cost the heavy group")
+	assert.InEpsilon(t, heavy, group, shape)
+
+	rows, group = scan("-v", "", all)
+	assert.Equal(t, 51.0, rows, "descending: the scan starts at the distinct values")
+	assert.Less(t, group, 5.0)
+
+	// Bounds move the entry key: past the heavy value, and onto it.
+	rows, _ = scan("v", `{"v":{"$gt":0}}`, all)
+	assert.Equal(t, 51.0, rows, "an exclusive start steps over the heavy group")
+	rows, _ = scan("v", `{"v":{"$gte":0}}`, all)
+	assert.InEpsilon(t, heavy+1, rows, shape)
+	rows, _ = scan("-v", `{"v":{"$lte":0}}`, all)
+	assert.InEpsilon(t, heavy, rows, shape, "an inclusive end lands on the heavy group's last entry")
+	rows, _ = scan("-v", `{"v":{"$lt":300}}`, all)
+	assert.Equal(t, 51.0, rows)
+
+	// A point with no entry is stepped over, as the scan steps over it: the
+	// reverse scan of these points enters at the heavy value, not at the
+	// index's last key.
+	rows, _ = scan("-v", `{"v":{"$in":[0,999999]}}`, all)
+	assert.InEpsilon(t, heavy, rows, shape)
+	rows, _ = scan("v", `{"v":{"$in":[-5,-4,0]}}`, all)
+	assert.InEpsilon(t, heavy, rows, shape)
+	// Points with no entry at all: the scan reads nothing.
+	rows, _ = scan("v", `{"v":{"$in":[-5,-4,-3]}}`, all)
+	assert.Zero(t, rows)
+	// A range that ends before the limit is met is read whole.
+	rows, group = scan("v", `{"v":{"$gt":580}}`, all)
+	assert.Equal(t, 20.0, rows)
+	assert.LessOrEqual(t, group, 20.0)
+	// And holds what the probe counted in it, whatever it was rated at.
+	rows, _ = scan("v", `{"v":{"$gt":580}}`, 5)
+	assert.Equal(t, 20.0, rows)
+	rows, _ = scan("v", `{"v":{"$gte":0}}`, 300)
+	assert.Equal(t, 50.0+groupCount, rows, "the limit's entries and the entries counted behind them")
+
+	// Without the tree the average group prices the scan: heavy weighs in by
+	// its share of the entries.
+	params := &PlanParams{Sorter: query.MustParseSort("-v", "name")}
+	rows, _ = groupScan(params, &CBOIndex{Info: info, Sketch: sk, PartialSort: true, SortMatched: 1}, 50, all, 1)
+	assert.Greater(t, rows, 900.0)
+}
+
+// What a LIMIT reads is decided by where its last row falls, whatever lies
+// before it: rare values before a heavy one cost the heavy group, groups
+// that hold the limit's rows stop the scan before it.
+func TestGroupScan_HeavyGroupAfterTheFirst(t *testing.T) {
+	const rare, heavy, light = 30, 1400, 600
+	// A few entries of 0, one of 0.5, heavy entries of 1, then distinct
+	// values.
+	values, counts := []any{0, 0.5, 1}, []int{rare, 1, heavy}
+	for v := 2; v < light; v++ {
+		values, counts = append(values, v), append(counts, 1)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	const all = rare + 1 + heavy + light - 2
+	scan := func(sort, cond string, need float64) (rows, group float64) {
+		return groupScanOn(rtx, ns, sk, info, sort, cond, need, all)
+	}
+	const shape = 0.01
+
+	rows, group := scan("v", "", 50)
+	assert.InEpsilon(t, rare+1+heavy+1, rows, shape, "the limit's rows run into the heavy group")
+	assert.InEpsilon(t, heavy, group, shape)
+	rows, group = scan("v", "", 10)
+	assert.Equal(t, rare+1.0, rows, "the first group covers the need")
+	assert.Equal(t, float64(rare), group)
+	rows, _ = scan("v", "", rare)
+	assert.Equal(t, rare+1.0, rows)
+	rows, _ = scan("v", "", rare+1)
+	assert.Equal(t, rare+2.0, rows, "the one entry of 0.5 is the limit's last")
+	// The points of an $in are its groups: the value between them is
+	// stepped over, as the scan steps over it.
+	rows, _ = scan("v", `{"v":{"$in":[0,1]}}`, 50)
+	assert.InEpsilon(t, rare+heavy, rows, shape)
+	rows, _ = scan("-v", `{"v":{"$in":[0,1,7]}}`, 50)
+	assert.InEpsilon(t, 1+heavy, rows, shape)
+	// From the other end the heavy value is hundreds of groups away.
+	rows, group = scan("-v", "", 50)
+	assert.Equal(t, 51.0, rows)
+	assert.Less(t, group, 5.0)
+	// The range ends before the heavy value: nothing more to read.
+	rows, _ = scan("-v", `{"v":{"$lt":1}}`, 50)
+	assert.Equal(t, rare+1.0, rows, "the range holds two small groups")
+}
+
+// The shapes a sketch misjudges, hash bucket by hash bucket, are read off
+// the tree: equal groups that share buckets, a value heavier than the rest
+// behind groups that hold the limit's rows, and behind ones that do not.
+func TestGroupScan_LocatesTheLimit(t *testing.T) {
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	tree := func(head []int, tail, size int) (func(sort string, need float64) (float64, float64), int) {
+		counts := append([]int(nil), head...)
+		for range tail {
+			counts = append(counts, size)
+		}
+		values, all := make([]any, len(counts)), 0
+		for i, c := range counts {
+			values[i] = 3e7 + float64(i)
+			all += c
+		}
+		rtx, ns, sk := groupTree(t, false, values, counts)
+		return func(sort string, need float64) (float64, float64) {
+			return groupScanOn(rtx, ns, sk, info, sort, "", need, float64(all))
+		}, all
+	}
+
+	// 200 groups of 100: one group and the row behind it, from either end.
+	scan, _ := tree(nil, 200, 100)
+	for _, sort := range []string{"v", "-v"} {
+		rows, group := scan(sort, 50)
+		assert.Equal(t, 101.0, rows, sort)
+		assert.Equal(t, 100.0, group, sort)
+	}
+	// 800 groups of 300, more than a group per bucket.
+	scan, _ = tree(nil, 800, 300)
+	rows, _ := scan("v", 10)
+	assert.Equal(t, 301.0, rows)
+	// A value of 550 among groups of 100, behind 5 entries.
+	scan, _ = tree([]int{5, 550}, 500, 100)
+	rows, _ = scan("v", 50)
+	assert.Equal(t, 5+550+1.0, rows)
+	// One entry, then 30% of the level: past groupCount entries a group is
+	// sized by its sketch bucket, which other groups may share.
+	scan, _ = tree([]int{1, 2143}, 50, 100)
+	rows, _ = scan("v", 50)
+	assert.InDelta(t, 1+2143+1, rows, 200)
+	assert.GreaterOrEqual(t, rows, 1+2143+1.0)
+	// Three rare values, then 30% of the level, 15% behind it.
+	scan, _ = tree([]int{5, 5, 5, 27273, 13636}, 500, 100)
+	rows, group := scan("v", 50)
+	assert.InDelta(t, 15+27273+1, rows, 300)
+	assert.GreaterOrEqual(t, rows, 15+27273+1.0)
+	assert.InDelta(t, 27273, group, 300)
+	rows, _ = scan("v", 15)
+	assert.Equal(t, 16.0, rows, "the rare values hold the limit's rows")
+	rows, _ = scan("-v", 50)
+	assert.Equal(t, 101.0, rows)
+	// The heavy value third, behind two groups that hold the limit's rows.
+	scan, _ = tree([]int{100, 100, 5000}, 500, 100)
+	rows, _ = scan("v", 50)
+	assert.Equal(t, 101.0, rows)
+	rows, _ = scan("v", 150)
+	assert.Equal(t, 201.0, rows)
+	rows, _ = scan("v", 201)
+	assert.InDelta(t, 200+5000+1, rows, 300)
+	assert.GreaterOrEqual(t, rows, 200+5000+1.0)
+
+	// A need past entryWalk is located that far and priced from the sketch
+	// beyond: groups of 5 here.
+	scan, _ = tree(nil, 4000, 5)
+	rows, group = scan("v", 5000)
+	assert.InDelta(t, 5001, rows, 120)
+	assert.InDelta(t, 5, group, 2)
+	// Located in the heavy group, which the sketch then does not add again.
+	scan, all := tree([]int{5000}, 3000, 1)
+	rows, _ = scan("v", 6000)
+	assert.InDelta(t, 6001, rows, 60)
+	assert.Less(t, rows, float64(all))
+}
+
+// The entries of a group weigh in by their count, whatever their keys weigh
+// in the tree: a field most documents lack is a group of short keys among
+// long ones, in far fewer leaves than its share of the entries.
+func TestGroupScan_ShortKeysAmongLong(t *testing.T) {
+	const lacking, long = 6000, 3000
+	values, counts := []any{nil}, []int{lacking}
+	for v := range long {
+		values, counts = append(values, fmt.Sprintf("%0200d", v)), append(counts, 1)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	const all = lacking + long
+	rows, group := groupScanOn(rtx, ns, sk, info, "v", "", 10, all)
+	assert.InDelta(t, lacking+1, rows, 20)
+	assert.GreaterOrEqual(t, rows, lacking+1.0)
+	assert.InDelta(t, lacking, group, 20)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "-v", "", 10, all)
+	assert.Equal(t, 11.0, rows)
+	// The other way round: a group of long keys among short ones.
+	values, counts = []any{strings.Repeat("x", 200)}, []int{lacking}
+	for v := range long {
+		values, counts = append(values, fmt.Sprintf("y%04d", v)), append(counts, 1)
+	}
+	rtx, ns, sk = groupTree(t, false, values, counts)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "v", "", 10, all)
+	assert.InDelta(t, lacking+1, rows, 20)
+}
+
+// spanCount counts a span it finds the end of within groupCount entries,
+// and reports a longer one without walking it.
+func TestSpanCount(t *testing.T) {
+	// Values 0..2999, one entry each, then 5000 entries of 3000.
+	values, counts := make([]any, 3001), make([]int, 3001)
+	for v := range values {
+		values[v], counts[v] = v, 1
+	}
+	counts[3000] = 5000
+	rtx, ns, _ := groupTree(t, false, values, counts)
+	p := probeOn(t, rtx, ns, 1<<20)
+	cur := p.cur
+	at := func(v int) []byte { return anyenc.AppendAnyValue(nil, v) }
+	// [lo, hi) over whole values: hi-lo entries.
+	for _, tc := range []struct{ lo, hi, want int }{
+		{10, 10, 0}, {10, 11, 1}, {10, 42, 32}, {10, 43, 33}, {10, 44, 34},
+		{0, 1023, 1023}, {0, 1024, 1024}, {2990, 3000, 10},
+	} {
+		n, more, err := p.spanCount(at(tc.lo), true, at(tc.hi), false)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, n, "[%d,%d)", tc.lo, tc.hi)
+		assert.False(t, more, "[%d,%d)", tc.lo, tc.hi)
+	}
+	for _, tc := range []struct{ lo, hi int }{{0, 1025}, {0, 2500}, {2990, 3001}} {
+		n, more, err := p.spanCount(at(tc.lo), true, at(tc.hi), false)
+		require.NoError(t, err)
+		assert.Equal(t, groupCount, n, "[%d,%d)", tc.lo, tc.hi)
+		assert.True(t, more, "[%d,%d)", tc.lo, tc.hi)
+	}
+	// Edges on entries: included as told.
+	first, err := func() ([]byte, error) {
+		if err := cur.Seek(at(10)); err != nil {
+			return nil, err
+		}
+		k, err := cur.Key()
+		return bytes.Clone(k), err
+	}()
+	require.NoError(t, err)
+	n, _, err := p.spanCount(first, true, first, true)
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	n, _, err = p.spanCount(first, false, first, true)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	n, _, err = p.spanCount(first, true, first, false)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	n, _, err = p.spanCount(first, false, at(13), false)
+	require.NoError(t, err)
+	assert.Equal(t, 2, n)
+	// Past the tree's last entry.
+	n, more, err := p.spanCount(at(9000), true, at(9001), false)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	assert.False(t, more)
+}
+
+// A scan of more bounds than are read: the limit's last row is located
+// while it lies in the bounds read, and the whole range is priced when it
+// does not.
+func TestGroupScan_MoreBoundsThanRead(t *testing.T) {
+	const heavy = 5000
+	// Values 0..19, one entry each but for value 4 and value 15.
+	values, counts := make([]any, 20), make([]int, 20)
+	for v := range values {
+		values[v], counts[v] = v, 1
+	}
+	counts[4], counts[15] = heavy, heavy
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	in := func(from, to int) string {
+		var pts []string
+		for v := from; v <= to; v++ {
+			pts = append(pts, strconv.Itoa(v))
+		}
+		return `{"v":{"$in":[` + strings.Join(pts, ",") + `]}}`
+	}
+	const pop = 2*heavy + 18
+	// The heavy point is the fifth of twelve.
+	rows, _ := groupScanOn(rtx, ns, sk, info, "v", in(0, 11), 10, pop)
+	assert.InDelta(t, 4+heavy+1, rows, 5)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "v", in(0, 11), 4, pop)
+	assert.Equal(t, 5.0, rows)
+	// Read from the top, the points are taken from the top: 19..16 hold
+	// the limit's rows, and 15 is the heavy one.
+	rows, _ = groupScanOn(rtx, ns, sk, info, "-v", in(5, 19), 4, pop)
+	assert.Equal(t, 5.0, rows)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "-v", in(5, 19), 10, pop)
+	assert.InDelta(t, 4+heavy+1, rows, 5)
+	// The points read hold fewer rows than the limit needs: what the others
+	// hold is not known.
+	require.Equal(t, 8, probeBounds)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "v", in(5, 19), 10, pop)
+	assert.Equal(t, float64(pop), rows)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "v", in(5, 12), 10, pop)
+	assert.Equal(t, 8.0, rows, "all of the scan's bounds were read: it ends with them")
+}
+
+// Bounds that cut one group into pieces: the scan reads the pieces as that
+// one group.
+func TestGroupScan_GroupAcrossBounds(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "group.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("idx")
+	require.NoError(t, err)
+	sk := NewIndexSketch(DefaultSketchSize, 2)
+	pair := func(a, b int) []byte { return anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, a), b) }
+	doc := 0
+	put := func(a, b, n int) {
+		for range n {
+			key := anyenc.AppendAnyValue(pair(a, b), fmt.Sprintf("d%05d", doc))
+			doc++
+			require.NoError(t, wtx.Put(ns, key, IndexValueScalar))
+			sk.Increment(0, anyenc.AppendAnyValue(nil, a))
+			sk.Increment(1, pair(a, b))
+		}
+	}
+	// a=1 holds b=1 (30 entries), b=2 (500), b=3 (100); other values of a
+	// around it.
+	put(0, 1, 40)
+	put(1, 1, 30)
+	put(1, 2, 500)
+	put(1, 3, 100)
+	put(1, 12, 10)
+	for a := 2; a < 300; a++ {
+		put(a, 1, 3)
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+
+	scan := func(sort string, need float64, points ...[2]int) (rows, group float64) {
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(sort, "name")}
+		idx := &CBOIndex{
+			Info:   &IndexInfo{Name: "ab", FieldNames: []string{"a", "b"}},
+			Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, PointLookup: true, BoundFields: 2, ScalarProven: true,
+		}
+		for _, pt := range points {
+			k := pair(pt[0], pt[1])
+			idx.Bounds = append(idx.Bounds, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+		}
+		return groupScan(params, idx, need, 1000, 1)
+	}
+	// The limit's last row lies in the first piece: the second is read too.
+	rows, group := scan("a", 10, [2]int{1, 1}, [2]int{1, 3})
+	assert.Equal(t, 130.0, rows)
+	assert.Equal(t, 130.0, group)
+	// It lies in the second piece: the first is the group's as well.
+	rows, group = scan("a", 50, [2]int{1, 1}, [2]int{1, 3})
+	assert.Equal(t, 130.0, rows)
+	assert.Equal(t, 130.0, group)
+	rows, group = scan("-a", 50, [2]int{1, 1}, [2]int{1, 3})
+	assert.Equal(t, 130.0, rows)
+	assert.Equal(t, 130.0, group)
+	rows, group = scan("-a", 120, [2]int{1, 1}, [2]int{1, 3})
+	assert.Equal(t, 130.0, rows)
+	assert.Equal(t, 130.0, group)
+	// A piece of another group before them is not.
+	rows, group = scan("a", 60, [2]int{0, 1}, [2]int{1, 1}, [2]int{1, 3})
+	assert.Equal(t, 170.0, rows)
+	assert.Equal(t, 130.0, group)
+	rows, group = scan("a", 75, [2]int{0, 1}, [2]int{1, 1}, [2]int{1, 3})
+	assert.Equal(t, 170.0, rows)
+	assert.Equal(t, 130.0, group)
+	// The next piece belongs to another group: the scan stops at its first
+	// row.
+	rows, group = scan("a", 10, [2]int{0, 1}, [2]int{1, 3})
+	assert.Equal(t, 41.0, rows)
+	assert.Equal(t, 40.0, group)
+	rows, _ = scan("-a", 10, [2]int{0, 1}, [2]int{1, 3})
+	assert.Equal(t, 101.0, rows)
+	// More pieces than are read: the rest of the group is in pieces that
+	// were not, and the sketch's count of the whole group stands for it.
+	var pieces [][2]int
+	for b := 1; b <= 12; b++ {
+		pieces = append(pieces, [2]int{1, b})
+	}
+	rows, _ = scan("-a", 5, pieces...)
+	assert.InDelta(t, 640+1, rows, 20, "a=1 holds 640 entries, 10 of them in the pieces read")
+}
+
+// An armed stop ends the index scan with the group of the entry yielded
+// last: at the first entry whose leading fields differ, which is not
+// yielded.
+func TestGroupStop(t *testing.T) {
+	for _, desc := range []bool{false, true} {
+		// "ab" and its NUL continuations are groups of their own, on either
+		// side of it by the field's direction.
+		values := []any{"", "a", "ab", "ab\x00", "ab\x00\x00", "ac", 7, nil}
+		counts := []int{2, 3, 4, 5, 1, 3, 6, 2}
+		rtx, ns, _ := groupTree(t, desc, values, counts)
+		info := &IndexInfo{Name: "v", FieldNames: []string{"v"}, Reverse: []bool{desc}}
+		scan := func(reverse, stopped bool, armAt int) (groups []int, n int) {
+			var it Iterator = &IndexIter{Source: &CursorSource{Tx: rtx, Ns: ns}, IdxInfo: info, Reverse: reverse}
+			var stop *GroupStop
+			if stopped {
+				stop = &GroupStop{Source: it, Fields: 1}
+				it = stop
+			}
+			defer it.Close()
+			var prev []byte
+			for {
+				key, docId, _, err := it.Next()
+				require.NoError(t, err)
+				if docId == nil {
+					break
+				}
+				off, err := anyenc.Tuple(key).OffsetAfter(1)
+				require.NoError(t, err)
+				if !bytes.Equal(prev, key[:off]) {
+					prev, groups = bytes.Clone(key[:off]), append(groups, 0)
+				}
+				groups[len(groups)-1]++
+				if n++; n == armAt {
+					stop.Arm()
+				}
+			}
+			// The stream stays ended.
+			_, docId, _, err := it.Next()
+			require.NoError(t, err)
+			require.Nil(t, docId)
+			return groups, n
+		}
+		for _, reverse := range []bool{false, true} {
+			all, total := scan(reverse, false, 0)
+			require.Len(t, all, len(values))
+			require.Equal(t, 26, total)
+			// A stop that is never armed passes every entry on.
+			_, n := scan(reverse, true, 0)
+			require.Equal(t, total, n)
+			// Armed at any entry, the stream ends with that entry's group.
+			for armAt := 1; armAt <= total; armAt++ {
+				end := 0
+				for _, g := range all {
+					if end += g; end >= armAt {
+						break
+					}
+				}
+				_, n := scan(reverse, true, armAt)
+				assert.Equal(t, end, n, "desc=%v reverse=%v armAt=%d", desc, reverse, armAt)
+			}
+		}
+	}
+
+	// Keys longer than the stop's own buffer, and groups of two fields: the
+	// second is the docId here, so every entry is a group.
+	long := []any{strings.Repeat("p", 120), strings.Repeat("q", 120)}
+	rtx, ns, _ := groupTree(t, false, long, []int{3, 4})
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	drain := func(fields, armAt int) (n int) {
+		stop := &GroupStop{Source: &IndexIter{Source: &CursorSource{Tx: rtx, Ns: ns}, IdxInfo: info}, Fields: fields}
+		defer stop.Close()
+		if armAt == 0 {
+			stop.Arm() // before any entry: no group to end with
+		}
+		for {
+			_, docId, _, err := stop.Next()
+			require.NoError(t, err)
+			if docId == nil {
+				return n
+			}
+			if n++; n == armAt {
+				stop.Arm()
+			}
+		}
+	}
+	assert.Equal(t, 7, drain(1, 0))
+	assert.Equal(t, 3, drain(1, 2))
+	// Armed, it keeps the group's fields of the key and no more; closed,
+	// nothing.
+	held := &GroupStop{Source: &IndexIter{Source: &CursorSource{Tx: rtx, Ns: ns}, IdxInfo: info}, Fields: 1}
+	_, docId, _, err := held.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	require.Greater(t, cap(held.last), len(held.buf))
+	held.Arm()
+	assert.Nil(t, held.last)
+	assert.Equal(t, anyenc.AppendAnyValue(nil, long[0]), held.prefix)
+	assert.Less(t, cap(held.prefix), len(held.prefix)+len(held.buf))
+	held.Close()
+	assert.Nil(t, held.prefix)
+	// Closed before the sort arms it, it drops the key it held.
+	unarmed := &GroupStop{Source: &IndexIter{Source: &CursorSource{Tx: rtx, Ns: ns}, IdxInfo: info}, Fields: 1}
+	_, docId, _, err = unarmed.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	require.Greater(t, cap(unarmed.last), len(unarmed.buf))
+	unarmed.Close()
+	assert.Nil(t, unarmed.last)
+	assert.Equal(t, 7, drain(1, 4))
+	assert.Equal(t, 2, drain(2, 2))
+
+	// Of a long key the stop keeps the group's fields alone, before it is
+	// armed too: a blob behind them is not copied for every entry.
+	blob := strings.Repeat("b", 2*stopKeyWhole)
+	wide := func(g int, doc string) []byte {
+		return anyenc.AppendAnyValue(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, g), blob), doc)
+	}
+	keys := &keySource{keys: [][]byte{wide(1, "a"), wide(1, "b"), wide(2, "c")}}
+	long1 := &GroupStop{Source: keys, Fields: 1}
+	_, docId, _, err = long1.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	assert.Equal(t, anyenc.AppendAnyValue(nil, 1), long1.last)
+	assert.LessOrEqual(t, cap(long1.last), len(long1.buf))
+	long1.Arm()
+	_, docId, _, err = long1.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId, "the group's second entry")
+	_, docId, _, err = long1.Next()
+	require.NoError(t, err)
+	require.Nil(t, docId, "the next group's first entry ends the stream")
+	// An entry of the group kept last is compared with what is kept, and
+	// kept no second time; another group's replaces it.
+	keys = &keySource{keys: [][]byte{wide(1, "a"), wide(1, "b"), wide(2, "c")}}
+	same := &GroupStop{Source: keys, Fields: 1}
+	keys = &keySource{keys: [][]byte{wide(1, "a"), wide(1, "b"), wide(2, "c")}}
+	for range 2 {
+		_, _, _, err = same.Next()
+		require.NoError(t, err)
+		assert.Equal(t, anyenc.AppendAnyValue(nil, 1), same.last)
+	}
+	_, _, _, err = same.Next()
+	require.NoError(t, err)
+	assert.Equal(t, anyenc.AppendAnyValue(nil, 2), same.last)
+	// Armed on an entry that was compared, the stop holds that group.
+	keys = &keySource{keys: [][]byte{wide(1, "a"), wide(1, "b"), wide(1, "c"), wide(2, "d")}}
+	same = &GroupStop{Source: keys, Fields: 1}
+	for range 2 {
+		_, _, _, err = same.Next()
+		require.NoError(t, err)
+	}
+	same.Arm()
+	assert.Equal(t, anyenc.AppendAnyValue(nil, 1), same.prefix)
+	_, docId, _, err = same.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	_, docId, _, err = same.Next()
+	require.NoError(t, err)
+	require.Nil(t, docId)
+	// Where the group's fields are all the index's, a key is those fields
+	// and its docId: nothing is parsed, a string dense with NULs included.
+	dense := strings.Repeat("a\x00", stopKeyWhole)
+	entry := func(v, doc string) ([]byte, []byte) {
+		k := anyenc.AppendAnyValue(nil, v)
+		return anyenc.AppendAnyValue(append([]byte(nil), k...), doc), k
+	}
+	k1, g1 := entry(dense, "a")
+	k2, _ := entry(dense, "b")
+	k3, g3 := entry(dense+"z", "c")
+	whole := &GroupStop{Source: &keySource{keys: [][]byte{k1, k2, k3}, ids: true}, Fields: 1, Whole: true}
+	for range 2 {
+		_, _, _, err = whole.Next()
+		require.NoError(t, err)
+		assert.Equal(t, g1, whole.last)
+	}
+	_, _, _, err = whole.Next()
+	require.NoError(t, err)
+	assert.Equal(t, g3, whole.last)
+	// An entry of the group kept last is compared with it and kept no
+	// second time: a docId that is not the second key's own would cut
+	// another prefix of it.
+	odd := &keySource{keys: [][]byte{k1, k2}, docIds: [][]byte{extractDocId(k1, 1), k2[len(k2)-1:]}}
+	whole = &GroupStop{Source: odd, Fields: 1, Whole: true}
+	for range 2 {
+		_, _, _, err = whole.Next()
+		require.NoError(t, err)
+		assert.Equal(t, g1, whole.last)
+	}
+	whole = &GroupStop{Source: &keySource{keys: [][]byte{k1, k2, k3}, ids: true}, Fields: 1, Whole: true}
+	_, _, _, err = whole.Next()
+	require.NoError(t, err)
+	whole.Arm()
+	assert.Equal(t, g1, whole.prefix)
+	_, docId, _, err = whole.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	_, docId, _, err = whole.Next()
+	require.NoError(t, err)
+	require.Nil(t, docId, "the next group's first entry ends the stream")
+
+	// The stop is the scan's in Explain, and a key it cannot read ends
+	// nothing.
+	src := &groupSource{plan: &Plan{}, rows: groupRows([]int{2, 2}, false, 1)}
+	stop := &GroupStop{Source: src, Fields: 1}
+	assert.Equal(t, src.String(), stop.String())
+	stop.last = []byte{0xff, 0xff}
+	stop.Arm()
+	assert.Empty(t, stop.prefix)
+	for range 4 {
+		_, docId, _, err := stop.Next()
+		require.NoError(t, err)
+		require.NotNil(t, docId)
+	}
+	// A nil stop is armed to no effect.
+	(*GroupStop)(nil).Arm()
+}
+
+// Point bounds that pin a field behind the group's: the group holds entries
+// they exclude, and a piece too long to count is sized by its own bucket.
+func TestGroupScan_BoundsBehindTheGroup(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "group.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("idx")
+	require.NoError(t, err)
+	sk := NewIndexSketch(DefaultSketchSize, 2)
+	pair := func(a, b int) []byte { return anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, a), b) }
+	doc := 0
+	put := func(a, b, n int) {
+		for range n {
+			key := anyenc.AppendAnyValue(pair(a, b), fmt.Sprintf("d%05d", doc))
+			doc++
+			require.NoError(t, wtx.Put(ns, key, IndexValueScalar))
+			sk.Increment(0, anyenc.AppendAnyValue(nil, a))
+			sk.Increment(1, pair(a, b))
+		}
+	}
+	put(1, 1, 1500)
+	put(1, 2, 4000)
+	put(2, 1, 3000)
+	put(2, 2, 100)
+	for a := 3; a < 300; a++ {
+		put(a, 1, 3)
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+
+	scan := func(sort string, need float64, points ...[2]int) float64 {
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(sort, "name")}
+		idx := &CBOIndex{
+			Info:   &IndexInfo{Name: "ab", FieldNames: []string{"a", "b"}},
+			Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, PointLookup: true, BoundFields: 2, ScalarProven: true,
+		}
+		for _, pt := range points {
+			k := pair(pt[0], pt[1])
+			idx.Bounds = append(idx.Bounds, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+		}
+		rows, _ := groupScan(params, idx, need, 10000, 1)
+		return rows
+	}
+	b1 := [][2]int{{1, 1}, {2, 1}, {3, 1}}
+	// a=1 holds 5500 entries, 1500 of them in the bound.
+	assert.InDelta(t, 1501, scan("a", 10, b1...), 10)
+	assert.InDelta(t, 1501, scan("a", 1024, b1...), 10)
+	assert.InDelta(t, 3+3000+1, scan("-a", 10, b1...), 10)
+	// Two pieces of one group, each too long to count: one bucket each.
+	assert.InDelta(t, 1500+4000+1, scan("a", 10, [2]int{1, 1}, [2]int{1, 2}, [2]int{2, 2}), 10)
+	assert.InDelta(t, 1500+4000+1, scan("a", 2000, [2]int{1, 1}, [2]int{1, 2}, [2]int{2, 2}), 10)
+
+	// A need past the entries counted on the tree, and past the located
+	// group: the groups behind it are priced, a mean group of the level
+	// and the fullest bucket by its chance.
+	rows := scan("a", 1600, b1...)
+	assert.Greater(t, rows, 3000.0)
+	assert.Less(t, rows, 1500+3000+1.0)
+}
+
+// A probe reads a bounded number of leaves, whatever the keys weigh: a walk
+// that runs out is located where it ended, the rest of the need priced from
+// the sketch, and a group it cannot count is sized by its bucket.
+func TestGroupScan_ProbeBudget(t *testing.T) {
+	// One entry per value, 1000 bytes each: a few entries per leaf.
+	const n = 600
+	values, counts := make([]any, n), make([]int, n)
+	for v := range values {
+		values[v], counts[v] = fmt.Sprintf("%01000d", v), 1
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	rows, _ := groupScanOn(rtx, ns, sk, info, "v", "", 10, n)
+	assert.Equal(t, 11.0, rows, "a short walk fits")
+	// The limit's last row lies past the budget: the values are distinct, so
+	// the rest of the need costs its entries.
+	rows, _ = groupScanOn(rtx, ns, sk, info, "v", "", 500, n)
+	assert.InDelta(t, 501, rows, 10)
+	rows, _ = groupScanOn(rtx, ns, sk, info, "-v", "", 500, n)
+	assert.InDelta(t, 501, rows, 10)
+	// A group of such keys: located, too many leaves to count, sized by
+	// its bucket.
+	const group = 300
+	grtx, gns, gsk := groupTree(t, false, []any{strings.Repeat("g", 1000), strings.Repeat("h", 1000)}, []int{group, 5})
+	rows, size := groupScanOn(grtx, gns, gsk, info, "v", "", 10, group+5)
+	assert.Equal(t, group+1.0, rows)
+	assert.Equal(t, float64(group), size)
+	// The walk ends inside that group: the bucket prices what is left of it.
+	rows, size = groupScanOn(grtx, gns, gsk, info, "v", "", 280, group+5)
+	assert.InDelta(t, group+1, rows, 5)
+	assert.InDelta(t, group, size, 5)
+
+	// The budget itself: a cursor that left its leaves fails, and stays
+	// failed; a spent probe reads nothing.
+	p := probeOn(t, rtx, ns, 3)
+	require.NoError(t, p.cur.First())
+	assert.ErrorIs(t, p.cur.Skip(n-1), errProbeBudget)
+	assert.ErrorIs(t, p.cur.Skip(n-1), errProbeBudget)
+	require.True(t, p.spent())
+	c, more, err := p.spanCount(anyenc.AppendAnyValue(nil, ""), true, anyenc.AppendAnyValue(nil, "~"), false)
+	require.NoError(t, err)
+	assert.True(t, more)
+	assert.Zero(t, c)
+	// A walk out of budget reports the furthest entry it saw inside.
+	p = probeOn(t, rtx, ns, 30)
+	require.NoError(t, p.cur.First())
+	first, err := p.key()
+	require.NoError(t, err)
+	moved, key, ended, _, err := p.advance(first, 500, false, func([]byte) bool { return true }, nil)
+	require.NoError(t, err)
+	assert.False(t, ended)
+	// Three steps fit the leaves; the fourth does not.
+	const reached = gallop * gallopGrow * gallopGrow
+	assert.Equal(t, reached, moved)
+	assert.True(t, bytes.HasPrefix(key, anyenc.AppendAnyValue(nil, fmt.Sprintf("%01000d", reached))))
+}
+
+// A key longer than a leaf is read as far as its leaf holds it: the probe
+// reads none of its overflow pages, and no more once it has met one.
+func TestGroupScan_SpilledKeys(t *testing.T) {
+	const size = 256 << 10
+	blob := func(i int) string { return fmt.Sprintf("%0*d", size, i) }
+	var values []any
+	var counts []int
+	for i := range 12 {
+		values, counts = append(values, blob(i)), append(counts, 1)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	rows, _ := groupScanOn(rtx, ns, sk, info, "v", "", 5, 12)
+	runtime.ReadMemStats(&after)
+	// Located at the first entry: the rest of the need is the sketch's.
+	assert.InDelta(t, 6, rows, 3)
+	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size/2), "no key is read past its leaf")
+}
+
+// The plan's context ends a probe as it ends a scan, and the candidate is
+// then priced without it.
+func TestGroupScan_ContextEnds(t *testing.T) {
+	values, counts := make([]any, 3000), make([]int, 3000)
+	for v := range values {
+		values[v], counts[v] = v, 1
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	ctx, cancel := context.WithCancel(context.Background())
+	params := &PlanParams{Ctx: ctx, Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+	idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, ScalarProven: true}
+	prof, ok := sk.GroupProfile(0)
+	require.True(t, ok)
+	require.True(t, locateGroupEnd(params, idx, &prof, 1, 1000, 1).measured)
+	cancel()
+	assert.False(t, locateGroupEnd(params, idx, &prof, 1, 1000, 1).measured)
+	idx.ScalarProven = false
+	assert.False(t, locateGroupEnd(params, idx, &prof, 1, 1000, 1).measured)
+
+	// The budget passes the plan's context on.
+	b := &probeBudget{Context: ctx, left: leafBytes}
+	assert.ErrorIs(t, b.Err(), context.Canceled)
+	b = &probeBudget{Context: context.Background(), left: leafBytes}
+	require.NoError(t, b.Err())
+	assert.ErrorIs(t, b.Err(), errProbeBudget)
+
+	// A context that ends at any poll a probe makes ends the probe there,
+	// and its error is kept for the plan: no later probe of the plan reads.
+	for _, scalar := range []bool{true, false} {
+		idx.ScalarProven = scalar
+		probe := func(after int) (*PlanParams, *tripCtx, groupRead) {
+			c := &tripCtx{Context: context.Background(), after: after}
+			params := &PlanParams{Ctx: c, Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+			return params, c, locateGroupEnd(params, idx, &prof, 1, 1000, 1)
+		}
+		params, whole, m := probe(math.MaxInt)
+		require.True(t, m.measured)
+		require.NoError(t, params.ctxErr)
+		require.Greater(t, whole.polls, 2, "scalar=%v", scalar)
+		for after := 1; after <= whole.polls; after++ {
+			params, c, m := probe(after)
+			assert.False(t, m.measured, "scalar=%v after=%d", scalar, after)
+			assert.ErrorIs(t, params.ctxErr, context.Canceled, "scalar=%v after=%d", scalar, after)
+			polls := c.polls
+			assert.False(t, locateGroupEnd(params, idx, &prof, 1, 500, 1).measured)
+			assert.Equal(t, polls, c.polls, "scalar=%v after=%d", scalar, after)
+		}
+	}
+}
+
+// tripCtx ends at its after-th poll, and stays ended.
+type tripCtx struct {
+	context.Context
+	after, polls int
+}
+
+func (c *tripCtx) Err() error {
+	if c.polls++; c.polls >= c.after {
+		return context.Canceled
+	}
+	return nil
+}
+
+// advance lands on the n-th entry behind the cursor's, or on the last one
+// inside when the run ends before it.
+func TestGroupProbe_Advance(t *testing.T) {
+	values, counts := make([]any, 200), make([]int, 200)
+	for v := range values {
+		values[v], counts[v] = v, 1
+	}
+	rtx, ns, _ := groupTree(t, false, values, counts)
+	p := probeOn(t, rtx, ns, 1<<20)
+	holds := func(key []byte, v int) bool { return bytes.HasPrefix(key, anyenc.AppendAnyValue(nil, v)) }
+	upTo := AdjustBoundsForNonUnique(mustParseBounds("v", `{"v":{"$lte":99}}`))
+	from := AdjustBoundsForNonUnique(mustParseBounds("v", `{"v":{"$gte":150}}`))
+	for _, tc := range []struct {
+		name         string
+		start        int // the value the cursor starts on
+		bound        query.Bounds
+		n            int
+		back         bool
+		moved, lands int
+		ended        bool
+	}{
+		{name: "one", bound: upTo, n: 1, moved: 1, lands: 1},
+		{name: "none", bound: upTo, n: 0, moved: 0, lands: 0},
+		{name: "below the first step", bound: upTo, n: gallop - 1, moved: gallop - 1, lands: gallop - 1},
+		{name: "the first step", bound: upTo, n: gallop, moved: gallop, lands: gallop},
+		{name: "past it", bound: upTo, n: gallop + 1, moved: gallop + 1, lands: gallop + 1},
+		{name: "below the third step", bound: upTo, n: 63, moved: 63, lands: 63},
+		{name: "the third step", bound: upTo, n: 64, moved: 64, lands: 64},
+		{name: "past the third step", bound: upTo, n: 65, moved: 65, lands: 65},
+		{name: "the bound's last entry", bound: upTo, n: 99, moved: 99, lands: 99},
+		{name: "the bound ends", bound: upTo, n: 100, moved: 99, lands: 99, ended: true},
+		{name: "the bound ends early", bound: upTo, n: 150, moved: 99, lands: 99, ended: true},
+		{name: "the bound ends within the first step", start: 97, bound: upTo, n: 150, moved: 2, lands: 99, ended: true},
+		{name: "the bound ends within the second step", start: 90, bound: upTo, n: 150, moved: 9, lands: 99, ended: true},
+		{name: "the entry is the bound's last", start: 99, bound: upTo, n: 5, moved: 0, lands: 99, ended: true},
+		{name: "the tree ends", start: 150, n: 1000, moved: 49, lands: 199, ended: true},
+		{name: "the tree ends within the first step", start: 197, n: 20, moved: 2, lands: 199, ended: true},
+		{name: "the tree ends within the second step", start: 190, n: 20, moved: 9, lands: 199, ended: true},
+		{name: "backwards", start: 99, bound: upTo, n: 40, back: true, moved: 40, lands: 59},
+		{name: "backwards past the tree's first entry", start: 59, bound: upTo, n: 70, back: true, moved: 59, lands: 0, ended: true},
+		{name: "backwards to the bound's first entry", start: 199, bound: from, n: 49, back: true, moved: 49, lands: 150},
+		{name: "backwards out of the bound", start: 199, bound: from, n: 50, back: true, moved: 49, lands: 150, ended: true},
+	} {
+		require.NoError(t, p.cur.Seek(anyenc.AppendAnyValue(nil, tc.start)), tc.name)
+		k, err := p.key()
+		require.NoError(t, err, tc.name)
+		start := bytes.Clone(k)
+		inside := func(k []byte) bool { return len(tc.bound) == 0 || tc.bound.Contains(k) }
+		moved, key, ended, pos, err := p.advance(start, tc.n, tc.back, inside, nil)
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.moved, moved, tc.name)
+		assert.Equal(t, tc.ended, ended, tc.name)
+		assert.True(t, holds(key, tc.lands), "%s: lands on %x", tc.name, key)
+		if moved == tc.n {
+			assert.Equal(t, tc.n, pos, "%s: the cursor stands on the entry reached", tc.name)
+		}
+		// The cursor is put back on the entry the walk began with.
+		require.NoError(t, p.rewind(start, pos, tc.back), tc.name)
+		k, err = p.cur.Key()
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, start, k, tc.name)
+	}
+}
+
+// enter stands the cursor on the first entry of a bound in scan order, and
+// tells an empty bound.
+func TestGroupProbe_Enter(t *testing.T) {
+	values, counts := make([]any, 100), make([]int, 100)
+	for v := range values {
+		values[v], counts[v] = 2*v, 1 // even values 0..198
+	}
+	rtx, ns, _ := groupTree(t, false, values, counts)
+	p := probeOn(t, rtx, ns, 1<<20)
+	holds := func(key []byte, v int) bool { return bytes.HasPrefix(key, anyenc.AppendAnyValue(nil, v)) }
+	for _, tc := range []struct {
+		cond     string
+		from, to int // without cond: the values of a two-sided range, both included
+		reverse  bool
+		lands    int // -1: no entry
+	}{
+		{cond: ``, lands: 0},
+		{cond: ``, reverse: true, lands: 198},
+		{cond: `{"v":{"$gte":10}}`, lands: 10},
+		{cond: `{"v":{"$gt":10}}`, lands: 12},
+		{cond: `{"v":{"$gte":11}}`, lands: 12},
+		{cond: `{"v":{"$lte":10}}`, reverse: true, lands: 10},
+		{cond: `{"v":{"$lt":10}}`, reverse: true, lands: 8},
+		{cond: `{"v":{"$lte":11}}`, reverse: true, lands: 10},
+		{from: 10, to: 20, lands: 10},
+		{from: 10, to: 20, reverse: true, lands: 20},
+		{from: 11, to: 19, lands: 12},
+		{from: 11, to: 19, reverse: true, lands: 18},
+		{cond: `{"v":10}`, lands: 10},
+		{cond: `{"v":10}`, reverse: true, lands: 10},
+		{cond: `{"v":11}`, lands: -1},
+		{cond: `{"v":11}`, reverse: true, lands: -1},
+		{cond: `{"v":{"$gt":198}}`, lands: -1},
+		{cond: `{"v":{"$gt":198}}`, reverse: true, lands: -1},
+		{cond: `{"v":{"$lt":0}}`, lands: -1},
+		{cond: `{"v":{"$lt":0}}`, reverse: true, lands: -1},
+		{from: 11, to: 11, lands: -1},
+		{from: 11, to: 11, reverse: true, lands: -1},
+	} {
+		name := fmt.Sprintf("%s [%d,%d] reverse=%v", tc.cond, tc.from, tc.to, tc.reverse)
+		info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+		idx := &CBOIndex{Info: info, BoundFields: 1}
+		var b query.Bounds
+		switch {
+		case tc.cond != "":
+			b = probeBoundsOf(idx, ComputeSingleFieldBounds(info, mustParseBounds("v", tc.cond)), tc.reverse)
+			require.Len(t, b, 1, name)
+		case tc.to > 0:
+			b = probeBoundsOf(idx, query.Bounds{{
+				Start: anyenc.AppendAnyValue(nil, tc.from), End: anyenc.AppendAnyValue(nil, tc.to),
+				StartInclude: true, EndInclude: true,
+			}}, tc.reverse)
+		}
+		k, err := p.enter(b, tc.reverse)
+		require.NoError(t, err, name)
+		if tc.lands < 0 {
+			assert.Nil(t, k, name)
+			continue
+		}
+		require.NotNil(t, k, name)
+		assert.True(t, holds(k, tc.lands), "%s: lands on %x", name, k)
+	}
+	// A spent probe enters nothing, and neither does one whose context ended.
+	p.budget.left = 0
+	_, err := p.enter(nil, false)
+	assert.ErrorIs(t, err, errProbeBudget)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	p = probeOn(t, rtx, ns, 64)
+	p.budget.Context = ctx
+	_, err = p.enter(nil, false)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// Over an index that may hold several entries of a document the need is
+// counted in rows: a long array at the scan's entry is one row, and the
+// entries of whole arrays are none.
+func TestGroupScan_RowsOfAMultikeyIndex(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "group.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("idx")
+	require.NoError(t, err)
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	put := func(field []byte, doc string, value []byte) {
+		require.NoError(t, wtx.Put(ns, anyenc.AppendAnyValue(bytes.Clone(field), doc), value))
+		sk.Increment(0, field)
+	}
+	num := func(v int) []byte { return anyenc.AppendAnyValue(nil, v) }
+	// One document holds 0..599, its whole array sorts behind every number;
+	// two more hold an array each; 2000 documents hold 1000.
+	const elems, heavy = 600, 2000
+	a := anyenc.Arena{}
+	whole := func(vals ...int) []byte {
+		arr := a.NewArray()
+		for i, v := range vals {
+			arr.SetArrayItem(i, a.NewNumberInt(v))
+		}
+		return arr.MarshalTo(nil)
+	}
+	for v := range elems {
+		put(num(v), "arr", IndexValueMultiKey)
+	}
+	put(whole(0, 1), "arr", IndexValueMultiKey)
+	for _, doc := range []string{"w1", "w2"} {
+		put(num(5000), doc, IndexValueMultiKey)
+		put(num(5001), doc, IndexValueMultiKey)
+		put(whole(5000, 5001), doc, IndexValueMultiKey)
+	}
+	for d := range heavy {
+		put(num(1000), fmt.Sprintf("d%05d", d), IndexValueScalar)
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	const pop = elems + 1 + 6 + heavy
+	scan := func(sort string, need, fan float64) (rows, group float64) {
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(sort, "name")}
+		idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1}
+		return groupScan(params, idx, need, pop, fan)
+	}
+	// One row: the array's first element.
+	rows, _ := scan("v", 1, 1)
+	assert.Equal(t, 2.0, rows)
+	// The second row is the first of the heavy value, behind the array's
+	// other elements: its whole group is read.
+	rows, group := scan("v", 2, 1)
+	assert.InDelta(t, elems+heavy+1, rows, 30)
+	assert.InDelta(t, heavy, group, 30)
+	// The need counts entries per document: two rows again.
+	rows, _ = scan("v", 2.6, 1.3)
+	assert.InDelta(t, elems+heavy+1, rows, 30)
+	// From the other end the whole arrays come first and are no rows: the
+	// two documents surface at their largest elements.
+	rows, _ = scan("-v", 1, 1)
+	assert.Equal(t, 3+2+1.0, rows, "three whole arrays, the group of 5001, and the entry that ends it")
+	rows, _ = scan("-v", 2, 1)
+	assert.Equal(t, 3+2+1.0, rows)
+	// The third row is the heavy value's, behind the entries of 5000, which
+	// repeat the two documents.
+	rows, _ = scan("-v", 3, 1)
+	assert.InDelta(t, 3+4+heavy+1, rows, 30)
+}
+
+// A walk that ends at entryWalk short of its rows, with no row in its later
+// half, prices the whole range.
+func TestGroupScan_RowsPastTheWalk(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "group.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("idx")
+	require.NoError(t, err)
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	const elems, heavy = 5000, 3000
+	for v := range elems {
+		field := anyenc.AppendAnyValue(nil, v)
+		require.NoError(t, wtx.Put(ns, anyenc.AppendAnyValue(bytes.Clone(field), "arr"), IndexValueMultiKey))
+		sk.Increment(0, field)
+	}
+	field := anyenc.AppendAnyValue(nil, 9000)
+	for d := range heavy {
+		require.NoError(t, wtx.Put(ns, anyenc.AppendAnyValue(bytes.Clone(field), fmt.Sprintf("d%05d", d)), IndexValueScalar))
+		sk.Increment(0, field)
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+	idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1}
+	rows, _ := groupScan(params, idx, 2, elems+heavy, 1)
+	// One row in entryWalk entries, and none in the later half of them: where
+	// the next one lies is not known.
+	assert.Equal(t, float64(elems+heavy), rows)
+}
+
+// groupTruth is what the executor reads of the candidate's scan for need
+// rows of scalar entries: an IndexIter over the bounds its chain walks,
+// under a GroupStop armed at the need-th entry. pop is all the scan's range
+// holds.
+func groupTruth(t *testing.T, params *PlanParams, idx *CBOIndex, need int) (read, pop int) {
+	t.Helper()
+	reverse := shouldReverse(params.sortFields(), idx)
+	bounds := scanBoundsOf(idx, idx.Bounds)
+	src := &CursorSource{Tx: params.Tx, Ns: idx.Ns}
+	scan := &IndexIter{Source: src, IdxInfo: idx.Info, Bounds: bounds, Reverse: reverse}
+	stop := &GroupStop{Source: scan, Fields: idx.SortMatchStart + idx.sortGroupFields()}
+	defer stop.Close()
+	for {
+		_, docId, _, err := stop.Next()
+		require.NoError(t, err)
+		if docId == nil {
+			break
+		}
+		if read++; read == need {
+			stop.Arm()
+		}
+	}
+	// The entry that ends the group is read too, and not yielded.
+	if stop.done {
+		read++
+	}
+	all := &IndexIter{Source: src, IdxInfo: idx.Info, Bounds: bounds, Reverse: reverse}
+	defer all.Close()
+	for {
+		_, docId, _, err := all.Next()
+		require.NoError(t, err)
+		if docId == nil {
+			return read, pop
+		}
+		pop++
+	}
+}
+
+// pairTree is an index tree and its sketch over two fields: counts[i]
+// entries of pairs[i].
+func pairTree(t *testing.T, pairs [][2]int, counts []int) (*btree.ReadTx, *btree.Namespace, *IndexSketch) {
+	t.Helper()
+	db, err := btree.Open(filepath.Join(t.TempDir(), "pair.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("idx")
+	require.NoError(t, err)
+	sk := NewIndexSketch(DefaultSketchSize, 2)
+	doc := 0
+	for i, pr := range pairs {
+		first := anyenc.AppendAnyValue(nil, pr[0])
+		both := anyenc.AppendAnyValue(bytes.Clone(first), pr[1])
+		for range counts[i] {
+			require.NoError(t, wtx.Put(ns, anyenc.AppendAnyValue(bytes.Clone(both), fmt.Sprintf("d%05d", doc)), IndexValueScalar))
+			doc++
+			sk.Increment(0, first)
+			sk.Increment(1, both)
+		}
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+	return rtx, ns, sk
+}
+
+// A probe that runs out of budget inside a group does not know how much of
+// the group lies before the entry it stopped on: the need behind the group
+// is priced as if all the scan read did, so the group that follows is not
+// lost.
+func TestGroupScan_HeadNotCounted(t *testing.T) {
+	long := func(prefix string, n int) string { return prefix + strings.Repeat("L", n) }
+	for _, tc := range []struct {
+		name   string
+		values []any
+		counts []int
+		need   int
+	}{
+		{"the scan's own group, a key of a leaf's quarter", []any{long("a", 1000), "b", "c"}, []int{400, 3000, 6000}, 410},
+		{"the scan's own group, a key that spills", []any{long("a", 1100), "b", "c"}, []int{400, 3000, 6000}, 410},
+		{"a group behind another", []any{long("a0", 300), long("a1", 300), "b", "c"}, []int{10, 900, 3000, 6000}, 950},
+		{"a group behind another, keys that spill", []any{long("a0", 1500), long("a1", 1500), "b", "c"}, []int{10, 120, 3000, 6000}, 140},
+	} {
+		rtx, ns, sk := groupTree(t, false, tc.values, tc.counts)
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+		idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, ScalarProven: true}
+		truth, pop := groupTruth(t, params, idx, tc.need)
+		rows, _ := groupScan(params, idx, float64(tc.need), float64(pop), 1)
+		assert.GreaterOrEqual(t, rows, 0.9*float64(truth), "%s: the scan reads %d", tc.name, truth)
+		assert.LessOrEqual(t, rows, 1.5*float64(truth), "%s: the scan reads %d", tc.name, truth)
+	}
+}
+
+// Point bounds that pin a field behind the group's: a piece too long to
+// count is sized by its own bucket, less what the scan read of that piece,
+// not of the pieces before it.
+func TestGroupScan_PieceBucketLessItsOwnHead(t *testing.T) {
+	for _, tc := range []struct {
+		counts []int
+		need   int
+	}{
+		{[]int{500, 3000, 50}, 600},
+		{[]int{1000, 5000, 50}, 1020},
+		{[]int{1000, 1500, 50}, 1020},
+		{[]int{20, 5000, 50}, 40},
+	} {
+		pairs := [][2]int{{1, 1}, {1, 2}, {2, 1}}
+		rtx, ns, sk := pairTree(t, pairs, tc.counts)
+		idx := &CBOIndex{
+			Info:   &IndexInfo{Name: "ab", FieldNames: []string{"a", "b"}},
+			Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, PointLookup: true, BoundFields: 2, ScalarProven: true,
+		}
+		for _, pr := range pairs {
+			k := anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, pr[0]), pr[1])
+			idx.Bounds = append(idx.Bounds, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+		}
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")}
+		truth, pop := groupTruth(t, params, idx, tc.need)
+		rows, _ := groupScan(params, idx, float64(tc.need), float64(pop), 1)
+		assert.InDelta(t, truth, rows, 0.01*float64(truth), "counts=%v need=%d", tc.counts, tc.need)
+	}
+}
+
+// The probe's reads are its budget's whatever the bounds are: points that
+// hold no entry land on the keys behind them, and a long one ends the probe.
+func TestGroupScan_EmptyPointsOnLongKeys(t *testing.T) {
+	const size = 64 << 10
+	var values []any
+	var counts []int
+	for i := range 40 {
+		values, counts = append(values, fmt.Sprintf("k%03d%s", i, strings.Repeat("x", size))), append(counts, 1)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	for _, proven := range []bool{true, false} {
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+		idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, ScalarProven: proven, BoundFields: 1, PointLookup: true}
+		idx.Bounds = ComputeSingleFieldBounds(info, mustParseBounds("v", `{"v":{"$in":["k000","k004","k008","k012","k016","k020","k024","k028"]}}`))
+		require.Len(t, idx.Bounds, 8)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		groupScan(params, idx, 50, 40, 1)
+		runtime.ReadMemStats(&after)
+		// One seek and the key it lands on, where every point paid them.
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(24*size), "proven=%v", proven)
+	}
+}
+
+// probeRows counts a document once, however many documents a walk meets. An
+// entry whose value is an array is a row of a single-field index only where
+// it is surely an element's.
+func TestProbeRows(t *testing.T) {
+	key := func(v int, doc string) []byte { return anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, v), doc) }
+	r := probeRows{want: 5}
+	assert.True(t, r.row(key(1, "a"), 1, false, false), "the only entry of its document")
+	assert.Nil(t, r.seen, "no id is kept for it")
+	assert.True(t, r.row(key(1, "b"), 1, true, false))
+	assert.False(t, r.row(key(2, "b"), 1, true, false), "another entry of the document")
+	assert.True(t, r.row(key(2, "c"), 1, true, false))
+	assert.Len(t, r.seen, 16)
+	for _, tag := range []byte{byte(anyenc.TypeArray), ^byte(anyenc.TypeArray)} {
+		for _, reverse := range []bool{false, true} {
+			assert.True(t, r.row([]byte{tag, 0x00}, 1, false, reverse), "an empty array is its document's only entry")
+		}
+	}
+	// More documents than the rows looked for, as a walk meets where they
+	// count for part of a row: each is a row once, and none of their later
+	// entries is.
+	for pass, fresh := range []bool{true, false} {
+		rows := 0
+		for d := range 1000 {
+			if r.row(key(d+pass, fmt.Sprintf("d%03d", d)), 1, true, false) {
+				rows++
+			}
+		}
+		if fresh {
+			assert.Equal(t, 1000, rows)
+		} else {
+			assert.Zero(t, rows)
+		}
+	}
+	assert.GreaterOrEqual(t, len(r.seen), 2*1000)
+
+	// An array among a document's entries is one of its elements, or the
+	// whole array. A scan meets the entries of a whole array's elements that
+	// sort before arrays first, ascending, and of those that sort behind
+	// them first, descending: an array that begins with such an element and
+	// is the first entry of its document is an element.
+	entry := func(value, doc string, inverted bool) []byte {
+		k := anyenc.MustParseJson(value).MarshalTo(nil)
+		if inverted {
+			for i := range k {
+				k[i] = ^k[i]
+			}
+		}
+		return anyenc.AppendAnyValue(k, doc)
+	}
+	for _, tc := range []struct {
+		name              string
+		value             string
+		inverted, reverse bool
+		row               bool
+	}{
+		{name: "of a number, ascending", value: `[1]`, row: true},
+		{name: "of a string, ascending", value: `["s",[2]]`, row: true},
+		// An array's first element sorts as its own first element does.
+		{name: "of an array of a number, ascending", value: `[[1]]`, row: true},
+		{name: "of arrays down to a number, ascending", value: `[[[1]],2]`, row: true},
+		{name: "of an empty array, ascending", value: `[[]]`, row: true},
+		{name: "of an array of an object, ascending", value: `[[{"a":1}]]`},
+		{name: "of an object, ascending", value: `[{"a":1}]`},
+		{name: "empty, ascending", value: `[]`, row: true},
+		{name: "of a number, descending", value: `[1]`, reverse: true},
+		{name: "of an array of a number, descending", value: `[[1]]`, reverse: true},
+		{name: "of an empty array, descending", value: `[[]]`, reverse: true},
+		{name: "of an object, descending", value: `[{"a":1}]`, reverse: true, row: true},
+		{name: "of an array of an object, descending", value: `[[{"a":1}]]`, reverse: true, row: true},
+		{name: "empty, descending", value: `[]`, reverse: true},
+		{name: "of a number, stored inverted, read forward", value: `[1]`, inverted: true},
+		{name: "of a number, stored inverted, read backward", value: `[1]`, inverted: true, reverse: true, row: true},
+		{name: "of an object, stored inverted, read forward", value: `[{"a":1}]`, inverted: true, row: true},
+		{name: "empty, stored inverted", value: `[]`, inverted: true},
+	} {
+		r := probeRows{want: 5}
+		k := entry(tc.value, "doc", tc.inverted)
+		assert.Equal(t, tc.row, elementKey(k, tc.reverse), tc.name)
+		assert.Equal(t, tc.row, r.row(k, 1, true, tc.reverse), tc.name)
+		assert.False(t, r.row(k, 1, true, tc.reverse), "%s: met again", tc.name)
+		// A compound index yields a document at its first entry, whatever
+		// the entry holds.
+		assert.True(t, (&probeRows{want: 5}).row(anyenc.AppendAnyValue(k, "x"), 2, true, tc.reverse), tc.name)
+	}
+
+	// The table starts at twice the rows looked for, within a walk's.
+	assert.Len(t, (&probeRows{want: 1}).grown(), 2)
+	assert.Len(t, (&probeRows{want: 1024}).grown(), 2048)
+	assert.Len(t, (&probeRows{want: 1 << 20}).grown(), 2*entryWalk)
+}
+
+// grown is the table after one id.
+func (r *probeRows) grown() []uint64 {
+	r.row(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 1), "x"), 1, true, false)
+	return r.seen
+}
+
+// A need scaled by a ratio and back is the rows it was, and a need of part
+// of a row is one row.
+func TestWholeRows(t *testing.T) {
+	for e := 5000.0; e < 6000; e++ {
+		f := e / 3520
+		require.Equal(t, 500, wholeRows(500*f/f), "f=%v", f)
+		require.Equal(t, 7, wholeRows(7*f/f), "f=%v", f)
+	}
+	assert.Equal(t, 501, wholeRows(500.3))
+	assert.Equal(t, 500, wholeRows(500))
+	assert.Equal(t, 1, wholeRows(0.2))
+	assert.Equal(t, 1, wholeRows(0))
+	assert.Equal(t, manyRows, wholeRows(math.Inf(1)))
+	assert.Equal(t, manyRows, wholeRows(math.NaN()))
+}
+
+// A reverse scan enters its bound from the key behind the bound's end. Where
+// that key is longer than a leaf it ends the probe, which still stands on
+// the bound's last entry: the scan is located there, not priced whole.
+func TestGroupScan_ReverseEntryOnLongKeys(t *testing.T) {
+	const size = 20000
+	var values []any
+	var counts []int
+	for i := range 60 {
+		values, counts = append(values, fmt.Sprintf("%04d%s", i, strings.Repeat("x", size))), append(counts, 1+i%3)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	for _, x := range []int{5, 20, 41, 58} {
+		for _, op := range []string{"$lte", "$lt"} {
+			cond := fmt.Sprintf(`{"v":{%q:%q}}`, op, values[x])
+			params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("-v", "name")}
+			idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, ScalarProven: true, BoundFields: 1}
+			idx.Bounds = ComputeSingleFieldBounds(info, mustParseBounds("v", cond))
+			truth, pop := groupTruth(t, params, idx, 3)
+			rows, _ := groupScan(params, idx, 3, float64(pop), 1)
+			assert.GreaterOrEqual(t, rows, float64(truth)-1, "x=%d %s", x, op)
+			assert.LessOrEqual(t, rows, float64(truth)+8, "x=%d %s: the range holds %d", x, op, pop)
+		}
+	}
+}
+
+// The statistics of a candidate are read once per plan, and its scan is
+// located once per need.
+func TestPlanParams_GroupStatMemo(t *testing.T) {
+	rtx, ns, sk := groupTree(t, false, []any{0, 1, 2}, []int{5, 5, 5})
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+	idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, ScalarProven: true}
+	other := *idx
+	first := params.groupStat(idx, 0)
+	require.True(t, first.profiled)
+	assert.Same(t, first, params.groupStat(idx, 0))
+	assert.NotSame(t, params.groupStat(idx, 0), params.groupStat(&other, 0))
+	assert.Len(t, params.groupStats, 2)
+
+	first = params.groupStat(idx, 0)
+	m := first.read(params, idx, 1, 7, 1)
+	require.True(t, m.measured)
+	assert.Equal(t, 10.0, m.entries)
+	// The same need is answered from the memo, another need located anew.
+	first.loc.entries = -1
+	assert.Equal(t, -1.0, first.read(params, idx, 1, 7, 1).entries)
+	assert.Equal(t, 5.0, first.read(params, idx, 1, 3, 1).entries)
+}
+
+// On a descending index the entry key is found under that index's own
+// bound padding: "ab\x00" continues "ab" and sorts on its other side there.
+func TestGroupScan_FirstGroup_DescendingIndex(t *testing.T) {
+	const heavy = 1400
+	// "ab\x00" in heavy entries between a few of "ab" and of "ac", then
+	// distinct values above them.
+	values, counts := []any{"ab", "ab\x00", "ac"}, []int{3, heavy, 3}
+	for v := range 300 {
+		values, counts = append(values, fmt.Sprintf("m%03d", v)), append(counts, 1)
+	}
+	rtx, ns, sk := groupTree(t, true, values, counts)
+	info := &IndexInfo{Name: "-s", FieldNames: []string{"s"}, Reverse: []bool{true}}
+	scan := func(sort string, cond string, need float64) (rows, group float64) {
+		return groupScanOn(rtx, ns, sk, info, sort, cond, need, 2000)
+	}
+	const shape = 0.01
+
+	// The index's own order, values descending: the scan enters at "ab",
+	// the greatest value the bound admits, not at "ab\x00" above it.
+	rows, group := scan("-s", `{"s":{"$lte":"ab"}}`, 50)
+	assert.Equal(t, 3.0, rows)
+	assert.LessOrEqual(t, group, 3.0)
+	rows, _ = scan("-s", `{"s":{"$lt":"ac"}}`, 50)
+	assert.InEpsilon(t, heavy+1, rows, shape, `below "ac" the scan enters at "ab\x00"`)
+	// Read backwards, values ascending: the least value above "ab" is
+	// "ab\x00", the heavy group.
+	rows, _ = scan("s", `{"s":{"$gt":"ab"}}`, 50)
+	assert.InEpsilon(t, heavy+1, rows, shape)
+	rows, _ = scan("s", `{"s":{"$gte":"ac"}}`, 50)
+	assert.Equal(t, 51.0, rows)
+	// Unbounded, the backward scan enters at "ab" and finds "ab\x00" right
+	// behind it.
+	rows, _ = scan("s", "", 50)
+	assert.InEpsilon(t, 3+heavy+1, rows, shape)
+	// "ab" ends where "ab\x00" starts, on either side of it: the group of
+	// the limit's last row is not read into its continuation.
+	rows, group = scan("s", "", 2)
+	assert.Equal(t, 4.0, rows)
+	assert.Equal(t, 3.0, group)
+	rows, _ = scan("-s", `{"s":{"$lt":"ac"}}`, heavy)
+	assert.Equal(t, heavy+1.0, rows, `the limit's last row is the last of "ab\x00": "ab" follows`)
+}
+
+// partialSortParams is a plan over n documents whose index m holds runs of
+// size equal values and orders the first field of Sort(m, name).
+func partialSortParams(n, size, limit int) *PlanParams {
+	return &PlanParams{
+		Filter:    query.All{},
+		Sorter:    query.MustParseSort("m", "name"),
+		Limit:     limit,
+		TotalDocs: n,
+		Indexes: []CBOIndex{{
+			Info:        &IndexInfo{Name: "m", FieldNames: []string{"m"}, FieldPaths: [][]string{{"m"}}},
+			Sketch:      groupSketch(n/size*size, size, n%size),
+			PartialSort: true,
+			SortMatched: 1,
+		}},
+	}
+}
+
+// An index that orders the leading sort fields is an IndexScan candidate
+// under a group-wise sort: with a LIMIT whenever its groups are small
+// against the collection, without one while it has enough groups to pay for
+// the random fetches, and never when one group holds every row.
+func TestBuildPlan_PartialSort_GroupWise(t *testing.T) {
+	plan := BuildPlan(partialSortParams(20000, 5, 50))
+	assert.Equal(t, "IndexScan", plan.Name, plan.ExplainString())
+	assert.Equal(t, "IndexScan(m) -> Fetch -> Dedup(canonical) -> TopK(50,group) -> Limit(50)", plan.String())
+	sortIter := plan.Root.(*LimitIter).Source.(*SortIter)
+	assert.Equal(t, 1, sortIter.GroupFields)
+	assert.Contains(t, plan.ExplainString(), "+ sort=", "the breakdown shows the group sort")
+
+	plan = BuildPlan(partialSortParams(20000, 5, 0))
+	assert.Equal(t, "IndexScan(m) -> Fetch -> Dedup(canonical) -> Sort(group)", plan.String(), plan.ExplainString())
+
+	for _, tc := range []struct {
+		size, limit int
+		want        string
+	}{
+		{size: 1000, limit: 50, want: "IndexScan"},
+		{size: 5000, limit: 50, want: "IndexScan"},
+		{size: 20000, limit: 50, want: "FullScan"},
+		{size: 100, limit: 0, want: "IndexScan"},
+		{size: 1000, limit: 0, want: "FullScan"},
+		{size: 20000, limit: 0, want: "FullScan"},
+	} {
+		plan = BuildPlan(partialSortParams(20000, tc.size, tc.limit))
+		assert.Equal(t, tc.want, plan.Name, "size=%d limit=%d:\n%s", tc.size, tc.limit, plan.ExplainString())
+	}
+
+	// One group never beats the full scan, whatever the collection's size:
+	// the scan fetches every row at random and sorts them all the same.
+	for _, n := range []int{1000, 300000, 5000000} {
+		plan = BuildPlan(partialSortParams(n, n, 0))
+		assert.Equal(t, "FullScan", plan.Name, "n=%d:\n%s", n, plan.ExplainString())
+	}
+}
+
+// A custom sorter's partial match is no match: its plan stays the full sort.
+func TestBuildPlan_PartialSort_CustomSorter(t *testing.T) {
+	params := partialSortParams(20000, 5, 50)
+	params.Sorter = &sortFieldStub{fields: []query.SortField{{Field: "m"}, {Field: "name"}}}
+	plan := BuildPlan(params)
+	assert.Equal(t, "FullScan", plan.Name, plan.ExplainString())
+	assert.Contains(t, plan.String(), "-> TopK(50) -> Limit(50)")
+	assert.Len(t, plan.Explain.Candidates, 1, "no index candidate:\n%s", plan.ExplainString())
+}
+
+// A bounded seek on an index that orders the leading sort fields sorts
+// group-wise too, and its LIMIT stops it at a group's end.
+func TestBuildPlan_PartialSort_Seek(t *testing.T) {
+	params := partialSortParams(20000, 5, 50)
+	params.Filter = query.MustParseCondition(`{"m":{"$gt":100}}`)
+	idx := &params.Indexes[0]
+	idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":100}}`), 1
+	plan := BuildPlan(params)
+	assert.Contains(t, plan.String(), "IndexScan(m)[bounds=", plan.ExplainString())
+	assert.Contains(t, plan.String(), "-> TopK(50,group) -> Limit(50)", plan.ExplainString())
+	var seek *CandidatePlan
+	for i := range plan.Explain.Candidates {
+		if c := &plan.Explain.Candidates[i]; c.Name == "IndexSeek(m)" {
+			seek = c
+		}
+	}
+	require.NotNil(t, seek, plan.ExplainString())
+	assert.Less(t, seek.EstRows, 100.0, "the seek stops a group past the limit's rows")
+}
+
+// A set of points is rated by all its points: by the first alone, a set
+// whose first value is rare made the whole lookup look that small.
+func TestSelectivityForIndex_MultiPoint(t *testing.T) {
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	rare, common := mustParseBounds("a", `{"a":1}`)[0].Start, mustParseBounds("a", `{"a":2}`)[0].Start
+	for range 5 {
+		sk.Increment(0, rare)
+	}
+	for range 18000 {
+		sk.Increment(0, common)
+	}
+	idx := &CBOIndex{
+		Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}}, Sketch: sk,
+		Bounds: mustParseBounds("a", `{"a":{"$in":[1,2]}}`), PointLookup: true, BoundFields: 1,
+	}
+	assert.InDelta(t, 18005.0/20000, selectivityForIndex(idx, 20000), 1e-9)
+	idx.Bounds = mustParseBounds("a", `{"a":1}`)
+	assert.InDelta(t, 5.0/20000, selectivityForIndex(idx, 20000), 1e-9)
+}
+
+// TestBuildPlan_SorterWithoutFields_FullScanSorts: a sorter that declares no
+// fields (a textScore sort on a non-$text query) still gets its SortIter.
+func TestBuildPlan_SorterWithoutFields_FullScanSorts(t *testing.T) {
+	plan := BuildPlan(&PlanParams{
+		Filter:    query.All{},
+		Sorter:    &sortFieldStub{},
+		TotalDocs: 100,
+	})
+	assert.Equal(t, "FullScan", plan.Name)
+	_, isSortIter := plan.Root.(*SortIter)
+	assert.True(t, isSortIter, "root must be a SortIter, got %T", plan.Root)
+}
+
+// An ordered candidate's rows lie in its field's seek pick. The entry its
+// budget ends on is a row only there: a long key at the scan's entry, outside
+// the pick, is none, and the stretch behind it is priced.
+func TestGroupScan_OrderedBudgetEndsOutsideThePick(t *testing.T) {
+	const n = 3000
+	values, counts := make([]any, 0, n+1), make([]int, 0, n+1)
+	for v := range n {
+		values, counts = append(values, v), append(counts, 1)
+	}
+	// The scan's first entry, descending: a key longer than the probe
+	// reads, of a value of its own, whose fields the leaf holds.
+	values, counts = append(values, 2*n), append(counts, 1)
+	rtx, ns, sk := groupTreeIDs(t, false, values, counts, func(doc int) string {
+		if doc == n {
+			return strings.Repeat("z", 6000)
+		}
+		return fmt.Sprintf("d%05d", doc)
+	})
+	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	filter := query.MustParseCondition(`{"v":{"$lte":999}}`)
+	br := &BoundsResult{}
+	br.Build([]*IndexInfo{info}, filter)
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("-v", "name"), Filter: filter, FieldBounds: br, TotalDocs: n + 1, Limit: 1}
+	// The order-keeping conjunct, its far edge opened: every entry from 0 up.
+	bounds := ComputeSingleFieldBounds(info, mustParseBounds("v", `{"v":{"$gte":0}}`))
+	require.Len(t, bounds, 1)
+	bounds[0].End, bounds[0].EndInclude = nil, false
+	idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, SortMatched: 1, Ordered: true, BoundFields: 1, Bounds: bounds}
+	match, ok := leadInMatch(params, idx)
+	require.True(t, ok)
+	require.False(t, match.Contains(anyenc.AppendAnyValue(nil, values[n])))
+	// The probe ends on that key and locates it: its group is one entry,
+	// sized by a bucket it shares with a few values.
+	prof, ok := sk.GroupProfile(0)
+	require.True(t, ok)
+	m := locateGroupEnd(params, idx, &prof, 1, 1, 1)
+	require.True(t, m.measured)
+	assert.LessOrEqual(t, m.group, 8.0)
+	assert.Greater(t, m.rest, 0.0, "the entry is no row: the need lies behind it")
+	rows, _ := groupScan(params, idx, 1, n+1, 1)
+	// 2,000 entries lie between the scan's entry and the first row.
+	assert.GreaterOrEqual(t, rows, 1000.0)
+}
+
+// keySource yields the given index keys, each with a docId: the key's own
+// last field with ids set, as an index scan cuts it.
+type keySource struct {
+	keys   [][]byte
+	i      int
+	ids    bool
+	docIds [][]byte // when set, the docId yielded with each key
+}
+
+func (s *keySource) Next() ([]byte, []byte, bool, error) {
+	if s.i >= len(s.keys) {
+		return nil, nil, false, nil
+	}
+	s.i++
+	key := s.keys[s.i-1]
+	switch {
+	case s.docIds != nil:
+		return key, s.docIds[s.i-1], false, nil
+	case s.ids:
+		return key, extractDocId(key, 1), false, nil
+	}
+	return key, []byte{1}, false, nil
+}
+func (s *keySource) Close()         {}
+func (s *keySource) String() string { return "keys" }
+
+// entryOrder is the order of two values' entries in an index: of the values'
+// encodings, each followed by a docId. It differs from the encodings' own
+// order for a string and its NUL continuation on a descending field.
+func TestEntryOrder(t *testing.T) {
+	invert := func(k []byte) []byte {
+		out := make([]byte, len(k))
+		for i := range k {
+			out[i] = ^k[i]
+		}
+		return out
+	}
+	for _, inverted := range []bool{false, true} {
+		enc := func(s string) []byte {
+			if k := anyenc.AppendAnyValue(nil, s); inverted {
+				return invert(k)
+			} else {
+				return k
+			}
+		}
+		entry := func(v []byte) []byte { return anyenc.AppendAnyValue(append([]byte(nil), v...), "d1") }
+		values := [][]byte{enc("a"), enc("a\x00"), enc("a\x00m"), enc("a\x00\x00"), enc("ab"), enc("b"), enc(""),
+			enc("\x00"), enc("\x00z"), enc("\xff"), enc("\xff\x00"), enc("a\xff"), enc("a\xff\x00")}
+		for _, x := range values {
+			for _, y := range values {
+				assert.Equal(t, bytes.Compare(entry(x), entry(y)), entryOrder(x, y, inverted, false, false), "inverted=%v %q %q", inverted, x, y)
+			}
+		}
+		// A type bracket's edge is no whole value: it begins every key of
+		// its type, the empty string's and a NUL-led one's included.
+		tag := byte(anyenc.TypeString)
+		if inverted {
+			tag = ^tag
+		}
+		for _, x := range values {
+			assert.Equal(t, -1, entryOrder([]byte{tag}, x, inverted, true, false), "inverted=%v edge before %q", inverted, x)
+			assert.Equal(t, 1, entryOrder(x, []byte{tag}, inverted, false, true), "inverted=%v %q behind the edge", inverted, x)
+		}
+	}
+	// What tells an edge from a value is its mark, not its bytes: an
+	// inverted value ends in 0xFF and sorts behind what goes on from it
+	// with 0x00; an edge of the same bytes comes before.
+	short, long := []byte{0xfc, 0xff}, []byte{0xfc, 0xff, 0x00, 0xff}
+	assert.Equal(t, 1, entryOrder(short, long, true, false, false))
+	assert.Equal(t, -1, entryOrder(long, short, true, false, false))
+	assert.Equal(t, -1, entryOrder(short, long, true, true, false))
+	assert.Equal(t, 1, entryOrder(long, short, true, false, true))
+	assert.Equal(t, -1, entryOrder(short, long, false, false, false))
+}
+
+// Of a key read in part only its beginning is known. A bound holds it where
+// that beginning is the beginning of the bound's edge too, and where it lies
+// inside the bound for all the key may go on with.
+func TestCutWithin(t *testing.T) {
+	long := anyenc.AppendAnyValue(nil, strings.Repeat("g", 6500))
+	cut := anyenc.AppendAnyValue(append([]byte(nil), long...), "d1")[:500]
+	enc := func(s string) []byte { return anyenc.AppendAnyValue(nil, s) }
+	for _, tc := range []struct {
+		name   string
+		bound  query.Bound
+		within bool
+	}{
+		{name: "from the value itself", bound: query.Bound{Start: long, StartInclude: true}, within: true},
+		{name: "the value's own point", bound: query.Bound{Start: long, End: append(append([]byte(nil), long...), 0xff), StartInclude: true, EndInclude: true}, within: true},
+		{name: "up to the value", bound: query.Bound{End: long, EndInclude: true}, within: true},
+		{name: "around it", bound: query.Bound{Start: enc("a"), End: enc("z"), StartInclude: true}, within: true},
+		{name: "from behind it", bound: query.Bound{Start: enc("h"), StartInclude: true}},
+		{name: "up to before it", bound: query.Bound{End: enc("f"), EndInclude: true}},
+	} {
+		b := query.Bounds{tc.bound}
+		assert.Equal(t, tc.within, cutWithin(b, cut), tc.name)
+		p := &groupProbe{cut: true}
+		assert.Equal(t, tc.within, p.within(b, cut), tc.name)
+	}
+	// Read whole, the key is compared as it is.
+	whole := &groupProbe{}
+	b := query.Bounds{{Start: long, StartInclude: true}}
+	assert.False(t, whole.within(b, cut))
+	assert.True(t, whole.within(b, anyenc.AppendAnyValue(append([]byte(nil), long...), "d1")))
 }
 
 // A bound that cuts a field's range and still selects whole-array keys
@@ -5474,4 +7348,119 @@ func TestFinalizeIndexBounds_KeysOverlap(t *testing.T) {
 	assert.True(t, got.Contains(key))
 	assert.Len(t, given, 3, "the list given keeps its bounds")
 	assert.True(t, keysOverlap(query.Bounds{point(9), point(1)}), "out of order")
+}
+
+// A conjunction under a disjunction widens as any other: the count of a
+// key's predicates is that of its fullest branch.
+func TestCountFilterFieldPreds_ThroughOr(t *testing.T) {
+	eq := func(v int) query.Filter {
+		return query.MustParseCondition(fmt.Sprintf(`{"x":%d}`, v)).(query.Key).Filter
+	}
+	key := func(f query.Filter) query.Filter { return query.Key{Path: []string{"h"}, Filter: f} }
+	for name, tc := range map[string]struct {
+		filter query.Filter
+		want   int
+	}{
+		"a point":                     {key(eq(1)), 1},
+		"two alternatives":            {key(query.Or{eq(1), eq(2)}), 1},
+		"a conjunction in a branch":   {key(query.Or{query.And{eq(1), eq(2)}}), 2},
+		"the fullest of two branches": {key(&query.Or{eq(1), query.And{eq(1), eq(2), eq(3)}}), 3},
+		"a conjunction of two keys":   {query.And{key(eq(1)), key(query.Or{eq(2), eq(3)})}, 2},
+	} {
+		assert.Equal(t, tc.want, countFilterFieldPreds(tc.filter, "h"), name)
+	}
+}
+
+// The rate of a filter with its conditions on one field left out: what the
+// scan inside the primary-key bounds meets. An index that holds the field
+// does not rate them; where nothing else is rated the default stands.
+func TestSelectivityExcept(t *testing.T) {
+	const total = 10000
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	for i := range total {
+		v := 0
+		if i%50 == 0 {
+			v = 1
+		}
+		sk.Increment(0, anyenc.AppendAnyValue(nil, v))
+	}
+	x := &IndexInfo{Name: "x", FieldNames: []string{"x"}}
+	idK := &IndexInfo{Name: "id,k", FieldNames: []string{"id", "k"}}
+	build := func(filter query.Filter) ([]CBOIndex, *BoundsResult) {
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{x, idK}, filter)
+		xb, _, _ := br.Lookup("x")
+		ib, _, _ := br.Lookup("id")
+		return []CBOIndex{
+			{Info: x, Sketch: sk, Bounds: xb, BoundFields: min(len(xb), 1), PointLookup: len(xb) > 0},
+			{Info: idK, Bounds: ib, BoundFields: min(len(ib), 1)},
+		}, br
+	}
+	for name, tc := range map[string]struct {
+		filter string
+		all    float64 // with the key's conditions
+		rest   float64 // without them
+	}{
+		"the key alone":          {`{"id":{"$gte":"d5"}}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		"the key and a point":    {`{"id":{"$gte":"d5"},"x":1}`, DefaultRangeSelectivity * 0.02, 0.02},
+		"a point alone":          {`{"x":1}`, 0.02, 0.02},
+		"an unindexed field":     {`{"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		"the key and that field": {`{"id":{"$gte":"d5"},"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		idxs, br := build(filter)
+		assert.InDelta(t, tc.all, calculateSelectivity(filter, idxs, total, br), tc.all/10, name)
+		assert.InDelta(t, tc.rest, selectivityExcept(filter, idxs, total, br, "id"), tc.rest/10, name)
+	}
+	// A filter on the key alone, as the $text plan asks: every candidate
+	// the bounds admit passes it.
+	assert.True(t, onlyField(query.MustParseCondition(`{"id":{"$gte":"a","$lt":"b"}}`), "id"))
+	assert.True(t, onlyField(query.MustParseCondition(`{"$and":[{"id":{"$gte":"a"}},{"id":{"$in":["b","c"]}}]}`), "id"))
+	assert.False(t, onlyField(query.MustParseCondition(`{"id":"a","x":1}`), "id"))
+	assert.False(t, onlyField(query.MustParseCondition(`{"$or":[{"id":"a"},{"id":"b"}]}`), "id"))
+	assert.False(t, onlyField(query.And{}, "id"))
+}
+
+// A sidecar that keeps the value set last and no other, for a plan that
+// reads each row's value before the next one's is set.
+func TestFloatSidecar_Latest(t *testing.T) {
+	s := &FloatSidecar{Latest: true}
+	_, ok := s.Get([]byte("a"))
+	assert.False(t, ok)
+	for i := range 1000 {
+		key := []byte(fmt.Sprintf("doc%04d", i))
+		s.Set(key, float64(i))
+		v, ok := s.Get(key)
+		require.True(t, ok)
+		require.Equal(t, float64(i), v)
+	}
+	_, ok = s.Get([]byte("doc0000"))
+	assert.False(t, ok, "an earlier row's value is gone")
+	assert.Nil(t, s.klen, "no table is built")
+	assert.LessOrEqual(t, cap(s.last), 64)
+}
+
+// A $text plan that orders nothing and feeds no public iterator reads each
+// row's score once, as the row comes: its sidecar keeps that one. The public
+// iterator and a sort read scores again later, and keep them all.
+func TestBuildPlan_ScoresOfAStream(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		spec   FtsQuerySpec
+		sorted bool
+		latest bool
+	}{
+		{"a write that orders nothing", FtsQuerySpec{NeedScores: true}, false, true},
+		{"the public iterator", FtsQuerySpec{NeedScores: true, Ranked: true}, false, false},
+		{"a sorted write", FtsQuerySpec{NeedScores: true}, true, false},
+		{"no score read", FtsQuerySpec{}, false, false},
+	} {
+		params := &PlanParams{Fts: &tc.spec, TotalDocs: 100, Filter: query.MustParseCondition(`{"g":1}`)}
+		if tc.sorted {
+			params.Sorter = mustParseSort("g")
+		}
+		plan := BuildPlan(params)
+		require.NotNil(t, plan, tc.name)
+		assert.Equal(t, tc.latest, plan.Scores != nil && plan.Scores.Latest, tc.name)
+	}
 }

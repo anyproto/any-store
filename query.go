@@ -339,6 +339,17 @@ func (q *collQuery) sortFields() []query.SortField {
 func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collSchema, buf *syncpool.DocBuffer,
 	idBounds query.Bounds, opts planOpts) (plan *qplanner.Plan, cbo []qplanner.CBOIndex, err error) {
 
+	// The plan reads the indexes it prices. A context that ends one of those
+	// reads ends the call: the plan is priced without the read, and is not
+	// run.
+	defer func() {
+		if err == nil && plan != nil && plan.CtxErr != nil {
+			err = plan.CtxErr
+			plan.Close()
+			plan, cbo = nil, nil
+		}
+	}()
+
 	// The unconditional source guards. The verbs already ran these (before
 	// their unsatisfiable() short-circuit); re-run here so compilePlan is safe
 	// for any future caller — the guards are cheap tree walks.
@@ -1174,7 +1185,8 @@ func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual q
 		params.Indexes = q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, params.TotalDocs, sortFields)
 		params.FieldBounds = &br
 		for i := range params.Indexes {
-			if len(params.Indexes[i].Bounds) > 0 || (needSort && params.Indexes[i].ExactSort) ||
+			if len(params.Indexes[i].Bounds) > 0 ||
+				(needSort && (params.Indexes[i].ExactSort || params.Indexes[i].PartialSort)) ||
 				qplanner.PresenceScan(&params.Indexes[i], residual) {
 				probePossible = true
 				break
@@ -1562,8 +1574,14 @@ func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.Bo
 			maxFields = idx.cboInfo.SharedFrom
 		}
 		cboIdx := q.buildCBOIndex(idx, br, sortFields, br.Lookup, maxFields)
-		wantsOrder := cboIdx.ExactSort
+		wantsOrder, wantsGroups := cboIdx.ExactSort || cboIdx.PartialSort, cboIdx.PartialSort
 		cboIdx = q.gateCandidate(cboIdx, idx, br, br.Lookup, sortFields, countOnly, totalDocs, maxFields, scalarProven)
+		// Under a LIMIT the planner locates a partial match's last row on
+		// the index tree, by entries where the index holds one per document
+		// and by reading them otherwise: it is told which.
+		if cboIdx.PartialSort && q.limit > 0 {
+			scalarProven()
+		}
 		cboIdx.ScalarProven = proven
 		result = append(result, cboIdx)
 		// The seek-best conjunct of a sort field may carry a value cut on
@@ -1577,12 +1595,16 @@ func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.Bo
 		// — the sort gate ran on it, so a known proof is settled, and a
 		// proven index keeps the order on the primary — and kept only when
 		// the order is restored.
-		if wantsOrder && !cboIdx.ExactSort && !proven && len(idx.cboInfo.FieldNames) == 1 && !idx.cboInfo.Sparse &&
-			br.OrderedDiffers(idx.cboInfo.FieldNames) {
+		//
+		// A partial match the gate demoted builds one from its own conjunct
+		// too: the gate opens an edge only on this second candidate, so the
+		// seek over the filter's own bounds stays the first (see gateCandidate).
+		if wantsOrder && !cboIdx.ExactSort && !cboIdx.PartialSort && !proven && len(idx.cboInfo.FieldNames) == 1 && !idx.cboInfo.Sparse &&
+			(wantsGroups || br.OrderedDiffers(idx.cboInfo.FieldNames)) {
 			alt := q.buildCBOIndex(idx, br, sortFields, br.LookupOrdered, maxFields)
 			alt.Ordered = true
 			alt = q.gateCandidate(alt, idx, br, br.LookupOrdered, sortFields, countOnly, totalDocs, maxFields, scalarProven)
-			if alt.ExactSort {
+			if alt.ExactSort || alt.PartialSort {
 				alt.ScalarProven = proven
 				result = append(result, alt)
 			}
@@ -1662,27 +1684,33 @@ func (q *collQuery) gateCandidate(cboIdx qplanner.CBOIndex, idx *index, br *qpla
 	// key, {"x":[{"y":5},{"z":0}]} under x.y — so only an index on
 	// top-level fields, where every fan-out writes several keys, keeps
 	// its order on the proof.
-	if cboIdx.ExactSort && idx.cboInfo.Sparse && (idx.cboInfo.HasDottedPath() || !scalarProven()) {
-		cboIdx.ExactSort = false
-		cboIdx.PartialSort = false
+	//
+	// A partial match claims the same order for the leading sort fields the
+	// index covers, which a group-wise sort relies on, so it passes the same
+	// gates. Its edges are opened on the ordered second candidate only: the
+	// first one keeps the filter's bounds, the seek such a query has under
+	// one sort of its rows, which an opened range would replace with a scan
+	// from the index's end.
+	if (cboIdx.ExactSort || cboIdx.PartialSort) && idx.cboInfo.Sparse && (idx.cboInfo.HasDottedPath() || !scalarProven()) {
+		cboIdx.ExactSort, cboIdx.PartialSort, cboIdx.SortMatched = false, false, 0
 	}
-	if cboIdx.ExactSort && sortRunNeedsScalarProof(&cboIdx, sortFields, lookup) && !scalarProven() {
+	if (cboIdx.ExactSort || cboIdx.PartialSort) && sortRunNeedsScalarProof(&cboIdx, sortFields, lookup) && !scalarProven() {
 		w, ok := qplanner.CBOIndex{}, false
-		if !countOnly {
+		if !countOnly && (cboIdx.ExactSort || cboIdx.Ordered) {
 			w, ok = q.widenSortEdges(lookup, sortFields, &cboIdx)
 		}
 		if ok {
 			cboIdx = w
 		} else {
-			cboIdx.ExactSort = false
-			cboIdx.PartialSort = false
+			cboIdx.ExactSort, cboIdx.PartialSort, cboIdx.SortMatched = false, false, 0
 		}
 	}
 	return cboIdx
 }
 
-// sortRunNeedsScalarProof reports whether idx's ExactSort claim is only valid
-// for scalar-proven data — see the gate in buildCBOIndexesInto.
+// sortRunNeedsScalarProof reports whether idx's claim on the sort order
+// (ExactSort, or PartialSort for the fields it matches) is only valid for
+// scalar-proven data — see the gate in buildCBOIndexesInto.
 //
 // A COMPOUND index always needs the proof: its dedup keeps the doc's
 // first-encountered entry, and the whole-array entry (TypeArray tag) sorts
@@ -1784,8 +1812,10 @@ func (q *collQuery) widenSortEdges(lookup qplanner.BoundsLookup, sortFields []qu
 	w.Bounds = qplanner.ComputeSingleFieldBounds(info, widened)
 	w.BoundFields = 1
 	w.PointLookup = false
-	w.ExactSort, w.PartialSort, w.SortMatchStart = qplanner.IndexSortMatch(info, sortFields, 0)
-	if !w.ExactSort || w.SortMatchStart != 0 {
+	var matched int
+	w.ExactSort, w.PartialSort, w.SortMatchStart, matched = qplanner.IndexSortMatchCount(info, sortFields, 0)
+	w.SortMatched = uint8(min(matched, 255))
+	if !(w.ExactSort || w.PartialSort) || w.SortMatchStart != 0 {
 		return qplanner.CBOIndex{}, false
 	}
 	if w.EstBounds == nil {
@@ -1837,9 +1867,16 @@ func (q *collQuery) buildCBOIndex(idx *index, br *qplanner.BoundsResult, sortFie
 
 	// Check sort coverage (accounting for equality-pinned prefix)
 	var exactSort, partialSort bool
-	var sortMatchStart int
+	var sortMatchStart, sortMatched int
 	if len(sortFields) > 0 {
-		exactSort, partialSort, sortMatchStart = qplanner.IndexSortMatch(info, sortFields, equalityPrefix)
+		exactSort, partialSort, sortMatchStart, sortMatched = qplanner.IndexSortMatchCount(info, sortFields, equalityPrefix)
+		// A partial match serves a sort in groups, which only a standard
+		// sort can be (qplanner.StandardSort): under a custom sorter it is
+		// no match, and the candidate is built and gated as one that orders
+		// nothing.
+		if partialSort && !qplanner.StandardSort(q.sort) {
+			partialSort, sortMatched = false, 0
+		}
 	}
 
 	return qplanner.CBOIndex{
@@ -1853,6 +1890,7 @@ func (q *collQuery) buildCBOIndex(idx *index, br *qplanner.BoundsResult, sortFie
 		UsableFields:   maxFields,
 		ExactSort:      exactSort,
 		PartialSort:    partialSort,
+		SortMatched:    uint8(min(sortMatched, 255)),
 		SortMatchStart: sortMatchStart,
 	}
 }

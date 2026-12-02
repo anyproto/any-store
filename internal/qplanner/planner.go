@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
 
@@ -73,6 +76,11 @@ type Plan struct {
 	Ordered   bool    // the index's ordered-channel candidate was chosen (CBOIndex.Ordered)
 
 	Explain ExplainInfo // rich explain data
+
+	// CtxErr is the error of the plan's context, when a read made to price
+	// the plan met it: the plan was priced without that read, and is not to
+	// be run.
+	CtxErr error
 }
 
 // Close releases all cursor resources held by the plan's iterator chain.
@@ -173,12 +181,27 @@ func formatSeekDetails(nSeeks, estRows, fetchCost, seekSortCost, walkRows float6
 
 // formatScanDetails returns a cost formula string for an index scan plan.
 func formatScanDetails(scanRows, fetchCost float64, hasLimit bool) string {
-	s := fmt.Sprintf("%.0f×seek(%g) + %.0f×fetch(%g) + %.0f×filter(%g)",
-		scanRows, CostIndexSeek, scanRows, fetchCost, scanRows, CostFilter)
+	return formatScanSortDetails(scanRows, fetchCost, hasLimit, 0, false, 0)
+}
+
+// formatScanSortDetails is formatScanDetails for a scan that feeds a
+// group-wise sort of cost sortCost, and for one that tests filter fields on
+// the index key (covered): its entries are read in sequence, and the share
+// coverSel of them fetched.
+func formatScanSortDetails(scanRows, fetchCost float64, hasLimit bool, sortCost float64, covered bool, coverSel float64) string {
+	label, read, fetched := "seek", CostIndexSeek, scanRows
+	if covered {
+		label, read, fetched = "read", CostSeqRead, scanRows*coverSel
+	}
+	s := fmt.Sprintf("%.0f×%s(%g) + %.0f×fetch(%g) + %.0f×filter(%g)",
+		scanRows, label, read, fetched, fetchCost, scanRows, CostFilter)
+	if sortCost > 0 {
+		s += fmt.Sprintf(" + sort=%.1f", sortCost)
+	}
 	if hasLimit {
 		s += " [limit-optimized]"
 	}
-	total := (scanRows * CostIndexSeek) + (scanRows * fetchCost) + (scanRows * CostFilter)
+	total := (scanRows * read) + (fetched * fetchCost) + (scanRows * CostFilter) + sortCost
 	s += fmt.Sprintf(" = %.1f", total)
 	return s
 }
@@ -237,6 +260,13 @@ type PlanParams struct {
 	// source and ignores all other indexes. Filter (the residual, minus the
 	// $text clause) and Sorter still apply as downstream stages.
 	Fts *FtsQuerySpec
+
+	// groupStats memoizes groupStat per candidate, and leadIns what is read
+	// of an ordered candidate's lead-in. Planner-internal.
+	groupStats []groupStat
+	leadIns    []leadIn
+	// ctxErr is Ctx's error, once a probe has met it (Plan.CtxErr).
+	ctxErr error
 }
 
 // sortFields returns Sorter's field list, resolved once per plan.
@@ -304,10 +334,17 @@ type CBOIndex struct {
 	sparseComplete      bool
 	sparseCompleteKnown bool
 
+	// SortMatched is the number of leading sort fields the index orders
+	// (IndexSortMatchCount), read for a partial match: the fields a group-wise
+	// sort groups by (sortGroupFields). In the bool run's padding byte, so
+	// the struct does not grow; 0 in a hand-built partial candidate means 1.
+	SortMatched uint8
+
 	// SortMatchStart is the index-field position where IndexSortMatch aligned
 	// the sort run (0 for a prefix match, or the equality prefix when the
 	// equality-pinned start wins). shouldReverse reads idx.Reverse[SortMatchStart]
-	// to decide forward vs reverse scan. Only load-bearing when ExactSort is true.
+	// to decide forward vs reverse scan. Load-bearing when the index provides
+	// the order: ExactSort, or PartialSort under a group-wise sort.
 	SortMatchStart int
 
 	// rangeSel is the within-index selectivity of this index's RANGE bounds,
@@ -358,14 +395,21 @@ func candidateName(kind, index string, ordered bool) string {
 }
 
 // chosenCandidateName is the Explain name of the candidate this plan runs:
-// exact for the three CBO kinds (an index's two candidates share a prefix),
-// empty for the driver plans that name their candidates on their own.
+// exact for the three CBO kinds (an index's two candidates share a prefix)
+// and for a driver plan named after a candidate of its report (a probe of an
+// index and its ordered second candidate share a prefix too), empty
+// otherwise.
 func (p *Plan) chosenCandidateName() string {
 	switch p.Name {
 	case "FullScan":
 		return p.Name
 	case "IndexSeek", "IndexScan":
 		return candidateName(p.Name, p.IndexName, p.Ordered)
+	}
+	for i := range p.Explain.Candidates {
+		if p.Explain.Candidates[i].Name == p.Name {
+			return p.Name
+		}
 	}
 	return ""
 }
@@ -386,6 +430,18 @@ func (idx *CBOIndex) coverLookup() bool {
 	return idx.Info.Unique && idx.fullKeyPointBound()
 }
 
+// sortGroupFields is the number of leading sort fields a scan of this
+// candidate yields in order when it orders only part of the sort: the
+// SortIter above it then sorts group-wise (SortIter.GroupFields). 0 when the
+// index orders the whole sort or none of it, and for a cover lookup, whose
+// point probes come back in bound order.
+func (idx *CBOIndex) sortGroupFields() int {
+	if !idx.PartialSort || idx.coverLookup() {
+		return 0
+	}
+	return max(int(idx.SortMatched), 1)
+}
+
 // fullKeyPointBound reports whether the bound chain pins EVERY index field
 // with an equality. One definition for its three consumers — the CoverIter
 // routing gate and the two IndexIter.FullKeyBound assignments — so they can
@@ -399,9 +455,16 @@ func (idx *CBOIndex) fullKeyPointBound() bool {
 // BuildPlan constructs an iterator chain using the Cost-Based Optimizer.
 // It evaluates full scan, index seek, and index scan plans, then picks the cheapest.
 func BuildPlan(params *PlanParams) *Plan {
+	plan := buildPlan(params)
+	plan.CtxErr = params.ctxErr
+	return plan
+}
+
+func buildPlan(params *PlanParams) *Plan {
 	// Every path prices range candidates from a measurement, not a guess —
 	// the $text and $knn probe/driver decisions included.
 	measureRanges(params)
+	dropCustomSortMatches(params)
 
 	// Vector query: the $knn clause is enforced by the ANN driver (VectorIter)
 	// or the exact pre-filter probe (VectorScoreIter); buildKnnPlan costs both
@@ -647,8 +710,12 @@ func BuildPlan(params *PlanParams) *Plan {
 		// LimitIter to see limit matches (the credit FullScan gets through
 		// fullScanEffective, the logic Plan C applies), after the stretch an
 		// ordered candidate walks before its first possible match
-		// (orderedLeadIn).
-		if params.Limit > 0 && (!needSort || idx.ExactSort) && !isCovering && !presenceCount {
+		// (orderedLeadIn). An index that orders part of the sort stops as
+		// well, at the end of the group that holds the last of those rows
+		// (groupScan).
+		grouped := needSort && idx.sortGroupFields() > 0
+		group := 0.0
+		if params.Limit > 0 && (!needSort || idx.ExactSort || grouped) && !isCovering && !presenceCount {
 			scanSel := pTotal / idxSel
 			if scanSel > 1.0 {
 				scanSel = 1.0
@@ -656,8 +723,13 @@ func BuildPlan(params *PlanParams) *Plan {
 			if scanSel <= 0 {
 				scanSel = 0.0001
 			}
-			s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel
-			if s > e {
+			// An ordered candidate walks its lead-in first: the limit's last
+			// row lies that much further into the scan. A group-wise scan
+			// has both read on the index tree.
+			s := float64(params.Limit+params.Offset) / scanSel
+			if grouped {
+				s, group = groupScan(params, idx, s, e, 1)
+			} else if s += orderedLeadIn(params, idx); s > e {
 				s = e
 			}
 			if s < 1 {
@@ -670,6 +742,15 @@ func BuildPlan(params *PlanParams) *Plan {
 		seekSortCost := 0.0
 		if needSort && !idx.ExactSort && !presenceCount {
 			seekSortCost = boundedSortCost(filteredYield, topK)
+			if grouped {
+				// The fetched rows that pass the filter reach the sort, one
+				// group at a time.
+				if group == 0 {
+					_, group = groupScan(params, idx, 0, e, 1)
+				}
+				pass := filteredYield / e
+				seekSortCost = min(seekSortCost, groupSortCost(rows*pass, group*pass, topK))
+			}
 			seekCost += seekSortCost
 		}
 		// No sort cost if the index also covers the sort
@@ -723,11 +804,13 @@ func BuildPlan(params *PlanParams) *Plan {
 	}
 
 	// ---- Plan C: Index Scan (Sorting Priority) ----
-	// Consider when an index covers the sort order, with or without LIMIT.
+	// Consider when an index covers the sort order, with or without LIMIT,
+	// or orders its leading fields: the scan then feeds a group-wise sort.
 	if needSort {
 		for i := range params.Indexes {
 			idx := &params.Indexes[i]
-			if !idx.ExactSort {
+			grouped := idx.sortGroupFields() > 0
+			if !idx.ExactSort && !grouped {
 				continue
 			}
 			// Same sparse-completeness gate as Plan B: a sparse index that omits
@@ -767,12 +850,16 @@ func BuildPlan(params *PlanParams) *Plan {
 
 			var scanCost float64
 			var scanRows float64
+			group := 0.0
 			if params.Limit > 0 {
 				// With LIMIT: expected rows to scan = LIMIT / scanSel entries per
 				// matching document, after an ordered candidate's lead-in,
-				// capped at scanPopulation
-				s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel*entriesPerDoc
-				if s > scanPopulation {
+				// capped at scanPopulation. A group-wise sort reads on to the
+				// end of the group that holds the last of them.
+				s := float64(params.Limit+params.Offset) / scanSel * entriesPerDoc
+				if grouped {
+					s, group = groupScan(params, idx, s, scanPopulation, entriesPerDoc)
+				} else if s += orderedLeadIn(params, idx); s > scanPopulation {
 					s = scanPopulation
 				}
 				if s < 1 {
@@ -788,6 +875,9 @@ func BuildPlan(params *PlanParams) *Plan {
 			} else {
 				// Without LIMIT: scan all docs in the index range (no sort penalty)
 				scanRows = scanPopulation
+				if grouped {
+					_, group = groupScan(params, idx, 0, scanPopulation, entriesPerDoc)
+				}
 				if len(coverFilters) > 0 {
 					// Covering filter: sequential index reads + fetch only matching docs
 					scanCost = (scanPopulation * CostSeqRead) + (scanPopulation * coverSel * fetchCost) + (scanPopulation * CostFilter)
@@ -795,7 +885,19 @@ func BuildPlan(params *PlanParams) *Plan {
 					scanCost = (scanPopulation * CostIndexSeek) + (scanPopulation * fetchCost) + (scanPopulation * CostFilter)
 				}
 			}
-			// No sort penalty since index provides order
+			// The scan seeks each of its bounds, as the seek plan is
+			// charged for them: the points of a long $in the index holds
+			// nothing of are sought all the same.
+			scanCost += float64(max(len(idx.Bounds)-1, 0)) * CostIndexSeek
+			// No sort penalty when the index provides the whole order; the
+			// sort of the groups otherwise, over the scanned entries that
+			// reach it as documents.
+			scanSortCost := 0.0
+			if grouped {
+				pass := scanSel / entriesPerDoc
+				scanSortCost = groupSortCost(scanRows*pass, group*pass, topK)
+				scanCost += scanSortCost
+			}
 
 			// Apply index hint boost
 			if boost, ok := hintBoosts[idx.Info.Name]; ok {
@@ -803,12 +905,13 @@ func BuildPlan(params *PlanParams) *Plan {
 			}
 
 			if collectExplain {
-				scanSR, scanFC, scanHL := scanRows, fetchCost, params.Limit > 0
+				scanSR, scanFC, scanHL, scanSC := scanRows, fetchCost, params.Limit > 0, scanSortCost
+				covered, scanCS := len(coverFilters) > 0, coverSel
 				candidates = append(candidates, CandidatePlan{
 					Name:    idx.candidateName("IndexScan"),
 					Cost:    scanCost,
 					EstRows: scanRows,
-					details: func() string { return formatScanDetails(scanSR, scanFC, scanHL) },
+					details: func() string { return formatScanSortDetails(scanSR, scanFC, scanHL, scanSC, covered, scanCS) },
 				})
 			}
 
@@ -1025,6 +1128,1271 @@ func sortKept(n, topK float64) float64 {
 // the sort keeps (CostMaterialize).
 func inMemorySortCost(n, topK float64) float64 {
 	return boundedSortCost(n, topK) + sortKept(n, topK)*CostMaterialize
+}
+
+// groupSortCost prices the group-wise sort of n rows that reach it in groups
+// of g: every group is an in-memory sort of its own, bounded by the LIMIT's
+// heap as the whole sort is, and one group is held at a time.
+func groupSortCost(n, g, topK float64) float64 {
+	n = max(n, 1)
+	g = min(max(g, 1), n)
+	return n/g*boundedSortCost(g, topK) + sortKept(g, topK)*CostMaterialize
+}
+
+// dropCustomSortMatches clears every candidate's partial sort match under a
+// sorter that is not a standard one (StandardSort): a custom sorter's key
+// is its own, so its rows are sorted whole, as before. The query layer
+// drops such a match when it builds the candidate; this covers candidates
+// built elsewhere. An exact match is not this function's: it is read in
+// index order, as it was.
+func dropCustomSortMatches(params *PlanParams) {
+	checked, standard := false, false
+	for i := range params.Indexes {
+		idx := &params.Indexes[i]
+		if !idx.PartialSort {
+			continue
+		}
+		if !checked {
+			checked, standard = true, params.Sorter != nil && StandardSort(params.Sorter)
+		}
+		if !standard {
+			idx.PartialSort, idx.SortMatched = false, 0
+		}
+	}
+}
+
+// groupScan estimates how the scan of a candidate that orders part of the
+// sort runs under the group-wise sort above it. The scan covers pop entries.
+// With need > 0 a LIMIT ends it: need is the entries it reads for the
+// limit's rows, and rows the entries it has read when the groups it
+// finished hold them, the first entry of the next group included: the scan
+// ends there (GroupStop). With need <= 0 it reads all of pop. group is the
+// entries in one of the groups it sorts, fan the entries the need counts
+// per document.
+//
+// Group sizes come from what is known exactly (a unique full key is one
+// entry, one point bound that pins the grouping fields one group), else
+// from the sketch (GroupProfile), else from SQLite's defaults for an index
+// without statistics (sqlite3DefaultRowEst: 10 rows for the first column,
+// one fewer per column down to 5). A LIMIT reads the groups at the scan's
+// entry side, not average ones: a field most documents lack sorts those
+// documents first ascending, and the limit's rows then cost that whole
+// group, while a few rare values before a heavy one cost it as well. So the
+// entry that holds the limit's last row is located on the index tree, and
+// the group it falls in is sized there (groupStat.read). A need the probe
+// follows only part of the way, to entryWalk or the end of its budget, is
+// located that far and the rest priced from the sketch: whole groups of the
+// mean size without the fullest bucket, which the scan either has met or
+// meets, if it lies anywhere among the other entries with equal chance,
+// within the entries it still reads with probability rest-of-need / other
+// entries. A need that runs into bounds the probe did not read prices the
+// whole range.
+func groupScan(params *PlanParams, idx *CBOIndex, need, pop, fan float64) (rows, group float64) {
+	pop = max(pop, 1)
+	groupEnd := idx.SortMatchStart + idx.sortGroupFields()
+	whole := func(g float64) (float64, float64) {
+		g = min(max(g, 1), pop)
+		if need <= 0 {
+			return pop, g
+		}
+		return min(math.Ceil(need/g)*g+1+orderedLeadIn(params, idx), pop), g
+	}
+	// A unique full key is one entry. The need counts rows, and a LIMIT's
+	// are that many entries only where the index holds one per document: a
+	// document's array is one row and an entry per element.
+	unique := idx.Info.Unique && groupEnd >= len(idx.Info.FieldNames)
+	unknown := max(float64(11-groupEnd), 5)
+	if unique {
+		unknown = 1
+	}
+	switch {
+	case unique && (need <= 0 || idx.ScalarProven):
+		return whole(1)
+	case len(idx.Bounds) == 1 && idx.PointLookup && idx.BoundFields >= groupEnd:
+		return whole(pop)
+	case idx.Sketch == nil:
+		return whole(unknown)
+	}
+	st := params.groupStat(idx, min(groupEnd, idx.Sketch.NumLevels())-1)
+	if !st.profiled {
+		return whole(unknown)
+	}
+	prof := &st.prof
+	if need <= 0 {
+		return whole(prof.Mean)
+	}
+	m := st.read(params, idx, groupEnd, need, fan)
+	// The range holds what the probe met of it, whatever it was rated at.
+	pop = max(pop, m.seen)
+	switch {
+	case !m.measured:
+		return whole(prof.Mean)
+	case m.ended:
+		return min(m.entries, pop), min(max(m.group, 1), pop)
+	case m.open:
+		return pop, min(max(prof.Mean, 1), pop)
+	case m.rest <= 0:
+		// What was counted on the tree holds the need.
+		return min(m.entries+1, pop), min(max(m.group, 1), pop)
+	}
+	// The scan may read on behind the located group: the sketch's upper
+	// bound on that group does not show that it ends the scan. Whole mean
+	// groups are then priced for what the need holds beyond the group at
+	// its largest, and the fullest bucket by its chance over all of the
+	// need that was not counted.
+	mean := max(prof.RestMean, 1)
+	rows = m.entries + math.Ceil(m.tail/mean)*mean + 1
+	if others := prof.Entries - prof.Max; !m.fullest && others > 0 {
+		// No group of the range is larger than the range.
+		rows += min(m.rest/others, 1) * min(prof.Max, pop)
+	}
+	return min(rows, pop), min(max(m.group, mean), pop)
+}
+
+const (
+	// entryWalk is the most entries a LIMIT's last row is located over, and
+	// groupCount the most entries of a group that are counted.
+	entryWalk  = 1024
+	groupCount = 1024
+	// probeBounds is the most bounds of a scan, in scan order, that are
+	// read for it: a long $in costs that many descents at most.
+	probeBounds = 8
+	// probeLeaves is what one probe may read, in leaves: those its cursor
+	// leaves and the keys it reads, a leaf per leafBytes of them. A key that
+	// spills from its leaf is read with its overflow pages, so the keys
+	// count by their length, and one longer than a leaf ends the probe.
+	probeLeaves = 64
+	leafBytes   = 4096
+	// gallop is the first step of a probe's walk, and gallopGrow the factor
+	// the next ones grow by: most bounds and groups end within a few entries.
+	gallop     = 4
+	gallopGrow = 4
+	// stretchWalk is the most entries an ordered candidate's lead-in is
+	// counted over, within the probe's budget.
+	stretchWalk = 1 << 20
+	// firstHead is what a probe keeps of the first key of its scan, to tell
+	// whether the group it locates is the one the scan began with.
+	firstHead = 4096
+)
+
+// probeBudget is the context of a probe's cursor. It ends the cursor once
+// the probe has read what it may: the btree polls a cursor's context once
+// per leaf it leaves, Err counts the polls, and the probe takes the keys it
+// reads off the same count (groupProbe.key). The plan's context ends the
+// cursor as it ends any other, and its error is kept: the plan ends with it
+// (Plan.CtxErr).
+type probeBudget struct {
+	context.Context
+	left  int   // bytes
+	grace int   // leaves the cursor may leave once nothing is left
+	ended error // the context's error, once met
+}
+
+var errProbeBudget = errors.New("qplanner: probe out of budget")
+
+// ctxErr polls the plan's context.
+func (b *probeBudget) ctxErr() error {
+	if b.ended == nil {
+		b.ended = b.Context.Err()
+	}
+	return b.ended
+}
+
+func (b *probeBudget) Err() error {
+	if err := b.ctxErr(); err != nil {
+		return err
+	}
+	if b.left <= 0 {
+		if b.grace > 0 {
+			b.grace--
+			return nil
+		}
+		return errProbeBudget
+	}
+	b.left -= leafBytes
+	return nil
+}
+
+// groupProbe reads an index tree for locateGroupEnd: one cursor within one
+// budget. Every key it reads is taken off the budget, so a long one ends it.
+// Out of budget it reads no more, and what it is asked for is answered from
+// what it has seen. A seek's own comparisons are the btree's and are not
+// counted: the probe seeks once per bound it enters and once per piece of a
+// group that lies in another bound than the entry it locates, and a walk
+// that runs past the tree's first or last entry seeks back onto it, once
+// per step it halves there.
+type groupProbe struct {
+	src    CursorSource
+	budget probeBudget
+	cur    *btree.Cursor
+	// Scratch for keys of the usual length, in the probe's one allocation:
+	// the entry located, the span of its group, and the key a count walks
+	// with.
+	atBuf   [96]byte
+	spanBuf [192]byte
+	walkBuf [96]byte
+	// cut says the key read last is the part of it its leaf holds.
+	cut bool
+}
+
+func (p *groupProbe) spent() bool { return p.budget.left <= 0 }
+
+// key reads the key the cursor stands on, off the budget. A key longer than
+// a leaf takes all of it, and is read as far as its leaf holds it (cut): the
+// rest lies in overflow pages, which every seek that compares the key reads.
+func (p *groupProbe) key() ([]byte, error) {
+	k, size, err := p.cur.KeyLocal()
+	if err != nil {
+		return nil, err
+	}
+	if p.cut = size > leafBytes; p.cut {
+		p.budget.left = 0
+		return k, nil
+	}
+	if p.budget.left -= size; len(k) < size {
+		k, err = p.cur.Key()
+	}
+	return k, err
+}
+
+// enter stands the cursor on the first entry of the bound in scan order, of
+// the whole tree for no bound, as IndexIter enters it, and returns that
+// entry's key: nil when the bound holds no entry. A probe out of budget, or
+// one whose context has ended, enters nothing. One that the key its seek
+// lands on spends still takes the step onto the bound's entry.
+func (p *groupProbe) enter(b query.Bounds, reverse bool) (k []byte, err error) {
+	if err = p.budget.ctxErr(); err != nil {
+		return nil, err
+	}
+	if p.spent() {
+		return nil, errProbeBudget
+	}
+	p.budget.grace = 1
+	defer func() { p.budget.grace = 0 }()
+	var lo, hi []byte
+	loIncl, hiIncl := true, true
+	if len(b) > 0 {
+		lo, loIncl, hi, hiIncl = b[0].Start, b[0].StartInclude, b[0].End, b[0].EndInclude
+	}
+	switch {
+	case reverse && len(hi) > 0:
+		// Seek finds the first entry at or behind the end: the bound's last
+		// entry is that one, or the one before it.
+		if err = p.cur.Seek(hi); err != nil {
+			return nil, err
+		}
+		if !p.cur.Valid() {
+			err = p.cur.Last()
+			break
+		}
+		if k, err = p.key(); err != nil {
+			return nil, err
+		}
+		// A key read in part is longer than the end it was sought with
+		// shows: it lies behind it.
+		if c := bytes.Compare(k, hi); p.cut || c > 0 || (c == 0 && !hiIncl) {
+			k, err = nil, p.cur.Previous()
+		}
+	case reverse:
+		err = p.cur.Last()
+	case len(lo) > 0:
+		if err = p.cur.Seek(lo); err != nil || !p.cur.Valid() {
+			return nil, err
+		}
+		if k, err = p.key(); err != nil {
+			return nil, err
+		}
+		if !loIncl && bytes.Equal(k, lo) {
+			k, err = nil, p.cur.Next()
+		}
+	default:
+		err = p.cur.First()
+	}
+	if err != nil || !p.cur.Valid() {
+		return nil, err
+	}
+	if k == nil {
+		if k, err = p.key(); err != nil {
+			return nil, err
+		}
+	}
+	if len(b) > 0 && !p.within(b, k) {
+		return nil, nil
+	}
+	return k, nil
+}
+
+// within reports whether the bounds hold the entry whose key the probe read
+// last, k. Of a key read in part only its beginning is known: where that is
+// the beginning of an edge as well, the key lies at that edge as far as the
+// probe sees, and the entry is taken for held, as the seek that compared the
+// whole key left the cursor on it.
+func (p *groupProbe) within(b query.Bounds, k []byte) bool {
+	if !p.cut {
+		return b.Contains(k)
+	}
+	return cutWithin(b, k)
+}
+
+func cutWithin(b query.Bounds, k []byte) bool {
+	for i := range b {
+		if lo := b[i].Start; len(lo) > 0 && !bytes.HasPrefix(lo, k) && bytes.Compare(k, lo) < 0 {
+			continue
+		}
+		if hi := b[i].End; len(hi) > 0 && !bytes.HasPrefix(hi, k) && bytes.Compare(k, hi) > 0 {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// advance moves the cursor on from the entry it stands on, whose key is
+// start, by up to n entries, back against the key order, while the entries
+// lie inside. It returns how many entries it moved, the key of the entry
+// that far on, copied into buf, and ended: no entry inside follows that
+// one. inside holds for a run of entries from start and for none behind the
+// run. pos is the offset from start the cursor is left on, -1 when it left
+// the tree or the move failed: after moved == n it stands on that entry.
+//
+// The cursor skips ahead a leaf at a time and reads the key it lands on,
+// in steps that grow from gallop; the step that leaves the run is halved
+// until the run's last entry is found. A probe out of budget stops at the
+// furthest entry it has seen inside: moved < n and ended is false.
+func (p *groupProbe) advance(start []byte, n int, back bool, inside func([]byte) bool, buf []byte) (moved int, key []byte, ended bool, pos int, err error) {
+	key = append(buf[:0], start...)
+	lo, hi := 0, -1 // the furthest offset seen inside; the nearest seen outside, once one is
+	for lo < n && hi != lo+1 {
+		if p.spent() {
+			err = errProbeBudget
+			break
+		}
+		target := lo + (hi-lo)/2
+		if hi < 0 {
+			target = min(n, max(gallopGrow*lo, gallop))
+		}
+		if pos < 0 {
+			// Back onto the entry at lo: keys are distinct.
+			if err = p.cur.Seek(key); err != nil {
+				break
+			}
+			pos = lo
+		}
+		if d := target - pos; (d > 0) != back {
+			err = p.cur.Skip(max(d, -d))
+		} else {
+			err = p.cur.SkipBackward(max(d, -d))
+		}
+		if err != nil {
+			break
+		}
+		pos = -1
+		in := false
+		if p.cur.Valid() {
+			var k []byte
+			if k, err = p.key(); err != nil {
+				break
+			}
+			if pos, in = target, inside(k); in {
+				key = append(key[:0], k...)
+			}
+		}
+		if in {
+			lo = target
+		} else {
+			hi = target
+		}
+	}
+	if errors.Is(err, errProbeBudget) {
+		return lo, key, false, -1, nil
+	}
+	if err != nil {
+		return 0, nil, false, -1, err
+	}
+	return lo, key, hi == lo+1, pos, nil
+}
+
+// rewind puts the cursor back on the entry an advance started from, whose
+// key is start: pos entries against that advance's direction, or by a seek
+// when it left the tree.
+func (p *groupProbe) rewind(start []byte, pos int, back bool) error {
+	switch {
+	case pos < 0:
+		return p.cur.Seek(start)
+	case pos == 0:
+		return nil
+	case back:
+		return p.cur.Skip(pos)
+	}
+	return p.cur.SkipBackward(pos)
+}
+
+// spanCount counts the entries of the tree between lo and hi, each edge
+// included as told, up to groupCount. more says the span holds more than
+// were counted: it is longer, or the probe is out of budget.
+func (p *groupProbe) spanCount(lo []byte, loIncl bool, hi []byte, hiIncl bool) (n int, more bool, err error) {
+	if p.spent() {
+		return 0, true, nil
+	}
+	inside := func(k []byte) bool {
+		c := bytes.Compare(k, hi)
+		return c < 0 || (c == 0 && hiIncl)
+	}
+	var k []byte
+	if err = p.cur.Seek(lo); err == nil && p.cur.Valid() {
+		if k, err = p.key(); err == nil && !loIncl && bytes.Equal(k, lo) {
+			k = nil
+			if err = p.cur.Next(); err == nil && p.cur.Valid() {
+				k, err = p.key()
+			}
+		}
+	}
+	switch {
+	case errors.Is(err, errProbeBudget):
+		return 0, true, nil
+	case err != nil || k == nil || !inside(k):
+		return 0, false, err
+	case p.spent():
+		return 1, true, nil
+	}
+	// One entry past groupCount tells a span of that many from a longer one.
+	moved, _, ended, _, err := p.advance(k, groupCount, false, inside, p.walkBuf[:0])
+	if err != nil {
+		return 0, false, err
+	}
+	return min(moved+1, groupCount), !ended, nil
+}
+
+// groupStat is what groupScan reads for one candidate: the profile of the
+// level its groups are counted at, and where its scan stops for a need.
+// Memoized for the plan (PlanParams.groupStat): the seek, the scan and the
+// $text probe scan of one index mostly ask for the same need.
+type groupStat struct {
+	idx       *CBOIndex
+	profiled  bool // prof is set: the level has statistics
+	prof      GroupProfile
+	located   bool // loc answers need and fan
+	need, fan float64
+	loc       groupRead
+}
+
+// groupRead is where a group-wise scan stops for a LIMIT, as located on the
+// index tree.
+type groupRead struct {
+	measured bool    // false without a read tx or the index's tree, and on a read error
+	ended    bool    // the scan's range holds no more than entries
+	open     bool    // the need runs on where the probe cannot follow it: bounds it did not read, rows that stopped coming
+	fullest  bool    // the last group falls in the level's fullest bucket
+	entries  float64 // read through the end of the group of the entry located, at the sketch's upper bound where the group was too long to count
+	rest     float64 // of the need, what was not counted on the tree; none when <= 0
+	tail     float64 // of the need, what lies behind that group at its smallest
+	group    float64 // the entries of that group
+	seen     float64 // entries of the scan's range the probe met: the range holds that many
+}
+
+// groupStat returns the candidate's memoized group statistics, reading the
+// profile on first use.
+func (p *PlanParams) groupStat(idx *CBOIndex, level int) *groupStat {
+	for i := range p.groupStats {
+		if p.groupStats[i].idx == idx {
+			return &p.groupStats[i]
+		}
+	}
+	p.groupStats = append(p.groupStats, groupStat{idx: idx})
+	st := &p.groupStats[len(p.groupStats)-1]
+	st.prof, st.profiled = idx.Sketch.GroupProfile(level)
+	return st
+}
+
+// read locates where the candidate's scan stops for need, once per need.
+func (st *groupStat) read(params *PlanParams, idx *CBOIndex, groupEnd int, need, fan float64) groupRead {
+	if !st.located || st.need != need || st.fan != fan {
+		st.located, st.need, st.fan = true, need, fan
+		st.loc = locateGroupEnd(params, idx, &st.prof, groupEnd, need, fan)
+	}
+	return st.loc
+}
+
+// manyRows stands for a need past counting: no probe walks that far.
+const manyRows = 1 << 30
+
+// wholeRows rounds a need up to whole rows, less what a need picks up when
+// it is scaled by a ratio and back.
+func wholeRows(need float64) int {
+	if !(need < manyRows) {
+		return manyRows
+	}
+	return max(int(math.Ceil(need-need*1e-9)), 1)
+}
+
+// arrayKey reports whether the key's first value is an array: a whole
+// array's entry, or that of an element that is an array itself.
+func arrayKey(key []byte) bool {
+	return len(key) > 0 && (key[0] == byte(anyenc.TypeArray) || key[0] == ^byte(anyenc.TypeArray))
+}
+
+// elementKey reports whether an entry whose value is an array is surely an
+// element's, not a whole array's: its first element sorts before the array
+// itself in the scan's direction. Were the entry a whole array's, that
+// element's own entry would lie before it, and the scan would have met the
+// document there. An array's first element sorts before the array when it is
+// null, a number, a string or a boolean, or an empty array, and behind it
+// when it is of a type behind arrays; when it is an array itself, as its own
+// first element does.
+func elementKey(key []byte, reverse bool) bool {
+	if len(key) < 2 {
+		return false
+	}
+	inverted := key[0] == ^byte(anyenc.TypeArray)
+	tag := byte(anyenc.TypeArray)
+	for _, b := range key[1:] {
+		if inverted {
+			b = ^b
+		}
+		if tag = b; tag != byte(anyenc.TypeArray) {
+			break
+		}
+	}
+	if reverse == inverted {
+		return tag < byte(anyenc.TypeArray)
+	}
+	return tag > byte(anyenc.TypeArray) && tag <= byte(anyenc.TypeDateTime)
+}
+
+// probeRows tells the rows among the index entries a probe walks, as the
+// scan's dedup does: an entry of a document that holds several is a row only
+// when it is the first of its document. On a single-field index
+// (CanonicalKeyDedupIter) the first of its elements' entries is, so an entry
+// whose value is an array is a row only where it is surely an element's
+// (elementKey): otherwise it may be a whole array's, for which an element's
+// stands. Document ids are told apart by a hash: two that collide count
+// once.
+type probeRows struct {
+	want int // the rows looked for: the table starts at twice as many slots
+	seed maphash.Seed
+	seen []uint64 // open addressing, at most half full; a zero slot is free
+	ids  int
+}
+
+func (r *probeRows) row(key []byte, fields int, multiKey, reverse bool) bool {
+	if !multiKey {
+		return true
+	}
+	if fields == 1 && arrayKey(key) && !elementKey(key, reverse) {
+		return false
+	}
+	if r.seen == nil {
+		r.seed, r.seen = maphash.MakeSeed(), make([]uint64, 2<<bits.Len(uint(min(max(r.want, 1), entryWalk)-1)))
+	}
+	if !r.add(maphash.Bytes(r.seed, extractDocId(key, fields)) | 1) {
+		return false
+	}
+	// A walk meets more documents than the rows it looks for where they
+	// count for part of a row: the table grows with them.
+	if r.ids++; 2*r.ids > len(r.seen) {
+		old := r.seen
+		r.seen = make([]uint64, 2*len(old))
+		for _, h := range old {
+			if h != 0 {
+				r.add(h)
+			}
+		}
+	}
+	return true
+}
+
+// add keeps the id's hash, and reports whether it is new.
+func (r *probeRows) add(h uint64) bool {
+	for i := h; ; i++ {
+		switch slot := &r.seen[i&uint64(len(r.seen)-1)]; *slot {
+		case 0:
+			*slot = h
+			return true
+		case h:
+			return false
+		}
+	}
+}
+
+// probeBoundsOf returns the bounds of a scan of the candidate as its chain
+// walks them (buildIndexScanChain pads them for the key suffix and the tail
+// field's direction), on a copy: the candidate keeps its own until it is
+// chosen. Of more than probeBounds bounds the first in scan order are
+// returned.
+func probeBoundsOf(idx *CBOIndex, of query.Bounds, reverse bool) query.Bounds {
+	if len(of) > probeBounds {
+		if reverse {
+			of = of[len(of)-probeBounds:]
+		} else {
+			of = of[:probeBounds]
+		}
+	}
+	return scanBoundsOf(idx, of)
+}
+
+// scanBoundsOf pads a copy of the bounds as a chain of the candidate pads
+// the bounds it walks.
+func scanBoundsOf(idx *CBOIndex, of query.Bounds) query.Bounds {
+	if len(of) == 0 {
+		return nil
+	}
+	probe := *idx
+	probe.Bounds = make(query.Bounds, len(of))
+	for i, b := range of {
+		// Clipped, not copied: a pad then reallocates the endpoint it
+		// extends, the ends of a list of points into one buffer
+		// (PadInclusiveEnds), and writes into none the candidate holds.
+		b.Start, b.End = b.Start[:len(b.Start):len(b.Start)], b.End[:len(b.End):len(b.End)]
+		// An endpoint longer than a leaf is left as it is, marked as an
+		// edge the pads pass over: a pad would copy it whole, and the keys
+		// at it are longer than a leaf too, read in part and compared by
+		// their beginning (cutWithin).
+		if len(b.Start) > leafBytes {
+			b.StartInclude = true
+			b = b.WithTypeEdges(true, b.EndIsTypeEdge())
+		}
+		if len(b.End) > leafBytes {
+			b.EndInclude = false
+			b = b.WithTypeEdges(b.StartIsTypeEdge(), true)
+		}
+		probe.Bounds[i] = b
+	}
+	probe.Bounds = AdjustBoundsForNonUnique(probe.Bounds)
+	finalizeIndexBounds(&probe)
+	return probe.Bounds
+}
+
+// leadInMatch returns, for an ordered candidate, the bounds that hold the
+// entries of its filter's conjuncts on the field together (the tight
+// channel), as a scan meets them. A scalar entry outside them fails a
+// conjunct, so none the scan reads before the first of them is a row
+// (orderedLeadIn), and a document with an entry inside them passes every
+// one. ok is false for a primary candidate.
+func leadInMatch(params *PlanParams, idx *CBOIndex) (match query.Bounds, ok bool) {
+	if !idx.Ordered || params.FieldBounds == nil || len(idx.Info.FieldNames) == 0 {
+		return nil, false
+	}
+	m := params.leadIn(idx)
+	if !m.matched {
+		m.matched = true
+		if own, _, found := params.FieldBounds.LookupTight(idx.Info.FieldNames[0]); found && len(own) > 0 {
+			single := *idx
+			single.BoundFields = 1
+			// Sorted, for a search of a long list of points.
+			m.match = MergeOverlappingBounds(scanBoundsOf(&single, ComputeSingleFieldBounds(idx.Info, own)))
+		}
+	}
+	return m.match, len(m.match) > 0
+}
+
+// leadIn is what a plan has read of an ordered candidate's lead-in, once:
+// its rate (orderedLeadIn) and the bounds its rows lie in (leadInMatch).
+// Both read the field's seek pick, which a long $in makes long.
+type leadIn struct {
+	idx     *CBOIndex
+	rated   bool
+	rate    float64
+	matched bool
+	match   query.Bounds
+}
+
+func (p *PlanParams) leadIn(idx *CBOIndex) *leadIn {
+	for i := range p.leadIns {
+		if p.leadIns[i].idx == idx {
+			return &p.leadIns[i]
+		}
+	}
+	p.leadIns = append(p.leadIns, leadIn{idx: idx})
+	return &p.leadIns[len(p.leadIns)-1]
+}
+
+// pickedRows scales the rows an ordered candidate's scan needs, counted over
+// its whole range, to the rows its filter's own bounds on the field hold:
+// the probe tells those apart (leadInMatch), and the rest of the filter
+// passes of them what it passes of the rows the primary candidate seeks.
+// The bounds are rated as the plan's selectivity rates them: the primary's
+// seek, or the conjuncts together where they were measured. outside is
+// what a document of the range counts for on that scale where the probe
+// cannot tell, the share of the range's documents the bounds hold: a scan
+// that meets only such documents is then located where it is without the
+// bounds.
+func pickedRows(params *PlanParams, idx *CBOIndex, rows float64) (picked, outside float64) {
+	total := float64(max(params.TotalDocs, 1))
+	own := selectivityForIndex(idx, total)
+	for i := range params.Indexes {
+		primary := &params.Indexes[i]
+		if primary.Info != idx.Info || primary.Ordered {
+			continue
+		}
+		sel := selectivityForIndex(primary, total)
+		if !primary.PointLookup && primary.BoundFields == 1 && primary.rangeSelTight > 0 {
+			sel = min(sel, max(rangeDocs(primary, primary.rangeSelTight, total)/total, 0.0001))
+		}
+		if sel < own {
+			return max(rows*sel/own, float64(params.Limit+params.Offset)), sel / own
+		}
+		break
+	}
+	return rows, 1
+}
+
+// leadInEdge returns the bound of a scan of one bound, or of none, from the
+// first entry the match can hold: the scan's own bound, entered at the
+// match's near edge. ok is false when the match is open on that side.
+func leadInEdge(scan, match query.Bounds, reverse bool) (from query.Bounds, ok bool) {
+	if len(scan) > 1 || len(match) == 0 {
+		return nil, false
+	}
+	var b query.Bound
+	if len(scan) == 1 {
+		b = scan[0]
+	}
+	edge := match[0]
+	for _, m := range match[1:] {
+		if (reverse && bytes.Compare(m.End, edge.End) > 0) || (!reverse && bytes.Compare(m.Start, edge.Start) < 0) {
+			edge = m
+		}
+	}
+	if reverse {
+		if len(edge.End) == 0 {
+			return nil, false
+		}
+		b.End, b.EndInclude = edge.End, edge.EndInclude
+	} else {
+		if len(edge.Start) == 0 {
+			return nil, false
+		}
+		b.Start, b.StartInclude = edge.Start, edge.StartInclude
+	}
+	return query.Bounds{b}, true
+}
+
+// locateGroupEnd finds, on the index tree, the entries a group-wise scan of
+// the candidate reads for need: all of them through the end of the group
+// that holds the need-th. groupEnd is the leading index fields that make a
+// group, fan the entries the need counts per document.
+//
+// The scan is replayed over the bounds its chain walks (probeBoundsOf): the
+// first probeBounds of them in scan order, a need capped at entryWalk, and
+// within the probe's budget (probeBudget).
+//
+// Over an index proven to hold one entry per document the need-th entry is
+// the need-th row: from a bound's first entry the cursor skips to it
+// (advance), and a bound that holds fewer is counted and the next one
+// entered, as the scan enters it. Otherwise the entries are read one by one
+// and the rows among them counted (probeRows), need/fan of them: a document
+// with a long array fills the scan's first entries with one row. An ordered
+// candidate walks a stretch before the first entry its filter's own bounds
+// hold (orderedLeadIn): no scalar entry of it is a row, and a walk that
+// ends inside it starts again at that entry, behind the stretch as counted
+// back from there. A walk that reaches entryWalk short of its rows prices the rest
+// at the entries a row took, over the whole walk or over its later half,
+// whichever took more, and as the whole range when it met no row, or none
+// in its later half.
+//
+// The group of the entry found there is read to its end: its entries
+// continue the leading fields with a type tag or a docId byte (0x01..0xFE),
+// so the fields followed by 0x01 and by 0xFF enclose them, and a string
+// that continues the last field with a NUL lies outside. What that span
+// holds on either side of the entry, within its bound, is counted from the
+// entry itself; in the bounds after it and before it while they cut the
+// same group, by a seek each (spanCount). A piece too long to count is
+// sized by the sketch: the count of the bucket its prefix falls in is its
+// entries and those of the values that share the bucket, so it bounds the
+// piece from above, whatever the keys weigh in the tree. The prefix is the
+// bound's own where the bounds are points that pin fields behind the
+// group's (the group then holds entries they exclude), the group's
+// otherwise. Where the probe could not count the group's entries before the
+// one located, it knows them between none and all the scan read: the group
+// is sized with the former, and the need behind it with the latter.
+//
+// A walk that ends short of the need, at entryWalk or out of budget, is
+// located where it ended, and the rest of the need is left to the sketch
+// (groupScan).
+func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, groupEnd int, need, fan float64) groupRead {
+	if params.Tx == nil || idx.Ns == nil || params.ctxErr != nil {
+		return groupRead{}
+	}
+	reverse := shouldReverse(params.sortFields(), idx)
+	bounds := probeBoundsOf(idx, idx.Bounds, reverse)
+	n := max(len(bounds), 1)
+	// The scan's range ends with the bounds read only when they are all of
+	// its bounds.
+	all := len(idx.Bounds) <= probeBounds
+	// The i-th bound in scan order; nil when the scan has none.
+	scanBound := func(i int) query.Bounds {
+		if len(bounds) == 0 {
+			return nil
+		}
+		if reverse {
+			i = len(bounds) - 1 - i
+		}
+		return bounds[i : i+1]
+	}
+
+	ctx := params.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := &groupProbe{budget: probeBudget{Context: ctx, left: probeLeaves * leafBytes}}
+	p.src = CursorSource{Ctx: &p.budget, Tx: params.Tx, Ns: idx.Ns}
+	p.cur = p.src.NewCursor()
+	defer func() {
+		p.cur.Close()
+		if p.budget.ended != nil {
+			params.ctxErr = p.budget.ended
+		}
+	}()
+
+	var firstBuf [96]byte
+	var key, first []byte   // the entry located, and the head of the scan's first
+	found := -1             // the bound, in scan order, that holds key
+	walked, inBound := 0, 0 // entries the scan reads up to key, itself included: in all, and in that bound
+	skipped, met := 0.0, 0  // entries the scan reads before the walk's first: at their estimate, and those the probe met
+	short := 0.0            // entries of the need behind key
+	onKey := false          // the cursor stands on key
+	var fail error
+	if idx.ScalarProven && !idx.Ordered {
+		left := min(wholeRows(need), entryWalk) // entries up to the one looked for, itself included
+		var last []byte                         // the last entry of the bound read last, when it held fewer than were left
+		lastBound, lastIn := -1, 0
+		for i := 0; i < n && found < 0 && fail == nil; i++ {
+			b := scanBound(i)
+			k, err := p.enter(b, reverse)
+			if err != nil || k == nil {
+				fail = err
+				continue
+			}
+			if first == nil {
+				first = append(firstBuf[:0], k[:min(len(k), firstHead)]...)
+			}
+			if p.spent() {
+				// Located here: the cursor moves no further, so the key
+				// stays its own.
+				key, found, inBound = k, i, 1
+				walked++
+				break
+			}
+			inside := func(k []byte) bool { return len(b) == 0 || p.within(b, k) }
+			moved, at, ended, _, err := p.advance(k, left-1, reverse, inside, p.atBuf[:0])
+			switch {
+			case err != nil:
+				fail = err
+			case ended && moved < left-1:
+				// The bound holds fewer entries than are left: the scan
+				// reads them all and goes on.
+				walked += moved + 1
+				left -= moved + 1
+				last, lastBound, lastIn = at, i, moved+1
+			default:
+				// The entry looked for, or the furthest the budget reads.
+				key, found, inBound = at, i, moved+1
+				walked += moved + 1
+				onKey = moved == left-1
+			}
+		}
+		if key == nil && last != nil && errors.Is(fail, errProbeBudget) {
+			// Out of budget between two bounds: located at the last entry
+			// of the one before.
+			key, found, inBound = last, lastBound, lastIn
+		}
+		short = float64(wholeRows(need) - walked)
+	} else {
+		// Rows are counted over the entries of the bounds read, in scan
+		// order. An ordered candidate's are told by its filter's own bounds
+		// on the field (leadInMatch). A scalar entry outside them, before
+		// their first entry or between two of their points, is no row. A
+		// document of several entries met outside them may pass through
+		// another of its entries, which the key does not show: it counts
+		// for the share of the range's documents the filter holds, as the
+		// need counts every document of the range without the probe.
+		want := wholeRows(need / max(fan, 1))
+		match, lead := leadInMatch(params, idx)
+		picked, inMatch, outside := lead, match.Contains, 1.0
+		if picked {
+			var rows float64
+			rows, outside = pickedRows(params, idx, need/max(fan, 1))
+			want = wholeRows(rows)
+			if match.SortedDisjoint() {
+				inMatch = match.ContainsSorted
+			}
+		}
+		fields := len(idx.Info.FieldNames)
+		rows := probeRows{want: min(want, entryWalk)}
+		var marks [12]float64 // the rows met when the walk had read 1, 2, 4, ... entries
+		got := 0.0
+		// count takes the entry the cursor stands on, whose key is k, for a
+		// row, for part of one, or for none. A key read in part shows no
+		// document id: its entry is a row unless an array's.
+		count := func(k []byte) error {
+			in := !picked || (!p.cut && inMatch(k)) || (p.cut && cutWithin(match, k))
+			lead = lead && !in
+			if p.cut {
+				if in && !arrayKey(k) {
+					got++
+				}
+				return nil
+			}
+			val, err := p.cur.Value()
+			if err != nil {
+				return err
+			}
+			switch mk := EntryValueIsMultiKey(val); {
+			case in:
+				if rows.row(k, fields, mk, reverse) {
+					got++
+				}
+			case mk:
+				if rows.row(k, fields, mk, reverse) {
+					got += outside
+				}
+			}
+			return nil
+		}
+		// walk reads the bounds from their first entry, or from at when the
+		// cursor already stands on the first one's.
+		walk := func(at []byte) {
+			for i := 0; i < n && fail == nil; i++ {
+				b := scanBound(i)
+				k, err := at, error(nil)
+				if at = nil; k == nil {
+					k, err = p.enter(b, reverse)
+				}
+				in := 0
+				for err == nil && k != nil {
+					walked++
+					in++
+					if first == nil {
+						first = append(firstBuf[:0], k[:min(len(k), firstHead)]...)
+					}
+					if err = count(k); err != nil {
+						break
+					}
+					if walked&(walked-1) == 0 {
+						marks[bits.TrailingZeros(uint(walked))] = got
+					}
+					if p.spent() {
+						// The cursor moves no further: the key stays its own.
+						key, found, inBound = k, i, in
+						return
+					}
+					if walked >= entryWalk || got >= float64(want) {
+						key, found, inBound, onKey = append(p.atBuf[:0], k...), i, in, true
+						return
+					}
+					if reverse {
+						err = p.cur.Previous()
+					} else {
+						err = p.cur.Next()
+					}
+					if k = nil; err == nil && p.cur.Valid() {
+						if k, err = p.key(); err == nil && len(b) > 0 && !p.within(b, k) {
+							k = nil
+						}
+					}
+				}
+				if fail = err; errors.Is(err, errProbeBudget) && in > 0 && p.cur.Valid() {
+					// The move failed on the entry read last: located there.
+					if k, kerr := p.key(); kerr == nil {
+						key, found, inBound = append(p.atBuf[:0], k...), i, in
+					}
+				}
+			}
+		}
+		walk(nil)
+		if lead && key != nil && fail == nil && got < float64(want) {
+			// The walk ended in the stretch before the first entry the
+			// filter's own bounds hold. Its rows begin at that entry: the
+			// scan is entered there, and the stretch counted back from it,
+			// or rated where it is too long to count.
+			if from, ok := leadInEdge(bounds, match, reverse); ok && !p.spent() {
+				scan := bounds
+				skipped, met = max(float64(walked), orderedLeadIn(params, idx)), walked
+				bounds, lead = from, false
+				key, first, found, walked, inBound, onKey = nil, nil, -1, 0, 0, false
+				marks = [12]float64{}
+				k, err := p.enter(scanBound(0), reverse)
+				if fail = err; err == nil && k != nil {
+					at, atHeld := append(p.atBuf[:0], k...), (!p.cut && inMatch(k)) || (p.cut && cutWithin(match, k))
+					stretch := func(k []byte) bool {
+						if p.cut {
+							return (len(scan) == 0 || cutWithin(scan, k)) && !cutWithin(match, k)
+						}
+						return (len(scan) == 0 || scan.Contains(k)) && !inMatch(k)
+					}
+					moved, _, ended, pos, err := p.advance(at, stretchWalk, !reverse, stretch, p.walkBuf[:0])
+					if skipped = float64(moved); !ended {
+						skipped = max(skipped, orderedLeadIn(params, idx))
+					}
+					if err == nil && !p.spent() {
+						if err = p.rewind(at, pos, !reverse); err == nil {
+							k, err = p.key()
+						}
+					}
+					switch {
+					case err != nil && !errors.Is(err, errProbeBudget):
+						fail = err
+					case err != nil || p.spent():
+						// Located on that entry: a row when the pick holds
+						// it, unless an array's.
+						if key, found, inBound, walked = at, 0, 1, 1; atHeld && !arrayKey(at) {
+							got++
+						}
+					default:
+						walk(k)
+					}
+				}
+			}
+		}
+		switch rest := float64(want) - got; {
+		case rest <= 0 || key == nil || (fail != nil && !errors.Is(fail, errProbeBudget)):
+		case lead:
+			// Still in that stretch: the rest of it, as estimated, then
+			// the rows.
+			short = max(orderedLeadIn(params, idx)-float64(walked), 0) + rest*max(fan, 1)
+		default:
+			// The entries a row took: over the walk, and over its later
+			// half, where the rows of documents met early no longer come.
+			// A walk that met no row, or none in its later half, does not
+			// tell where the next one lies.
+			half := 1 << max(bits.Len(uint(walked))-2, 0)
+			later := got - marks[bits.TrailingZeros(uint(half))]
+			if got <= 0 || (later <= 0 && walked >= 2*gallop) {
+				return groupRead{measured: true, open: true, seen: float64(met + walked)}
+			}
+			rate := float64(walked) / got
+			if later > 0 {
+				rate = max(rate, float64(walked-half)/later)
+			}
+			short = rest * rate
+		}
+	}
+	switch {
+	case errors.Is(fail, errProbeBudget):
+		// Out of budget: located at the last entry read, when one was.
+		if key == nil {
+			return groupRead{measured: true, open: true, seen: float64(met + walked)}
+		}
+	case fail != nil:
+		return groupRead{}
+	case key == nil:
+		// The bounds read hold fewer entries than the need.
+		return groupRead{
+			measured: true,
+			ended:    all,
+			open:     !all,
+			entries:  skipped + float64(walked),
+			group:    min(prof.Mean, float64(walked)),
+			seen:     float64(met + walked),
+		}
+	}
+
+	// holds says the leading fields of the key end at off inside what was
+	// read of it: a key read in part may end within them.
+	holds := func(k []byte, off int, err error) bool {
+		return err == nil && off > 0 && (!p.cut || off < len(k))
+	}
+	off, err := anyenc.Tuple(key).OffsetAfter(groupEnd)
+	if !holds(key, off, err) {
+		return groupRead{}
+	}
+	// The sketch level a piece too long to count is sized at, and whether
+	// that is the bounds' own prefix: one bucket per piece then, one for
+	// the whole group otherwise.
+	level, perPiece := prof.level, false
+	if deep := min(idx.BoundFields, idx.Sketch.NumLevels()) - 1; idx.PointLookup && deep > level {
+		level, perPiece = deep, true
+	}
+	bucket := func(prefixOf []byte) (float64, bool) {
+		at, err := anyenc.Tuple(prefixOf).OffsetAfter(level + 1)
+		if !holds(prefixOf, at, err) {
+			return 0, false
+		}
+		return float64(idx.Sketch.Estimate(level, prefixOf[:at])), true
+	}
+	fullest := false
+	if at, err := anyenc.Tuple(key).OffsetAfter(prof.level + 1); holds(key, at, err) {
+		fullest = idx.Sketch.InFullest(prof, key[:at])
+	}
+
+	// The group's entries the scan reads before the one located, in the
+	// bound that holds it (head) and in the bounds before (prior): all it
+	// read when it began with that group, as the head kept of its first key
+	// shows. Otherwise they are counted on the tree, and where the budget
+	// ends the count they lie between what was counted and what the scan
+	// read.
+	headLo, headHi := 0, inBound-1
+	priorLo, priorHi := 0, walked-inBound
+	counted := len(first) > off && bytes.Equal(first[:off], key[:off]) && first[off] != 0x00 && first[off] != 0xff
+	if counted {
+		headLo, priorLo = headHi, priorHi
+	}
+	if p.spent() && !perPiece {
+		// Nothing more is read: the group's bucket sizes it.
+		est, ok := bucket(key)
+		if !ok {
+			return groupRead{}
+		}
+		after := max(est-float64(headLo+priorLo)-1, 0)
+		return groupRead{
+			measured: true,
+			fullest:  fullest,
+			entries:  skipped + float64(walked) + after,
+			rest:     short,
+			tail:     max(short-max(est-float64(headHi+priorHi)-1, 0), 0),
+			group:    float64(headLo+priorLo) + 1 + after,
+			seen:     float64(met + walked),
+		}
+	}
+
+	span := p.spanBuf[:0]
+	if 2*(off+1) > len(p.spanBuf) {
+		span = make([]byte, 0, 2*(off+1))
+	}
+	span = append(append(span, key[:off]...), 0x01)
+	groupLo := span[: off+1 : off+1]
+	groupHi := append(append(span[off+1:off+1], key[:off]...), 0xff)
+	// piece is the group's span within the i-th bound in scan order; cut
+	// says the bound ends before the group does, in scan order.
+	piece := func(i int) (lo []byte, loIncl bool, hi []byte, hiIncl bool, cut bool) {
+		lo, loIncl, hi, hiIncl = groupLo, true, groupHi, false
+		if b := scanBound(i); len(b) > 0 {
+			if len(b[0].Start) > 0 && bytes.Compare(b[0].Start, lo) > 0 {
+				lo, loIncl, cut = b[0].Start, b[0].StartInclude, reverse
+			}
+			if len(b[0].End) > 0 && bytes.Compare(b[0].End, hi) < 0 {
+				hi, hiIncl, cut = b[0].End, b[0].EndInclude, cut || !reverse
+			}
+		}
+		return lo, loIncl, hi, hiIncl, cut
+	}
+
+	// The piece that holds the entry is read from the entry: on along the
+	// scan first, as the scan reads it.
+	pLo, pLoIncl, pHi, pHiIncl, _ := piece(found)
+	within := func(k []byte) bool {
+		if c := bytes.Compare(k, pLo); c < 0 || (c == 0 && !pLoIncl) {
+			return false
+		}
+		c := bytes.Compare(k, pHi)
+		return c < 0 || (c == 0 && pHiIncl)
+	}
+	behind, behindMore := 0, true
+	if !p.spent() {
+		if !onKey {
+			if err := p.cur.Seek(key); err != nil {
+				return groupRead{}
+			}
+		}
+		// One entry past groupCount tells that many from more.
+		moved, _, ended, pos, err := p.advance(key, groupCount+1, reverse, within, p.walkBuf[:0])
+		if err != nil {
+			return groupRead{}
+		}
+		behind, behindMore = min(moved, groupCount), !ended
+		if !counted && !p.spent() {
+			// Back onto the entry, then against the scan to the piece's
+			// first: the cursor is at hand, and no seek is paid.
+			if err = p.rewind(key, pos, reverse); err == nil {
+				if moved, _, ended, _, err = p.advance(key, entryWalk, !reverse, within, p.walkBuf[:0]); err == nil {
+					if headLo = moved; ended {
+						headHi = moved
+					}
+				}
+			}
+			if err != nil && !errors.Is(err, errProbeBudget) {
+				return groupRead{}
+			}
+		}
+	}
+	// priorOf counts the group's pieces in the bounds before the entry's.
+	priorOf := func() error {
+		if counted {
+			return nil
+		}
+		counted = true
+		for i := found - 1; i >= 0; i-- {
+			lo, loIncl, hi, hiIncl, _ := piece(i)
+			if bytes.Compare(lo, hi) > 0 {
+				break // the bound lies before the group
+			}
+			c, more, err := p.spanCount(lo, loIncl, hi, hiIncl)
+			if priorLo += c; err != nil || more {
+				return err
+			}
+		}
+		priorHi = priorLo
+		return nil
+	}
+
+	tree, after, least := 0, 0.0, 0.0 // behind the entry: counted on the tree, with what the sketch adds at most, and at least
+	at, whole := found, false
+	for ; at < n && !whole; at++ {
+		lo, loIncl, hi, hiIncl, cut := piece(at)
+		c, more := behind, behindMore
+		if at != found {
+			if bytes.Compare(lo, hi) > 0 {
+				break // the bound lies past the group
+			}
+			var err error
+			if c, more, err = p.spanCount(lo, loIncl, hi, hiIncl); err != nil {
+				return groupRead{}
+			}
+		}
+		tree += c
+		most, size := float64(c), float64(c)
+		if more {
+			// Too long to count: the bucket of the piece, or of the whole
+			// group, which then stands for every piece after this one too.
+			of := key
+			if perPiece && at != found {
+				of = scanBound(at)[0].Start
+			}
+			est, ok := bucket(of)
+			if !ok {
+				return groupRead{}
+			}
+			var beforeLo, beforeHi float64 // the bucket's entries before the piece's count: at least, and at most
+			if at == found || !perPiece {
+				beforeLo, beforeHi = float64(headLo)+1, float64(headHi)+1
+			}
+			if !perPiece {
+				if err := priorOf(); err != nil {
+					return groupRead{}
+				}
+				beforeLo, beforeHi = beforeLo+float64(priorLo)+after, beforeHi+float64(priorHi)+after
+			}
+			most, size, whole = max(most, est-beforeLo), max(size, est-beforeHi), !perPiece
+		}
+		after, least = after+most, least+size
+		if !cut {
+			break
+		}
+	}
+	if err := priorOf(); err != nil {
+		return groupRead{}
+	}
+	// The cut pieces ran through the last bound read: nothing follows the
+	// group when that is the scan's last, and bounds that were not read may
+	// hold more of it otherwise, which its bucket covers.
+	through := at == n && !whole
+	if through && !all {
+		level, perPiece = prof.level, false
+		if est, ok := bucket(key); ok {
+			after = max(after, est-float64(headLo+priorLo)-1)
+			least = max(least, est-float64(headHi+priorHi)-1)
+		}
+	}
+	return groupRead{
+		measured: true,
+		ended:    through && all,
+		fullest:  fullest,
+		entries:  skipped + float64(walked) + after,
+		rest:     short - float64(tree),
+		tail:     max(short-least, 0),
+		group:    float64(headLo+priorLo) + 1 + after,
+		seen:     float64(met + walked + tree),
+	}
 }
 
 // scanFanOut returns what a scan of the candidate walks where its range
@@ -1354,9 +2722,17 @@ func measureRanges(params *PlanParams) {
 // candidate, without a read tx, or when the pick is open on that side.
 func orderedLeadIn(params *PlanParams, idx *CBOIndex) float64 {
 	if !idx.Ordered || params.Tx == nil || idx.Ns == nil || params.FieldBounds == nil ||
-		len(idx.Info.FieldNames) == 0 {
+		len(idx.Info.FieldNames) == 0 || params.ctxErr != nil {
 		return 0
 	}
+	m := params.leadIn(idx)
+	if !m.rated {
+		m.rate, m.rated = rateLeadIn(params, idx), true
+	}
+	return m.rate
+}
+
+func rateLeadIn(params *PlanParams, idx *CBOIndex) float64 {
 	pick, _, found := params.FieldBounds.Lookup(idx.Info.FieldNames[0])
 	if !found || len(pick) == 0 {
 		return 0
@@ -1374,10 +2750,32 @@ func orderedLeadIn(params *PlanParams, idx *CBOIndex) float64 {
 		n := float64(sk.Estimate(0, b.Start)) - float64(sk.EntryCount(0))/float64(max(sk.Size, 1))
 		return max(n, 0), true
 	}
-	gap, ok := leadInBound(idx.Bounds, ComputeSingleFieldBounds(idx.Info, pick), shouldReverse(params.sortFields(), idx),
-		float64(params.Limit+params.Offset), est)
+	single, reverse := ComputeSingleFieldBounds(idx.Info, pick), shouldReverse(params.sortFields(), idx)
+	gap, ok := leadInBound(idx.Bounds, single, reverse, fieldReverse(idx.Info.Reverse, 0), float64(params.Limit+params.Offset), est)
 	if !ok {
 		return 0
+	}
+	// The stretch ends where the scan meets that bound's first entry: at
+	// the bound's edge as the scan has it, padded for the key suffix and the
+	// field's direction. A descending field's entries of a string's NUL
+	// continuations lie between the string's bare edge and its own entries.
+	cut := gap.End
+	if reverse {
+		cut = gap.Start
+	}
+	for _, b := range single {
+		if (reverse && bytes.Equal(b.End, cut)) || (!reverse && bytes.Equal(b.Start, cut)) {
+			one := *idx
+			one.BoundFields = 1
+			if padded := scanBoundsOf(&one, query.Bounds{b}); len(padded) == 1 {
+				if reverse {
+					gap.Start = padded[0].End
+				} else {
+					gap.End = padded[0].Start
+				}
+			}
+			break
+		}
 	}
 	cur := params.Tx.NewCursor(idx.Ns)
 	f, err := cur.RangeFraction(gap.Start, gap.End)
@@ -1394,9 +2792,9 @@ func orderedLeadIn(params *PlanParams, idx *CBOIndex) float64 {
 // to the near edge of the pick bound at which the pick's accumulated
 // estimate reaches need — the bounds visited in scan order, the gaps between
 // them crossed too, and a bound est cannot rate ending the walk there. Both
-// bound sets are in stored key space. ok=false when the pick is open on the
-// entry side (nothing to skip).
-func leadInBound(scan, pick query.Bounds, reverse bool, need float64, est func(query.Bound) (float64, bool)) (query.Bound, bool) {
+// bound sets are in stored key space, inverted when the field is. ok=false
+// when the pick is open on the entry side (nothing to skip).
+func leadInBound(scan, pick query.Bounds, reverse, inverted bool, need float64, est func(query.Bound) (float64, bool)) (query.Bound, bool) {
 	if len(scan) == 0 || len(pick) == 0 {
 		return query.Bound{}, false
 	}
@@ -1406,40 +2804,42 @@ func leadInBound(scan, pick query.Bounds, reverse bool, need float64, est func(q
 		}
 		return b.Start
 	}
-	nearer := func(a, b []byte) bool { // a sits closer to the entry side than b
-		if reverse {
-			return bytes.Compare(a, b) > 0
-		}
-		return bytes.Compare(a, b) < 0
-	}
 	for _, b := range pick {
 		if len(edge(b)) == 0 {
 			return query.Bound{}, false
 		}
 	}
-	var visitedBuf [16]bool
-	visited := visitedBuf[:0]
-	if len(pick) > len(visitedBuf) {
-		visited = make([]bool, len(pick))
-	} else {
-		visited = visitedBuf[:len(pick)]
-	}
 	var cut []byte
 	cum := 0.0
-	for range pick {
-		next := -1
-		for i, b := range pick {
-			if !visited[i] && (next < 0 || nearer(edge(b), edge(pick[next]))) {
-				next = i
-			}
+	// visit takes the next bound in scan order, and tells whether the walk
+	// ends at it.
+	visit := func(b query.Bound) bool {
+		cut = edge(b)
+		n, ok := est(b)
+		cum += n
+		return !ok || cum >= need
+	}
+	// Scan order is the order of the bounds' entries (entryOrder), or its
+	// reverse: the bounds come in it, so a long list of points is read once,
+	// and one that does not is put in it first.
+	bracket := func(b query.Bound) bool {
+		if reverse {
+			return b.EndIsTypeEdge()
 		}
-		visited[next] = true
-		cut = edge(pick[next])
-		n, ok := est(pick[next])
-		if !ok {
-			break
+		return b.StartIsTypeEdge()
+	}
+	inOrder := func(a, b query.Bound) int {
+		return entryOrder(edge(a), edge(b), inverted, bracket(a), bracket(b))
+	}
+	if !slices.IsSortedFunc(pick, inOrder) {
+		pick = slices.Clone(pick)
+		slices.SortFunc(pick, inOrder)
+	}
+	for i := range pick {
+		if reverse {
+			i = len(pick) - 1 - i
 		}
-		if cum += n; cum >= need {
+		if visit(pick[i]) {
 			break
 		}
 	}
@@ -1447,6 +2847,29 @@ func leadInBound(scan, pick query.Bounds, reverse bool, need float64, est func(q
 		return query.Bound{Start: cut, End: scan[len(scan)-1].End, StartInclude: true, EndInclude: true}, true
 	}
 	return query.Bound{Start: scan[0].Start, End: cut, StartInclude: true}, true
+}
+
+// entryOrder compares two bound edges of a field as an index orders the
+// entries behind them: bytewise, but for a value stored inverted and its NUL
+// continuation. A value's entries go on behind it with a type tag or a docId
+// byte (0x01..0xFE). Stored plain, a continuation goes on with 0xFF, behind
+// them, as its bytes compare. Stored inverted, the value ends in 0xFF and its
+// continuation goes on with 0x00, before them. An edge that is no whole
+// value, a type bracket's (aEdge, bEdge), begins every key behind it.
+func entryOrder(a, b []byte, inverted, aEdge, bEdge bool) int {
+	c := bytes.Compare(a, b)
+	n := min(len(a), len(b))
+	if !inverted || n == 0 || len(a) == len(b) || !bytes.Equal(a[:n], b[:n]) {
+		return c
+	}
+	short, long, bracket := a, b, aEdge
+	if len(a) > len(b) {
+		short, long, bracket = b, a, bEdge
+	}
+	if !bracket && short[n-1] == 0xff && long[n] == 0x00 {
+		return -c
+	}
+	return c
 }
 
 // interpolateRangeSel estimates the fraction of this index's entries that its
@@ -1965,6 +3388,14 @@ func buildIndexSeekChain(params *PlanParams, idx *CBOIndex, needFilter, needSort
 		}
 	}
 
+	// A group-wise sort under a LIMIT ends the scan with its last group:
+	// the stop sees every entry the scan yields, so it goes right above it.
+	var stop *GroupStop
+	if fields := groupStopFields(params, idx); needSort && fields > 0 {
+		stop = &GroupStop{Source: root, Fields: fields, Whole: fields == len(idx.Info.FieldNames)}
+		root = stop
+	}
+
 	// Compound multikey dedup, BELOW the fetch and every Sort/Limit stage: a
 	// doc with arrays in the indexed fields fans out into several entries, and
 	// raw entries must not consume TopK/offset/limit slots or duplicate
@@ -2018,24 +3449,41 @@ func buildIndexSeekChain(params *PlanParams, idx *CBOIndex, needFilter, needSort
 	}
 
 	if needSort && !idx.ExactSort {
-		root = &SortIter{
+		sorter := &SortIter{
 			Source: root,
 			Data: &CursorSource{
 				Ctx: params.Ctx,
 				Tx:  params.Tx,
 				Ns:  params.DataNs,
 			},
-			Sorter: params.Sorter,
-			Buf:    params.Buf,
-			TopK:   sortTopK(params),
+			Sorter:      params.Sorter,
+			Buf:         params.Buf,
+			TopK:        sortTopK(params),
+			GroupFields: idx.sortGroupFields(),
 		}
+		sorter.Stop = stop
+		root = sorter
 	}
 
 	return root
 }
 
-// buildIndexScanChain constructs the iterator chain for an index scan plan
-// (scan index in sort order, filter, stop at limit — no in-memory sort needed).
+// groupStopFields is the leading index fields a GroupStop above the
+// candidate's scan groups by: the chain ends in a group-wise sort under a
+// LIMIT, and the scan then ends with the group that fills it. 0 when the
+// sort is not group-wise or has no limit: the chain runs the bare scan.
+func groupStopFields(params *PlanParams, idx *CBOIndex) int {
+	groupFields := idx.sortGroupFields()
+	if idx.ExactSort || groupFields == 0 || sortTopK(params) == 0 {
+		return 0
+	}
+	return idx.SortMatchStart + groupFields
+}
+
+// buildIndexScanChain constructs the iterator chain for an index scan plan:
+// scan the index in sort order, filter, stop at limit. An index that orders
+// the whole sort needs no in-memory sort; one that orders its leading fields
+// feeds a group-wise sort.
 func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Iterator {
 	// Adjust bounds for the docId key suffix (deferred from buildCBOIndexesInto).
 	// Applies to unique indexes too — see buildIndexSeekChain.
@@ -2059,6 +3507,13 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 		PointLookup:  idx.PointLookup,
 		FullKeyBound: idx.fullKeyPointBound(),
 		ScalarProven: idx.ScalarProven,
+	}
+	// A group-wise sort under a LIMIT ends the scan with its last group:
+	// the stop sees every entry the scan yields, so it goes right above it.
+	var stop *GroupStop
+	if fields := groupStopFields(params, idx); fields > 0 {
+		stop = &GroupStop{Source: root, Fields: fields, Whole: fields == len(idx.Info.FieldNames)}
+		root = stop
 	}
 
 	// Insert IndexFilterIter when compound index fields cover filter conditions.
@@ -2119,7 +3574,20 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 		}
 	}
 
-	// No sort needed — index provides the order
+	// The index provides the whole order, or the order of the groups a
+	// group-wise sort finishes.
+	if groupFields := idx.sortGroupFields(); !idx.ExactSort && groupFields > 0 {
+		sorter := &SortIter{
+			Source:      root,
+			Data:        scanDataSrc,
+			Sorter:      params.Sorter,
+			Buf:         params.Buf,
+			TopK:        sortTopK(params),
+			GroupFields: groupFields,
+		}
+		sorter.Stop = stop
+		root = sorter
+	}
 	return root
 }
 
@@ -2137,10 +3605,13 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 // (SortMatchStart == len(FieldNames), every declared field pinned) reads past
 // Reverse and gets the column's declared direction, ascending.
 //
-// Note: this is also called for index-SEEK plans where ExactSort==false; there
-// the output is re-sorted by a SortIter, so the scan direction is immaterial and
-// a stale SortMatchStart (0) is harmless. Direction is only load-bearing when
-// ExactSort==true, and then SortMatchStart is set correctly.
+// Note: this is also called for index-SEEK plans whose index orders no part
+// of the sort; there the output is re-sorted whole by a SortIter, so the scan
+// direction is immaterial and a stale SortMatchStart (0) is harmless.
+// Direction is load-bearing when the index provides the order — ExactSort,
+// or PartialSort under a group-wise sort, whose plan-time measure of the
+// scan's first groups reads it too — and then SortMatchStart is set
+// correctly.
 func shouldReverse(fields []query.SortField, idx *CBOIndex) bool {
 	if len(fields) == 0 {
 		return false
@@ -3647,8 +5118,22 @@ func MergeOverlappingBounds(bounds query.Bounds) query.Bounds {
 // declared fields) and pick the scan direction. It defaults to 0, which is
 // correct when no equality prefix shifts the match.
 func IndexSortMatch(idx *IndexInfo, sortFields []query.SortField, equalityPrefix int) (exactSort, partialSort bool, matchStart int) {
+	exactSort, partialSort, matchStart, _ = IndexSortMatchCount(idx, sortFields, equalityPrefix)
+	return exactSort, partialSort, matchStart
+}
+
+// sortsByPk reports whether the sort field is the primary key: named as it
+// and, when it carries a path, reading that one field.
+func sortsByPk(sf query.SortField, pk string) bool {
+	return sf.Field == pk && (len(sf.Path) == 0 || (len(sf.Path) == 1 && sf.Path[0] == pk))
+}
+
+// IndexSortMatchCount is IndexSortMatch with the length of the matched run:
+// the number of leading sort fields a scan of the index yields in order.
+// For a partial match these are the fields a group-wise sort groups by.
+func IndexSortMatchCount(idx *IndexInfo, sortFields []query.SortField, equalityPrefix int) (exactSort, partialSort bool, matchStart, matched int) {
 	if len(sortFields) == 0 || len(idx.FieldNames) == 0 {
-		return false, false, 0
+		return false, false, 0, 0
 	}
 	pk := idx.PrimaryKey
 	if pk == "" {
@@ -3720,18 +5205,12 @@ func IndexSortMatch(idx *IndexInfo, sortFields []query.SortField, equalityPrefix
 	}
 
 	if bestMatch == 0 {
-		return false, false, 0
+		return false, false, 0, 0
 	}
 	if bestMatch == len(sortFields) {
-		return true, false, bestStart
+		return true, false, bestStart, bestMatch
 	}
-	return false, true, bestStart
-}
-
-// sortsByPk reports whether the sort field is the primary key: named as it
-// and, when it carries a path, reading that one field.
-func sortsByPk(sf query.SortField, pk string) bool {
-	return sf.Field == pk && (len(sf.Path) == 0 || (len(sf.Path) == 1 && sf.Path[0] == pk))
+	return false, true, bestStart, bestMatch
 }
 
 // coveringFilterFields identifies non-bound index fields that have equality
