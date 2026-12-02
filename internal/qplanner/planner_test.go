@@ -5291,3 +5291,53 @@ func TestIndexSortMatch_Path(t *testing.T) {
 	assert.False(t, sortsByPk(query.SortField{Field: "id", Path: []string{"id", "x"}}, "id"))
 	assert.False(t, sortsByPk(query.SortField{Field: "uuid", Path: []string{"id"}}, "id"))
 }
+
+// The rate of a filter with its conditions on one field left out: what the
+// scan inside the primary-key bounds meets. An index that holds the field
+// does not rate them; where nothing else is rated the default stands.
+func TestSelectivityExcept(t *testing.T) {
+	const total = 10000
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	for i := range total {
+		v := 0
+		if i%50 == 0 {
+			v = 1
+		}
+		sk.Increment(0, anyenc.AppendAnyValue(nil, v))
+	}
+	x := &IndexInfo{Name: "x", FieldNames: []string{"x"}}
+	idK := &IndexInfo{Name: "id,k", FieldNames: []string{"id", "k"}}
+	build := func(filter query.Filter) ([]CBOIndex, *BoundsResult) {
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{x, idK}, filter)
+		xb, _, _ := br.Lookup("x")
+		ib, _, _ := br.Lookup("id")
+		return []CBOIndex{
+			{Info: x, Sketch: sk, Bounds: xb, BoundFields: min(len(xb), 1), PointLookup: len(xb) > 0},
+			{Info: idK, Bounds: ib, BoundFields: min(len(ib), 1)},
+		}, br
+	}
+	for name, tc := range map[string]struct {
+		filter string
+		all    float64 // with the key's conditions
+		rest   float64 // without them
+	}{
+		"the key alone":          {`{"id":{"$gte":"d5"}}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		"the key and a point":    {`{"id":{"$gte":"d5"},"x":1}`, DefaultRangeSelectivity * 0.02, 0.02},
+		"a point alone":          {`{"x":1}`, 0.02, 0.02},
+		"an unindexed field":     {`{"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		"the key and that field": {`{"id":{"$gte":"d5"},"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		idxs, br := build(filter)
+		assert.InDelta(t, tc.all, calculateSelectivity(filter, idxs, total, br), tc.all/10, name)
+		assert.InDelta(t, tc.rest, selectivityExcept(filter, idxs, total, br, "id"), tc.rest/10, name)
+	}
+	// A filter on the key alone, as the $text plan asks: every candidate
+	// the bounds admit passes it.
+	assert.True(t, onlyField(query.MustParseCondition(`{"id":{"$gte":"a","$lt":"b"}}`), "id"))
+	assert.True(t, onlyField(query.MustParseCondition(`{"$and":[{"id":{"$gte":"a"}},{"id":{"$in":["b","c"]}}]}`), "id"))
+	assert.False(t, onlyField(query.MustParseCondition(`{"id":"a","x":1}`), "id"))
+	assert.False(t, onlyField(query.MustParseCondition(`{"$or":[{"id":"a"},{"id":"b"}]}`), "id"))
+	assert.False(t, onlyField(query.And{}, "id"))
+}

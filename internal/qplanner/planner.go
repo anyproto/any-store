@@ -430,11 +430,6 @@ func BuildPlan(params *PlanParams) *Plan {
 		totalDocs = 1
 	}
 
-	// Calculate combined selectivity for all filter predicates
-	pTotal := calculateSelectivity(params.Filter, params.Indexes, totalDocs, params.FieldBounds)
-
-	estimatedYield := totalDocs * pTotal
-
 	// Collect all candidate plans for explain output (skipped when the
 	// caller never reads it: CountOnly, NoExplain)
 	collectExplain := !params.CountOnly && !params.NoExplain
@@ -450,23 +445,43 @@ func BuildPlan(params *PlanParams) *Plan {
 	// covers — measured the same way as an index range.
 	fullScanDocs := totalDocs
 	idBoundsSeek := false
+	idMeasured := false
 	if len(params.IDBounds) > 0 {
 		if AllBoundsFixed(params.IDBounds) {
 			fullScanDocs = float64(len(params.IDBounds))
 			idBoundsSeek = true
-			if fullScanDocs < estimatedYield {
-				estimatedYield = fullScanDocs
-			}
+			idMeasured = true
 		} else if params.Tx != nil && params.DataNs != nil {
 			cur := params.Tx.NewCursor(params.DataNs)
 			f := rangeFraction(cur, params.IDBounds)
 			cur.Close()
 			if f > 0 {
 				fullScanDocs = max(f*totalDocs, 1)
-				estimatedYield = max(fullScanDocs*pTotal, 1)
+				idMeasured = true
 			}
 		}
 	}
+	// Two rates of the filter. pFilter is the rate inside the primary-key
+	// bounds: where those are counted or measured, the filter's conditions
+	// on the key are left out of it (the bounds ARE those conditions, and an
+	// index that holds the key would rate them a second time). pTotal is
+	// the share of the whole collection that passes: the two multiplied, as
+	// any two conditions are. The scan inside the bounds meets the rest of
+	// the filter at pFilter; an index plan does not seek by the bounds and
+	// meets the collection at pTotal.
+	skip := ""
+	if idMeasured {
+		if skip = params.PrimaryKey; skip == "" {
+			skip = "id"
+		}
+	}
+	pFilter := selectivityExcept(params.Filter, params.Indexes, totalDocs, params.FieldBounds, skip)
+	pTotal := pFilter * fullScanDocs / totalDocs
+	estimatedYield := totalDocs * pFilter
+	if idMeasured {
+		estimatedYield = max(fullScanDocs*pFilter, 1)
+	}
+
 	// FullScan naturally reads in primary-key order, so a sort that starts
 	// with the primary key is free: the key is unique, so the fields after it
 	// never reorder the rows.
@@ -488,9 +503,9 @@ func BuildPlan(params *PlanParams) *Plan {
 	fullScanEffective := fullScanDocs
 	if !fullScanNeedSort && params.Limit > 0 {
 		needed := float64(params.Limit + params.Offset)
-		if pTotal > 0 && pTotal < 1.0 {
+		if pFilter > 0 && pFilter < 1.0 {
 			// Scan needed/selectivity docs on average to find enough matches
-			needed = needed / pTotal
+			needed = needed / pFilter
 		}
 		if needed < fullScanDocs {
 			fullScanEffective = needed
@@ -1047,6 +1062,33 @@ func sortTopK(params *PlanParams) int {
 
 // calculateSelectivity computes the combined selectivity for all filter predicates.
 func calculateSelectivity(filter query.Filter, indexes []CBOIndex, totalDocs float64, br *BoundsResult) float64 {
+	return selectivityExcept(filter, indexes, totalDocs, br, "")
+}
+
+// onlyField reports whether every condition of the filter is on field: a key
+// on it, or a conjunction of such keys.
+func onlyField(filter query.Filter, field string) bool {
+	switch ft := filter.(type) {
+	case query.Key:
+		return ft.PathIs(field)
+	case *query.Key:
+		return ft.PathIs(field)
+	case query.And:
+		return len(ft) > 0 && !slices.ContainsFunc(ft, func(f query.Filter) bool { return !onlyField(f, field) })
+	case *query.And:
+		return len(*ft) > 0 && !slices.ContainsFunc(*ft, func(f query.Filter) bool { return !onlyField(f, field) })
+	}
+	return false
+}
+
+// selectivityExcept is calculateSelectivity with the conditions on the field
+// skip left out, the primary key's where its bounds are rated on their own:
+// the rate at which the rest of the filter passes. Where no index rates
+// anything else the default stands, as it does for a filter without the
+// key's conditions: what else the filter holds is not looked into, and an
+// index plan priced by it keeps that margin beside the scan inside the
+// bounds, which reads no more than they hold.
+func selectivityExcept(filter query.Filter, indexes []CBOIndex, totalDocs float64, br *BoundsResult, skip string) float64 {
 	if filter == nil || isAllFilter(filter) {
 		return 1.0
 	}
@@ -1071,6 +1113,9 @@ func calculateSelectivity(filter query.Filter, indexes []CBOIndex, totalDocs flo
 				continue
 			}
 			for fi, fieldName := range idx.Info.FieldNames {
+				if fieldName == skip {
+					continue
+				}
 				// Check if field already processed (linear scan is faster than map for ≤8 fields)
 				alreadyUsed := false
 				for j := 0; j < nUsed; j++ {

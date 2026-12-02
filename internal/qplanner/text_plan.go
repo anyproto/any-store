@@ -77,28 +77,41 @@ func buildTextPlan(params *PlanParams) *Plan {
 		selText = 1
 	}
 
-	// pResidual: combined selectivity of the residual (non-text) predicates,
-	// from the same estimator the ordinary CBO uses.
-	pResidual := calculateSelectivity(params.Filter, params.Indexes, totalDocs, params.FieldBounds)
-
 	// Fixed primary-key bounds bound both the driver's gate and the pk probe.
 	idFixed := len(params.IDBounds) > 0 && AllBoundsFixed(params.IDBounds)
 
-	// idScope: fraction of the collection the pk bounds admit (1 when
-	// unbounded or non-fixed — the gate still applies at runtime, but the
-	// cost model has no estimate for a pk range here).
-	idScope := 1.0
-	if idFixed {
-		idScope = float64(len(params.IDBounds)) / totalDocs
-		if idScope > 1 {
-			idScope = 1
+	// idScope: fraction of the collection the pk bounds admit: fixed ids
+	// counted, a range measured on the data tree (1 when it cannot be).
+	idScope, idMeasured := 1.0, false
+	switch {
+	case idFixed:
+		idScope, idMeasured = min(float64(len(params.IDBounds))/totalDocs, 1), true
+	case len(params.IDBounds) > 0 && params.Tx != nil && params.DataNs != nil:
+		cur := params.Tx.NewCursor(params.DataNs)
+		f := rangeFraction(cur, params.IDBounds)
+		cur.Close()
+		if f > 0 {
+			idScope, idMeasured = min(max(f, 1/totalDocs), 1), true
 		}
 	}
-	// pOther: residual selectivity excluding the pk restriction (candidates
-	// that already satisfy the pk bounds still face the rest of the residual).
-	pOther := pResidual
-	if idScope > 0 && idScope < 1 {
-		pOther = pResidual / idScope
+	// Two rates of the residual (non-text) predicates, from the estimator
+	// the ordinary CBO uses, as buildPlan has them. pOther is the rate among
+	// the candidates the pk bounds admit, the conditions on the key left
+	// out where the bounds are rated on their own; pResidual is the share of
+	// the whole collection that passes, for a plan that does not seek by
+	// the bounds.
+	skip := ""
+	if idMeasured {
+		if skip = params.PrimaryKey; skip == "" {
+			skip = "id"
+		}
+	}
+	pOther := selectivityExcept(params.Filter, params.Indexes, totalDocs, params.FieldBounds, skip)
+	if skip != "" && onlyField(params.Filter, skip) {
+		// A residual that is the key's conditions alone passes every
+		// candidate the bounds admit: the driver's gate has already
+		// applied it, and so has the pk probe.
+		pOther = 1
 	}
 	if pOther > 1 {
 		pOther = 1
@@ -106,6 +119,7 @@ func buildTextPlan(params *PlanParams) *Plan {
 	if pOther <= 0 {
 		pOther = 0.0001
 	}
+	pResidual := pOther * idScope
 
 	limitN := float64(params.Limit + params.Offset)
 

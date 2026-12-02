@@ -3763,3 +3763,237 @@ func TestSortlessVerb_KeepsFilterBounds(t *testing.T) {
 		require.Equal(t, matching, count, "sort=%v", sort)
 	}
 }
+
+// The primary-key bounds are conjuncts of the filter. An index that orders
+// the sort is priced by how few of its entries they pass: ten ids out of
+// 3,000 are ten lookups by key, not a scan of the index for the first match.
+func TestPlanner_PrimaryKeyBoundsCapSelectivity(t *testing.T) {
+	const n = 3000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkcap")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"m"}}))
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","m":%d}`, i, i)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	var ids []string
+	for i := n - 10; i < n; i++ {
+		ids = append(ids, fmt.Sprintf(`"d%04d"`, i))
+	}
+	qplannerEnableCounters(t)
+	for _, filter := range []string{
+		fmt.Sprintf(`{"id":{"$in":[%s]}}`, strings.Join(ids, ",")),
+		fmt.Sprintf(`{"id":{"$gte":"d%04d"}}`, n-10),
+	} {
+		q := coll.Find(filter).Sort("m").Limit(1)
+		ex, err := q.Explain(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, ex.Plan, "Plan: FullScan", filter)
+		pipeperf.Reset()
+		assert.Equal(t, []string{fmt.Sprintf("d%04d", n-10)}, collectIdsString(t, q), filter)
+		assert.Zero(t, qplannerSnapshot().Planner.IndexYields, filter)
+	}
+}
+
+// A scan inside the primary-key bounds reads only what they hold, and the
+// rest of the filter passes there at its own rate: the first row behind a
+// range's start, not the walk of an index for it.
+func TestPlanner_PrimaryKeyScanInsideBounds(t *testing.T) {
+	const n = 6000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkinside")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"x"}}))
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","x":%t}`, i, i%12 != 0)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	var spread []string
+	for i := 30; i < n; i += 60 {
+		spread = append(spread, fmt.Sprintf(`"d%04d"`, i))
+	}
+	qplannerEnableCounters(t)
+	for _, tc := range []struct {
+		name string
+		mk   func() anystore.Query
+		want string
+	}{
+		{"a range", func() anystore.Query { return coll.Find(`{"id":{"$gte":"d5900"},"x":true}`).Sort("id").Limit(1) }, "d5900"},
+		{"a range, no sort", func() anystore.Query { return coll.Find(`{"id":{"$gte":"d5900"},"x":true}`).Limit(1) }, "d5900"},
+		{"ids", func() anystore.Query {
+			return coll.Find(`{"id":{"$in":[` + strings.Join(spread, ",") + `]},"x":true}`).Sort("id").Limit(1)
+		}, "d0030"},
+	} {
+		ex, err := tc.mk().Explain(ctx)
+		require.NoError(t, err, tc.name)
+		assert.Contains(t, ex.Plan, "Plan: FullScan", "%s: %s", tc.name, ex.Plan)
+		pipeperf.Reset()
+		assert.Equal(t, []string{tc.want}, collectIdsString(t, tc.mk()), tc.name)
+		assert.Zero(t, qplannerSnapshot().Planner.IndexYields, tc.name)
+	}
+}
+
+// Fixed ids are conjuncts of a $text query's residual too: a probe along an
+// index that orders the sort passes no larger share of its entries than
+// they admit, and ten ids are ten lookups.
+func TestPlanner_TextFixedIdsCapTheProbeScan(t *testing.T) {
+	const n = 6000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "textids")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"m"}}))
+	var last []string
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","m":%d,"k":%d,"body":"alpha"}`, i, i, n-i)))
+			if i >= n-10 {
+				last = append(last, fmt.Sprintf(`"d%04d"`, i))
+			}
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	qplannerEnableCounters(t)
+	for _, sort := range [][]any{{"m"}, {"m", "k"}} {
+		mk := func() anystore.Query {
+			return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$in":[` + strings.Join(last, ",") + `]}}`).Sort(sort...).Limit(1)
+		}
+		pipeperf.Reset()
+		assert.Equal(t, []string{fmt.Sprintf("d%04d", n-10)}, collectIdsString(t, mk()), "%v", sort)
+		p := qplannerSnapshot().Planner
+		assert.LessOrEqual(t, p.IndexYields+p.FetchYields, uint64(40), "%v", sort)
+	}
+}
+
+// candidateNumber reads a number of a candidate's line in an Explain: what
+// follows key on the first line that names the candidate.
+func candidateNumber(t testing.TB, ex anystore.Explain, candidate, key string) float64 {
+	t.Helper()
+	for line := range strings.SplitSeq(ex.Plan, "\n") {
+		if _, rest, ok := strings.Cut(line, key); ok && strings.Contains(line, candidate) {
+			var n float64
+			_, err := fmt.Sscanf(rest, "%f", &n)
+			require.NoError(t, err, line)
+			return n
+		}
+	}
+	require.Failf(t, "no such candidate", "%s %s in:\n%s", candidate, key, ex.Plan)
+	return 0
+}
+
+// The filter has two rates beside primary-key bounds. Inside the bounds the
+// rest of it passes at its own rate, its conditions on the key left out: an
+// index that holds the key does not rate them again. Over the collection
+// the two rates multiply, as any two conditions do, for a plan that does
+// not seek by the bounds.
+func TestPlanner_PrimaryKeyRates(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkrates")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"m"}},
+		anystore.IndexInfo{Fields: []string{"x"}},
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	keyed, err := fx.CreateCollection(ctx, "pkrates_keyed")
+	require.NoError(t, err)
+	require.NoError(t, keyed.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"id", "k"}},
+		anystore.IndexInfo{Fields: []string{"x"}}))
+	var ids []string
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			// x holds for one row in fifty, the ids asked for are one in
+			// forty-nine: five rows are both.
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%05d","m":%d,"x":%t,"k":%d,"body":"alpha"}`, i, i, i%50 == 1, n-i)))
+			if i%49 == 1 {
+				ids = append(ids, fmt.Sprintf(`"d%05d"`, i))
+			}
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+		require.NoError(t, keyed.Insert(ctx, vals...))
+	}
+	qplannerEnableCounters(t)
+	in := `"id":{"$in":[` + strings.Join(ids, ",") + `]}`
+
+	// Two measured conditions: the index that orders the sort passes one
+	// entry in 2,450, not one in 50.
+	both := func() anystore.Query { return coll.Find(`{` + in + `,"x":true}`).Sort("-m").Limit(1) }
+	ex, err := both().Explain(ctx)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, candidateNumber(t, ex, "IndexScan(m)", "est_rows="), 1000.0, ex.Plan)
+	pipeperf.Reset()
+	assert.Equal(t, []string{"d09801"}, collectIdsString(t, both()))
+	p := qplannerSnapshot().Planner
+	assert.LessOrEqual(t, p.IndexYields+p.FetchYields, uint64(450), ex.Plan)
+
+	// An index that holds the key rates the key's range, one row in a
+	// hundred here; the scan inside the range is not charged for it again.
+	inside := keyed.Find(`{"id":{"$gte":"d09900"}}`).Sort("id").Limit(1)
+	ex, err = inside.Explain(ctx)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, candidateNumber(t, ex, "FullScan", "est_rows="), 5.0, ex.Plan)
+	// Nor beside another condition: one row in fifty passes that one.
+	inside = keyed.Find(`{"id":{"$gte":"d05900"},"x":true}`).Sort("id").Limit(1)
+	ex, err = inside.Explain(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 50, candidateNumber(t, ex, "FullScan", "est_rows="), 10, ex.Plan)
+
+	// A range of the key under $text: the search's candidates are gated by
+	// it before they are fetched, one of 10,000 here, and no index is
+	// walked for the first of them.
+	for _, sort := range [][]any{{"m"}, {"m", "k"}} {
+		ranged := func() anystore.Query {
+			return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$gte":"d09999"}}`).Sort(sort...).Limit(1)
+		}
+		pipeperf.Reset()
+		assert.Equal(t, []string{"d09999"}, collectIdsString(t, ranged()), "%v", sort)
+		p = qplannerSnapshot().Planner
+		assert.LessOrEqual(t, p.IndexYields+p.FetchYields, uint64(50), "%v", sort)
+	}
+}
+
+// A $text residual that is the key's range alone passes every candidate the
+// range admits: a probe along the index that orders the sort is priced by
+// the range's share and the matches', and meets its first row within a few
+// dozen entries.
+func TestPlanner_TextKeyRangeAlone(t *testing.T) {
+	const n = 6000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "textrange")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"m"}}))
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			body := "beta"
+			if i%10 == 3 {
+				body = "alpha"
+			}
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","m":%d,"body":%q}`, i, (i*7)%n, body)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	qplannerEnableCounters(t)
+	mk := func() anystore.Query {
+		return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$lt":"d1000"}}`).Sort("m").Limit(1)
+	}
+	ex, err := mk().Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "IndexScan(m) -> FtsProbe"), ex.Plan)
+	pipeperf.Reset()
+	require.Len(t, collectIdsString(t, mk()), 1)
+	assert.LessOrEqual(t, qplannerSnapshot().Planner.IndexYields, uint64(600), ex.Plan)
+}
