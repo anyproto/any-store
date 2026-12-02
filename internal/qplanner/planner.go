@@ -2384,9 +2384,24 @@ func countInnerPreds(f query.Filter) int {
 			n += countInnerPreds(sub)
 		}
 		return n
+	case query.Or:
+		return mostInnerPreds(ft)
+	case *query.Or:
+		return mostInnerPreds(*ft)
 	default:
 		return 1
 	}
+}
+
+// mostInnerPreds is the count of the branch of a disjunction that holds the
+// most predicates: a branch is one alternative, and a conjunction inside it
+// widens as any other.
+func mostInnerPreds(branches []query.Filter) int {
+	n := 1
+	for _, sub := range branches {
+		n = max(n, countInnerPreds(sub))
+	}
+	return n
 }
 
 // keyBoundsExact reports whether a Key's index bounds are the exact value

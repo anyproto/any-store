@@ -616,7 +616,7 @@ func TestIndexBoundsExact(t *testing.T) {
 		`{"a":{"$in":[1,null]}}`:                  {true, true},
 		`{"a":{"$gt":1}}`:                         {true, true},
 		`{"a":{"$ne":1}}`:                         {true, true},
-		`{"a":{"$gte":1,"$lte":2}}`:               {true, true}, // widened by count, screened by predicate count
+		`{"a":{"$gte":1,"$lte":2}}`:               {false, false}, // a conjunction is bounded by its first conjunct
 		`{"a":{"$type":"string"}}`:                {true, true},
 		`{"a":{"$type":"array"}}`:                 {true, true},
 		`{"a":{"$type":"null"}}`:                  {false, false},
@@ -641,6 +641,64 @@ func TestIndexBoundsExact(t *testing.T) {
 		require.True(t, ok, cond)
 		assert.Equal(t, want[0], IndexBoundsExact(k.Filter, false), "%s ascending", cond)
 		assert.Equal(t, want[1], IndexBoundsExact(k.Filter, true), "%s reverse", cond)
+		assert.False(t, HasCustomFilter(f), cond)
+	}
+}
+
+// ownFilter is a filter of the caller's own: it matches every value, and
+// bounds every field by the bounds it was given.
+type ownFilter struct{ bounds Bounds }
+
+func (f ownFilter) Ok(*anyenc.Value, *syncpool.DocBuffer) bool { return true }
+func (f ownFilter) IndexBounds(_ string, bs Bounds) Bounds     { return append(bs, f.bounds...) }
+func (f ownFilter) String() string                             { return "own" }
+
+// A filter this package does not define answers to the Filter contract
+// alone: its bounds hold its matches and may hold more, so a key that holds
+// it keeps its residual filter, wherever in the key's filter it stands.
+func TestCustomFilter(t *testing.T) {
+	point := Bound{Start: newBoundKey(1), End: newBoundKey(1), StartInclude: true, EndInclude: true}
+	own := ownFilter{bounds: Bounds{point}}
+	eq := MustParseCondition(`{"a":1}`).(Key).Filter
+	require.True(t, IndexBoundsExact(eq, false))
+	for name, f := range map[string]Filter{
+		"alone":            own,
+		"in a conjunction": And{eq, own},
+		"in a disjunction": Or{eq, own},
+		"under a key":      Key{Path: []string{"b"}, Filter: own},
+	} {
+		assert.True(t, HasCustomFilter(f), name)
+		assert.False(t, IndexBoundsExact(f, false), name)
+		assert.False(t, IndexBoundsExact(f, true), name)
+	}
+	assert.True(t, CustomFilter(own))
+	assert.True(t, CustomFilter(&own))
+	// The filters whose bounds are exact are listed: a disjunction of
+	// them is one, a key inside the key bounds its own path, and what
+	// bounds nothing is none.
+	assert.True(t, IndexBoundsExact(Or{eq, All{}}, false))
+	assert.True(t, IndexBoundsExact(&And{&Or{eq}, All{}}, true))
+	for name, f := range map[string]Filter{
+		"nothing":                 nil,
+		"a key inside the key":    Key{Path: []string{"b"}, Filter: eq},
+		"a pointer to such a key": &Key{Path: []string{"b"}, Filter: eq},
+		"an $or with $exists":     Or{eq, Exists{}},
+		"an $and with $not":       And{eq, Not{Filter: eq}},
+		"$text":                   Text{},
+		"$knn":                    Knn{},
+		// And.IndexBounds keeps the first conjunct's bounds: the second
+		// one's rows are in them or not.
+		"two conjuncts":              And{eq, eq},
+		"two conjuncts under an $or": Or{And{eq, eq}},
+		"an $or of nothing":          Or{},
+	} {
+		assert.False(t, IndexBoundsExact(f, false), name)
+		assert.False(t, IndexBoundsExact(f, true), name)
+	}
+	for _, f := range []Filter{nil, All{}, &All{}, eq, Key{Path: []string{"a"}, Filter: eq}, And{eq}, &And{eq}, Or{eq}, Nor{eq},
+		Not{Filter: eq}, Exists{}, TypeFilter{Type: anyenc.TypeString}, Size{Size: 1}, Text{}, Knn{}} {
+		assert.False(t, CustomFilter(f), "%T", f)
+		assert.False(t, HasCustomFilter(f), "%T", f)
 	}
 }
 

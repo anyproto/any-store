@@ -1261,6 +1261,25 @@ func anyFilterTree(fs []Filter, pred func(Filter) bool) bool {
 	return false
 }
 
+// CustomFilter reports whether f is a filter this package does not define:
+// one of the caller's own. Its Ok may read any field of the value it is
+// given, and its IndexBounds are a superset of its matches' entries in no
+// particular order, as the Filter contract has them and no more.
+func CustomFilter(f Filter) bool {
+	switch f.(type) {
+	case nil, All, *All, Text, *Text, Knn, *Knn, Key, *Key, And, *And, Or, *Or, Nor, *Nor, Not, *Not,
+		*Comp, In, *In, Exists, *Exists, TypeFilter, *TypeFilter, Regexp, *Regexp, Size, *Size,
+		ElemMatch, *ElemMatch:
+		return false
+	}
+	return true
+}
+
+// HasCustomFilter reports whether f is, or holds, a CustomFilter.
+func HasCustomFilter(f Filter) bool {
+	return FilterTreeAny(f, CustomFilter)
+}
+
 func isKnnLeaf(f Filter) bool {
 	switch f.(type) {
 	case Knn, *Knn:
@@ -1329,40 +1348,84 @@ func ContainsElemMatch(f Filter) bool {
 // inverted when reverse — the premise of every plan that skips the residual
 // FilterIter for a covered field (indexCoversFilter, indexScanCoversFilter
 // and the verify chain in the planner). IndexBounds is only contracted to
-// be a SUPERSET; these predicates widen it:
+// be a SUPERSET, so the filters whose bounds are that image are listed, and
+// every other one keeps its residual:
 //
-//   - $elemMatch: element-level or re-keyed sub-field bounds — a scalar, or
-//     an object carrying the value, sits inside them without matching;
-//   - $type null: a missing field and an empty array are indexed under the
-//     null key, and Ok rejects both;
-//   - $regex beyond a whole anchored literal: the prefix range admits every
-//     continuation, the pattern only some (^abc$, ^ab.*c, ^a\w). A whole
-//     literal is exact ascending only: the reverse transform pads a
-//     prefix-derived bound past the group's neighbours (see
-//     qplanner.transformReverseBounds);
-//   - $not, $nor, $exists, $size: no bounds at all against a selective Ok.
+//   - a comparison, $in, and the filter that matches every value;
+//   - $type, but for null: a missing field and an empty array are indexed
+//     under the null key, and Ok rejects both;
+//   - $regex of a whole anchored literal, ascending only: beyond one the
+//     prefix range admits every continuation, the pattern only some (^abc$,
+//     ^ab.*c, ^a\w), and the reverse transform pads a prefix-derived bound
+//     past the group's neighbours (see qplanner.transformReverseBounds);
+//   - a disjunction of those, and a conjunction in which one of them
+//     constrains the value: And.IndexBounds keeps its first constraining
+//     conjunct alone, so two of them bound a superset.
 //
-// A Key holding any of them anywhere in f must keep its residual filter.
-// Multi-predicate conjunctions widen too and are screened separately by
-// predicate count.
+// Not among them: $elemMatch (element-level or re-keyed sub-field bounds — a
+// scalar, or an object carrying the value, sits inside them without
+// matching); $not, $nor, $exists and $size (no bounds at all against a
+// selective Ok), as an $in or an $or past orExpressionLimit and an $or of
+// nothing; a key inside the key, which bounds its own path; and a filter of
+// the caller's own (CustomFilter), whose bounds answer to the contract
+// alone.
 func IndexBoundsExact(f Filter, reverse bool) bool {
-	return !FilterTreeAny(f, func(f Filter) bool {
-		switch ft := f.(type) {
-		case ElemMatch, *ElemMatch, Not, *Not, Nor, *Nor, Exists, *Exists, Size, *Size:
-			return true
-		case TypeFilter:
-			return ft.Type == anyenc.TypeNull
-		case *TypeFilter:
-			return ft.Type == anyenc.TypeNull
-		case Regexp:
-			_, complete := ft.literalPrefix()
-			return !complete || reverse
-		case *Regexp:
-			_, complete := ft.literalPrefix()
-			return !complete || reverse
+	switch ft := f.(type) {
+	case *Comp, All, *All:
+		return true
+	case In:
+		return len(ft.Values) < orExpressionLimit
+	case *In:
+		return len(ft.Values) < orExpressionLimit
+	case And:
+		return andBoundsExact(ft, reverse)
+	case *And:
+		return andBoundsExact(*ft, reverse)
+	case Or:
+		return orBoundsExact(ft, reverse)
+	case *Or:
+		return orBoundsExact(*ft, reverse)
+	case TypeFilter:
+		return ft.Type != anyenc.TypeNull
+	case *TypeFilter:
+		return ft.Type != anyenc.TypeNull
+	case Regexp:
+		_, complete := ft.literalPrefix()
+		return complete && !reverse
+	case *Regexp:
+		_, complete := ft.literalPrefix()
+		return complete && !reverse
+	}
+	return false
+}
+
+// andBoundsExact: at most one conjunct constrains the value, and its bounds
+// are exact.
+func andBoundsExact(fs []Filter, reverse bool) bool {
+	constraining := 0
+	for _, f := range fs {
+		if matchesEverything(f) {
+			continue
 		}
+		if constraining++; constraining > 1 || !IndexBoundsExact(f, reverse) {
+			return false
+		}
+	}
+	return true
+}
+
+// orBoundsExact: Or.IndexBounds is the union of its branches' bounds, where
+// each has some and they are not too many.
+func orBoundsExact(fs []Filter, reverse bool) bool {
+	if len(fs) == 0 || len(fs) > orExpressionLimit {
 		return false
-	})
+	}
+	for _, f := range fs {
+		if !IndexBoundsExact(f, reverse) {
+			return false
+		}
+	}
+	return true
 }
 
 // GuaranteesPresence reports whether a SPARSE index on fieldName can serve f:

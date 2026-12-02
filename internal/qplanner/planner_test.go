@@ -5341,3 +5341,24 @@ func TestSelectivityExcept(t *testing.T) {
 	assert.False(t, onlyField(query.MustParseCondition(`{"$or":[{"id":"a"},{"id":"b"}]}`), "id"))
 	assert.False(t, onlyField(query.And{}, "id"))
 }
+
+// A conjunction under a disjunction widens as any other: the count of a
+// key's predicates is that of its fullest branch.
+func TestCountFilterFieldPreds_ThroughOr(t *testing.T) {
+	eq := func(v int) query.Filter {
+		return query.MustParseCondition(fmt.Sprintf(`{"x":%d}`, v)).(query.Key).Filter
+	}
+	key := func(f query.Filter) query.Filter { return query.Key{Path: []string{"h"}, Filter: f} }
+	for name, tc := range map[string]struct {
+		filter query.Filter
+		want   int
+	}{
+		"a point":                     {key(eq(1)), 1},
+		"two alternatives":            {key(query.Or{eq(1), eq(2)}), 1},
+		"a conjunction in a branch":   {key(query.Or{query.And{eq(1), eq(2)}}), 2},
+		"the fullest of two branches": {key(&query.Or{eq(1), query.And{eq(1), eq(2), eq(3)}}), 3},
+		"a conjunction of two keys":   {query.And{key(eq(1)), key(query.Or{eq(2), eq(3)})}, 2},
+	} {
+		assert.Equal(t, tc.want, countFilterFieldPreds(tc.filter, "h"), name)
+	}
+}

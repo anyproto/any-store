@@ -14,6 +14,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-store/v2/syncpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -4637,4 +4638,105 @@ func TestIndex_RegexPrefixEndingInNulDescending(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, count, index)
 	}
+}
+
+// explicitNull is a filter of the caller's own: it matches an explicit null,
+// and bounds its field by the null key, which a missing field shares.
+type explicitNull struct{}
+
+func (explicitNull) Ok(v *anyenc.Value, _ *syncpool.DocBuffer) bool {
+	return v != nil && v.Type() == anyenc.TypeNull
+}
+func (explicitNull) IndexBounds(_ string, bs query.Bounds) query.Bounds {
+	k := anyenc.AppendAnyValue(nil, nil)
+	return append(bs, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+}
+func (explicitNull) String() string { return "explicitNull" }
+
+// The bounds of a filter of the caller's own hold its matches and may hold
+// more: where an index covers its field the filter still decides each row,
+// for a count, a scan in the index's order and a write.
+func TestCustomFilter_KeepsItsResidual(t *testing.T) {
+	const n = 400
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "ownresidual")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"h"}},
+		anystore.IndexInfo{Fields: []string{"g", "h"}}))
+	var vals []*anyenc.Value
+	for i := range n {
+		// Every group holds a row without h, then one with an explicit null.
+		h := ""
+		if i%2 == 1 {
+			h = `,"h":null`
+		}
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","g":%d,"k":%d%s}`, i, i/2, i, h)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	own := func() anystore.Query { return coll.Find(query.Key{Path: []string{"h"}, Filter: explicitNull{}}) }
+	count, err := own().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, n/2, count)
+	for _, tc := range []struct {
+		sort []any
+		want string
+	}{
+		{sortArgs("g"), "d001"}, {sortArgs("g", "k"), "d001"}, {sortArgs("-g", "k"), "d399"},
+	} {
+		assert.Equal(t, []string{tc.want}, collectIdsString(t, own().Sort(tc.sort...).Limit(1)), "%v", tc.sort)
+	}
+	for _, sort := range [][]any{sortArgs("g"), sortArgs("g", "k")} {
+		res, err := own().Sort(sort...).Limit(1).Delete(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.Matched, "%v", sort)
+	}
+	// The first two rows with an explicit null are gone, none without h.
+	assert.Equal(t, []string{"d000", "d002", "d004", "d005"}, collectIdsString(t, coll.Find(nil).Sort("id").Limit(4)))
+}
+
+// A conjunction is bounded by its first conjunct alone, also under a
+// disjunction under a key: its residual stays, and no row the second
+// conjunct rejects is counted, returned or deleted.
+func TestIndex_ConjunctionUnderAKeyKeepsItsResidual(t *testing.T) {
+	const n = 400
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "conjunction")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"h"}},
+		anystore.IndexInfo{Fields: []string{"g", "h"}}))
+	var vals []*anyenc.Value
+	for i := range n {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","g":%d,"h":%d,"k":%d}`, i, i/2, 1+i%3, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	eq := func(v int) query.Filter {
+		return query.MustParseCondition(fmt.Sprintf(`{"x":%d}`, v)).(query.Key).Filter
+	}
+	// h is 1 and 2 at once in no document.
+	for name, inner := range map[string]query.Filter{
+		"a conjunction":               query.And{eq(1), eq(2)},
+		"under a disjunction":         query.Or{query.And{eq(1), eq(2)}},
+		"in each of two alternatives": &query.Or{query.And{eq(1), eq(2)}, &query.And{eq(1), eq(3)}},
+	} {
+		own := func() anystore.Query { return coll.Find(query.Key{Path: []string{"h"}, Filter: inner}) }
+		count, err := own().Count(ctx)
+		require.NoError(t, err, name)
+		assert.Zero(t, count, name)
+		for _, sort := range [][]any{sortArgs("g"), sortArgs("g", "k")} {
+			assert.Empty(t, collectIdsString(t, own().Sort(sort...).Limit(1)), "%s %v", name, sort)
+			res, err := own().Sort(sort...).Limit(1).Delete(ctx)
+			require.NoError(t, err, name)
+			assert.Zero(t, res.Matched, "%s %v", name, sort)
+		}
+	}
+	// One alternative that some rows pass: h is 1, or 2 and 3 at once.
+	some := func() anystore.Query {
+		return coll.Find(query.Key{Path: []string{"h"}, Filter: query.Or{eq(1), query.And{eq(2), eq(3)}}})
+	}
+	count, err := some().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, (n+2)/3, count)
+	assert.Equal(t, []string{"d000"}, collectIdsString(t, some().Sort("g", "k").Limit(1)))
 }
