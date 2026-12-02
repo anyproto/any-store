@@ -951,6 +951,48 @@ func leafKeySpills(data []byte, offset int, lim payloadLimits) bool {
 	return spilledLocalSize(keyLen, valLen, lim) < int(keyLen)
 }
 
+// leafLocalKey returns the part of the key of the leaf cell at offset that
+// the page holds, and the key's length. A key that spills keeps its first
+// bytes in the cell: those are returned, and no overflow page is read. The
+// key is bounded as leafFullKey bounds it.
+// Matches sqlite3BtreePayloadFetch (btree.c:5428), which hands out the
+// payload a cell keeps on its page and the amount of it, with
+// sqlite3BtreePayloadSize (btree.c:4958) for the length.
+func leafLocalKey(data []byte, offset int, lim payloadLimits) (local []byte, size int, err error) {
+	dataLen := len(data)
+	if offset >= dataLen {
+		return nil, 0, ErrCorrupt
+	}
+	keyLen, n, err := getVarintSafe(data[offset:])
+	if err != nil {
+		return nil, 0, ErrCorrupt
+	}
+	pos := offset + n
+	if pos >= dataLen {
+		return nil, 0, ErrCorrupt
+	}
+	valLen, n, err := getVarintSafe(data[pos:])
+	if err != nil || keyLen > uint64(payloadLimit) {
+		return nil, 0, ErrCorrupt
+	}
+	pos += n
+	onPage := int(keyLen)
+	if maxLocal := uint64(lim.maxLocal); valLen > maxLocal || keyLen > maxLocal-valLen {
+		if nLocal := spilledLocalSize(keyLen, valLen, lim); nLocal < onPage {
+			// The key spills: its cell ends in the overflow pointer, as
+			// leafFullKey requires of it.
+			if pos+nLocal+overflowPtrSize > dataLen {
+				return nil, 0, ErrCorrupt
+			}
+			onPage = nLocal
+		}
+	}
+	if pos+onPage > dataLen {
+		return nil, 0, ErrCorrupt
+	}
+	return data[pos : pos+onPage], int(keyLen), nil
+}
+
 // leafFullKey reads the full key from a leaf cell, reading overflow pages
 // if the key spills. Returns a slice into data whenever the key is wholly
 // local, including cells whose value alone spills, and an allocated copy
@@ -3838,6 +3880,17 @@ func (c *Cursor) gatedKey() ([]byte, error) {
 	return c.Key()
 }
 
+func (c *Cursor) gatedKeyLocal() ([]byte, int, error) {
+	if testGatedPinnedLeafHook != nil {
+		testGatedPinnedLeafHook(c, 0)
+	}
+	if err := c.enterGate(); err != nil {
+		return nil, 0, err
+	}
+	defer c.leaveGate()
+	return c.KeyLocal()
+}
+
 func (c *Cursor) gatedValue() ([]byte, error) {
 	if testGatedPinnedLeafHook != nil {
 		testGatedPinnedLeafHook(c, 0)
@@ -4503,6 +4556,36 @@ func (c *Cursor) Key() ([]byte, error) {
 		return nil, c.halt(err)
 	}
 	return k, nil
+}
+
+// KeyLocal returns the part of the current key that its leaf holds, and the
+// key's length: the whole key unless it spills to an overflow chain, which
+// KeyLocal does not read. The slice points into the pinned page buffer and
+// is valid as long as Key's is.
+// Matches sqlite3BtreePayloadFetch (btree.c:5428) with
+// sqlite3BtreePayloadSize (btree.c:4958).
+func (c *Cursor) KeyLocal() (local []byte, size int, err error) {
+	if c.bt.writable && !c.gated && !c.readsPinnedLeaf() {
+		return c.gatedKeyLocal()
+	}
+	if err := c.restored(); err != nil {
+		return nil, 0, err
+	}
+	if c.state != cursorValid {
+		return nil, 0, ErrKeyNotFound
+	}
+	frame := &c.stack[len(c.stack)-1]
+	if frame.pg == nil {
+		return nil, 0, ErrCorrupt
+	}
+	off, oerr := frame.pg.getCellOffsetSafe(frame.cellIdx)
+	if oerr != nil {
+		return nil, 0, oerr
+	}
+	if local, size, err = leafLocalKey(frame.pg.data, int(off), c.bt.leafLimits()); err != nil {
+		return nil, 0, c.halt(err)
+	}
+	return local, size, nil
 }
 
 // Value returns the current value.
