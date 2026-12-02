@@ -2130,23 +2130,21 @@ func (db *db) persistAllDirtySketches(tx *btree.WriteTx, t *commonTx) error {
 // the flush WRITES into the ambient tx, so a $text read performed while an
 // iterator on the same tx is mid-iteration restructures pages under that
 // iterator's cursors — collect results before issuing in-tx $text reads.
+//
+// A ctx that has ended ends the call here, as it ends the begin of a
+// transaction: the read that follows would not see the buffered writes.
 func (db *db) flushAmbientFtsPending(ctx context.Context) error {
-	wtx, ok := db.ambientWriteTx(ctx)
-	if !ok {
+	wtx, _, err := db.ctxWriteTx(ctx)
+	switch {
+	case errors.Is(err, ErrTxIsReadOnly):
+		return nil
+	case err != nil:
+		return err
+	case wtx == nil || db.usable(wtx) != nil:
+		// No write tx of this db: present, not done, this instance's.
 		return nil
 	}
 	return db.flushAllFtsPending(wtx.btreeWriteTx())
-}
-
-// ambientWriteTx extracts a usable write tx carried by ctx: present, not
-// done, and belonging to this db instance. For a caller inside a call on
-// the transaction.
-func (db *db) ambientWriteTx(ctx context.Context) (WriteTx, bool) {
-	wtx, _, err := db.ctxWriteTx(ctx)
-	if err != nil || wtx == nil || db.usable(wtx) != nil {
-		return nil, false
-	}
-	return wtx, true
 }
 
 // flushAllFtsPending flushes the full-text write-back buffers of the

@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -273,4 +274,83 @@ func TestCtxScan_TxContextEndedBeginsNothing(t *testing.T) {
 	n, err := coll.Find(`{"id": -1}`).Count(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+}
+
+// Inside a transaction a $text call begins by flushing the transaction's
+// pending postings. A context that has ended there ends the call, as at any
+// other poll: the plan that follows may read one row and poll nothing.
+func TestCtxScan_TextFlushInTxEnds(t *testing.T) {
+	const docs = 400
+	fx := newFixture(t, &anystore.Config{ReadConcurrency: 1})
+	coll, err := fx.CreateCollection(ctx, "textflush")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Name: "g", Fields: []string{"g"}, Unique: true}))
+	vals := make([]*anyenc.Value, 0, docs)
+	for i := range docs {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"g":%d,"k":%d,"body":"alpha"}`, i, i, docs-i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	mk := func() anystore.Query { return coll.Find(`{"$text":{"$search":"alpha"}}`).Sort("g", "k").Limit(1) }
+
+	for _, write := range []bool{true, false} {
+		var txCtx context.Context
+		var commit func() error
+		if write {
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			txCtx, commit = tx.Context(), tx.Commit
+		} else {
+			tx, err := fx.ReadTx(ctx)
+			require.NoError(t, err)
+			txCtx, commit = tx.Context(), tx.Commit
+		}
+		verbs := []struct {
+			name string
+			run  func(c context.Context) error
+		}{
+			{"iter", func(c context.Context) error {
+				it, err := mk().Iter(c)
+				if err != nil {
+					return err
+				}
+				for it.Next() {
+				}
+				err = it.Err()
+				_ = it.Close()
+				return err
+			}},
+			{"count", func(c context.Context) error {
+				_, err := mk().Count(c)
+				return err
+			}},
+		}
+		if write {
+			verbs = append(verbs, struct {
+				name string
+				run  func(c context.Context) error
+			}{"update", func(c context.Context) error {
+				_, err := mk().Update(c, `{"$inc":{"c":1}}`)
+				return err
+			}})
+		}
+		for _, verb := range verbs {
+			whole := newTrippingCtx(txCtx, math.MaxInt32)
+			require.NoError(t, verb.run(whole), "write=%v %s", write, verb.name)
+			polls := whole.polls.Load()
+			for after := int32(1); after <= polls; after++ {
+				require.ErrorIs(t, verb.run(newTrippingCtx(txCtx, after)), context.Canceled,
+					"write=%v %s tripped at poll %d of %d", write, verb.name, after, polls)
+			}
+		}
+		require.NoError(t, commit())
+	}
+	// The one update that was not cancelled.
+	n, err := coll.Find(`{"c":1}`).Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	n, err = coll.Find(`{"c":{"$gt":1}}`).Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, n)
 }
