@@ -241,9 +241,12 @@ func buildTextPlan(params *PlanParams) *Plan {
 				if scanPop < 1 {
 					scanPop = 1
 				}
+				// The scan walks entries, each probed: several per document
+				// on a fan-out index, as in the ordinary index scan.
+				scanPop, perDoc := scanFanOut(idx, totalDocs, scanPop)
 				s := scanPop
 				if params.Limit > 0 {
-					s = limitN / (scanSel * selText)
+					s = limitN / (scanSel * selText) * perDoc
 					if s > scanPop {
 						s = scanPop
 					}

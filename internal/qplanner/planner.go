@@ -742,21 +742,7 @@ func BuildPlan(params *PlanParams) *Plan {
 			if scanPopulation < 1 {
 				scanPopulation = 1
 			}
-			// idxSel counts documents; the walk is over ENTRIES, each fetched
-			// on a single-field chain (see estimateIndexDocsWithFieldSel), so a
-			// fan-out index scans more rows than documents, and a LIMIT needs
-			// proportionally more of them.
-			entriesPerDoc := 1.0
-			entries := scanPopulation
-			if len(idx.Bounds) == 0 {
-				entries = indexEntries(idx, totalDocs)
-			} else if idx.rangeSel > 0 {
-				entries = idx.rangeSel * indexEntries(idx, totalDocs)
-			}
-			if entries > scanPopulation {
-				entriesPerDoc = entries / scanPopulation
-				scanPopulation = entries
-			}
+			scanPopulation, entriesPerDoc := scanFanOut(idx, totalDocs, scanPopulation)
 
 			// Check if non-bound index fields cover filter conditions.
 			// When they do, IndexFilterIter can check values from the key tuple
@@ -1024,6 +1010,24 @@ func sortKept(n, topK float64) float64 {
 // the sort keeps (CostMaterialize).
 func inMemorySortCost(n, topK float64) float64 {
 	return boundedSortCost(n, topK) + sortKept(n, topK)*CostMaterialize
+}
+
+// scanFanOut returns what a scan of the candidate walks where its range
+// holds docs documents: the entries, and the entries per document. idxSel
+// counts documents; the walk is over ENTRIES, each fetched on a single-field
+// chain (see estimateIndexDocsWithFieldSel), so a fan-out index scans more
+// rows than documents, and a LIMIT needs proportionally more of them.
+func scanFanOut(idx *CBOIndex, totalDocs, docs float64) (entries, perDoc float64) {
+	entries = docs
+	if len(idx.Bounds) == 0 {
+		entries = indexEntries(idx, totalDocs)
+	} else if idx.rangeSel > 0 {
+		entries = idx.rangeSel * indexEntries(idx, totalDocs)
+	}
+	if entries > docs {
+		return entries, entries / docs
+	}
+	return docs, 1
 }
 
 // sortTopK returns the bounded heap size for an in-memory SortIter.

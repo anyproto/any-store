@@ -1226,6 +1226,44 @@ func TestFtsPipeline_ScoreIndexPrefix(t *testing.T) {
 	assert.Equal(t, []string{"d0497"}, collectIdsString(t, q))
 }
 
+// A $text probe along an index scan probes every entry of the index: over
+// a fan-out index those outnumber the documents, and the full-text index
+// drives the query where they outnumber its matches.
+func TestFtsPipeline_ProbeScanCountsEntries(t *testing.T) {
+	const n, elements = 1600, 12
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "probefan")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"g"}}))
+	var vals []*anyenc.Value
+	for i := range n {
+		var tags strings.Builder
+		for e := range elements {
+			if e > 0 {
+				tags.WriteByte(',')
+			}
+			fmt.Fprintf(&tags, "%d", i*13+e)
+		}
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","g":[%s],"body":"alpha"}`, i, tags.String())))
+	}
+	for start := 0; start < len(vals); start += 400 {
+		require.NoError(t, coll.Insert(ctx, vals[start:min(start+400, len(vals))]...))
+	}
+	all := func() anystore.Query { return coll.Find(`{"$text":{"$search":"alpha"}}`).Sort("g") }
+	ex, err := all().Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "FtsSearch"), ex.Plan)
+	// Under a limit the scan ends with the first documents' entries.
+	few := func() anystore.Query { return all().Limit(5) }
+	ex, err = few().Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "IndexScan(g) -> FtsProbe"), ex.Plan)
+	driver := few().IndexHint(anystore.IndexHint{IndexName: "g", Boost: -1_000_000_000})
+	assert.Equal(t, collectIdsString(t, driver), collectIdsString(t, few()))
+}
+
 // scoreAbove is a filter of the caller's own: the plan does not look into it.
 type scoreAbove struct{ min float64 }
 
