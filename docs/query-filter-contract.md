@@ -138,7 +138,11 @@ build per query and carry no such guarantee.
     scalar-proven via its sticky multikey flag. A cut that is only a type
     bracket edge (item 13) is opened back up instead of demoting: the scan
     then covers the pre-bracketing range, whose open side cannot hide the
-    extremum element, and the residual filter still applies the bracket).
+    extremum element, and the residual filter still applies the bracket). An
+    index that orders only the leading sort fields falls under the same
+    rule: where the order holds, its scan feeds a sort of one group of equal
+    leading fields at a time; where it could differ, the whole stream is
+    sorted.
     Documented divergences from Mongo, both deliberate: an EMPTY array sorts
     by its whole-array encoding (after scalars, where the index stores its
     only entry; Mongo sorts `[]` before null — matching that would need a key
@@ -346,9 +350,11 @@ build per query and carry no such guarantee.
     `TestCBO_ElemMatch_RangeOnArrayIndex`.
 
 16. **Rows with equal sort keys have no specified order.** An in-memory sort
-    orders a tie group by document id; an index that provides the order yields
-    it as its own keys run — by the index's remaining fields, then by id, and
-    in a reverse scan backwards — so the same query can order a tie group
+    orders a tie group by document id, whether it sorts the whole stream or
+    the groups of an index that orders the leading sort fields; an index
+    that provides the whole order yields it as its own keys run — by the
+    index's remaining fields, then by id, and in a reverse scan backwards —
+    so the same query can order a tie group
     differently under two plans, and a `Limit` that cuts through the group
     returns different rows. A total order needs a unique last sort field:
     `Sort("field", "id")`.
