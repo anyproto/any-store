@@ -306,10 +306,18 @@ func maxEndKey(a, b Bound) ([]byte, bool, bool) {
 	}
 }
 
-// sortBounds orders bounds by Start key (unstable, Start only).
+// sortBounds orders bounds by Start key, a closed Start before an open one
+// on the same key: [x, …) then (x, …), so that one pass merges (…, x), [x, x]
+// and (x, …) into one.
 func sortBounds(bs Bounds) {
 	slices.SortFunc(bs, func(a, b Bound) int {
-		return bytes.Compare(a.Start, b.Start)
+		if c := bytes.Compare(a.Start, b.Start); c != 0 || a.StartInclude == b.StartInclude {
+			return c
+		}
+		if a.StartInclude {
+			return -1
+		}
+		return 1
 	})
 }
 
@@ -339,6 +347,42 @@ func (b Bound) contains(val []byte) bool {
 		}
 	}
 	return true
+}
+
+// CustomBounds returns the bounds a filter of the caller's own gave for a
+// field as a plan can walk them: a copy, in canonical form (SortedDisjoint),
+// as the filters of this package return theirs.
+//
+//   - Each endpoint is clipped to its length: a pad then reallocates it, and
+//     writes into no buffer the filter keeps or shares between endpoints.
+//   - An endpoint that is no whole value's encoding, a bare type tag or a
+//     prefix, is read as widely as it can be, by the keys that begin with
+//     it: an open Start as the closed one, from the first of them, and a
+//     closed End as the open End behind the last (PrefixSuccessor), the
+//     form a $regex prefix has. Left as given, each would be padded as a
+//     value is: the Start past those keys, the End short of the ones that
+//     go on with 0xFF, and a point of such an endpoint looked up as a key.
+//   - A bound that holds nothing, its Start behind its End or on it with a
+//     side open, is dropped: a search of the list would stop at it.
+//   - The rest is sorted and merged.
+func CustomBounds(bs Bounds) Bounds {
+	out := make(Bounds, 0, len(bs))
+	for _, b := range bs {
+		b.Start, b.End = b.Start[:len(b.Start):len(b.Start)], b.End[:len(b.End):len(b.End)]
+		if len(b.Start) > 0 && !b.StartInclude && !b.startEdge && anyenc.ValidateRaw(b.Start) != nil {
+			b.StartInclude = true
+		}
+		if len(b.End) > 0 && b.EndInclude && !b.endEdge && anyenc.ValidateRaw(b.End) != nil {
+			b.End, b.EndInclude = PrefixSuccessor(b.End), false
+		}
+		if len(b.Start) > 0 && len(b.End) > 0 {
+			if c := bytes.Compare(b.Start, b.End); c > 0 || (c == 0 && !(b.StartInclude && b.EndInclude)) {
+				continue
+			}
+		}
+		out = append(out, b)
+	}
+	return out.SortAndMerge()
 }
 
 // SortedDisjoint reports whether bs is in canonical form: sorted ascending by

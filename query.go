@@ -1257,12 +1257,20 @@ func (q *collQuery) makeQuery() (qb *queryBuilder, err error) {
 // intersection is empty the verbs have already short-circuited via
 // unsatisfiable(); Explain bypasses that and keeps the wide superset.
 func (q *collQuery) pkBounds() query.Bounds {
-	idBounds := q.cond.IndexBounds(q.c.primaryKey, nil)
+	// A filter of the caller's own returns its bounds in any order and
+	// form; the scan walks them in the key's (query.CustomBounds).
+	canonical := func(bs query.Bounds) query.Bounds {
+		if len(bs) > 0 && query.HasCustomFilter(q.cond) {
+			return query.CustomBounds(bs)
+		}
+		return bs
+	}
+	idBounds := canonical(q.cond.IndexBounds(q.c.primaryKey, nil))
 	if len(idBounds) == 0 || !query.MayTighten(q.cond) {
 		return idBounds
 	}
 	if tight, empty := query.TightIndexBounds(q.cond, q.c.primaryKey); !empty && len(tight) != 0 {
-		return tight
+		return canonical(tight)
 	}
 	return idBounds
 }

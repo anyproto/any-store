@@ -36,9 +36,12 @@ func TestFinalizeIndexBounds_ForwardExclusiveStartPad(t *testing.T) {
 			{End: k},
 			{End: append(append([]byte{}, k...), 0xff), EndInclude: true},
 		}
-		idx.Bounds = in
-		finalizeIndexBounds(idx)
-		assert.Equal(t, in, idx.Bounds, "no exclusive Start: bounds returned as-is")
+		// Each on its own: together they overlap, and would be merged.
+		for _, b := range in {
+			idx.Bounds = query.Bounds{b}
+			finalizeIndexBounds(idx)
+			assert.Equal(t, query.Bounds{b}, idx.Bounds, "no exclusive Start: bounds returned as-is")
+		}
 	})
 	t.Run("ne pads only the exclusive-start half", func(t *testing.T) {
 		idx.Bounds = query.Bounds{{End: k}, {Start: k}}

@@ -485,3 +485,78 @@ func TestSortAndMerge_TiedKeysKeepInclusion(t *testing.T) {
 	assert.True(t, bs[0].StartInclude)
 	assert.True(t, bs.Contains(zero))
 }
+
+// CustomBounds puts the bounds a filter of the caller's own gave in the form
+// a plan can walk: clipped, no endpoint that is no whole value padded as one,
+// nothing empty, sorted and merged. The list given is left as it was.
+func TestCustomBounds(t *testing.T) {
+	point := func(v int) Bound {
+		return Bound{Start: newBoundKey(v), End: newBoundKey(v), StartInclude: true, EndInclude: true}
+	}
+	span := func(lo, hi int) Bound {
+		return Bound{Start: newBoundKey(lo), End: newBoundKey(hi), StartInclude: true}
+	}
+	tag := anyenc.Tuple{byte(anyenc.TypeNumber)}
+	next := anyenc.Tuple{byte(anyenc.TypeNumber) + 1}
+	null := newBoundKey(nil)
+	sorted := Bounds{point(1), point(5), point(9)}
+	for name, tc := range map[string]struct{ in, want Bounds }{
+		"in order":          {sorted, sorted},
+		"out of order":      {Bounds{point(9), point(1), point(5)}, sorted},
+		"a point twice":     {Bounds{point(9), point(1), point(9), point(5), point(1)}, sorted},
+		"overlapping spans": {Bounds{span(5, 9), span(1, 6)}, Bounds{span(1, 9)}},
+		"a point in a span": {Bounds{point(7), span(5, 9)}, Bounds{span(5, 9)}},
+		"an interval that holds nothing": {
+			Bounds{point(8), {Start: newBoundKey(1), End: newBoundKey(5), EndInclude: true}, {Start: newBoundKey(1), End: newBoundKey(1)}},
+			Bounds{{Start: newBoundKey(1), End: newBoundKey(5), EndInclude: true}, point(8)},
+		},
+		"a Start behind its End": {Bounds{{Start: newBoundKey(5), End: newBoundKey(1), StartInclude: true, EndInclude: true}, point(3)}, Bounds{point(3)}},
+		// A bare type tag is no value: an open Start at it is read as
+		// the closed one, a closed End as the End behind every key of the
+		// type, and a point of it as that whole range.
+		"an open Start that is a bare tag": {
+			Bounds{{Start: tag, End: newBoundKey(4), EndInclude: true}},
+			Bounds{{Start: tag, End: newBoundKey(4), StartInclude: true, EndInclude: true}},
+		},
+		"a closed End that is a bare tag": {
+			Bounds{{Start: null, End: tag, StartInclude: true, EndInclude: true}, point(4)},
+			Bounds{{Start: null, End: next, StartInclude: true}},
+		},
+		"a point at a bare tag": {
+			Bounds{{Start: tag, End: tag, StartInclude: true, EndInclude: true}, point(1)},
+			Bounds{{Start: tag, End: next, StartInclude: true}},
+		},
+	} {
+		given := slices.Clone(tc.in)
+		got := CustomBounds(tc.in)
+		assert.Equal(t, tc.want, got, name)
+		assert.True(t, got.SortedDisjoint(), name)
+		assert.Equal(t, got, CustomBounds(got), "%s: a second pass changes nothing", name)
+		assert.Equal(t, given, tc.in, "%s: the list given is not reordered", name)
+	}
+	// The pieces around a point and the point are the whole range, after
+	// one pass.
+	whole := CustomBounds(Bounds{{End: newBoundKey(1)}, {Start: newBoundKey(1)}, point(1)})
+	require.Len(t, whole, 1)
+	assert.Empty(t, whole[0].Start)
+	assert.Empty(t, whole[0].End)
+	assert.True(t, whole.SortedDisjoint())
+	assert.Empty(t, CustomBounds(nil))
+
+	// Two points that are neighbours in one buffer: the pad of the first
+	// End writes into no byte of the second.
+	buf := append(newBoundKey(1), newBoundKey(2)...)
+	one, two := buf[:len(buf)/2], buf[len(buf)/2:]
+	shared := Bounds{
+		{Start: one, End: one, StartInclude: true, EndInclude: true},
+		{Start: two, End: two, StartInclude: true, EndInclude: true},
+	}
+	got := CustomBounds(shared)
+	for _, b := range got {
+		assert.Equal(t, len(b.Start), cap(b.Start))
+		assert.Equal(t, len(b.End), cap(b.End))
+	}
+	got.PadInclusiveEnds()
+	assert.Equal(t, append(newBoundKey(1), newBoundKey(2)...), buf)
+	assert.Equal(t, newBoundKey(2), got[1].Start)
+}

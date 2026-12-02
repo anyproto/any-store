@@ -2671,6 +2671,7 @@ func (br *BoundsResult) BuildWithProbe(indexInfos []*IndexInfo, filter query.Fil
 	br.Fields = br.fieldsBuf[:0]
 	// Single-predicate filters can't tighten; skip the per-field tight walk.
 	mayTighten := query.MayTighten(filter)
+	var custom customBounds
 	for _, info := range indexInfos {
 		for _, field := range info.FieldNames {
 			// Check if already computed
@@ -2694,9 +2695,9 @@ func (br *BoundsResult) BuildWithProbe(indexInfos []*IndexInfo, filter query.Fil
 			multi := mayTighten && countFilterFieldPreds(filter, field) > 1
 			var bs, orderedBs query.Bounds
 			if multi && probe != nil {
-				bs, orderedBs = selectConjuncts(filter, field, probe, ordered)
+				bs, orderedBs = selectConjuncts(filter, field, probe, ordered, &custom)
 			} else {
-				bs = filter.IndexBounds(field, nil)
+				bs = custom.canonical(filter, filter.IndexBounds(field, nil))
 			}
 			br.Bounds = append(br.Bounds, bs...)
 			count := len(bs)
@@ -2719,6 +2720,7 @@ func (br *BoundsResult) BuildWithProbe(indexInfos []*IndexInfo, filter query.Fil
 			}
 			if multi && len(br.tightFields) < 127 {
 				tight, tEmpty := query.TightIndexBounds(filter, field)
+				tight = custom.canonical(filter, tight)
 				if !tEmpty && !boundsEqual(tight, bs) {
 					fb.TightIdx = int8(len(br.tightFields))
 					br.tightFields = append(br.tightFields, boundsSpan{
@@ -2734,6 +2736,26 @@ func (br *BoundsResult) BuildWithProbe(indexInfos []*IndexInfo, filter query.Fil
 	}
 }
 
+// customBounds puts the bounds of a query that holds a filter of the
+// caller's own in the form a plan can walk (query.CustomBounds): sorted and
+// merged, clipped, no endpoint padded as a value that is none. The filters
+// of the query package return theirs so. Whether the filter holds such a
+// one is read once, for the first bounds it gives.
+type customBounds struct{ known, holds bool }
+
+func (c *customBounds) canonical(filter query.Filter, bs query.Bounds) query.Bounds {
+	if len(bs) == 0 {
+		return bs
+	}
+	if !c.known {
+		c.known, c.holds = true, query.HasCustomFilter(filter)
+	}
+	if !c.holds {
+		return bs
+	}
+	return query.CustomBounds(bs)
+}
+
 // selectConjuncts returns the bounds of the same-field conjunct probe rates
 // lowest and, when ordered is set and a different conjunct keeps the index
 // order, the lowest-rated of those (nil otherwise). The first conjunct is
@@ -2742,10 +2764,11 @@ func (br *BoundsResult) BuildWithProbe(indexInfos []*IndexInfo, filter query.Fil
 // nothing rates lower — the plan is unchanged wherever the statistics do not
 // tell the conjuncts apart. The walk computes each conjunct's bounds once,
 // the first of them being the set the wide channel pays for anyway.
-func selectConjuncts(filter query.Filter, field string, probe BoundsProbe, ordered func(string, query.Bounds) bool) (best, bestOrdered query.Bounds) {
+func selectConjuncts(filter query.Filter, field string, probe BoundsProbe, ordered func(string, query.Bounds) bool, custom *customBounds) (best, bestOrdered query.Bounds) {
 	bestEst, rated := 0.0, false
 	orderedEst, orderedRated := 0.0, false
 	query.ConjunctBounds(filter, field, func(bs query.Bounds) bool {
+		bs = custom.canonical(filter, bs)
 		if best == nil {
 			best = bs
 		}
@@ -3215,10 +3238,31 @@ func compareInvertedStart(ab, bb query.Bound) int {
 // so a canonical election is always an entry the scan emits.
 func finalizeIndexBounds(idx *CBOIndex) (dedupBounds query.Bounds) {
 	idx.Bounds = padBoundsForTail(idx)
-	if idx.BoundFields > 1 {
+	switch {
+	case idx.BoundFields > 1:
 		idx.Bounds = MergeOverlappingBounds(idx.Bounds)
+	case keysOverlap(idx.Bounds):
+		// One field's bounds are disjoint as values, and as keys where
+		// each padded endpoint is a value. An inclusive End that is none,
+		// the bare tag or the prefix a filter of the caller's own may
+		// give, is padded over the keys that begin with it, the next
+		// bound's among them. Merged on a copy: the list aliases the
+		// plan's bounds.
+		idx.Bounds = MergeOverlappingBounds(slices.Clone(idx.Bounds))
 	}
 	return idx.Bounds
+}
+
+// keysOverlap reports whether two neighbours of a list of key-space bounds
+// overlap, or stand out of order: a scan that walks the list bound by bound
+// would yield an entry twice.
+func keysOverlap(bs query.Bounds) bool {
+	for i := 1; i < len(bs); i++ {
+		if bytes.Compare(bs[i-1].Start, bs[i].Start) > 0 || boundsOverlap(&bs[i-1], &bs[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // padBoundsForTail pads the bound chain's final field for exact full-key
@@ -3533,10 +3577,11 @@ func boundsOverlap(a, b *query.Bound) bool {
 // modifiers, ErrDocNotFound on delete). Coalescing only ever WIDENS a bound —
 // the residual filter rejects the extra keys; it can never drop one.
 //
-// Callers gate this on compound chains (BoundFields > 1): single-field bound
-// lists alias a shared window into BoundsResult.Bounds and must not be
-// reordered or compacted in place; they are also already disjoint (one bound
-// per family member, no concatenation, wrapped in CanonicalKeyDedupIter).
+// Callers run this in place on compound chains (BoundFields > 1) only:
+// single-field bound lists alias a shared window into BoundsResult.Bounds
+// and must not be reordered or compacted in place. They are disjoint as a
+// rule (one bound per family member, no concatenation) and are merged on a
+// copy where they are not (finalizeIndexBounds).
 //
 // Deliberately NOT query.Bounds.SortAndMerge: that operates on ascending
 // VALUE-space bounds and differs at shared boundaries (it keeps the first

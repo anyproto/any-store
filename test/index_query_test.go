@@ -4808,3 +4808,314 @@ func TestCustomFilter_OneSidedBoundOverArrays(t *testing.T) {
 		assert.Equal(t, tc.order[1:], collectIdsString(t, coll.Find(tc.own).Sort(tc.sort)), tc.name)
 	}
 }
+
+// pointsOf is a filter of the caller's own: it matches the documents whose
+// field is one of vals, and returns their points in the order given.
+type pointsOf struct {
+	field string
+	vals  []any
+}
+
+func (f pointsOf) Ok(v *anyenc.Value, _ *syncpool.DocBuffer) bool {
+	got := v.Get(f.field)
+	if got == nil {
+		return false
+	}
+	key := got.MarshalTo(nil)
+	for _, val := range f.vals {
+		if string(key) == string(anyenc.AppendAnyValue(nil, val)) {
+			return true
+		}
+	}
+	return false
+}
+func (f pointsOf) IndexBounds(field string, bs query.Bounds) query.Bounds {
+	if field != f.field {
+		return bs
+	}
+	for _, val := range f.vals {
+		k := anyenc.AppendAnyValue(nil, val)
+		bs = append(bs, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+	}
+	return bs
+}
+func (f pointsOf) String() string { return "pointsOf" }
+
+// boundsOf is a filter of the caller's own: it matches the documents whose
+// field is match, and returns the bounds it was given.
+type boundsOf struct {
+	field  string
+	match  int
+	bounds query.Bounds
+}
+
+func (f boundsOf) Ok(v *anyenc.Value, _ *syncpool.DocBuffer) bool {
+	return v.GetInt(f.field) == f.match
+}
+func (f boundsOf) IndexBounds(field string, bs query.Bounds) query.Bounds {
+	if field != f.field {
+		return bs
+	}
+	return append(bs, f.bounds...)
+}
+func (f boundsOf) String() string { return "boundsOf" }
+
+// A scan walks its bounds in the order of the index. A filter of the
+// caller's own returns its bounds in any order, and one twice: the rows come
+// in the index's order all the same, each once, for an index and for the
+// primary key.
+func TestCustomFilter_BoundsInIndexOrder(t *testing.T) {
+	const n = 400
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "ownorder")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"g"}},
+		anystore.IndexInfo{Fields: []string{"u"}, Unique: true}))
+	var vals []*anyenc.Value
+	for i := range n {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","g":%d,"k":%d,"u":%d}`, i, i%10, i, n-i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	own := func() anystore.Query { return coll.Find(pointsOf{field: "g", vals: []any{9, 1, 9}}) }
+	for _, tc := range []struct {
+		sort []any
+		want string
+	}{
+		{sortArgs("g"), "d001"}, {sortArgs("g", "k"), "d001"}, {sortArgs("-g", "-k"), "d399"},
+	} {
+		assert.Equal(t, []string{tc.want}, collectIdsString(t, own().Sort(tc.sort...).Limit(1)), "%v", tc.sort)
+	}
+	// Every row once, the rows of 1 before the rows of 9.
+	all := collectIdsString(t, own().Sort("g", "k"))
+	require.Len(t, all, n/5)
+	for i, id := range all {
+		want := fmt.Sprintf("d%03d", 10*i+1)
+		if i >= n/10 {
+			want = fmt.Sprintf("d%03d", 10*(i-n/10)+9)
+		}
+		require.Equal(t, want, id, "row %d", i)
+	}
+	count, err := own().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, n/5, count)
+	// Two bounds apart as values, one upon the other as keys: an End that
+	// is a bare type tag holds every key of its type once it is padded for
+	// the key's suffix. The rows of 4 are in both, and come once.
+	four := anyenc.AppendAnyValue(nil, 4)
+	tagEnd := boundsOf{field: "g", match: 4, bounds: query.Bounds{
+		{Start: anyenc.AppendAnyValue(nil, nil), End: []byte{four[0]}, StartInclude: true, EndInclude: true},
+		{Start: four, End: four, StartInclude: true, EndInclude: true},
+	}}
+	apart := func() anystore.Query { return coll.Find(tagEnd) }
+	assert.Len(t, collectIdsString(t, apart().Sort("g", "k")), n/10)
+	assert.Equal(t, []string{"d004", "d014"}, collectIdsString(t, apart().Sort("g", "k").Limit(2)))
+	assert.Equal(t, []string{"d004", "d014"}, collectIdsString(t, apart().Sort("k").Limit(2).IndexHint(anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000})))
+	count, err = apart().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, n/10, count)
+	// The lookups by a unique key come in the key's order too, each once.
+	unique := func() anystore.Query { return coll.Find(pointsOf{field: "u", vals: []any{300, 5, 300, 120}}) }
+	assert.Equal(t, []string{"d395", "d280", "d100"}, collectIdsString(t, unique().Sort("u")))
+	assert.Equal(t, []string{"d395"}, collectIdsString(t, unique().Sort("u").Limit(1)))
+	count, err = unique().Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 3, count)
+	// The primary key's bounds are walked the same way.
+	ids := func() anystore.Query {
+		return coll.Find(pointsOf{field: "id", vals: []any{"d300", "d005", "d300", "d120"}})
+	}
+	assert.Equal(t, []string{"d005"}, collectIdsString(t, ids().Sort("id").Limit(1)))
+	assert.Equal(t, []string{"d005", "d120", "d300"}, collectIdsString(t, ids().Sort("id")))
+	assert.Equal(t, []string{"d300"}, collectIdsString(t, ids().Sort("-id").Limit(1)))
+}
+
+// A filter of the caller's own may give endpoints that are no whole value's
+// encoding, share one buffer between them, or bound nothing at all. A plan
+// walks what such bounds hold all the same: every matching row, once.
+func TestCustomFilter_BoundsThatAreNoValues(t *testing.T) {
+	const n = 700
+	num := func(v int) []byte { return anyenc.AppendAnyValue(nil, v) }
+	point := func(v int) query.Bound {
+		return query.Bound{Start: num(v), End: num(v), StartInclude: true, EndInclude: true}
+	}
+	tag := []byte{byte(anyenc.TypeNumber)}
+	for _, index := range []string{"g", "-g"} {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "novalues")
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx,
+			anystore.IndexInfo{Fields: []string{index}},
+			anystore.IndexInfo{Fields: []string{"u"}, Unique: true},
+			anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+		var vals []*anyenc.Value
+		for i := range n {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"g":%d,"u":%d,"k":%d,"c":0,"body":"alpha"}`, i, i, i+1, i)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+		ids := func(q anystore.Query) (out []int) {
+			return collectIntField(t, q, "id")
+		}
+		// A bare type tag as an open Start: every number is behind it.
+		for name, own := range map[string]boundsOf{
+			"(tag, 4]":         {field: "g", match: 4, bounds: query.Bounds{{Start: tag, End: num(4), EndInclude: true}}},
+			"[1,1] + (tag, 4]": {field: "g", match: 4, bounds: query.Bounds{point(1), {Start: tag, End: num(4), EndInclude: true}}},
+		} {
+			for _, sort := range [][]any{sortArgs("g"), sortArgs("g", "k"), sortArgs("-g", "k")} {
+				assert.Equal(t, []int{4}, ids(coll.Find(own).Sort(sort...).Limit(1)), "%s %s %v", index, name, sort)
+			}
+			count, err := coll.Find(own).Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 1, count, "%s %s", index, name)
+		}
+		// Two points that are neighbours in one buffer the filter keeps.
+		buf := append(num(1), num(2)...)
+		one, two := buf[:len(buf)/2], buf[len(buf)/2:]
+		shared := pointsOf{field: "g", vals: []any{1, 2}}
+		sharedBounds := boundsIn{pointsOf: shared, bounds: query.Bounds{
+			{Start: one, End: one, StartInclude: true, EndInclude: true},
+			{Start: two, End: two, StartInclude: true, EndInclude: true},
+		}}
+		for range 2 {
+			assert.Equal(t, []int{1, 2}, ids(coll.Find(sharedBounds).Sort("g")), index)
+		}
+		assert.Equal(t, append(num(1), num(2)...), buf, "the filter's buffer is not written")
+	}
+
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "novalues")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"u"}, Unique: true},
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	var vals []*anyenc.Value
+	for i := range 80 {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"u":%d,"c":0,"body":"alpha"}`, i, i+1)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	// A bare tag as a point equals no value: the lookups by the unique key
+	// are the other point's, and the row comes once.
+	unique := boundsOf{field: "u", match: 1, bounds: query.Bounds{
+		{Start: tag, End: tag, StartInclude: true, EndInclude: true}, point(1),
+	}}
+	assert.Equal(t, []int{0}, collectIntField(t, coll.Find(unique), "id"))
+	count, err := coll.Find(unique).Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	res, err := coll.Find(unique).Update(ctx, `{"$inc":{"c":1}}`)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Modified)
+	// An interval that holds nothing among the primary key's bounds: the
+	// ids of the others are found, under $text as without it, each once.
+	text := query.MustParseCondition(`{"$text":{"$search":"alpha"}}`)
+	empty := pointsOf{field: "id", vals: []any{2, 3}}
+	idBounds := boundsIn{pointsOf: empty, bounds: query.Bounds{
+		point(8), {Start: num(1), End: num(5), EndInclude: true}, {Start: num(1), End: num(1)}, {Start: num(2), End: num(6), EndInclude: true},
+	}}
+	assert.Equal(t, []int{2, 3}, collectIntField(t, coll.Find(query.And{text, idBounds}).Sort("id"), "id"))
+	count, err = coll.Find(query.And{text, idBounds}).Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, count)
+	res, err = coll.Find(idBounds).Update(ctx, `{"$inc":{"c":10}}`)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Modified)
+	assert.Equal(t, []int{2, 3}, collectIntField(t, coll.Find(`{"c":10}`).Sort("id"), "id"))
+}
+
+// startsWith is a filter of the caller's own: it matches the strings that
+// begin with prefix, and returns the bounds it was given.
+type startsWith struct {
+	field, prefix string
+	bounds        query.Bounds
+}
+
+func (f startsWith) Ok(v *anyenc.Value, _ *syncpool.DocBuffer) bool {
+	got := v.Get(f.field)
+	return got != nil && got.Type() == anyenc.TypeString && strings.HasPrefix(string(got.GetStringBytes()), f.prefix)
+}
+func (f startsWith) IndexBounds(field string, bs query.Bounds) query.Bounds {
+	if field != f.field {
+		return bs
+	}
+	return append(bs, f.bounds...)
+}
+func (f startsWith) String() string { return "startsWith" }
+
+// A prefix given as a closed point stands for the keys that begin with it,
+// alone and beside another bound, on an index stored either way.
+func TestCustomFilter_PrefixAsAPoint(t *testing.T) {
+	prefix := anyenc.AppendAnyValue(nil, "a")
+	prefix = prefix[:len(prefix)-1] // the string's tag and bytes, no terminator
+	zz := anyenc.AppendAnyValue(nil, "zz")
+	point := query.Bound{Start: prefix, End: prefix, StartInclude: true, EndInclude: true}
+	other := query.Bound{Start: zz, End: zz, StartInclude: true, EndInclude: true}
+	for _, index := range []string{"s", "-s"} {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "prefixpoint")
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{index}}))
+		for i, s := range []string{"a", "ab", "b", "abc", "ba", "a\u0000x", "a\u00ffy", "zz"} {
+			require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%d","s":"%s","k":%d}`, i, s, i))))
+		}
+		for name, bounds := range map[string]query.Bounds{
+			"alone":                {point},
+			"beside another bound": {point, other},
+			"behind another bound": {other, point},
+		} {
+			own := startsWith{field: "s", prefix: "a", bounds: bounds}
+			hinted := func() anystore.Query {
+				return coll.Find(own).IndexHint(anystore.IndexHint{IndexName: index, Boost: 1_000_000_000})
+			}
+			assert.Equal(t, []string{"d0", "d1", "d3", "d5", "d6"}, collectIdsString(t, hinted().Sort("id")), "%s %s", index, name)
+			count, err := hinted().Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 5, count, "%s %s", index, name)
+			assert.Equal(t, []string{"d0"}, collectIdsString(t, coll.Find(own).Sort("s", "k").Limit(1)), "%s %s", index, name)
+		}
+	}
+}
+
+// A Start on a whole value and the 0xFF that continues it across a NUL
+// begins behind the value. A document that holds the value, and lies in the
+// bound by its whole-array key alone, is found on an index stored either
+// way, the Start closed or open.
+func TestCustomFilter_StartBehindAValue(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "behindvalue")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"g"}},
+		anystore.IndexInfo{Fields: []string{"-g"}}))
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":"arr","g":["a",1]}`),
+		anyenc.MustParseJson(`{"id":"num","g":[1,2]}`),
+		anyenc.MustParseJson(`{"id":"b","g":"b"}`),
+		anyenc.MustParseJson(`{"id":"empty","g":[]}`)))
+	start := append(anyenc.AppendAnyValue(nil, "a"), 0xff)
+	for _, open := range []bool{false, true} {
+		own := oneSided{cond: query.MustParseCondition(`{"g":{"$type":"array"}}`), field: "g", start: start, open: open}
+		for _, index := range []string{"g", "-g"} {
+			hinted := func() anystore.Query {
+				return coll.Find(own).IndexHint(anystore.IndexHint{IndexName: index, Boost: 1_000_000_000})
+			}
+			assert.Equal(t, []string{"arr", "empty", "num"}, collectIdsString(t, hinted().Sort("id")), "%s open=%v", index, open)
+			count, err := hinted().Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 3, count, "%s open=%v", index, open)
+		}
+	}
+}
+
+// boundsIn is pointsOf with the bounds it returns given apart from the
+// values it matches.
+type boundsIn struct {
+	pointsOf
+	bounds query.Bounds
+}
+
+func (f boundsIn) IndexBounds(field string, bs query.Bounds) query.Bounds {
+	if field != f.field {
+		return bs
+	}
+	return append(bs, f.bounds...)
+}

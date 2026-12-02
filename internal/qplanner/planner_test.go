@@ -5388,3 +5388,90 @@ func TestHoldsArrayKeys(t *testing.T) {
 	assert.False(t, HoldsArrayKeys(nil))
 	assert.True(t, HoldsArrayKeys(query.Bounds{{End: num, EndInclude: true}, {Start: arr, StartInclude: true}}))
 }
+
+// unorderedBounds is a filter of the caller's own: it bounds every field by
+// the bounds it was given, in their order.
+type unorderedBounds struct{ bounds query.Bounds }
+
+func (f unorderedBounds) Ok(*anyenc.Value, *syncpool.DocBuffer) bool { return true }
+func (f unorderedBounds) IndexBounds(_ string, bs query.Bounds) query.Bounds {
+	return append(bs, f.bounds...)
+}
+func (f unorderedBounds) String() string { return "unorderedBounds" }
+
+// The bounds of a filter of the caller's own enter a plan in canonical form,
+// through every channel: a scan walks them in that order.
+func TestBoundsResult_CustomBoundsCanonical(t *testing.T) {
+	point := func(v int) query.Bound {
+		k := anyenc.AppendAnyValue(nil, v)
+		return query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true}
+	}
+	infos := []*IndexInfo{{Name: "g", FieldNames: []string{"g"}}}
+	given := query.Bounds{point(9), point(1), point(9), point(5)}
+	own := unorderedBounds{bounds: append(query.Bounds(nil), given...)}
+	want := query.Bounds{point(1), point(5), point(9)}
+	for name, filter := range map[string]query.Filter{
+		"alone":            own,
+		"under a key":      query.Key{Path: []string{"g"}, Filter: own},
+		"in a conjunction": query.And{query.MustParseCondition(`{"h":1}`), query.Key{Path: []string{"g"}, Filter: own}},
+	} {
+		var br BoundsResult
+		br.Build(infos, filter)
+		got, fixed, found := br.Lookup("g")
+		require.True(t, found, name)
+		assert.True(t, fixed, name)
+		assert.Equal(t, want, got, name)
+	}
+	// Two conjuncts on the field: each is rated in that form, and so is
+	// the one kept, and their intersection.
+	both := query.And{query.Key{Path: []string{"g"}, Filter: own}, query.MustParseCondition(`{"g":{"$lt":7}}`)}
+	rated := 0
+	var br BoundsResult
+	br.BuildWithProbe(infos, both, func(_ string, bs query.Bounds) (float64, bool) {
+		rated++
+		assert.True(t, bs.SortedDisjoint(), "%v", bs)
+		return 10 - float64(len(bs)), true
+	}, nil)
+	assert.Equal(t, 2, rated)
+	got, _, _ := br.Lookup("g")
+	assert.Equal(t, want, got)
+	tight, _, _ := br.LookupTight("g")
+	assert.Equal(t, query.Bounds{point(1), point(5)}, tight)
+	assert.Equal(t, given, own.bounds, "the filter's own list is not reordered")
+}
+
+// One field's bounds that are apart as values can lie one upon the other as
+// keys: an inclusive End that is a bare type tag, as a filter of the
+// caller's own may give it, is padded over every key of the type. A scan
+// would yield the entries of the next bound twice: the two are one bound.
+func TestFinalizeIndexBounds_KeysOverlap(t *testing.T) {
+	info := &IndexInfo{Name: "g", FieldNames: []string{"g"}}
+	point := func(v int) query.Bound {
+		k := anyenc.AppendAnyValue(nil, v)
+		return query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true}
+	}
+	finalize := func(bs query.Bounds) query.Bounds {
+		idx := &CBOIndex{Info: info, BoundFields: 1, Bounds: AdjustBoundsForNonUnique(bs)}
+		return finalizeIndexBounds(idx)
+	}
+	// Points stay apart, and the list is the one given.
+	points := query.Bounds{point(1), point(4), point(9)}
+	got := finalize(points)
+	require.Len(t, got, 3)
+	assert.Same(t, &points[0], &got[0])
+	assert.False(t, keysOverlap(got))
+
+	numbers := []byte{byte(anyenc.TypeNumber)}
+	given := query.Bounds{
+		{Start: anyenc.AppendAnyValue(nil, nil), End: numbers, StartInclude: true, EndInclude: true},
+		point(4),
+		point(9),
+	}
+	got = finalize(given)
+	require.Len(t, got, 1, "%v", got)
+	assert.Equal(t, []byte(anyenc.AppendAnyValue(nil, nil)), []byte(got[0].Start))
+	key := anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 4), "d1")
+	assert.True(t, got.Contains(key))
+	assert.Len(t, given, 3, "the list given keeps its bounds")
+	assert.True(t, keysOverlap(query.Bounds{point(9), point(1)}), "out of order")
+}

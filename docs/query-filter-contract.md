@@ -37,6 +37,21 @@ or the exported constructors (`NewComp`, `NewCompValue`, `NewInValue`):
    exist (pk namespace, scalar-proven indexes) or where the conjuncts are
    bound to one element by a value-form `$elemMatch` (item 15) — see the
    `TightIndexBounds` doc comment. Rules 1-3 apply to both channels.
+   A CUSTOM `Filter` answers to the superset rule and no more
+   (`query.CustomFilter`). Its bounds may come in any order and overlap,
+   hold nothing, share a buffer, or end at what is no whole value's
+   encoding (a bare type tag, a prefix): a plan takes a copy it can walk
+   (`query.CustomBounds`: clipped, sorted and merged, nothing empty, such
+   an endpoint read by the keys that begin with it, as a `$regex` prefix
+   is), and merges what overlaps only as index keys, once padded.
+   They are never the exact image of its matches: its residual filter stays
+   wherever an index covers its field (`query.IndexBoundsExact`). And a
+   bound of its that cuts one side of a field's range and still holds
+   whole-array keys provides no sort order over array data
+   (`qplanner.HoldsArrayKeys`): a document is in it through its whole-array
+   entry, its elements outside. Pinned by `TestCustomFilter`
+   (query/filter_test.go) and the `TestCustomFilter_*` tests
+   (test/index_query_test.go).
 
 Pinned by `query/filter_contract_test.go`: `TestFilterConcurrentReuse` (run
 under `-race`), `TestFilterOkAllocFree`, and
