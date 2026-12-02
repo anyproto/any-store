@@ -8,6 +8,9 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/internal/pipeperf"
+	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-store/v2/syncpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -666,6 +669,80 @@ func TestFtsPipeline_Explain(t *testing.T) {
 	assert.Contains(t, exp.Sql, "FtsSearch")
 }
 
+// In a $text query _score is the relevance of a match, whatever the document
+// stores under that name: an index over the stored field orders no sort by it
+// and bounds no filter on it.
+func TestFtsPipeline_StoredScoreField(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "score")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"_score"}},
+		anystore.IndexInfo{Fields: []string{"g", "_score"}}))
+	var vals []*anyenc.Value
+	for i := range 100 {
+		// The stored value runs against the relevance.
+		body := "london fog landing"
+		if i == 0 {
+			body = "london london tower"
+		}
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","_score":%d,"g":1,"k":%d,"body":%q}`, i, i, i, body)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	hints := []anystore.IndexHint{
+		{IndexName: "_score", Boost: 1_000_000_000}, {IndexName: "g,_score", Boost: 1_000_000_000},
+	}
+	for _, tc := range []struct {
+		filter string
+		sort   []any
+		want   string
+	}{
+		{`{"$text":{"$search":"london"}}`, sortArgs("-_score", "k"), "d000"},
+		{`{"$text":{"$search":"london"}}`, sortArgs("-_score"), "d000"},
+		{`{"$text":{"$search":"london"}}`, sortArgs("_score", "-k"), "d099"},
+		{`{"$text":{"$search":"london"},"g":1}`, sortArgs("g", "-_score"), "d000"},
+		// The relevance of every match lies far below the stored values.
+		{`{"$text":{"$search":"london"},"_score":{"$lt":50}}`, sortArgs("-_score", "k"), "d000"},
+	} {
+		name := fmt.Sprintf("filter=%s sort=%v", tc.filter, tc.sort)
+		for _, q := range []anystore.Query{
+			coll.Find(tc.filter).Sort(tc.sort...).Limit(1),
+			coll.Find(tc.filter).Sort(tc.sort...).Limit(1).IndexHint(hints...),
+		} {
+			ex, err := q.Explain(ctx)
+			require.NoError(t, err, name)
+			assert.NotContains(t, iteratorLine(t, ex), "_score)", name)
+			assert.Equal(t, []string{tc.want}, collectIdsString(t, q), "%s: %s", name, iteratorLine(t, ex))
+		}
+	}
+}
+
+// A path under _score lies under the relevance, a number: it reads nothing,
+// whatever the documents store there, and an index on it is not used.
+func TestFtsPipeline_StoredScorePath(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "scorepath")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"_score.x"}}))
+	var vals []*anyenc.Value
+	for i := range 200 {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","_score":{"x":%d},"k":%d,"body":"london fog"}`, i, 199-i, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	for _, sort := range [][]any{sortArgs("_score.x", "id"), sortArgs("_score.x", "k"), sortArgs("-_score.x", "id")} {
+		q := coll.Find(`{"$text":{"$search":"london"}}`).Sort(sort...).Limit(3).
+			IndexHint(anystore.IndexHint{IndexName: "_score.x", Boost: 1_000_000_000})
+		ex, err := q.Explain(ctx)
+		require.NoError(t, err)
+		assert.NotContains(t, iteratorLine(t, ex), "_score.x)", "sort=%v", sort)
+		// Every row ties on the missing path: the next sort field decides.
+		assert.Equal(t, []string{"d000", "d001", "d002"}, collectIdsString(t, q), "sort=%v: %s", sort, iteratorLine(t, ex))
+	}
+}
+
 func TestFtsPipeline_ScoreZeroForNonText(t *testing.T) {
 	fx, coll := ftsPipelineColl(t)
 	defer fx.finish()
@@ -965,4 +1042,302 @@ func TestFtsOps_RequiredClausesBudgetSpansSearchAndRequire(t *testing.T) {
 			assert.Equal(t, driverScores, scores, plan.name)
 		}
 	}
+}
+
+// A sort or a filter on a path under _score reads the relevance in every
+// plan and on every verb: a bounded write acts on the document the read
+// returns, and a count counts what the read yields.
+func TestFtsPipeline_ScorePathOnEveryVerb(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "scoreverbs")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"g"}}))
+	// The stored path runs against the ids.
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":"d000","g":0,"_score":{"x":2},"body":"alpha"}`),
+		anyenc.MustParseJson(`{"id":"d001","g":0,"_score":{"x":1},"body":"alpha"}`),
+		anyenc.MustParseJson(`{"id":"d002","g":1,"_score":{"x":0},"body":"alpha"}`)))
+	probe := anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000}
+	driver := anystore.IndexHint{IndexName: "g", Boost: -1_000_000_000}
+
+	mk := func(h anystore.IndexHint) anystore.Query {
+		return coll.Find(`{"$text":{"$search":"alpha"},"g":0}`).Sort("_score.x").Limit(1).IndexHint(h)
+	}
+	ex, err := mk(probe).Explain(ctx)
+	require.NoError(t, err)
+	require.Contains(t, iteratorLine(t, ex), "IndexScan(g)[bounds", ex.Plan)
+	require.Contains(t, iteratorLine(t, ex), "-> FtsProbe", ex.Plan)
+	// Every row ties on the missing path: the id decides.
+	assert.Equal(t, []string{"d000"}, collectIdsString(t, mk(probe)))
+	assert.Equal(t, []string{"d000"}, collectIdsString(t, mk(driver)))
+	res, err := mk(probe).Update(ctx, `{"$set":{"hit":1}}`)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Modified)
+	assert.Equal(t, []string{"d000"}, collectIdsString(t, coll.Find(`{"hit":1}`)))
+
+	// No relevance has the path: the stored one is not counted.
+	for _, h := range []anystore.IndexHint{probe, driver} {
+		q := coll.Find(`{"$text":{"$search":"alpha"},"g":0,"_score.x":{"$exists":true}}`).IndexHint(h)
+		n, err := q.Count(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, n, "boost=%d", h.Boost)
+		assert.Empty(t, collectIdsString(t, q), "boost=%d", h.Boost)
+	}
+}
+
+// With _score as the collection's primary key every index key ends in the
+// stored value, and the id bounds are its bounds: a $text query that sorts
+// or filters on _score uses neither.
+func TestFtsPipeline_ScorePrimaryKey(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "scorekey", anystore.CollectionOptions{PrimaryKey: "_score"})
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"g"}}))
+	var vals []*anyenc.Value
+	for i := range 100 {
+		// The key runs against the relevance: key 0 is the best match.
+		body := "london fog landing here"
+		if i == 0 {
+			body = "london london"
+		}
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"_score":%d,"g":1,"k":%d,"body":%q}`, i, i, body)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	first := func(q anystore.Query) (k int, n int) {
+		it, err := q.Iter(ctx)
+		require.NoError(t, err)
+		defer it.Close()
+		k = -1
+		for it.Next() {
+			if n++; n == 1 {
+				d, err := it.Doc()
+				require.NoError(t, err)
+				k = d.Value().GetInt("k")
+			}
+		}
+		require.NoError(t, it.Err())
+		return k, n
+	}
+	for _, tc := range []struct {
+		filter string
+		sort   []any
+		want   int
+	}{
+		// The least relevance, then k: not the least key.
+		{`{"$text":{"$search":"london"}}`, sortArgs("g", "_score", "k"), 1},
+		{`{"$text":{"$search":"london"}}`, sortArgs("g", "-_score", "k"), 0},
+		{`{"$text":{"$search":"london"}}`, sortArgs("_score", "k"), 1},
+		// Every relevance lies below 1: the filter keeps every match.
+		{`{"$text":{"$search":"london"},"_score":{"$lt":1}}`, sortArgs("g", "-_score", "k"), 0},
+		{`{"$text":{"$search":"london"},"_score":{"$lt":1}}`, sortArgs("k"), 0},
+	} {
+		name := fmt.Sprintf("filter=%s sort=%v", tc.filter, tc.sort)
+		for _, boost := range []int{0, 1_000_000_000} {
+			q := coll.Find(tc.filter).Sort(tc.sort...).IndexHint(anystore.IndexHint{IndexName: "g", Boost: boost})
+			ex, err := q.Explain(ctx)
+			require.NoError(t, err, name)
+			assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "FtsSearch"), "%s: %s", name, ex.Plan)
+			k, n := first(q)
+			assert.Equal(t, tc.want, k, "%s boost=%d", name, boost)
+			assert.Equal(t, 100, n, "%s boost=%d", name, boost)
+		}
+		n, err := coll.Find(tc.filter).Count(ctx)
+		require.NoError(t, err, name)
+		assert.Equal(t, 100, n, name)
+	}
+}
+
+// An index that holds a stored _score behind other fields serves a $text
+// query that does not read _score: its leading fields bound the scan.
+func TestFtsPipeline_ScoreIndexPrefix(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "scoreprefix")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"tenant", "_score"}}))
+	var vals []*anyenc.Value
+	for i := range 500 {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","tenant":%d,"_score":%d,"body":"alpha"}`, i, i, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	q := coll.Find(`{"$text":{"$search":"alpha"},"tenant":497}`)
+	ex, err := q.Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "IndexScan(tenant,_score)"), ex.Plan)
+	assert.Equal(t, []string{"d0497"}, collectIdsString(t, q))
+	// One that reads _score does not use it.
+	q = coll.Find(`{"$text":{"$search":"alpha"},"tenant":497,"_score":{"$lt":400}}`)
+	ex, err = q.Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "FtsSearch"), ex.Plan)
+	assert.Equal(t, []string{"d0497"}, collectIdsString(t, q))
+}
+
+// scoreAbove is a filter of the caller's own: the plan does not look into it.
+type scoreAbove struct{ min float64 }
+
+func (f scoreAbove) Ok(v *anyenc.Value, _ *syncpool.DocBuffer) bool {
+	return v.GetFloat64("_score") > f.min
+}
+func (f scoreAbove) IndexBounds(_ string, bs query.Bounds) query.Bounds { return bs }
+func (f scoreAbove) String() string                                     { return "scoreAbove" }
+
+// byScore is a sorter of the caller's own: it orders by _score, descending,
+// whatever field it declares.
+type byScore struct{}
+
+func (byScore) Fields() []query.SortField {
+	return []query.SortField{{Field: "k", Path: []string{"k"}}}
+}
+func (byScore) AppendKey(k anyenc.Tuple, v *anyenc.Value) anyenc.Tuple {
+	return k.AppendInverted((&anyenc.Arena{}).NewNumberFloat64(v.GetFloat64("_score")))
+}
+
+// A filter or a sorter of the caller's own may read _score: every plan gives
+// it the relevance, on every verb. A bounded write then acts on the rows the
+// read returns, not on the ones a stored field of that name would select.
+func TestFtsPipeline_CustomFilterAndSorterReadScore(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "customscore")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"g"}}))
+	const n = 160
+	var vals []*anyenc.Value
+	for i := range n {
+		// The stored value runs against the relevance: the last document
+		// matches best and stores the least.
+		body := "alpha " + strings.Repeat("beta ", n-i)
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","g":%d,"k":%d,"_score":%d,"body":%q}`, i, i/4, n-i, 1000-i, body)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	text := func() query.Filter { return query.MustParseCondition(`{"$text":{"$search":"alpha"}}`) }
+
+	// No relevance is above 100; every stored value is. The filter reads
+	// the field of the document it is given: at the root of the query, and
+	// under a key with no path.
+	for name, own := range map[string]query.Filter{
+		"at the root":                   scoreAbove{100},
+		"under a key with no path":      query.Key{Filter: scoreAbove{100}},
+		"under a pointer to such a key": &query.Key{Filter: scoreAbove{100}},
+	} {
+		filtered := func() anystore.Query {
+			return coll.Find(query.And{text(), query.MustParseCondition(`{"g":0}`), own}).Sort("k").Limit(1).
+				IndexHint(anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000})
+		}
+		ex, err := filtered().Explain(ctx)
+		require.NoError(t, err, name)
+		require.Contains(t, iteratorLine(t, ex), "-> FtsProbe", "%s: %s", name, ex.Plan)
+		assert.Empty(t, collectIdsString(t, filtered()), name)
+		count, err := filtered().Count(ctx)
+		require.NoError(t, err, name)
+		assert.Zero(t, count, name)
+		res, err := filtered().Delete(ctx)
+		require.NoError(t, err, name)
+		assert.Zero(t, res.Matched, name)
+		left, err := coll.Find(nil).Count(ctx)
+		require.NoError(t, err, name)
+		assert.Equal(t, n, left, name)
+	}
+
+	// The best match of the first group, not its highest stored value.
+	sorted := func() anystore.Query {
+		return coll.Find(query.And{text(), query.MustParseCondition(`{"g":0}`)}).Sort(byScore{}).Limit(1).
+			IndexHint(anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000})
+	}
+	ex, err := sorted().Explain(ctx)
+	require.NoError(t, err)
+	require.Contains(t, iteratorLine(t, ex), "-> FtsProbe", ex.Plan)
+	assert.Equal(t, []string{"d003"}, collectIdsString(t, sorted()))
+	upd, err := sorted().Update(ctx, `{"$set":{"hit":1}}`)
+	require.NoError(t, err)
+	assert.Equal(t, 1, upd.Modified)
+	assert.Equal(t, []string{"d003"}, collectIdsString(t, coll.Find(`{"hit":1}`)))
+}
+
+// A count orders nothing: a sort on _score does not keep it from an index
+// that holds the stored field behind others.
+func TestFtsPipeline_CountIgnoresTheSortForScore(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "countscore")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"tenant", "_score"}}))
+	var vals []*anyenc.Value
+	for i := range 500 {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","tenant":%d,"_score":%d,"body":"alpha"}`, i, i, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	qplannerEnableCounters(t)
+	for _, by := range []string{"tenant", "_score", "_score.x"} {
+		pipeperf.Reset()
+		n, err := coll.Find(`{"$text":{"$search":"alpha"},"tenant":497}`).Sort(by).Count(ctx)
+		require.NoError(t, err, by)
+		assert.Equal(t, 1, n, by)
+		// The tenant's one entry, read from the index.
+		assert.Equal(t, uint64(1), qplannerSnapshot().Planner.IndexYields, by)
+	}
+}
+
+// neverAfter is a filter of the caller's own: it matches no row, and keeps
+// the index entries the plan had read when it was first asked.
+type neverAfter struct{ first *int64 }
+
+func (f neverAfter) Ok(*anyenc.Value, *syncpool.DocBuffer) bool {
+	if *f.first < 0 {
+		*f.first = int64(qplannerSnapshot().Planner.IndexYields)
+	}
+	return false
+}
+func (f neverAfter) IndexBounds(_ string, bs query.Bounds) query.Bounds { return bs }
+func (f neverAfter) String() string                                     { return "neverAfter" }
+
+// A write without a window orders nothing. Under $text it gives a filter
+// each row's relevance as the row comes, a filter on _score and one of the
+// caller's own alike, and ranks no result before the first of them.
+func TestFtsPipeline_UnorderedWriteStreams(t *testing.T) {
+	const n = 400
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "unordered")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"g"}}))
+	var vals []*anyenc.Value
+	for i := range n {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","g":0,"_score":-1,"body":"alpha"}`, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	probe := anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000}
+	matching := func(residual ...query.Filter) anystore.Query {
+		and := query.And{query.MustParseCondition(`{"$text":{"$search":"alpha"}}`), query.MustParseCondition(`{"g":0}`)}
+		return coll.Find(append(and, residual...)).IndexHint(probe)
+	}
+	qplannerEnableCounters(t)
+	for name, residual := range map[string]func(first *int64) []query.Filter{
+		"a filter of the caller's own": func(first *int64) []query.Filter { return []query.Filter{neverAfter{first}} },
+		"a filter on _score": func(first *int64) []query.Filter {
+			return []query.Filter{query.MustParseCondition(`{"_score":{"$gt":0}}`), neverAfter{first}}
+		},
+	} {
+		first := int64(-1)
+		pipeperf.Reset()
+		res, err := matching(residual(&first)...).Delete(ctx)
+		require.NoError(t, err, name)
+		assert.Zero(t, res.Matched, name)
+		// The index entry of the first row: the plan probes along the index.
+		assert.Equal(t, int64(1), first, name)
+	}
+	// Each row is given its own relevance, not the stored field: every
+	// row's is above zero.
+	res, err := matching(scoreAbove{0}).Update(ctx, `{"$set":{"hit":1}}`)
+	require.NoError(t, err)
+	assert.Equal(t, n, res.Matched)
 }

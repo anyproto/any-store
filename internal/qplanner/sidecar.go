@@ -9,13 +9,18 @@ package qplanner
 // internal/vivf's u32fmap and the FTS read path's ftsScoreAcc, adapted to
 // variable-length byte keys.
 type FloatSidecar struct {
-	hash  []uint64 // cached FNV-1a of the slot's key
-	koff  []uint32 // key start in arena
-	klen  []uint32 // key length; 0 = empty slot (docIds are never empty)
-	val   []float64
-	arena []byte
-	mask  uint32
-	n     int
+	// Latest keeps the value set last and no other: for a plan whose every
+	// reader asks for a row's value before the next row's is set.
+	Latest  bool
+	last    []byte
+	lastVal float64
+	hash    []uint64 // cached FNV-1a of the slot's key
+	koff    []uint32 // key start in arena
+	klen    []uint32 // key length; 0 = empty slot (docIds are never empty)
+	val     []float64
+	arena   []byte
+	mask    uint32
+	n       int
 }
 
 // fnv1a64 hashes key with FNV-1a (inlined to keep the hot path
@@ -40,6 +45,10 @@ func (s *FloatSidecar) init(size int) {
 
 // Set inserts or updates key's value. The key bytes are copied.
 func (s *FloatSidecar) Set(key []byte, v float64) {
+	if s.Latest {
+		s.last, s.lastVal = append(s.last[:0], key...), v
+		return
+	}
 	if s.klen == nil {
 		s.init(64)
 	}
@@ -69,6 +78,9 @@ func (s *FloatSidecar) Set(key []byte, v float64) {
 
 // Get returns key's value and whether it is present.
 func (s *FloatSidecar) Get(key []byte) (float64, bool) {
+	if s.Latest {
+		return s.lastVal, len(s.last) > 0 && string(s.last) == string(key)
+	}
 	if s.n == 0 {
 		return 0, false
 	}

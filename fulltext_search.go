@@ -1288,6 +1288,96 @@ func ftsSorter(s query.Sort) query.Sort {
 	return s
 }
 
+// readsScore reports whether the filter or the sort reads the field _score or
+// a path under it: in a $text query, the relevance. A filter or a sorter of
+// the caller's own may read any field: it is taken to read this one.
+func readsScore(f query.Filter, s query.Sort) bool {
+	if s != nil {
+		if callersSort(s) {
+			return true
+		}
+		for _, sf := range s.Fields() {
+			// A field with no path sorts by the whole document.
+			if sf.Field == qplanner.ScoreField || len(sf.Path) == 0 || sf.Path[0] == qplanner.ScoreField {
+				return true
+			}
+		}
+	}
+	return filterReadsField(f, qplanner.ScoreField)
+}
+
+// callersSort reports whether the sort holds a sorter of the caller's own:
+// one that is no query.SortField, relevance sort or list of those, and
+// builds its key its own way.
+func callersSort(s query.Sort) bool {
+	switch v := s.(type) {
+	case *query.SortField, query.TextScoreSort, *query.TextScoreSort:
+		return false
+	case query.Sorts:
+		for _, e := range v {
+			if callersSort(e) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// filterReadsField reports whether the filter reads the document's field, or
+// a path under it: through a key on it, or through a condition that is given
+// the document itself, at the root or under a key with no path, and reads
+// every field of it. A filter this package does not know is such a one. A
+// key nested in another reads below that one's path, never the document's
+// own field.
+func filterReadsField(f query.Filter, field string) bool {
+	switch v := f.(type) {
+	case nil, query.All, *query.All, query.Text, *query.Text, query.Knn, *query.Knn:
+		// No value read.
+		return false
+	case query.And:
+		return anyReadsField(v, field)
+	case *query.And:
+		return anyReadsField(*v, field)
+	case query.Or:
+		return anyReadsField(v, field)
+	case *query.Or:
+		return anyReadsField(*v, field)
+	case query.Nor:
+		return anyReadsField(v, field)
+	case *query.Nor:
+		return anyReadsField(*v, field)
+	case query.Not:
+		return filterReadsField(v.Filter, field)
+	case *query.Not:
+		return filterReadsField(v.Filter, field)
+	case query.Key:
+		return keyReadsField(v, field)
+	case *query.Key:
+		return keyReadsField(*v, field)
+	}
+	// A condition on the value it is given, here the document: every field.
+	return true
+}
+
+// keyReadsField is filterReadsField for a key: its path decides, and with no
+// path its filter is given the document.
+func keyReadsField(k query.Key, field string) bool {
+	if len(k.Path) == 0 {
+		return filterReadsField(k.Filter, field)
+	}
+	return k.Path[0] == field
+}
+
+func anyReadsField(fs []query.Filter, field string) bool {
+	for _, c := range fs {
+		if filterReadsField(c, field) {
+			return true
+		}
+	}
+	return false
+}
+
 // findTextFilter locates the $text predicate in a parsed filter. v1 supports a
 // $text only at the top level or directly inside an $and (AND context); a $text
 // nested under $or/$nor/$not/Key is rejected. Returns (text, found, error).

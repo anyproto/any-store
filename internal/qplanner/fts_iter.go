@@ -64,6 +64,10 @@ type FtsQuerySpec struct {
 	// the public iterator's Score(). Count/Update/Delete plans never read
 	// scores, so they skip the sidecar entirely.
 	NeedScores bool
+	// Ranked is true when the relevance order of an unsorted result is read:
+	// the public iterator's. A count and a write without a window order
+	// nothing, whatever reads the scores.
+	Ranked bool
 }
 
 // FtsIter is the source iterator for a full-text query. On first Next it runs

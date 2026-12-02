@@ -111,9 +111,10 @@ func buildTextPlan(params *PlanParams) *Plan {
 
 	// Rank mode: relevance order must be reproduced by a probe plan — the
 	// order is observable (public iterator, or a bounded write selecting rows
-	// by it). Count and unbounded writes are set-invariant and stream.
+	// by it). Count and unbounded writes are set-invariant and stream, a
+	// filter that reads the score included: it is given each row's.
 	rankMode := params.Sorter == nil && !params.CountOnly &&
-		(params.Limit > 0 || params.Offset > 0 || spec.NeedScores)
+		(params.Limit > 0 || params.Offset > 0 || spec.Ranked)
 
 	probeDocCost := CostFtsProbeDoc + stats.ProbeTerms*CostFtsProbeTerm
 

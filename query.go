@@ -366,9 +366,19 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 			return nil, nil, err
 		}
 		// The score sidecar/decoration is needed by the public iterator, or by
-		// a residual that reads the _score virtual field on any verb.
-		ftsSpec.NeedScores = opts.needSidecars || filterRefsField(ftsResidual, qplanner.ScoreField) ||
-			sortRefsField(q.sort, qplanner.ScoreField)
+		// a residual or a sort that reads the _score virtual field, or a path
+		// under it, on any verb: every plan then reads the relevance there,
+		// not what the document stores. The sort is the one the verb plans
+		// with: a count, and a write without a window, order nothing.
+		scoreRead := readsScore(ftsResidual, q.writeSorter(opts))
+		ftsSpec.NeedScores = opts.needSidecars || scoreRead
+		ftsSpec.Ranked = opts.needSidecars
+		scoreKey := scoreRead && q.c.primaryKey == qplanner.ScoreField
+		if scoreKey {
+			// The primary key is the stored field: its bounds are not the
+			// relevance's.
+			idBounds = nil
+		}
 		// countOnly is sound without ordering: FtsIter emits one aggregate per
 		// doc (duplicate-free), and the distinct count is order-invariant.
 		sorter := ftsSorter(q.writeSorter(opts))
@@ -395,7 +405,7 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 			NoExplain:  !opts.wantCandidates,
 			Fts:        ftsSpec,
 		}
-		probePossible, perr := q.fillProbeInputs(btx, s, ftsResidual, sorter != nil, opts, params)
+		probePossible, perr := q.fillProbeInputs(btx, s, ftsResidual, sorter != nil, opts, params, scoreRead, scoreKey)
 		if perr != nil {
 			return nil, nil, perr
 		}
@@ -445,7 +455,7 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 			NoExplain:  !opts.wantCandidates,
 			Vector:     vspec,
 		}
-		if _, err = q.fillProbeInputs(btx, s, residual, false, opts, params); err != nil {
+		if _, err = q.fillProbeInputs(btx, s, residual, false, opts, params, false, false); err != nil {
 			return nil, nil, err
 		}
 		plan = qplanner.BuildPlan(params)
@@ -1119,7 +1129,14 @@ func (q *collQuery) Explain(ctx context.Context) (explain Explain, err error) {
 // skips the whole assembly: the unrestricted hot shape pays nothing over the
 // pre-CBO driver path. Explain (wantCandidates) always assembles, for its
 // index report.
-func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual query.Filter, needSort bool, opts planOpts, params *qplanner.PlanParams) (probePossible bool, err error) {
+//
+// scoreRead says a $text query's filter or sort reads _score: the relevance
+// the plan computes for a document, not what the document stores. An index
+// whose key holds the stored field then neither bounds that filter nor
+// orders that sort, and is no candidate: one over _score or a path under it,
+// and every index when the stored field is the primary key each key ends in
+// (scoreKey).
+func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual query.Filter, needSort bool, opts planOpts, params *qplanner.PlanParams, scoreRead, scoreKey bool) (probePossible bool, err error) {
 	idFixed := len(params.IDBounds) > 0 && qplanner.AllBoundsFixed(params.IDBounds)
 	hasResidual := residual != nil && !isAllQueryFilter(residual)
 	if !idFixed && !hasResidual && !needSort && !opts.wantCandidates {
@@ -1129,6 +1146,12 @@ func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual q
 	probePossible = idFixed
 	if params.TotalDocs, err = q.docCountForPlan(params.Ctx, btx, s, idxs); err != nil {
 		return false, err
+	}
+	switch {
+	case scoreKey:
+		idxs = nil
+	case scoreRead:
+		idxs = withoutScoreIndexes(idxs)
 	}
 	if len(idxs) > 0 {
 		// As in compilePlan: no sort fields for a plan that sorts nothing.
@@ -1148,6 +1171,33 @@ func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual q
 		}
 	}
 	return probePossible, nil
+}
+
+// withoutScoreIndexes drops the indexes over the field _score or a path
+// under it.
+func withoutScoreIndexes(idxs []*index) []*index {
+	overScore := func(idx *index) bool {
+		for _, path := range idx.cboInfo.FieldPaths {
+			if len(path) > 0 && path[0] == qplanner.ScoreField {
+				return true
+			}
+		}
+		return false
+	}
+	for i, idx := range idxs {
+		if !overScore(idx) {
+			continue
+		}
+		kept := make([]*index, 0, len(idxs)-1)
+		kept = append(kept, idxs[:i]...)
+		for _, idx := range idxs[i+1:] {
+			if !overScore(idx) {
+				kept = append(kept, idx)
+			}
+		}
+		return kept
+	}
+	return idxs
 }
 
 // ftsIndexName returns the index a $text predicate resolves to (the first

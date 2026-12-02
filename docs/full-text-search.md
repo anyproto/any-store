@@ -235,6 +235,13 @@ q := coll.Find(`{"$text":{"$search":"crash"}}`).
 
 `Iterator.Score()` returns the row's BM25 score (0 for non-`$text` queries).
 
+In a `$text` query the name `_score` is the relevance, in the filter and in
+the sort, for reads, counts and writes alike: a field the documents store
+under that name is not read, and a query that filters or sorts on `_score`
+uses no index on it or on a path under it. A filter or a sorter of your own
+(`query.Filter`, `query.Sort`) reads the relevance there as well. A document
+returned by a sorted query carries `_score` as an unsorted one does.
+
 ### Sorting and pagination
 
 With no sort (or the `{$meta:"textScore"}` relevance sort) results stream in

@@ -5218,3 +5218,47 @@ func TestSelectivityForIndex_MultiPoint(t *testing.T) {
 	idx.Bounds = mustParseBounds("a", `{"a":1}`)
 	assert.InDelta(t, 5.0/20000, selectivityForIndex(idx, 20000), 1e-9)
 }
+
+// A sidecar that keeps the value set last and no other, for a plan that
+// reads each row's value before the next one's is set.
+func TestFloatSidecar_Latest(t *testing.T) {
+	s := &FloatSidecar{Latest: true}
+	_, ok := s.Get([]byte("a"))
+	assert.False(t, ok)
+	for i := range 1000 {
+		key := []byte(fmt.Sprintf("doc%04d", i))
+		s.Set(key, float64(i))
+		v, ok := s.Get(key)
+		require.True(t, ok)
+		require.Equal(t, float64(i), v)
+	}
+	_, ok = s.Get([]byte("doc0000"))
+	assert.False(t, ok, "an earlier row's value is gone")
+	assert.Nil(t, s.klen, "no table is built")
+	assert.LessOrEqual(t, cap(s.last), 64)
+}
+
+// A $text plan that orders nothing and feeds no public iterator reads each
+// row's score once, as the row comes: its sidecar keeps that one. The public
+// iterator and a sort read scores again later, and keep them all.
+func TestBuildPlan_ScoresOfAStream(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		spec   FtsQuerySpec
+		sorted bool
+		latest bool
+	}{
+		{"a write that orders nothing", FtsQuerySpec{NeedScores: true}, false, true},
+		{"the public iterator", FtsQuerySpec{NeedScores: true, Ranked: true}, false, false},
+		{"a sorted write", FtsQuerySpec{NeedScores: true}, true, false},
+		{"no score read", FtsQuerySpec{}, false, false},
+	} {
+		params := &PlanParams{Fts: &tc.spec, TotalDocs: 100, Filter: query.MustParseCondition(`{"g":1}`)}
+		if tc.sorted {
+			params.Sorter = mustParseSort("g")
+		}
+		plan := BuildPlan(params)
+		require.NotNil(t, plan, tc.name)
+		assert.Equal(t, tc.latest, plan.Scores != nil && plan.Scores.Latest, tc.name)
+	}
+}

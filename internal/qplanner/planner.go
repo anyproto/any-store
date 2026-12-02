@@ -413,7 +413,14 @@ func BuildPlan(params *PlanParams) *Plan {
 	// or the probe (FtsProbeIter) form; buildTextPlan costs both against the
 	// query's other access paths and picks the cheapest.
 	if params.Fts != nil {
-		return buildTextPlan(params)
+		plan := buildTextPlan(params)
+		// A plan that orders nothing and feeds no public iterator reads
+		// each row's score once, as the row comes: it keeps that one, not
+		// the score of every match it met.
+		if fts := params.Fts; fts.NeedScores && !fts.Ranked && params.Sorter == nil && plan.Scores == nil {
+			plan.Scores = &FloatSidecar{Latest: true}
+		}
+		return plan
 	}
 
 	needSort := params.Sorter != nil
