@@ -4611,3 +4611,30 @@ func TestIndex_SharedArray_NonObjectElement(t *testing.T) {
 		}
 	}
 }
+
+// A $regex prefix that ends in a NUL is a whole value and the 0xFF that
+// continues it. On a descending multikey index a document that holds that
+// value beside a match is found walking the index either way.
+func TestIndex_RegexPrefixEndingInNulDescending(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "nulprefix")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"g"}},
+		anystore.IndexInfo{Fields: []string{"-g"}}))
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":"both","g":["a","a\u0000b"]}`),
+		anyenc.MustParseJson(`{"id":"one","g":"a\u0000c"}`),
+		anyenc.MustParseJson(`{"id":"plain","g":"a"}`)))
+	filter := query.MustParseCondition(`{"g":{"$regex":"^a\\x00"}}`)
+	for _, index := range []string{"g", "-g"} {
+		hinted := func() anystore.Query {
+			return coll.Find(filter).IndexHint(anystore.IndexHint{IndexName: index, Boost: 1_000_000_000})
+		}
+		assert.Equal(t, []string{"both", "one"}, collectIdsString(t, hinted().Sort("g")), index)
+		assert.Equal(t, []string{"one", "both"}, collectIdsString(t, hinted().Sort("-g")), index)
+		count, err := hinted().Count(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 2, count, index)
+	}
+}

@@ -3019,11 +3019,24 @@ func transformReverseBounds(bs query.Bounds) query.Bounds {
 		// adjacent-value keys can enter the scan and are rejected by the
 		// residual FilterIter. Any future exactness-based residual elision
 		// must therefore treat prefix-derived bounds as INEXACT.
+		//
+		// One prefix has no successor form: a whole value and the 0xFF that
+		// continues it across a NUL (a $regex prefix that ends in one). Its
+		// successor is inv(value)‖0x01, the least key of the value itself,
+		// which the 0x01 pad then admits to the dedup's bounds while the scan
+		// stops short of every entry of the value: a document elected on
+		// that element was dropped. The keys from such a prefix on are the
+		// keys past the value's own, so it is the exclusive Start at the
+		// value, whose pad separates exactly those.
 		startEdge, endEdge := false, false
 		if b.StartInclude && len(b.Start) > 0 && anyenc.ValidateRaw(b.Start) != nil {
-			nb.End = prefixSuccessor(nb.End)
+			if n := len(b.Start) - 1; b.Start[n] == 0xff && anyenc.ValidateRaw(b.Start[:n]) == nil {
+				nb.End = nb.End[:n:n]
+			} else {
+				nb.End = prefixSuccessor(nb.End)
+				endEdge = len(b.Start) == 1 // a bare tag's successor is exact as-is
+			}
 			nb.EndInclude = false
-			endEdge = len(b.Start) == 1 // a bare tag's successor is exact as-is
 		}
 		// The mirror image for an EXCLUSIVE ascending End that is a bare type
 		// tag — a bracket edge (Comp.IndexBounds: $gt X ends at <next tag>) or

@@ -984,6 +984,21 @@ func TestTransformReverseBounds_PrefixStart(t *testing.T) {
 	wantEnd[len(wantEnd)-1]++
 	assert.Equal(t, anyenc.Tuple(wantEnd), bs[0].End)
 	assert.False(t, bs[0].EndInclude)
+
+	// A whole value and the 0xFF that continues it across a NUL, the prefix
+	// of ^a\x00, has no successor form: its successor is the least key of
+	// the value itself. It maps as the exclusive Start at the value does.
+	nul := query.MustParseCondition(`{"name":{"$regex":"^a\\x00"}}`).IndexBounds("name", nil)
+	require.Len(t, nul, 1)
+	require.Equal(t, anyenc.Tuple(append(append([]byte{}, v...), 0xff)), nul[0].Start)
+	bs = padReverseBounds(transformReverseBounds(nul))
+	require.Len(t, bs, 1)
+	assert.Equal(t, padReverseBounds(transformReverseBounds(query.Bounds{{Start: v}}))[0].End, bs[0].End)
+	assert.False(t, bs[0].EndInclude)
+	// The value's own least key lies outside, a continuation's inside: the
+	// dedup elects no entry the scan stops short of.
+	assert.False(t, bs.Contains(append(invertBytes(v), 0x01)))
+	assert.True(t, bs.Contains(append(invertBytes(anyenc.AppendAnyValue(nil, "a\x00b")), 0x01)))
 }
 
 func TestPrefixSuccessor(t *testing.T) {
