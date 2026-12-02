@@ -14,6 +14,7 @@ import (
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/syncpool"
 	"github.com/anyproto/any-store/v2/query"
 )
 
@@ -353,4 +354,104 @@ func TestCtxScan_TextFlushInTxEnds(t *testing.T) {
 	n, err = coll.Find(`{"c":{"$gt":1}}`).Count(ctx)
 	require.NoError(t, err)
 	require.Zero(t, n)
+}
+
+// endsOnOk is a filter of the caller's own: it ends a context the first time
+// it is asked, and matches every row.
+type endsOnOk struct{ cancel context.CancelFunc }
+
+func (f endsOnOk) Ok(*anyenc.Value, *syncpool.DocBuffer) bool         { f.cancel(); return true }
+func (f endsOnOk) IndexBounds(_ string, bs query.Bounds) query.Bounds { return bs }
+func (f endsOnOk) String() string                                     { return "endsOnOk" }
+
+// endsOnFields is a sorter of the caller's own: it ends a context the n-th
+// time its fields are read.
+type endsOnFields struct {
+	cancel context.CancelFunc
+	left   *int
+}
+
+func (s endsOnFields) Fields() []query.SortField {
+	if *s.left--; *s.left == 0 {
+		s.cancel()
+	}
+	return []query.SortField{{Field: "k", Path: []string{"k"}}}
+}
+func (s endsOnFields) AppendKey(k anyenc.Tuple, v *anyenc.Value) anyenc.Tuple {
+	return k.Append(v.Get("k"))
+}
+
+// A write reads its rows, then changes them. A context that ended while it
+// read begins no change, however few rows the plan read: a plan that reads
+// the limit's rows polls its context nowhere after its start.
+func TestCtxScan_WriteEndsAfterItsRead(t *testing.T) {
+	const n = 1200
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "writeends")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"g"}},
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	for start := 0; start < n; start += 400 {
+		var vals []*anyenc.Value
+		for i := start; i < start+400; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","g":%d,"k":%d,"c":0,"body":"alpha"}`, i, i/2, n-i)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	unchanged := func(name string) {
+		t.Helper()
+		count, err := coll.Find(nil).Count(ctx)
+		require.NoError(t, err, name)
+		require.Equal(t, n, count, name)
+		count, err = coll.Find(`{"c":{"$gt":0}}`).Count(ctx)
+		require.NoError(t, err, name)
+		require.Zero(t, count, name)
+	}
+	for _, sort := range [][]any{{"g"}, {"g", "k"}} {
+		for _, update := range []bool{true, false} {
+			name := fmt.Sprintf("sort=%v update=%v", sort, update)
+			cctx, cancel := context.WithCancel(ctx)
+			q := coll.Find(endsOnOk{cancel}).Sort(sort...).Limit(1)
+			if update {
+				_, err = q.Update(cctx, `{"$inc":{"c":1}}`)
+			} else {
+				_, err = q.Delete(cctx)
+			}
+			cancel()
+			require.ErrorIs(t, err, context.Canceled, name)
+			unchanged(name)
+		}
+	}
+	// And one that ended while the write changed its rows keeps none of the
+	// changes: a modifier ends it at the last row.
+	for _, sort := range [][]any{{"g"}, {"g", "k"}} {
+		cctx, cancel := context.WithCancel(ctx)
+		_, err = coll.Find(nil).Sort(sort...).Limit(1).Update(cctx, query.ModifyFunc(
+			func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				cancel()
+				v.Set("c", a.NewNumberInt(1))
+				return v, true, nil
+			}))
+		cancel()
+		require.ErrorIs(t, err, context.Canceled, "%v", sort)
+		unchanged(fmt.Sprintf("modifier, sort=%v", sort))
+	}
+	// A $text write, its context ended at any read of its sort's fields.
+	for at := 1; at <= 8; at++ {
+		name := fmt.Sprintf("fields read %d", at)
+		cctx, cancel := context.WithCancel(ctx)
+		left := at
+		_, err = coll.Find(`{"$text":{"$search":"alpha"}}`).Sort(endsOnFields{cancel, &left}).Limit(1).Delete(cctx)
+		ended := cctx.Err() != nil
+		cancel()
+		if !ended {
+			// The write read its fields fewer times, and deleted its row.
+			require.NoError(t, err, name)
+			require.Greater(t, at, 1, name)
+			break
+		}
+		require.ErrorIs(t, err, context.Canceled, name)
+		unchanged(name)
+	}
 }

@@ -838,7 +838,18 @@ func (q *collQuery) bulkWrite(ctx context.Context, mutate func(wtx WriteTx, btWt
 	}
 	closePlan()
 
+	// A ctx that ended while the rows were read begins no change: a plan
+	// that reads a few rows polls it nowhere after its start.
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	if err = mutate(tx, btWtx, s, buf, ids, &result); err != nil {
+		return
+	}
+	// And one that ended while the rows were changed keeps none of the
+	// changes: the mutation loop polls it once per bulkCtxCheckEvery ids, a
+	// modifier can end it at the last.
+	if err = ctx.Err(); err != nil {
 		return
 	}
 	if result.Modified > 0 {
