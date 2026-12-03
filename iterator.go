@@ -26,10 +26,16 @@ import (
 // new place, or miss it. A plan that collects its result before yielding
 // it — a sort the planner runs in memory, a $knn probe — yields what it
 // collected: a document inserted since is not visited, one deleted since
-// makes its Doc fail with ErrDocNotFound. The $knn search over the vector
-// index collects its candidates the same way and skips one deleted since:
-// it yields the first k that remain, fewer once they run out. Doc returns
-// the document as Next read it. To mutate every matched document once,
+// makes its Doc fail with ErrDocNotFound. A sort that an index orders in
+// part (TopK(n,group) in Explain) has collected the group it is yielding and
+// at most the first row of the next one; past those rows it is its index
+// scan. An index scan that orders the sort, whole or in part, was chosen for
+// the documents the iterator opened on: one inserted since with an array in
+// the scan's field is yielded at the index entry the scan meets, which need
+// not be its place in the sort. The $knn search over the vector index
+// collects its candidates the same way and skips one deleted since: it
+// yields the first k that remain, fewer once they run out. Doc returns the
+// document as Next read it. To mutate every matched document once,
 // collect the ids during iteration and mutate after Close — any-store's
 // own Query.Update/Delete do exactly that internally — or use those verbs
 // directly. Through the same transaction, Drop, DropIndex and

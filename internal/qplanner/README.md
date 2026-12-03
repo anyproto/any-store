@@ -107,6 +107,120 @@ Cost = (S × CostIndexSeek) + (S × CostDocFetch) + (S × CostFilter)
 No sort cost since the index provides order. With covering filter fields the
 seek term becomes `S × CostSeqRead` and only `S × coverSel` rows are fetched.
 
+**Group-wise sort (an index that orders a sort prefix, under a LIMIT)**:
+`Sort(m, name).Limit(n)` over an index on `m` is a partial match: the scan
+yields the rows in runs of equal `m` (groups), the `SortIter` above it sorts
+one group at a time by the rest of the key, and the scan ends with the group
+that fills the limit. Such an index is a Plan C candidate, and a bounded
+Plan B seek on it keeps its order too.
+
+The plan sorts in groups only inside a gate (`gateGroupSort`). Outside it
+the candidate is priced and run as it is without the feature, its rows
+sorted whole:
+
+- the query returns rows under a `Limit`: not a count, not an offset alone;
+- the sort is made of standard fields (`StandardSort`), and each field of
+  the matched run reads the document along the index field's own path;
+- the filter holds no filter of the caller's own and no `$text` or `$knn`
+  clause, and the query has no primary-key bounds;
+- the index is proven to hold one entry per document (`ScalarProven`: the
+  query layer reads the proof for a partial match only when every other
+  condition holds), it is not sparse over a path through objects, a sparse
+  index holds every document the filter can match, and the
+  candidate is neither a lookup of points nor the `[ordered]` second
+  candidate of its index. Several points (a cover lookup among them) are
+  rated by the first of them, and one point that pins every grouping field
+  leaves one group, whose sort is the whole sort;
+- the candidate's bounds are one range or two, the pieces of a `$ne`: a scan
+  of more pays a seek for each, which the plan does not charge;
+- the candidate's bounds carry the whole filter (`boundsCarryFilter`): every
+  field the filter names lies in the bound prefix, under a predicate whose
+  bounds are its exact image. Every entry the scan reads is then a row, and
+  the limit ends the scan where the plan locates it. A residual filter would
+  end it where the plan rates that residual to pass, and a field no index
+  rates is rated by a default.
+
+Group-wise candidates are priced in a second round, after every other
+candidate. One whose scan could not cost less than the best of those even if
+it read only the entries the limit needs (or its whole range, when that is
+less) is not located: it reads neither its index nor its sketch, is listed
+at the default group size, and is never chosen. A query that another plan
+serves at least as cheaply pays the proof read and nothing else, and its
+plan is the one it has without the feature.
+
+```
+G = entries in a group                 // groupScan
+S = entries read until the finished groups hold (LIMIT + OFFSET) / scanSel
+  = Located + 1                                     // Located: the entries through the end
+                                                    // of the group that holds the last of them
+  = Located + ceil(rest / RestG) × RestG + 1 + Max  past the entries the tree is read for
+  = Population                                      when the sketch rates the range to hold no more
+SortCost = (rows / g) × boundedSortCost(g, TopK) + min(g, TopK) × CostMaterialize
+           // rows and g: the entries of S and of G that pass the residual
+```
+`G` is 1 for a unique full key, and otherwise the sketch's size-biased mean group
+(`IndexSketch.GroupProfile`: the second frequency moment over the entry
+count, which stays accurate once values outnumber buckets). Without a sketch
+it is SQLite's default for an index with no statistics (10 rows for the
+first column, one fewer per column down to 5).
+
+A LIMIT reads the groups at the scan's entry side, not average ones, so
+the entry that holds the limit's last row is located on the index tree
+(`groupStat.read`, once per plan, candidate and need): from the scan's
+first entry the cursor skips ahead to the last of the entries the limit
+needs (`(LIMIT + OFFSET) / scanSel`, 1024 at most), a leaf at a time in
+steps that grow from 4, and the group it lands in is read to its end. The
+index holds one entry per document, so the entry that far in is the row
+that far in. A whole index, or the range of one point, that the sketch
+rates to hold no more entries than the limit needs is read whole wherever
+its groups end: nothing is located for it. The scan
+ends there too: the row that fills the limit arms the
+`GroupStop` above the scan, and the first entry of another group is read
+and not fetched. A field most documents lack is then priced right in both
+directions: its ascending sort starts with the documents that lack it and
+costs that whole group, its descending sort starts at the distinct values.
+A rare value that sorts just before a heavy one costs the heavy group, and
+groups that hold the limit's rows stop the scan before it.
+
+What the probe reads is bounded (`probeBudget`): 64 leaves, counting the
+leaves its cursor leaves and the keys it reads, a leaf per 4096 bytes of
+them. A key longer than a leaf is read as far as its leaf holds it
+(`Cursor.KeyLocal`), none of its overflow pages, and ends the probe; where
+what was read of it is the beginning of a bound's edge as well, the bound
+holds it, as the seek that compared the whole key found. A shorter key that
+spills is read with its overflow pages. The plan's context ends the probe
+as it ends a scan, and its error ends the plan: the verb returns it
+(`Plan.CtxErr`).
+The probe's own seeks are few: one per bound it enters, one per piece of the
+located group in another bound than its entry's, and a few more where a walk
+runs past the tree's first or last entry and seeks back onto it (one per
+step it halves there, ten at most); what a seek compares on its way down is
+the btree's and is not counted. The group is counted from the located
+entry, on along the scan and back against it, when its ends lie within 1024
+entries: the step that leaves the group is halved until its last entry is
+found. A longer one is sized by the sketch: the count of the bucket its
+prefix falls in is its entries and those of the values that share the
+bucket, so it bounds the group from above. A bound that holds fewer entries
+than the limit needs is counted and the next one entered, as the scan
+enters it; the pieces of the located group in the bound before its entry
+are that group's too. The bounds are padded as the scan's chain pads them:
+the endpoint the scan enters at whatever its length, the far one unless it
+is longer than a leaf. A walk out of
+budget is located where it ended and the rest of the need priced from the
+sketch, as a need past 1024 entries is; what it could not count of the
+group before that entry is taken as nothing for the group's size and as
+everything the scan read for the need behind the group. A range holds at
+least the entries the probe met in it, whatever it was rated at.
+
+A need the probe does not count to its end (a limit or an offset past 1024
+entries, a walk out of budget) is located as far as it was counted and the
+rest priced from the sketch: whole groups of `RestG`, the mean group without
+the fullest bucket, plus that bucket whole unless the located group falls in
+it; `G` is then the located group or `RestG`. The heaviest group may begin
+right where the count ended, and a scan priced without it would fetch it at
+random where a full scan reads the collection in sequence. One group that
+holds every row never beats the full scan.
+
 ---
 
 ### Iterator Types
@@ -129,9 +243,10 @@ Source (leaf) → Transform → Transform → ... → Root
 
 | Iterator | Description |
 |---|---|
+| `GroupStop` | Sits right above the `IndexIter` in the seek and scan chains of a group-wise sort, and in no other chain. Passes every entry on until the sort arms it, then ends the stream at the first entry whose leading index fields differ from those of the entry yielded last, without yielding it. |
 | `FetchIter` | Wraps an index iterator, fetches full documents by docId from data namespace. |
 | `FilterIter` | Evaluates a `query.Filter` predicate on fetched documents. |
-| `SortIter` | Collects upstream results and sorts in memory. When `TopK > 0`, uses a max-heap of size K to keep only the smallest K entries — O(N log K) instead of O(N log N), with O(K) entry memory instead of O(N). |
+| `SortIter` | Collects upstream results and sorts in memory. When `TopK > 0`, uses a max-heap of size K to keep only the smallest K entries — O(N log K) instead of O(N log N), with O(K) entry memory instead of O(N). With `GroupFields > 0` the source orders the leading sort fields: it sorts one group of equal leading fields at a time and stops reading once the groups it yielded hold `TopK` rows. |
 | `LimitIter` | Skips `Offset` results, returns at most `Limit` results. |
 | `CanonicalKeyDedupIter` | Removes duplicate hits from single-field multi-key indexes by emitting each doc only at its canonical (min/max) in-bound array value. O(1) memory, streaming. |
 | `SeenSetDedupIter` | Removes duplicate docId hits via a hash-set. O(distinct_results) memory. Used for compound multi-key indexes where canonical-key selection across compound tuples is non-trivial. |
@@ -184,6 +299,8 @@ This reduces the final sort from O(N log N) to O(K log K) and keeps the entries 
 
 **Index Scan (sort covered)**: `IndexIter → FetchIter → [FilterIter] → [DedupIter] → [LimitIter]`
 
+**Index Scan (sort prefix covered)**: `IndexIter → GroupStop → [IndexFilterIter] → FetchIter → [FilterIter] → [DedupIter] → SortIter(group) → LimitIter`
+
 `DedupIter` is one of `CanonicalKeyDedupIter` (single-field) or `SeenSetDedupIter` (compound); see the Multi-Key Index Deduplication section above.
 
 ---
@@ -223,7 +340,7 @@ The `IndexSketch` (`sketch.go`) is a frequency sketch using `xxhash/v2` for card
 
 - **Buckets**: `[]uint64` of configurable size (default 1024)
 - **Hashing**: `bucket = xxhash.Sum64(encodedValue) % size`
-- **API**: `Increment`, `Decrement`, `Estimate`, `MarshalBinary`, `MarshalCompressed`, `UnmarshalBinary`, `Reset`
+- **API**: `Increment`, `Decrement`, `Estimate`, `GroupProfile`, `InFullest`, `MarshalBinary`, `MarshalCompressed`, `UnmarshalBinary`, `Reset`
 - **Storage**: Persisted under `stat_data:<coll>:<index>` in the `_system` namespace. Two encodings, and `UnmarshalBinary` reads both from any file:
   - `SK02` (`MarshalBinary`): every counter as 8 bytes, 8 KB per index field. Written to files of schema format 5, which releases before v2.5.0 open: they read any other bytes as legacy bucket counts. Also written, in any file, for a sketch above 131,072 buckets.
   - `SK03` (`MarshalCompressed`): per level, the counters as byte planes up to the widest count, under an S2 block. About 100 bytes for a near-empty sketch and 1 to 1.5 KB per level for a saturated one, so a row stays on a format 6 leaf up to three saturated levels. Written to files of schema format 6.
