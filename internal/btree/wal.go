@@ -53,6 +53,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/cpu"
 )
 
 // DiagReuseFrames and DiagAppendFrames are diagnostic counters incremented
@@ -744,15 +746,12 @@ func (wi *walIndex) shmCleanupFromFrame(target, maxFrame uint32) {
 		if err != nil {
 			continue
 		}
-		pgnoBase, nEntry, iZero := htSegmentInfo(seg)
+		pgnoBase, _, iZero := htSegmentInfo(seg)
 		if target <= iZero {
 			// Trailing segment: every frame indexed here is > target. Zero both
 			// aPgno and aHash wholesale. The preceding `target == iZero` case
 			// means this segment's aPgno[0] == frame (iZero+1) > target.
-			for i := 0; i < nEntry; i++ {
-				binary.LittleEndian.PutUint32(region[pgnoBase+i*4:], 0)
-			}
-			clear(region[htHashArrayOff : htHashArrayOff+htNSlot*2])
+			clear(region[pgnoBase:])
 			continue
 		}
 		shmCleanupHashSegment(region, seg, target)
@@ -1214,8 +1213,8 @@ func (wi *walIndex) close(isLastClient bool) error {
 //	Region 0: [header 136B][aPgno 4062x4B][aHash 8192x2B] = 32768 bytes
 //	Region i: [aPgno 4096x4B][aHash 8192x2B] = 32768 bytes
 //
-// aPgno[idx] stores the page number for the frame at position (iZero + idx + 1).
-// aHash is a linear-probing hash table: hash(pgno) -> (idx+1), where 0 = empty.
+// aPgno[idx] stores the page number for frame (iZero + idx + 1) as a native uint32.
+// aHash is a linear-probing table of native uint16 slots: hash(pgno) -> (idx+1), where 0 = empty.
 
 // htFrameSegIdx returns the segment (region) index and entry index for a frame number.
 func htFrameSegIdx(frame uint32) (seg int, idx int) {
@@ -1460,7 +1459,7 @@ func (wi *walIndex) shmHashGet(pgno, maxFrame, minFrame uint32) (uint32, error) 
 			// reads them.
 			frame := iZero + uint32(entry)
 			if frame <= maxFrame && frame >= minFrame && int(entry) <= nEntry &&
-				binary.LittleEndian.Uint32(region[pgnoBase+(int(entry)-1)*4:]) == pgno &&
+				binary.NativeEndian.Uint32(region[pgnoBase+(int(entry)-1)*4:]) == pgno &&
 				frame > bestFrame {
 				bestFrame = frame
 			}
@@ -1544,11 +1543,14 @@ var errShmSegmentMissing = errors.New("btree: wal-index segment missing")
 // bit offset in it. Go has no 16-bit atomics, so the slots, which are
 // 16-bit, are loaded and stored through the aligned word that holds two of
 // them (aHash starts at a multiple of 4 in a region whose start is aligned).
-// Slots are little-endian, as everywhere in this file: the even slot is the
-// word's low half on the little-endian machines the shared wal-index is
-// built for.
+// The even slot is first in memory, so it occupies the high half of a
+// big-endian word and the low half of a little-endian word.
 func htSlotWord(region []byte, h int) (*uint32, uint) {
-	return (*uint32)(unsafe.Pointer(&region[htHashArrayOff+(h&^1)*2])), uint(h&1) * 16
+	half := h & 1
+	if cpu.IsBigEndian {
+		half = 1 - half
+	}
+	return (*uint32)(unsafe.Pointer(&region[htHashArrayOff+(h&^1)*2])), uint(half) * 16
 }
 
 // htSlotLoad reads hash slot h, as walFindFrame does with AtomicLoad
@@ -2625,12 +2627,12 @@ func (w *wal) recoverLocked() error {
 		_, _, iZero := htSegmentInfo(seg)
 		idx := int(frame-iZero) - 1
 		pgnoOff := htPgnoOffset(seg, idx)
-		binary.LittleEndian.PutUint32(region[pgnoOff:], pgno)
+		binary.NativeEndian.PutUint32(region[pgnoOff:], pgno)
 		h := int(pgno*htHash1) & (htNSlot - 1)
 		for range htNSlot {
 			slotOff := htHashArrayOff + h*2
-			if binary.LittleEndian.Uint16(region[slotOff:]) == 0 {
-				binary.LittleEndian.PutUint16(region[slotOff:], uint16(idx+1))
+			if binary.NativeEndian.Uint16(region[slotOff:]) == 0 {
+				binary.NativeEndian.PutUint16(region[slotOff:], uint16(idx+1))
 				return
 			}
 			h = (h + 1) & (htNSlot - 1)

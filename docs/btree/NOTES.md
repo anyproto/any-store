@@ -405,7 +405,7 @@ pointer arithmetic (wal.go).
 Both implementations use the same SHM layout:
 - Region 0: WAL index header (two copies of WalIndexHdr + WalCkptInfo) + hash tables
 - Region N: Hash tables mapping page numbers to WAL frame positions
-- Hash table: 4096 page-number entries + 8192-slot linear-probing hash (prime 383)
+- Each hash segment stores page numbers as native-endian 32-bit integers and 8192 native-endian 16-bit hash slots (multiplier 383). The first segment has room for 4062 page numbers after the header, and later segments have room for 4096.
 
 | Aspect | SQLite | Go |
 |--------|--------|-----|

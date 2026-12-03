@@ -14,13 +14,13 @@ type walIterator struct {
 }
 
 type walSegment struct {
-	pages []byte   // aPgno, little-endian uint32s
+	pages []byte   // aPgno, native-endian uint32s
 	order []uint16 // indexes into pages, sorted and deduplicated
 	first uint32   // one-based frame number for pages[0:4]
 }
 
 func (s walSegment) pgno(slot uint16) uint32 {
-	return binary.LittleEndian.Uint32(s.pages[int(slot)*4:])
+	return binary.NativeEndian.Uint32(s.pages[int(slot)*4:])
 }
 
 // newWalIterator mirrors walIteratorInit (SQLite 3.53 src/wal.c:1948-2010).

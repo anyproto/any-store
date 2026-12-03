@@ -1,6 +1,8 @@
 package btree
 
 import (
+	"bytes"
+	"encoding/binary"
 	stderrors "errors"
 	"fmt"
 	"os"
@@ -548,6 +550,42 @@ func TestWalIteratorSegments(t *testing.T) {
 			delete(want, pgno)
 		}
 		require.Empty(t, want)
+	}
+}
+
+func TestCheckpointNativeWalIndexAfterRecovery(t *testing.T) {
+	writer, db := openWalForDedupTest(t)
+	frames := []page{
+		{pgno: 0x0101, data: bytes.Repeat([]byte{0x11}, int(writer.pageSize))},
+		{pgno: 0x0102, data: bytes.Repeat([]byte{0x22}, int(writer.pageSize))},
+		{pgno: 0x0102, data: bytes.Repeat([]byte{0x33}, int(writer.pageSize))},
+	}
+	commitPage(t, writer, frames[0].pgno, frames[0].data)
+	commitPage(t, writer, frames[1].pgno, frames[1].data)
+	require.NoError(t, writer.close(true)) // discard the index so open rebuilds it from the WAL
+
+	w := newWal(writer.path, writer.pageSize)
+	require.NoError(t, w.open())
+	t.Cleanup(func() { _ = w.close(true) })
+	commitPage(t, w, frames[2].pgno, frames[2].data)
+
+	region, err := w.index.shm.region(0, false)
+	require.NoError(t, err)
+	for slot, p := range frames {
+		frame := uint32(slot + 1)
+		assert.Equal(t, p.pgno, binary.NativeEndian.Uint32(region[htPgnoOffset(0, slot):]))
+		assert.Equal(t, frame, mustShmHashGet(t, w.index, p.pgno, frame, 1))
+	}
+
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointTruncate, nil))
+	info, err := w.file.Stat()
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
+	got := make([]byte, w.pageSize)
+	for _, p := range []page{frames[0], frames[2]} {
+		_, err := db.ReadAt(got, int64(p.pgno-1)*int64(w.pageSize))
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(p.data, got), "payload of database page %d", p.pgno)
 	}
 }
 

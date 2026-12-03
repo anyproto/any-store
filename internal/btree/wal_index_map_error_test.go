@@ -125,7 +125,7 @@ func TestWalIndexMapError_LookupsFail(t *testing.T) {
 	require.NoError(t, err)
 	seg, idx := htFrameSegIdx(mx)
 	require.Equal(t, 1, seg)
-	pgno := binary.LittleEndian.Uint32(region[htPgnoOffset(seg, idx):]) // the last commit's last page
+	pgno := binary.NativeEndian.Uint32(region[htPgnoOffset(seg, idx):]) // the last commit's last page
 	frame, err := wi.get(pgno, mx, 1)
 	require.NoError(t, err)
 	require.Equal(t, mx, frame)
