@@ -147,8 +147,9 @@ func TestWalIndexMapError_ChangedSaltsAreMetBeforeTheIterator(t *testing.T) {
 // tearHeader rewrites one copy of the wal-index header (0 the first, 1 the
 // second) with change applied, as a writer between its two copies leaves it
 // (walIndexWriteHdr writes the second copy first, wal.c:942-954). The header
-// is whole again when the test ends, or when the returned function is
-// called.
+// is whole again when the returned function is called, or when the test
+// ends if it was not: the saved bytes are written back once, never over a
+// header published since.
 func tearHeader(t *testing.T, wi *walIndex, copyNo int, change func(*WalIndexHdr)) (mend func()) {
 	t.Helper()
 	region, err := wi.shm.region(0, false)
@@ -157,7 +158,13 @@ func tearHeader(t *testing.T, wi *walIndex, copyNo int, change func(*WalIndexHdr
 	require.True(t, valid)
 	raw := region[copyNo*walIndexHdrSize : (copyNo+1)*walIndexHdrSize]
 	saved := bytes.Clone(raw)
-	mend = func() { copy(raw, saved) }
+	mended := false
+	mend = func() {
+		if !mended {
+			mended = true
+			copy(raw, saved)
+		}
+	}
 	t.Cleanup(mend)
 	change(&hdr)
 	hdr.computeCksum()
@@ -201,16 +208,27 @@ func atCheckpointRead0(t *testing.T, f func()) (ran *bool) {
 // the log is copied.
 //
 // The copy is then a partial checkpoint's: with the live header unreadable
-// the frontier may have moved (mxFrameUnknown), so the database file is not
-// truncated to the committed size, as SQLite does not truncate when
-// mxSafeFrame is not the live mxFrame (wal.c:2322). The next checkpoint
-// that copies the whole log under a whole header truncates.
+// the frontier may have moved (authoritativeMxFrame is mxFrameUnknown), so
+// the database file is not truncated to the committed size, as SQLite does
+// not truncate when mxSafeFrame is not the live mxFrame (wal.c:2322). What
+// is asserted of it: both backfill counters at the checkpoint's frontier,
+// and the file's size unchanged, that is, no truncate. The database sync is
+// behind the same authoritativeMxFrame test and is not observed here. The
+// next checkpoint, which goes on from that nBackfill in the same log under
+// a whole header, truncates.
 func TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint(t *testing.T) {
 	for _, failing := range []bool{true, false} {
 		db, fail, restore := mapErrorDB(t)
 		t.Cleanup(restore)
 		p := db.pager
 		wi := p.wal.index
+		// The database closes on the header of its last commit, not on
+		// one the test's undo tore again.
+		t.Cleanup(func() {
+			hdr, valid := wi.readHeader()
+			require.True(t, valid, "the test left a torn header to the close")
+			require.Equal(t, wi.mxCommitFrame.LoadLocal(), hdr.mxFrame)
+		})
 		mx, nPage := wi.mxCommitFrame.LoadPos()
 		dbSize := func() int64 {
 			info, err := p.file.Stat()
@@ -221,12 +239,20 @@ func TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint(t *testing.T) {
 		grown := int64(nPage+10) * int64(p.pageSize)
 		require.NoError(t, p.file.Truncate(grown))
 
+		// A reader of the last commit, on one of slots 1-4: it does not
+		// hold the backfill back, and while it is there no writer starts
+		// the log over.
+		rtx, err := db.BeginRead()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rtx.Rollback() })
+		require.NotZero(t, rtx.walSlot, "setup: the reader's snapshot is in the log")
+
 		var mend func()
 		ran := atCheckpointRead0(t, func() { mend = tearHeader(t, wi, 1, aCommit) })
 		if failing {
 			fail()
 		}
-		err := p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
+		err = p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
 		restore()
 		require.True(t, *ran, "setup: the hook ran")
 		mend()
@@ -242,11 +268,19 @@ func TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint(t *testing.T) {
 		}
 		requireReadSlot0Free(t, wi)
 
-		// The header is whole: the next checkpoint with frames to copy
-		// truncates the file to the committed size.
+		// The header is whole. A commit appends to the same log (the
+		// reader keeps it from being started over), and the next checkpoint
+		// goes on from the nBackfill the torn one left and truncates the
+		// file to the committed size.
+		resumeAt := wi.liveNBackfill()
 		restartPut(t, db, 1, 2, 5)
+		require.NoError(t, rtx.Rollback())
+		require.Equal(t, resumeAt, wi.liveNBackfill(), "setup: the log was not started over")
+		require.Equal(t, grown, dbSize())
 		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		appended := mx
 		mx, nPage = wi.mxCommitFrame.LoadPos()
+		require.Greater(t, mx, appended, "setup: the commit's frames follow the old ones")
 		require.Equal(t, mx, wi.liveNBackfill())
 		require.Equal(t, int64(nPage)*int64(p.pageSize), dbSize())
 		restartCheck(t, db, 0, 1, 2)
