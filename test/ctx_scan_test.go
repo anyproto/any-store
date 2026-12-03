@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -105,6 +106,55 @@ func TestCtxScan_SortCollects(t *testing.T) {
 	require.ErrorIs(t, it.Err(), context.Canceled)
 	require.NoError(t, it.Close())
 	slotFree(t, fx)
+}
+
+// A group-wise sort collects one group of its index scan at a time, so the
+// scan's polling ends it between groups: the groups collected before the
+// poll trips are yielded.
+func TestCtxScan_GroupSortPolls(t *testing.T) {
+	fx, coll := newScanFixture(t)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "a", Fields: []string{"a"}}))
+	mk := func() anystore.Query {
+		return coll.Find(nil).Sort("a", "-id").Limit(scanDocs).
+			IndexHint(anystore.IndexHint{IndexName: "a", Boost: 1_000_000})
+	}
+	// The plan's own reads of the index poll the context first.
+	planned := newTrippingCtx(ctx, math.MaxInt32)
+	_, err := mk().Explain(planned)
+	require.NoError(t, err)
+	tc := newTrippingCtx(ctx, planned.polls.Load()+8)
+	it, err := mk().Iter(tc)
+	require.NoError(t, err)
+	require.Contains(t, fmt.Sprint(it), "IndexScan(a)")
+	require.Contains(t, fmt.Sprint(it), ",group)")
+	n := 0
+	for it.Next() {
+		n++
+	}
+	require.ErrorIs(t, it.Err(), context.Canceled)
+	require.Positive(t, n, "the groups read before the poll trips are yielded")
+	require.Zero(t, n%(scanDocs/100), "whole groups only")
+	require.Less(t, n, scanDocs)
+	require.NoError(t, it.Close())
+	slotFree(t, fx)
+}
+
+// Explain reads the indexes of the plans it prices, a group-wise candidate's
+// under a LIMIT among them: a context that ends at any of its polls ends it.
+func TestCtxScan_ExplainEnds(t *testing.T) {
+	_, coll := newScanFixture(t)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "a", Fields: []string{"a"}}))
+	mk := func() anystore.Query { return coll.Find(nil).Sort("a", "-id").Limit(10) }
+	whole := newTrippingCtx(ctx, math.MaxInt32)
+	ex, err := mk().Explain(whole)
+	require.NoError(t, err)
+	require.Contains(t, ex.Plan, ",group)")
+	polls := whole.polls.Load()
+	require.Greater(t, polls, int32(2))
+	for after := int32(1); after <= polls; after++ {
+		_, err := mk().Explain(newTrippingCtx(ctx, after))
+		require.ErrorIs(t, err, context.Canceled, "tripped at poll %d of %d", after, polls)
+	}
 }
 
 func TestCtxScan_Count(t *testing.T) {
@@ -273,4 +323,73 @@ func TestCtxScan_TxContextEndedBeginsNothing(t *testing.T) {
 	n, err := coll.Find(`{"id": -1}`).Count(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+}
+
+// A context that ends a read the plan makes of an index ends the verb with
+// its error. The plan priced without that read is not run: a bounded write
+// writes nothing.
+func TestCtxScan_PlanReadEnds(t *testing.T) {
+	// Small groups: the plan's one row is read without another poll, so
+	// only the plan's own polls end the call.
+	const docs = 400
+	fx := newFixture(t, &anystore.Config{ReadConcurrency: 1})
+	coll, err := fx.CreateCollection(ctx, "planread")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "a", Fields: []string{"a"}}))
+	vals := make([]*anyenc.Value, 0, docs)
+	for i := range docs {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"a":%d}`, i, i/2)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	mk := func() anystore.Query { return coll.Find(nil).Sort("a", "-id").Limit(1) }
+	ex, err := mk().Explain(ctx)
+	require.NoError(t, err)
+	require.Contains(t, ex.Plan, ",group)")
+	count := func(filter any) int {
+		n, err := coll.Find(filter).Count(ctx)
+		require.NoError(t, err)
+		return n
+	}
+
+	for _, verb := range []struct {
+		name string
+		run  func(c context.Context) error
+		// did checks what the one run that was not cancelled did, after
+		// every cancelled one.
+		did func()
+	}{
+		{"iter", func(c context.Context) error {
+			it, err := mk().Iter(c)
+			if err != nil {
+				return err
+			}
+			for it.Next() {
+			}
+			err = it.Err()
+			_ = it.Close()
+			return err
+		}, func() {}},
+		{"update", func(c context.Context) error {
+			_, err := mk().Update(c, `{"$inc":{"c":1}}`)
+			return err
+		}, func() {
+			require.Equal(t, 1, count(`{"c":1}`))
+			require.Equal(t, 0, count(`{"c":{"$gt":1}}`))
+		}},
+		{"delete", func(c context.Context) error {
+			_, err := mk().Delete(c)
+			return err
+		}, func() {
+			require.Equal(t, docs-1, count(nil))
+		}},
+	} {
+		whole := newTrippingCtx(ctx, math.MaxInt32)
+		require.NoError(t, verb.run(whole), verb.name)
+		polls := whole.polls.Load()
+		require.Greater(t, polls, int32(2), verb.name)
+		for after := int32(1); after <= polls; after++ {
+			require.ErrorIs(t, verb.run(newTrippingCtx(ctx, after)), context.Canceled, "%s tripped at poll %d of %d", verb.name, after, polls)
+		}
+		verb.did()
+	}
 }
