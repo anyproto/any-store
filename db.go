@@ -142,12 +142,11 @@ type DB interface {
 	// discarding this database. A file at path encrypted with another key
 	// is ErrWrongKey, as at Open.
 	//
-	// Backup never removes the file at path. If it fails before the copy is
-	// committed, the destination's transaction is rolled back: a destination
-	// that existed keeps its content, a new one is an empty database. The
-	// copy is committed in one step at the end; an error after that (the
-	// copy's own bookkeeping, or closing it, was busy or failed) leaves the
-	// completed copy in the file.
+	// Backup never removes the file at path. A rollback before commit leaves
+	// an existing destination as it was and a new destination empty. The
+	// copy commits in one step. Subsequent bookkeeping errors leave that
+	// transaction committed. An I/O error committing or closing the
+	// destination can leave the persistence of the copy uncertain.
 	Backup(ctx context.Context, path string) (err error)
 
 	// ReadTx starts a new read-only transaction.
@@ -186,7 +185,9 @@ type DB interface {
 	// fails with ErrDBIsClosed and its Rollback returns nil; the Rollback
 	// of a WriteTx opened inside it returns ErrDBIsClosed. A Commit that
 	// runs while Close does may commit the transaction or fail with
-	// ErrDBIsClosed.
+	// ErrDBIsClosed. On a file-backed DB with Durability.Sentinel enabled,
+	// if the commit enters publication first, Close waits for it to report
+	// the write to the sentinel tracker. If Close wins, the commit rolls back.
 	//
 	// Close must not be called from code that runs inside a step of storage
 	// work, on the goroutine doing that step: it would wait for itself.
@@ -422,9 +423,6 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 			_ = ds.btreeDB.Close()
 			return nil, err
 		}
-		if config.DisableCheckpointOnClose && config.Durability.Sentinel && !config.InMemory {
-			ds.commitBeforeClose = new(sync.Mutex)
-		}
 	}
 
 	// Bring range indexes older releases built up to the current format
@@ -453,8 +451,8 @@ type db struct {
 	systemNS           *btree.Namespace
 	recoveryController *durability.Controller
 
-	// On a handle that retains the WAL and tracks dirty writes, Close waits
-	// for a publishing commit to set its sentinel before stopping the tracker.
+	// A publishing commit reports its write before Close stops tracking.
+	// Even a handle with the default close policy can leave the WAL to a peer.
 	commitBeforeClose *sync.Mutex
 
 	syncPool *syncpool.SyncPool
@@ -1617,8 +1615,7 @@ func (db *db) Backup(ctx context.Context, path string) (err error) {
 	if testBackupCopiedHook != nil {
 		testBackupCopiedHook()
 	}
-	// The copy is committed. What follows is bookkeeping on it: an error
-	// from here on leaves the completed copy in the file.
+	// This bookkeeping runs after the transaction that committed the copy.
 	//
 	// The copy is a database of its own for the format settled record (see
 	// dropFormatSettled).
@@ -1972,6 +1969,9 @@ func (db *db) doReadTx(ctx context.Context, do func(tx *btree.ReadTx) error) err
 	return tx.Commit()
 }
 
+// testHookCloseWaitingCommit runs when Close reaches the sentinel commit gate.
+var testHookCloseWaitingCommit func()
+
 func (db *db) Close() error {
 	if !db.closed.CompareAndSwap(false, true) {
 		return ErrDBIsClosed
@@ -1994,6 +1994,9 @@ func (db *db) Close() error {
 
 	if gate := db.commitBeforeClose; gate != nil {
 		// closed is already set. Later commits roll back at the gate.
+		if testHookCloseWaitingCommit != nil {
+			testHookCloseWaitingCommit()
+		}
 		gate.Lock()
 		gate.Unlock()
 	}
@@ -2004,14 +2007,11 @@ func (db *db) Close() error {
 	return db.closeBtree()
 }
 
-// closeBtree closes the btree and clears the durability sentinel when that
-// close checkpointed the whole log as the last client of the file. The
-// sentinel goes inside the btree close, after the checkpoint and while the
-// close still holds the exclusive DB-file lock, so no other process can open
-// the file and commit before it is gone. A close that is not the last runs no
-// checkpoint and leaves the sentinel set: the commits of this handle and of
-// the handles still attached can be in the log alone, and if those processes
-// are killed the next open must run the quick check.
+// closeBtree clears the shared durability marker when the last handle
+// checkpoints the whole WAL. The callback runs under the exclusive DB-file
+// lock so another process cannot attach and commit before removal. A close
+// that retains the WAL leaves the marker untouched. A flush or a successful
+// quick check can already have cleared it.
 func (db *db) closeBtree() error {
 	var onCheckpointed func()
 	if db.recoveryController != nil {
@@ -2040,6 +2040,7 @@ func (db *db) createRecoveryController(ctx context.Context, path string) (*durab
 	// persists anything: it gets no sentinel file.
 	if db.config.Durability.Sentinel && !db.config.InMemory {
 		opts.Sentinel = sentinel.New(path)
+		db.commitBeforeClose = new(sync.Mutex)
 	}
 	controller := durability.NewController(opts)
 

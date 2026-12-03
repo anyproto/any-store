@@ -4855,6 +4855,7 @@ func (p *pager) databaseIsUnmoved() bool {
 
 // close closes the pager, WAL, and database file.
 // By default the last client checkpoints the WAL and truncates it before closing.
+// See sqlite3PagerClose (pager.c:4187-4194) and sqlite3WalClose (wal.c:2522-2555).
 // DRIFT: last-client close truncates -wal to zero but never unlinks it (SQLite deletes) See docs/btree/NOTES.md#drift-55-wal-file-truncated-but-never-unlinked-on-last-client-close
 func (p *pager) close() error {
 	p.mu.Lock()
@@ -4868,8 +4869,8 @@ func (p *pager) close() error {
 			// InMemory: no peers, always last.
 			isLastClient = true
 		case p.disableCheckpointOnClose:
-			// sqlite3PagerClose passes a NULL buffer to sqlite3WalClose.
-			// Skip the exclusive lock, checkpoint and sidecar cleanup.
+			// SQLITE_NoCkptOnClose leaves the buffer NULL (pager.c:4187-4194),
+			// skipping the exclusive lock, checkpoint and sidecar deletion.
 		case !p.databaseIsUnmoved():
 			// databaseIsUnmoved gate: matches SQLite's sqlite3PagerClose
 			// (pager.c:4189-4191), which passes a non-NULL buffer to
@@ -5034,8 +5035,8 @@ func (p *pager) close() error {
 		openDBs.CompareAndDelete(p.registryKey, p)
 		p.registryKey = ""
 	}
-	if p.disableCheckpointOnClose && walCloseErr != nil {
-		// DRIFT: report retained WAL close errors. See docs/btree/NOTES.md#drift-retained-wal-close-errors
+	if !p.inMemory && !p.closeCheckpointed && walCloseErr != nil {
+		// DRIFT: report retained WAL close errors. See docs/btree/NOTES.md#drift-2026-12-03-1-retained-wal-close-errors
 		return errors.Join(walCloseErr, err)
 	}
 	return err

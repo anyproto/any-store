@@ -5038,19 +5038,15 @@ func (w *wal) close(isLastClient bool) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	var firstErr error
+	var indexErr, fileErr error
 	if w.index != nil {
-		if err := w.index.close(isLastClient); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		indexErr = w.index.close(isLastClient)
 	}
 	if w.file != nil {
-		if err := w.file.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		fileErr = w.file.Close()
 		w.file = nil
 	}
-	return firstErr
+	return errors.Join(indexErr, fileErr)
 }
 
 // walFrameChecksum computes a frame's checksum for validation (exported for testing).

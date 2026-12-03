@@ -212,3 +212,49 @@ func TestDisableCheckpointOnClose(t *testing.T) {
 	require.NotEqual(t, mainBefore, read(path), "the default last close backfills the commit")
 	require.NoFileExists(t, path+".lock")
 }
+
+func TestDurabilitySentinel_CloseBeforeCommitRollsBack(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+	cfg := &Config{DisableCheckpointOnClose: true, Durability: DurabilityConfig{Sentinel: true}}
+	d, err := Open(ctx, path, cfg)
+	require.NoError(t, err)
+	c, err := d.CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	require.NoError(t, d.Flush(ctx, 0, FlushModeCheckpointTruncate))
+
+	tx, err := d.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, c.Insert(tx.Context(), anyenc.MustParseJson(`{"id":"pending"}`)))
+	_, err = d.CreateCollection(tx.Context(), "pending")
+	require.NoError(t, err)
+
+	// Close has rejected new commits but has yet to tear down the writer.
+	// The attempted commit has to roll back both its data and schema changes.
+	waiting, resume := make(chan struct{}), make(chan struct{})
+	testHookCloseWaitingCommit = func() { close(waiting); <-resume }
+	t.Cleanup(func() { testHookCloseWaitingCommit = nil })
+	closed := make(chan error, 1)
+	go func() { closed <- d.Close() }()
+	select {
+	case <-waiting:
+	case <-closed:
+		t.Fatal("Close returned before it reached the commit gate")
+	}
+	commitErr := tx.Commit()
+	close(resume)
+	require.NoError(t, <-closed)
+	testHookCloseWaitingCommit = nil
+	require.ErrorIs(t, commitErr, ErrDBIsClosed)
+	require.NoFileExists(t, path+".lock")
+
+	d, err = Open(ctx, path, cfg)
+	require.NoError(t, err)
+	c, err = d.OpenCollection(ctx, "docs")
+	require.NoError(t, err)
+	_, err = c.FindId(ctx, "pending")
+	require.ErrorIs(t, err, ErrDocNotFound)
+	_, err = d.OpenCollection(ctx, "pending")
+	require.ErrorIs(t, err, ErrCollectionNotFound)
+	require.NoError(t, d.Close())
+}

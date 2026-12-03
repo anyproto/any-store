@@ -2908,27 +2908,14 @@ feature that callers tuning checkpoint behavior should be aware of.
 <a id="drift-55-wal-file-truncated-but-never-unlinked-on-last-client-close"></a>
 ### Drift: WAL File Truncated But Never Unlinked On Last Client Close
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `db.go:*DB.Close` (`internal/btree/wal.go:3876-3882`),
-  `pager.go:*pager.close` (`pager.go:3308` (truncate call) and `wal.go:3876-3882`
-  (truncateFile)).
+- **Affected functions:** `pager.go:*pager.close` (pager.go:4981), `wal.go:*wal.truncateFile` (wal.go:5027).
 
-SQLite's `sqlite3WalClose`, after a successful checkpoint under the EXCLUSIVE DB-file lock,
-deletes the `-wal` file in its default non-persistent-WAL mode: it queries
-`SQLITE_FCNTL_PERSIST_WAL` and, if the result is not `1`, sets `isDelete = 1`
-(`wal.c:2522-2526`) and unlinks the file via `sqlite3OsDelete(pWal->pVfs, pWal->zWalName, 0)`
-(`wal.c:2541-2545`); only the persistent-WAL branch (`bPersist==1 && mxWalSize>=0`) instead
-truncates the WAL to zero via `walLimitSize`. The Go `pager.close` path
-(`pager.go:3308`) calls `truncateFile` (`wal.go:3876-3882`), truncating the WAL to zero
-length but never unlinking it. The consequence is that after the last client closes, a
-zero-length `-wal` file is left behind on disk rather than being removed as stock SQLite would
-do; this is benign in operation but diverges from SQLite's default file-lifecycle cleanup.
-
-With `DisableCheckpointOnClose`, both engines skip the exclusive-lock attempt and retain the WAL. SQLite’s `sqlite3PagerClose` passes a null buffer to `sqlite3WalClose`, which closes the WAL and unmaps its index with deletion disabled. [SQLite pager](https://github.com/sqlite/sqlite/blob/2bcdb878590e9eb6acc928bfa6314d787040cdd3/src/pager.c#L4250-L4255) · [SQLite WAL close](https://github.com/sqlite/sqlite/blob/2bcdb878590e9eb6acc928bfa6314d787040cdd3/src/wal.c#L2611-L2646)
-
-<a id="drift-retained-wal-close-errors"></a>
-### Drift: Errors closing a retained WAL
-
-SQLite’s pager discards the result of WAL close. An any-store handle that opted out of the checkpoint returns a WAL teardown error after releasing the database file and its open registration. A VFS can persist buffered writes in `File.Close`, and the retained WAL can hold the only copy of a committed page.
+After a successful checkpoint under the exclusive database-file lock, SQLite's
+`sqlite3WalClose` checks `SQLITE_FCNTL_PERSIST_WAL`. By default it sets `isDelete`
+(wal.c:2532-2540) and deletes the WAL (wal.c:2555-2559). With persistent WAL and a
+non-negative size limit it truncates the file to zero (wal.c:2541-2548). On a successful
+default last-client close, any-store calls `truncateFile`, leaving a zero-length WAL on disk.
+With the close checkpoint disabled, both engines retain the WAL at its existing length.
 
 <a id="drift-58-wal-read-begin-backoff-off-by-one"></a>
 ### Drift: WAL Read Begin Backoff Off By One
@@ -5037,3 +5024,14 @@ SQLite opens a b-tree on a root of 1: `btreeCursor` refuses only a root below 1 
 `resolveNamespace` refuses a namespace whose root is outside 2..N, where N is the database's size, with `ErrCorrupt` when the name is resolved: 1 with 0 and with a root past N. Page 1 is the root of the master table, which holds the namespaces' names and roots, and `CreateNamespace` gives every namespace a page of its own. A namespace on page 1 is damage: a check of it would walk the master table and pass, and a write to it would put its records among the namespaces'.
 
 Tests: `TestGetNamespace_RootOfTheMasterIsCorrupt` (`db_test.go`), `TestOpen_DirtyCatalogRootOutsideTheDatabase` (`test/dirty_open_test.go`).
+
+<a id="drift-2026-12-03-1-retained-wal-close-errors"></a>
+### Drift: Errors Closing a Retained WAL
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `pager.go:*pager.close`, `wal.go:*wal.close`.
+
+In SQLite 3.52.0, `sqlite3PagerClose` passes a null checkpoint buffer for `SQLITE_NoCkptOnClose` and discards the result of `sqlite3WalClose` (pager.c:4187-4195). The null buffer skips the exclusive-lock attempt and checkpoint (wal.c:2522-2531). The WAL index is unmapped with deletion disabled, then the WAL descriptor closes (wal.c:2553-2555).
+
+The Go pager follows the same opt-out sequence. When a file-backed close leaves the WAL without completing a checkpoint, it reports errors from closing the WAL file and its index. Buffered writes on a VFS can fail in `File.Close` while the WAL holds the only copy of a committed page. This also applies when another client is attached, the database moved, or the close-time checkpoint failed. The pager releases the database file and its open registration before returning the errors.
+
+Tests: `TestClose_RetainedWALErrors` (checkpoint_fault_test.go), `TestCloseCheckpointed_OptOutRecoversWAL` (db_test.go).

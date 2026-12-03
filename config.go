@@ -116,11 +116,11 @@ type Config struct {
 	// DisableAutoCheckpoint disables the commit-time WAL checkpoint.
 	DisableAutoCheckpoint bool
 
-	// DisableCheckpointOnClose skips the final WAL checkpoint when this handle
-	// closes. By default the last handle checkpoints and truncates the WAL.
-	// When enabled, keep the WAL with the database to reopen it. A dirty
-	// durability sentinel stays set. Flush and commit-time checkpoints work
-	// independently of this option.
+	// DisableCheckpointOnClose skips the final WAL checkpoint and its sync
+	// for this handle. Keep the WAL with the database for recovery on reopen.
+	// With CommitSync off, a power loss after Close can lose unsynced commits.
+	// By default the last handle checkpoints and truncates the WAL.
+	// Explicit flushes and commit-time checkpoints work independently.
 	DisableCheckpointOnClose bool
 
 	// InMemory keeps the entire database in memory with no files on disk.
@@ -380,12 +380,12 @@ const (
 )
 
 type DurabilityConfig struct {
-	// Sentinel enables the sentinel file (.lock) that tracks database dirty state
-	// When true (default is false), the sentinel file is used to detect unclean shutdowns and perform QuickCheck on open.
-	// A write creates the file. A flush removes it, and so does a Close that checkpointed as the last
-	// handle on the database file. A Close while another process still has the database open leaves it:
-	// that close runs no checkpoint, so if the remaining processes are killed the next open runs the check.
-	// An InMemory database has no sentinel file.
+	// Sentinel enables a shared .lock marker on file-backed databases. Open
+	// runs a quick check when it finds the marker. A successful check, flush,
+	// or last-handle close that checkpoints can remove it. A passive flush
+	// can clear the marker even if a reader prevented a full checkpoint.
+	// An opt-out close leaves the marker as it finds it. Pending WAL commits
+	// can exist with no marker, particularly when another process clears it.
 	Sentinel bool
 
 	// Enable auto-flush according to IdleAfter and FlushMode

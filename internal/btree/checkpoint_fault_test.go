@@ -227,6 +227,57 @@ func verifyDocuments(t *testing.T, db *DB, nsName string, count int) {
 	assert.Equal(t, count, actualCount, "document count mismatch")
 }
 
+type closeFaultFile struct {
+	File
+	err error
+}
+
+func (f closeFaultFile) Close() error {
+	return errors.Join(f.File.Close(), f.err)
+}
+
+func TestClose_RetainedWALErrors(t *testing.T) {
+	walErr := errors.New("WAL file close failed")
+	shmErr := errors.New("WAL index close failed")
+	for _, tc := range []struct {
+		name           string
+		optOut         bool
+		failCheckpoint bool
+	}{
+		{name: "opt out", optOut: true},
+		{name: "failed checkpoint", failCheckpoint: true},
+		{name: "successful checkpoint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := Options{InProcess: true, DisableAutoCheckpoint: true, DisableCheckpointOnClose: tc.optOut}
+			db, main := openDBWithFault(t, dir, opts)
+			restartPut(t, db, 0, 3, 5)
+			if tc.failCheckpoint {
+				main.enableFault(0)
+			}
+			w := db.pager.wal
+			w.index.shm = &errorCloseShm{shm: w.index.shm, closeErr: shmErr}
+			w.file = closeFaultFile{File: w.file, err: walErr}
+
+			checkpointed, err := db.CloseCheckpointed(nil)
+			if tc.optOut || tc.failCheckpoint {
+				require.False(t, checkpointed)
+				require.ErrorIs(t, err, walErr)
+				require.ErrorIs(t, err, shmErr)
+			} else {
+				require.True(t, checkpointed)
+				require.NoError(t, err)
+			}
+
+			next, err := testOpen(t, filepath.Join(dir, "test.db"), Options{InProcess: true})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, next.Close()) }()
+			restartCheck(t, next, 0, 3, 5)
+		})
+	}
+}
+
 // TestCheckpointBackfill_WriteAtFailure_NormalCloseReopen verifies that when
 // WriteAt fails during an auto-checkpoint, a normal close/reopen preserves
 // all committed data.
