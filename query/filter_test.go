@@ -1238,3 +1238,41 @@ func TestOr_IndexBounds_OverlappingBranches(t *testing.T) {
 	assert.Equal(t, anyenc.AppendAnyValue(nil, 7), []byte(bs[0].End))
 	assert.Equal(t, anyenc.AppendAnyValue(nil, 100), []byte(bs[1].Start))
 }
+
+// callersFilter is a filter this package does not define.
+type callersFilter struct{ Filter }
+
+// A filter this package defines is not the caller's own, whatever it holds;
+// a type of the caller's is, wherever it stands in the tree.
+func TestHasCustomFilter(t *testing.T) {
+	for _, cond := range []string{
+		`{}`, `{"a":1}`, `{"a":{"$gt":1,"$lte":5}}`, `{"a":{"$in":[1,2]}}`, `{"a":{"$nin":[1,2]}}`, `{"a":{"$ne":1}}`,
+		`{"a":{"$exists":true}}`, `{"a":{"$type":"string"}}`, `{"a":{"$regex":"^x"}}`, `{"a":{"$size":2}}`,
+		`{"a":{"$elemMatch":{"b":1}}}`, `{"a":{"$all":[1,2]}}`, `{"a":{"$not":{"$gt":1}}}`,
+		`{"$or":[{"a":1},{"b":2}]}`, `{"$nor":[{"a":1}]}`, `{"$and":[{"a":1},{"b":{"$lt":2}}]}`,
+		`{"$text":{"$search":"x"}}`, `{"a.b":{"$gte":"x"}}`,
+	} {
+		assert.False(t, HasCustomFilter(MustParseCondition(cond)), cond)
+	}
+	assert.False(t, HasCustomFilter(nil))
+	assert.False(t, CustomFilter(nil))
+
+	own := callersFilter{All{}}
+	assert.True(t, CustomFilter(own))
+	assert.True(t, CustomFilter(&own))
+	plain := MustParseCondition(`{"a":1}`)
+	for name, f := range map[string]Filter{
+		"alone":            own,
+		"a pointer":        &own,
+		"in an and":        And{plain, own},
+		"in an or":         Or{plain, own},
+		"in a nor":         Nor{own},
+		"under a not":      Not{Filter: own},
+		"under a key":      Key{Path: []string{"a"}, Filter: own},
+		"in an elemMatch":  ElemMatch{Cond: own},
+		"nested two deep":  And{plain, Or{plain, Not{Filter: own}}},
+		"a pointer to and": &And{plain, own},
+	} {
+		assert.True(t, HasCustomFilter(f), name)
+	}
+}

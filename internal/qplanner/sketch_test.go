@@ -821,3 +821,80 @@ func BenchmarkIndexSketch_Unmarshal(b *testing.B) {
 		}
 	}
 }
+
+// groupSketch is a one-level sketch of n entries in runs of size per value,
+// after heavy entries of one more value.
+func groupSketch(n, size, heavy int) *IndexSketch {
+	s := NewIndexSketch(DefaultSketchSize, 1)
+	var key [8]byte
+	for range heavy {
+		s.Increment(0, []byte("heavy"))
+	}
+	for i := range n {
+		binary.LittleEndian.PutUint64(key[:], uint64(i/size))
+		s.Increment(0, key[:])
+	}
+	return s
+}
+
+// GroupProfile's mean is the group of an average entry: the run length of
+// a level of equal runs at any ratio of values to buckets, and close to the
+// heavy value's count where one value holds most entries.
+func TestIndexSketch_GroupProfile(t *testing.T) {
+	for _, tc := range []struct {
+		n, size int
+	}{
+		{20000, 1}, {20000, 5}, {20000, 27}, {20000, 1000}, {20000, 5000}, {20000, 20000},
+		{1000000, 1}, {1000000, 100},
+	} {
+		s := groupSketch(tc.n, tc.size, 0)
+		p, ok := s.GroupProfile(0)
+		require.True(t, ok)
+		assert.Equal(t, float64(tc.n), p.Entries)
+		// The estimate's relative error is about sqrt(2/Size), 4.4%; a run
+		// of one entry is clamped from below.
+		assert.InEpsilon(t, float64(tc.size), p.Mean, 0.2, "n=%d size=%d", tc.n, tc.size)
+	}
+
+	// 90% of the entries share one value, the rest are distinct.
+	const n, heavy = 20000, 18000
+	s := groupSketch(n-heavy, 1, heavy)
+	p, ok := s.GroupProfile(0)
+	require.True(t, ok)
+	assert.InEpsilon(t, float64(heavy)*heavy/n, p.Mean, 0.05, "the heavy value weighs in by its share of the entries")
+	assert.InDelta(t, heavy, p.Max, 10)
+	assert.InDelta(t, 1, p.RestMean, 0.5, "the other entries are distinct")
+	assert.True(t, s.InFullest(&p, []byte("heavy")))
+	var key [8]byte
+	binary.LittleEndian.PutUint64(key[:], 7)
+	assert.False(t, s.InFullest(&p, key[:]))
+
+	// One value: nothing outside the fullest bucket.
+	p, ok = groupSketch(0, 1, 500).GroupProfile(0)
+	require.True(t, ok)
+	assert.Equal(t, 500.0, p.Mean)
+	assert.Zero(t, p.RestMean)
+
+	// Nothing to estimate from.
+	var none *IndexSketch
+	_, ok = none.GroupProfile(0)
+	assert.False(t, ok)
+	_, ok = NewIndexSketch(DefaultSketchSize, 1).GroupProfile(0)
+	assert.False(t, ok, "an empty level")
+	_, ok = s.GroupProfile(1)
+	assert.False(t, ok, "no such level")
+	_, ok = groupSketch(100, 1, 0).GroupProfile(-1)
+	assert.False(t, ok)
+	small := NewIndexSketch(2, 1)
+	small.Increment(0, []byte("a"))
+	_, ok = small.GroupProfile(0)
+	assert.False(t, ok, "two buckets")
+}
+
+func BenchmarkIndexSketch_GroupProfile(b *testing.B) {
+	s := groupSketch(100000, 5, 0)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		s.GroupProfile(0)
+	}
+}

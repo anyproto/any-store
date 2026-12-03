@@ -339,6 +339,17 @@ func (q *collQuery) sortFields() []query.SortField {
 func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collSchema, buf *syncpool.DocBuffer,
 	idBounds query.Bounds, opts planOpts) (plan *qplanner.Plan, cbo []qplanner.CBOIndex, err error) {
 
+	// The plan reads the indexes it prices. A context that ends one of those
+	// reads ends the call: the plan is priced without the read, and is not
+	// run.
+	defer func() {
+		if err == nil && plan != nil && plan.CtxErr != nil {
+			err = plan.CtxErr
+			plan.Close()
+			plan, cbo = nil, nil
+		}
+	}()
+
 	// The unconditional source guards. The verbs already ran these (before
 	// their unsatisfiable() short-circuit); re-run here so compilePlan is safe
 	// for any future caller — the guards are cheap tree walks.
@@ -479,7 +490,8 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 	}
 	sortFields := q.sortFields()
 	br := q.buildBoundsResult(idxs, btx, totalDocs, sorter != nil, sortFields)
-	cboIndexes := q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, totalDocs, sortFields)
+	groupSort := !opts.countOnly && qplanner.GroupSortable(int(q.limit), sorter, q.cond, idBounds)
+	cboIndexes := q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, totalDocs, sortFields, groupSort)
 	// sorter is q.sort or nil (writeSorter), so its fields are these.
 	var planSortFields []query.SortField
 	if sorter != nil {
@@ -1132,7 +1144,7 @@ func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual q
 	if len(idxs) > 0 {
 		sortFields := q.sortFields()
 		br := q.buildBoundsResult(idxs, btx, params.TotalDocs, needSort, sortFields)
-		params.Indexes = q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, params.TotalDocs, sortFields)
+		params.Indexes = q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, params.TotalDocs, sortFields, false)
 		params.FieldBounds = &br
 		for i := range params.Indexes {
 			if len(params.Indexes[i].Bounds) > 0 || (needSort && params.Indexes[i].ExactSort) ||
@@ -1460,7 +1472,13 @@ func ratesBefore(a, b *index) bool {
 // (qplanner.FanOut): over fan-out data the intersection describes no document
 // set, so the index is rated on the wide bounds it seeks with. tx == nil (unit
 // tests) means no proof — wide seeks.
-func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.BoundsResult, idxs []*index, tx *btree.ReadTx, countOnly bool, totalDocs int, sortFields []query.SortField) []qplanner.CBOIndex {
+//
+// groupSort says the query can sort in groups (qplanner.GroupSortable): a
+// candidate that orders part of the sort and qualifies
+// (qplanner.GroupSortCandidate) then has its proof read, and feeds a
+// group-wise sort when it holds. Otherwise its partial match is the flag it
+// is without this, and no proof is read for it.
+func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.BoundsResult, idxs []*index, tx *btree.ReadTx, countOnly bool, totalDocs int, sortFields []query.SortField, groupSort bool) []qplanner.CBOIndex {
 	// One candidate per index, allocated once; the rare ordered second
 	// candidate grows it.
 	result := slices.Grow(buf, len(idxs))
@@ -1490,6 +1508,9 @@ func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.Bo
 		cboIdx := q.buildCBOIndex(idx, br, sortFields, br.Lookup, maxFields)
 		wantsOrder := cboIdx.ExactSort
 		cboIdx = q.gateCandidate(cboIdx, idx, br, br.Lookup, sortFields, countOnly, totalDocs, maxFields, scalarProven)
+		if cboIdx.GroupFields > 0 && !(groupSort && qplanner.GroupSortCandidate(&cboIdx, sortFields, q.cond) && scalarProven()) {
+			cboIdx.GroupFields = 0
+		}
 		cboIdx.ScalarProven = proven
 		result = append(result, cboIdx)
 		// The seek-best conjunct of a sort field may carry a value cut on
@@ -1753,9 +1774,12 @@ func (q *collQuery) buildCBOIndex(idx *index, br *qplanner.BoundsResult, sortFie
 
 	// Check sort coverage (accounting for equality-pinned prefix)
 	var exactSort, partialSort bool
-	var sortMatchStart int
+	var sortMatchStart, groupFields int
 	if len(sortFields) > 0 {
-		exactSort, partialSort, sortMatchStart = qplanner.IndexSortMatch(info, sortFields, equalityPrefix)
+		exactSort, partialSort, sortMatchStart, groupFields = qplanner.IndexSortMatchCount(info, sortFields, equalityPrefix)
+		if !partialSort {
+			groupFields = 0
+		}
 	}
 
 	return qplanner.CBOIndex{
@@ -1769,6 +1793,7 @@ func (q *collQuery) buildCBOIndex(idx *index, br *qplanner.BoundsResult, sortFie
 		UsableFields:   maxFields,
 		ExactSort:      exactSort,
 		PartialSort:    partialSort,
+		GroupFields:    uint8(min(groupFields, 255)),
 		SortMatchStart: sortMatchStart,
 	}
 }

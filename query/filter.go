@@ -1261,6 +1261,25 @@ func anyFilterTree(fs []Filter, pred func(Filter) bool) bool {
 	return false
 }
 
+// CustomFilter reports whether f is a filter this package does not define:
+// one of the caller's own. Its IndexBounds are a superset of its matches'
+// entries in no particular order, as the Filter contract has them and no
+// more.
+func CustomFilter(f Filter) bool {
+	switch f.(type) {
+	case nil, All, *All, Text, *Text, Knn, *Knn, Key, *Key, And, *And, Or, *Or, Nor, *Nor, Not, *Not,
+		*Comp, In, *In, Exists, *Exists, TypeFilter, *TypeFilter, Regexp, *Regexp, Size, *Size,
+		ElemMatch, *ElemMatch:
+		return false
+	}
+	return true
+}
+
+// HasCustomFilter reports whether f is, or holds, a CustomFilter.
+func HasCustomFilter(f Filter) bool {
+	return FilterTreeAny(f, CustomFilter)
+}
+
 func isKnnLeaf(f Filter) bool {
 	switch f.(type) {
 	case Knn, *Knn:

@@ -5183,3 +5183,41 @@ func TestBuildPlan_SorterWithoutFields_FullScanSorts(t *testing.T) {
 	_, isSortIter := plan.Root.(*SortIter)
 	assert.True(t, isSortIter, "root must be a SortIter, got %T", plan.Root)
 }
+
+// IndexSortMatchCount reports how many leading sort fields the index orders:
+// the fields a group-wise sort groups by when the match is partial.
+func TestIndexSortMatchCount(t *testing.T) {
+	sf := func(fields ...string) []query.SortField {
+		out := make([]query.SortField, len(fields))
+		for i, f := range fields {
+			out[i] = query.SortField{Field: strings.TrimPrefix(f, "-"), Reverse: strings.HasPrefix(f, "-")}
+		}
+		return out
+	}
+	ab := &IndexInfo{FieldNames: []string{"a", "b"}}
+	for _, tc := range []struct {
+		name           string
+		idx            *IndexInfo
+		sort           []query.SortField
+		eq             int
+		exact, partial bool
+		start, matched int
+	}{
+		{name: "one of two", idx: &IndexInfo{FieldNames: []string{"a"}}, sort: sf("a", "name"), partial: true, matched: 1},
+		{name: "two of three", idx: ab, sort: sf("a", "b", "name"), partial: true, matched: 2},
+		{name: "second field free", idx: ab, sort: sf("a", "name"), partial: true, matched: 1},
+		{name: "after an equality prefix", idx: ab, sort: sf("b", "name"), eq: 1, partial: true, start: 1, matched: 1},
+		{name: "opposite direction", idx: ab, sort: sf("-a", "-b", "name"), partial: true, matched: 2},
+		{name: "mixed directions end the run", idx: ab, sort: sf("a", "-b", "name"), partial: true, matched: 1},
+		{name: "primary key in the other direction", idx: &IndexInfo{FieldNames: []string{"a"}}, sort: sf("-a", "id"), partial: true, matched: 1},
+		{name: "whole sort", idx: ab, sort: sf("a", "b"), exact: true, matched: 2},
+		{name: "primary key ends the sort", idx: ab, sort: sf("a", "b", "id", "name"), exact: true, matched: 4},
+		{name: "no match", idx: ab, sort: sf("name", "a")},
+	} {
+		exact, partial, start, matched := IndexSortMatchCount(tc.idx, tc.sort, tc.eq)
+		assert.Equal(t, tc.exact, exact, tc.name)
+		assert.Equal(t, tc.partial, partial, tc.name)
+		assert.Equal(t, tc.start, start, tc.name)
+		assert.Equal(t, tc.matched, matched, tc.name)
+	}
+}
