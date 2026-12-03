@@ -128,47 +128,70 @@ func TestWalIndexMapError_Slot0ReaderIsMetBeforeTheIterator(t *testing.T) {
 func TestWalIndexMapError_ChangedSaltsAreMetBeforeTheIterator(t *testing.T) {
 	db, fail, restore := mapErrorDB(t)
 	w := db.pager.wal
-	wrapped := false
-	testCheckpointRead0Hook = func() {
-		if wrapped {
-			return
-		}
-		wrapped = true
+	t.Cleanup(restore)
+	ran := atCheckpointRead0(t, func() {
 		// What walRestartHdr publishes, by a writer that does not take the
 		// checkpoint lock (TestWalCheckpoint_SkipsBackfillAfterLogWrapped).
 		hdr, valid := w.index.readHeader()
 		require.True(t, valid)
 		require.NoError(t, w.restartHeaderStateLocked(false, hdr.nPage, hdr.aSalt[0]+1, &hdr))
-	}
-	defer func() { testCheckpointRead0Hook = nil }()
+	})
 	fail()
-	defer restore()
 	require.NoError(t, db.Checkpoint(CheckpointPassive))
-	require.True(t, wrapped, "setup: the hook ran")
+	require.True(t, *ran, "setup: the hook ran")
 	restore()
 	requireReadSlot0Free(t, w.index)
 	require.Zero(t, w.index.nBackfillAttempted.Load())
 }
 
-// tearHeaderAsACommitDoes leaves the wal-index header as a peer's commit in
-// the same log has it between its two copies (walIndexWriteHdr writes the
-// second copy first, wal.c:942-954): the second copy is one commit ahead,
-// the first, salts included, is as it was. It returns the undo.
-func tearHeaderAsACommitDoes(t *testing.T, wi *walIndex) (restore func()) {
+// tearHeader rewrites one copy of the wal-index header (0 the first, 1 the
+// second) with change applied, as a writer between its two copies leaves it
+// (walIndexWriteHdr writes the second copy first, wal.c:942-954). The header
+// is whole again when the test ends, or when the returned function is
+// called.
+func tearHeader(t *testing.T, wi *walIndex, copyNo int, change func(*WalIndexHdr)) (mend func()) {
 	t.Helper()
 	region, err := wi.shm.region(0, false)
 	require.NoError(t, err)
 	hdr, valid := wi.readHeader()
 	require.True(t, valid)
-	second := region[walIndexHdrSize : 2*walIndexHdrSize]
-	saved := bytes.Clone(second)
-	hdr.mxFrame++
-	hdr.iChange++
+	raw := region[copyNo*walIndexHdrSize : (copyNo+1)*walIndexHdrSize]
+	saved := bytes.Clone(raw)
+	mend = func() { copy(raw, saved) }
+	t.Cleanup(mend)
+	change(&hdr)
 	hdr.computeCksum()
-	hdr.serialize(second)
+	hdr.serialize(raw)
 	_, valid = wi.readHeader()
 	require.False(t, valid, "setup: the header is torn")
-	return func() { copy(second, saved) }
+	return mend
+}
+
+// aCommit is the header change of a commit in the same log.
+func aCommit(hdr *WalIndexHdr) {
+	hdr.mxFrame++
+	hdr.iChange++
+}
+
+// newSalts is the header change of a log started over.
+func newSalts(hdr *WalIndexHdr) {
+	hdr.aSalt[0]++
+	hdr.aSalt[1] ^= 0x5a5a5a5a
+}
+
+// atCheckpointRead0 runs f once, when a checkpoint holds reader slot 0 and
+// is about to compare the salts. The hook is gone when the test ends.
+func atCheckpointRead0(t *testing.T, f func()) (ran *bool) {
+	t.Helper()
+	ran = new(bool)
+	t.Cleanup(func() { testCheckpointRead0Hook = nil })
+	testCheckpointRead0Hook = func() {
+		if !*ran {
+			*ran = true
+			f()
+		}
+	}
+	return ran
 }
 
 // A header torn by a commit in the same log does not end the checkpoint at
@@ -176,39 +199,150 @@ func tearHeaderAsACommitDoes(t *testing.T, wi *walIndex) (restore func()) {
 // (wal.c:2257, 2266), and they are unchanged. The checkpoint goes on to its
 // iterator, so a segment that cannot be mapped is reported, and without one
 // the log is copied.
+//
+// The copy is then a partial checkpoint's: with the live header unreadable
+// the frontier may have moved (mxFrameUnknown), so the database file is not
+// truncated to the committed size, as SQLite does not truncate when
+// mxSafeFrame is not the live mxFrame (wal.c:2322). The next checkpoint
+// that copies the whole log under a whole header truncates.
 func TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint(t *testing.T) {
 	for _, failing := range []bool{true, false} {
 		db, fail, restore := mapErrorDB(t)
+		t.Cleanup(restore)
 		p := db.pager
 		wi := p.wal.index
-		mx := wi.mxCommitFrame.LoadLocal()
+		mx, nPage := wi.mxCommitFrame.LoadPos()
+		dbSize := func() int64 {
+			info, err := p.file.Stat()
+			require.NoError(t, err)
+			return info.Size()
+		}
+		// Pages past the committed size, which a full checkpoint cuts off.
+		grown := int64(nPage+10) * int64(p.pageSize)
+		require.NoError(t, p.file.Truncate(grown))
 
 		var mend func()
-		testCheckpointRead0Hook = func() {
-			if mend == nil {
-				mend = tearHeaderAsACommitDoes(t, wi)
-			}
-		}
+		ran := atCheckpointRead0(t, func() { mend = tearHeader(t, wi, 1, aCommit) })
 		if failing {
 			fail()
 		}
 		err := p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
-		testCheckpointRead0Hook = nil
 		restore()
-		require.NotNil(t, mend, "setup: the hook ran")
+		require.True(t, *ran, "setup: the hook ran")
 		mend()
 		if failing {
 			require.ErrorIs(t, err, errSegmentMap)
 			require.Zero(t, wi.liveNBackfill())
+			require.Zero(t, wi.nBackfillAttempted.Load())
 		} else {
 			require.NoError(t, err)
 			require.Equal(t, mx, wi.liveNBackfill(), "the checkpoint stopped at a torn header with the salts unchanged")
+			require.Equal(t, mx, wi.nBackfillAttempted.Load())
+			require.Equal(t, grown, dbSize(), "the database file was truncated with the live header unreadable")
 		}
 		requireReadSlot0Free(t, wi)
+
+		// The header is whole: the next checkpoint with frames to copy
+		// truncates the file to the committed size.
+		restartPut(t, db, 1, 2, 5)
 		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		mx, nPage = wi.mxCommitFrame.LoadPos()
+		require.Equal(t, mx, wi.liveNBackfill())
+		require.Equal(t, int64(nPage)*int64(p.pageSize), dbSize())
 		restartCheck(t, db, 0, 1, 2)
-		restartCheck(t, db, 1, 2, 1)
+		restartCheck(t, db, 1, 2, 5)
 	}
+}
+
+// The salts a checkpoint compares are the first header copy's
+// (walIndexHdr(pWal), wal.c:2257). With new salts in the second copy only,
+// which is how a writer starting the log over leaves the header between its
+// two copies, the checkpoint goes on; with new salts in the first copy it
+// ends without copying.
+func TestWalIndexMapError_CheckpointComparesTheFirstCopysSalts(t *testing.T) {
+	for _, copyNo := range []int{1, 0} {
+		db, _, _ := mapErrorDB(t)
+		wi := db.pager.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+		var mend func()
+		ran := atCheckpointRead0(t, func() { mend = tearHeader(t, wi, copyNo, newSalts) })
+		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		require.True(t, *ran, "setup: the hook ran")
+		mend()
+		if copyNo == 1 {
+			require.Equal(t, mx, wi.liveNBackfill(), "the second copy's salts ended the checkpoint")
+		} else {
+			require.Zero(t, wi.liveNBackfill(), "the first copy's salts did not end the checkpoint")
+			require.Zero(t, wi.nBackfillAttempted.Load())
+		}
+		requireReadSlot0Free(t, wi)
+	}
+}
+
+var errHeaderRegion = errors.New("injected: wal-index header region not mapped")
+
+// failOnceRegionShm fails the next request for the header's region, once.
+type failOnceRegionShm struct {
+	shm
+	failed bool
+}
+
+func (s *failOnceRegionShm) region(index int, create bool) ([]byte, error) {
+	if index == 0 && !s.failed {
+		s.failed = true
+		return nil, errHeaderRegion
+	}
+	return s.shm.region(index, create)
+}
+
+// The header's region failing at the salt check, after the checkpoint read
+// its header: the checkpoint returns that error, moves neither backfill
+// counter and releases reader slot 0. The next one copies the log.
+func TestWalIndexMapError_SaltReadErrorEndsTheCheckpoint(t *testing.T) {
+	db, _, _ := mapErrorDB(t)
+	wi := db.pager.wal.index
+	mx := wi.mxCommitFrame.LoadLocal()
+	orig := wi.shm
+	t.Cleanup(func() { wi.shm = orig })
+	once := &failOnceRegionShm{shm: orig}
+	ran := atCheckpointRead0(t, func() { wi.shm = once })
+
+	err := db.Checkpoint(CheckpointPassive)
+	wi.shm = orig
+	require.True(t, *ran, "setup: the hook ran")
+	require.True(t, once.failed, "setup: the header's region was asked for")
+	require.ErrorIs(t, err, errHeaderRegion)
+	require.Zero(t, wi.liveNBackfill())
+	require.Zero(t, wi.nBackfillAttempted.Load())
+	requireReadSlot0Free(t, wi)
+
+	require.NoError(t, db.Checkpoint(CheckpointPassive))
+	require.Equal(t, mx, wi.liveNBackfill())
+	restartCheck(t, db, 0, 1, 2)
+}
+
+// A lock error on reader slot 0 that is not "busy" is the checkpoint's
+// error, also with a segment that cannot be mapped: the lock is asked for
+// before the iterator is built.
+func TestWalIndexMapError_Slot0LockErrorIsMetBeforeTheIterator(t *testing.T) {
+	db, _, _ := mapErrorDB(t)
+	p := db.pager
+	wi := p.wal.index
+	orig := wi.shm
+	t.Cleanup(func() { wi.shm = orig })
+	wi.shm = &selectiveErrorLockShm{
+		shm:          &errorRegionShm{shm: orig, failRegion: 1, regionErr: errSegmentMap},
+		failSlot:     lockRead0,
+		failLockType: lockExclusive,
+		lockErr:      os.ErrPermission,
+	}
+	err := p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
+	wi.shm = orig
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.NotErrorIs(t, err, errSegmentMap)
+	require.Zero(t, wi.liveNBackfill())
+	require.Zero(t, wi.nBackfillAttempted.Load())
+	requireReadSlot0Free(t, wi)
 }
 
 // The automatic checkpoint of a commit, with a reader on slot 0 and a
@@ -248,10 +382,10 @@ func TestWalIndexMapError_AutoCheckpointBehindSlot0Reader(t *testing.T) {
 	// The segment fails from the commit's publication on: for its
 	// checkpoint, not for the commit.
 	orig := wi.shm
+	t.Cleanup(func() { testCommitPostPublishHook, wi.shm = nil, orig })
 	testCommitPostPublishHook = func() {
 		wi.shm = &errorRegionShm{shm: orig, failRegion: 1, regionErr: errSegmentMap}
 	}
-	defer func() { testCommitPostPublishHook, wi.shm = nil, orig }()
 
 	restartPut(t, db, 0, 1, 2)
 	wi.shm = orig

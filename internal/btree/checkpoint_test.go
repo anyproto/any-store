@@ -1000,27 +1000,62 @@ func TestCheckpointClosedDiskWALWithSlot0Busy(t *testing.T) {
 }
 
 // A checkpoint releases reader slot 0 once its backfill is done, before the
-// RESTART/TRUNCATE tail (wal.c:2337, then 2346-2383): a reader can take the
-// slot while a TRUNCATE checkpoint resets the log.
+// RESTART/TRUNCATE tail (wal.c:2337, then 2346-2383): while a TRUNCATE
+// checkpoint waits for the readers of the log, a reader can take slot 0.
 func TestCheckpointReleasesSlot0BeforeTruncateTail(t *testing.T) {
 	forEachRestartMode(t, func(t *testing.T, m restartMode) {
 		db, _ := openRestartDB(t, m)
 		restartPut(t, db, 0, 60, 1)
-		wi := db.pager.wal.index
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
 		require.Zero(t, wi.liveNBackfill(), "setup: the checkpoint has frames to copy")
 
-		probed := false
-		testResetWALHook = func(string) {
-			if probed {
-				return
-			}
-			probed = true
-			require.NoError(t, wi.lock(lockRead0, lockShared), "slot 0 is still held in the checkpoint's tail")
-			require.NoError(t, wi.unlock(lockRead0, lockShared))
+		// A reader of the last commit: it does not hold the backfill back,
+		// and the tail waits for it to leave its slot.
+		rtx, err := db.BeginRead()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rtx.Rollback() })
+		require.NotZero(t, rtx.walSlot, "setup: the reader's snapshot is in the log")
+
+		// The first busy callback is the tail's: nothing before it waits.
+		type probe struct {
+			backfill uint32
+			err      error
 		}
-		defer func() { testResetWALHook = nil }()
-		require.NoError(t, db.Checkpoint(CheckpointTruncate))
-		require.True(t, probed, "setup: the log was reset")
+		probed := make(chan probe, 1)
+		var once sync.Once
+		wait := DefaultBusyTimeout(30 * time.Second)
+		result := make(chan error, 1)
+		go func() {
+			result <- p.wal.checkpointWithMode(p.file, p.master, CheckpointTruncate, func(n int) bool {
+				once.Do(func() {
+					pr := probe{backfill: wi.liveNBackfill(), err: wi.lock(lockRead0, lockShared)}
+					if pr.err == nil {
+						pr.err = wi.unlock(lockRead0, lockShared)
+					}
+					probed <- pr
+				})
+				return wait(n)
+			})
+		}()
+		select {
+		case pr := <-probed:
+			require.Equal(t, mx, pr.backfill, "setup: the wait is the tail's, after the backfill")
+			require.NoError(t, pr.err, "slot 0 is still held while the checkpoint waits for the log's readers")
+		case err := <-result:
+			t.Fatalf("the checkpoint did not wait for the reader: %v", err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not reach its tail")
+		}
+		require.NoError(t, rtx.Rollback())
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not go on once the reader left")
+		}
+		require.Zero(t, wi.mxCommitFrame.LoadLocal(), "the log was reset")
 		restartCheck(t, db, 0, 60, 1)
 	})
 }
