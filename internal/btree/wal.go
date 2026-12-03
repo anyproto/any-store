@@ -4538,18 +4538,21 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// long-lived slot-0 reader and a log past the auto-checkpoint threshold,
 	// each commit's checkpoint would pay for that sort and copy nothing.
 	// Taking the lock first is safe: while this checkpoint holds
-	// lockCheckpoint, nBackfill stays below mxFrame (only a checkpoint raises
-	// it, and every restart of the log holds lockCheckpoint too), so a read
-	// begin with a current view does not take its slot-0 path; one with a
-	// stale view gets busy and goes to slots 1-4, as it does during the
-	// copy. The in-process read begin does ask for slot 0 with a current
+	// lockCheckpoint, nBackfill stays below mxFrame in the log it read its
+	// header from (only a checkpoint raises it, and every restart of the
+	// log holds lockCheckpoint too; the salt check below is for a writer
+	// that would not), so a read begin with a current view does not take
+	// its slot-0 path; one with a stale view gets busy and goes to slots
+	// 1-4, as it does during the copy. The in-process read begin does ask
+	// for slot 0 with a current
 	// view when none of slots 1-4 is usable (tryBeginReadInProcessHdr's
 	// fallback): it gets busy and retries, for the longer hold too.
 	// DRIFT: reader slot 0 is locked and the salts are checked before the checkpoint iterator is built; C builds the iterator first (wal.c:2247-2255), so an iterator error no longer comes before a busy slot 0, a slot-0 lock error or changed salts, and a closed WAL is reported with slot 0 busy. See docs/btree/NOTES.md#drift-2026-12-03-2-checkpoint-locks-reader-slot-0-before-building-its-iterator
 	lockErr := walBusyLock(w.index, xBusy, lockRead0, lockExclusive)
 	if lockErr == ErrBusy {
 		// Reader on slot 0 active; can't backfill but not a fatal error.
-		// No iterator was built for it and neither backfill counter moved.
+		// No iterator was built for it, and this checkpoint's backfill
+		// moved neither counter.
 		// With no busy handler, or one that declines at once, a reader
 		// that would have left during the sort is met here.
 		return downgradeResult(w.checkpointPost(mode, xBusy))
