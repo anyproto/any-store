@@ -2188,9 +2188,9 @@ func TestShmHashWrite_CollisionLimit_Corrupt(t *testing.T) {
 	// valid entries so there is no empty slot within nCollide+1 probes. (No
 	// fourth slot is occupied, so a fix that mis-bounds the probe would still
 	// find a free slot — only the correctly-bounded check fires here.)
-	binary.LittleEndian.PutUint16(region[hashSlotOff(h0):], 7)
-	binary.LittleEndian.PutUint16(region[hashSlotOff((h0+1)&(htNSlot-1)):], 9)
-	binary.LittleEndian.PutUint16(region[hashSlotOff((h0+2)&(htNSlot-1)):], 11)
+	binary.NativeEndian.PutUint16(region[hashSlotOff(h0):], 7)
+	binary.NativeEndian.PutUint16(region[hashSlotOff((h0+1)&(htNSlot-1)):], 9)
+	binary.NativeEndian.PutUint16(region[hashSlotOff((h0+2)&(htNSlot-1)):], 11)
 
 	err = wi.shmHashWrite(pgno, frame, frame-1)
 	require.ErrorIs(t, err, ErrCorrupt,
@@ -2214,9 +2214,9 @@ func TestShmHashWrite_CollisionLimit_PropagatesThroughSetBatch(t *testing.T) {
 	// frame 2 => idx 1 => nCollide = 2: three occupied slots => corrupt.
 	// (Frame 1 would lazily zero the segment first — see walIndexAppend's
 	// idx==1 memset, mirrored in shmHashWrite.)
-	binary.LittleEndian.PutUint16(region[hashSlotOff(h0):], 3)
-	binary.LittleEndian.PutUint16(region[hashSlotOff((h0+1)&(htNSlot-1)):], 5)
-	binary.LittleEndian.PutUint16(region[hashSlotOff((h0+2)&(htNSlot-1)):], 7)
+	binary.NativeEndian.PutUint16(region[hashSlotOff(h0):], 3)
+	binary.NativeEndian.PutUint16(region[hashSlotOff((h0+1)&(htNSlot-1)):], 5)
+	binary.NativeEndian.PutUint16(region[hashSlotOff((h0+2)&(htNSlot-1)):], 7)
 
 	p := &page{pgno: pgno}
 	err = wi.setBatch([]*page{p}, 2, true)
@@ -2244,10 +2244,10 @@ func TestShmHashWrite_FirstFrameLazilyClearsSegment(t *testing.T) {
 	// aPgno entries with junk, as if the segment had been fully used and
 	// never cleared by reset.
 	for h := 0; h < htNSlot; h++ {
-		binary.LittleEndian.PutUint16(region[hashSlotOff(h):], uint16(h%htNPage)+1)
+		binary.NativeEndian.PutUint16(region[hashSlotOff(h):], uint16(h%htNPage)+1)
 	}
 	for i := 0; i < 16; i++ {
-		binary.LittleEndian.PutUint32(region[htPgnoOff0+i*4:], uint32(100000+i))
+		binary.NativeEndian.PutUint32(region[htPgnoOff0+i*4:], uint32(100000+i))
 	}
 
 	// Writing frame 1 (the segment's first entry of the new generation) must
@@ -2282,9 +2282,9 @@ func TestShmHashGet_FullChain_Corrupt(t *testing.T) {
 	// hits an empty slot. Using entry index 1 (=> aPgno[0]) which we set to a
 	// page number that won't match the looked-up pgno.
 	for h := 0; h < htNSlot; h++ {
-		binary.LittleEndian.PutUint16(region[hashSlotOff(h):], 1)
+		binary.NativeEndian.PutUint16(region[hashSlotOff(h):], 1)
 	}
-	binary.LittleEndian.PutUint32(region[htPgnoOff0:], 999999) // aPgno[0]
+	binary.NativeEndian.PutUint32(region[htPgnoOff0:], 999999) // aPgno[0]
 
 	frame, err := wi.shmHashGet(7, 100, 1)
 	require.ErrorIs(t, err, ErrCorrupt,
@@ -2306,9 +2306,9 @@ func TestShmHashGet_FullChain_Corrupt_PropagatesThroughGet(t *testing.T) {
 	region, err := wi.shm.region(0, true)
 	require.NoError(t, err)
 	for h := 0; h < htNSlot; h++ {
-		binary.LittleEndian.PutUint16(region[hashSlotOff(h):], 1)
+		binary.NativeEndian.PutUint16(region[hashSlotOff(h):], 1)
 	}
-	binary.LittleEndian.PutUint32(region[htPgnoOff0:], 999999)
+	binary.NativeEndian.PutUint32(region[htPgnoOff0:], 999999)
 
 	frame, err := wi.get(7, 100, wi.liveMinFrame())
 	require.ErrorIs(t, err, ErrCorrupt,

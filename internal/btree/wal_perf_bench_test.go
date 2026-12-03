@@ -163,3 +163,43 @@ func requireNoErrorB(b *testing.B, err error) {
 		b.Fatal(err)
 	}
 }
+
+// BenchmarkCheckpointFrameLookup prepares a disk WAL once, then times just
+// the checkpoint iterator build and traversal. Both dimensions are fixed.
+func BenchmarkCheckpointFrameLookup(b *testing.B) {
+	for _, frames := range []int{1000, 10000} {
+		for _, pages := range []int{8, 1000} {
+			b.Run(fmt.Sprintf("%dFrames/%dPages", frames, pages), func(b *testing.B) {
+				w := newWal(filepath.Join(b.TempDir(), "test.wal"), 4096)
+				w.noCommitSync = true
+				requireNoErrorB(b, w.open())
+				b.Cleanup(func() { _ = w.close(false) })
+				batch := make([]*page, pages)
+				data := make([]byte, w.pageSize)
+				for i := range batch {
+					batch[i] = &page{pgno: uint32(i + 1), data: data}
+				}
+				for written := 0; written < frames; written += pages {
+					_, err := w.beginWrite()
+					requireNoErrorB(b, err)
+					requireNoErrorB(b, w.writeFrames(batch, true, uint32(pages)))
+					w.endWrite()
+				}
+				want := uint64(pages * (2*frames - pages + 1) / 2)
+				for b.Loop() {
+					iter, err := w.index.newWalIterator(0, uint32(frames))
+					if err != nil {
+						b.Fatal(err)
+					}
+					var sum uint64
+					for _, frame := iter.next(); frame != 0; _, frame = iter.next() {
+						sum += uint64(frame)
+					}
+					if sum != want {
+						b.Fatalf("frame sum %d, want %d", sum, want)
+					}
+				}
+			})
+		}
+	}
+}

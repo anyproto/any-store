@@ -1755,11 +1755,6 @@
       },
       {
         "file": "wal.c",
-        "func": "walMerge",
-        "reason": "inner merge step of walMergesort; inlined into the Go iterator's merge loop (walMergesort itself was cited earlier this session)."
-      },
-      {
-        "file": "wal.c",
         "func": "walUnlockExclusive"
       },
       {
@@ -1776,7 +1771,7 @@
   {
     "group": "wal_iterator",
     "category": "inlined",
-    "reason": "WalIterator construction and teardown are folded into the Go checkpoint routine (walIteratorInit/Next/Mergesort were mapped earlier this session); the free helper lives inline with its sole caller.",
+    "reason": "The Go checkpoint iterator and its sort buffers are garbage collected after the call.",
     "funcs": [
       {
         "file": "wal.c",

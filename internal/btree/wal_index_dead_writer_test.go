@@ -75,11 +75,11 @@ func TestWalIndexDeadWriter_NoFalseCorrupt(t *testing.T) {
 		region, err := wi.shm.region(0, true)
 		require.NoError(t, err)
 		for idx := 2; idx < htNPageOne; idx++ {
-			require.Zero(t, binary.LittleEndian.Uint32(region[htPgnoOffset(0, idx):]), "aPgno[%d] is above the log's last frame", idx)
+			require.Zero(t, binary.NativeEndian.Uint32(region[htPgnoOffset(0, idx):]), "aPgno[%d] is above the log's last frame", idx)
 		}
 		used := 0
 		for h := 0; h < htNSlot; h++ {
-			if binary.LittleEndian.Uint16(region[htHashArrayOff+h*2:]) != 0 {
+			if binary.NativeEndian.Uint16(region[htHashArrayOff+h*2:]) != 0 {
 				used++
 			}
 		}
@@ -313,7 +313,7 @@ func killedWriter(t *testing.T, from int, survivor func(t *testing.T, db *DB, pa
 	region, err := db.pager.wal.index.shm.region(0, true)
 	require.NoError(t, err)
 	_, idx := htFrameSegIdx(spilled)
-	require.NotZero(t, binary.LittleEndian.Uint32(region[htPgnoOffset(0, idx):]), "setup: the peer's entries are in the wal-index")
+	require.NotZero(t, binary.NativeEndian.Uint32(region[htPgnoOffset(0, idx):]), "setup: the peer's entries are in the wal-index")
 
 	survivor(t, db, path)
 }
@@ -329,7 +329,7 @@ func TestWalIndexDeadWriter_PartlyClearedTail(t *testing.T) {
 		require.NoError(t, wi.set(5, 1)) // the log: one committed frame
 		region, err := wi.shm.region(0, true)
 		require.NoError(t, err)
-		binary.LittleEndian.PutUint32(region[htPgnoOffset(0, 2):], 77) // frame 3's page number
+		binary.NativeEndian.PutUint32(region[htPgnoOffset(0, 2):], 77) // frame 3's page number
 
 		require.NoError(t, wi.setBatch([]*page{{pgno: a}, {pgno: b}}, 2, true))
 		frame, err := wi.shmHashGet(a, 3, 1)

@@ -1,6 +1,8 @@
 package btree
 
 import (
+	"bytes"
+	"encoding/binary"
 	stderrors "errors"
 	"fmt"
 	"os"
@@ -519,74 +521,140 @@ func commitPage(t *testing.T, w *wal, pgno uint32, data []byte) {
 	w.endWrite()
 }
 
-// TestWalBuildBackfillMap_DedupsRewrites asserts that for a rewrite-heavy
-// workload (same pgno committed many times), the backfill dedup helper
-// returns exactly one entry per distinct pgno, holding the LATEST frame
-// index for that page. Matches SQLite's walIteratorNext semantics
-// (wal.c:1758-1786).
-func TestWalBuildBackfillMap_DedupsRewrites(t *testing.T) {
-	w, _ := openWalForDedupTest(t)
-	t.Cleanup(func() { _ = w.close(false) })
-
-	pageData := make([]byte, w.pageSize)
-	const nPgnos = 3
-	const nRewrites = 5
-	for r := 0; r < nRewrites; r++ {
-		for p := uint32(1); p <= nPgnos; p++ {
-			pageData[0] = byte(r)
-			pageData[1] = byte(p)
-			commitPage(t, w, p, pageData)
+// The latest committed frame wins within and across segments. Start once in
+// each segment and leave a newer, uncommitted frame above the snapshot.
+func TestWalIteratorSegments(t *testing.T) {
+	wi, err := newWalIndex("", true)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = wi.close(true) })
+	const last = uint32(htNPageOne + htNPage + 3)
+	const distinct = 37
+	for f := uint32(1); f <= last+1; f++ {
+		require.NoError(t, wi.set(1+(f*13)%distinct, f))
+	}
+	for _, backfill := range []uint32{0, htNPageOne - 1, htNPageOne, htNPageOne + 1, last - 1, last} {
+		want := make(map[uint32]uint32)
+		for f := backfill + 1; f <= last; f++ {
+			want[1+(f*13)%distinct] = f
 		}
-	}
-
-	latest, err := w.buildBackfillMap(0, w.nFrame.Load())
-	if err != nil {
-		t.Fatalf("buildBackfillMap: %v", err)
-	}
-	if len(latest) != nPgnos {
-		t.Fatalf("expected %d distinct pgnos, got %d: %v", nPgnos, len(latest), latest)
-	}
-	// Total frames = nPgnos * nRewrites = 15. The latest frame for each
-	// pgno is the one in the final rewrite round; each round commits
-	// nPgnos frames in order (1,2,3), so:
-	//   pgno 1 → frame (nRewrites-1)*nPgnos + 0 = 12
-	//   pgno 2 → frame (nRewrites-1)*nPgnos + 1 = 13
-	//   pgno 3 → frame (nRewrites-1)*nPgnos + 2 = 14
-	expect := map[uint32]uint32{1: 12, 2: 13, 3: 14}
-	for pgno, frame := range expect {
-		if got := latest[pgno]; got != frame {
-			t.Fatalf("pgno %d: expected frame %d, got %d", pgno, frame, got)
+		iter, err := wi.newWalIterator(backfill, last)
+		require.NoError(t, err)
+		var prev uint32
+		for pgno, frame := iter.next(); frame != 0; pgno, frame = iter.next() {
+			require.Greater(t, pgno, prev)
+			prev = pgno
+			if frame <= backfill {
+				continue
+			} // the first segment can include older frames
+			require.Equal(t, want[pgno], frame)
+			delete(want, pgno)
 		}
+		require.Empty(t, want)
 	}
 }
 
-// TestWalBuildBackfillMap_InsertHeavyIsIdentity asserts that an
-// insert-only workload (every frame a fresh pgno) produces a map with
-// one entry per frame — the already-optimal case must not regress.
-func TestWalBuildBackfillMap_InsertHeavyIsIdentity(t *testing.T) {
-	w, _ := openWalForDedupTest(t)
+// Closing the in-process WAL clears its index pages but leaves the committed
+// frame count. A checkpoint that sees no pages must still reject the closed WAL.
+func TestCheckpointClosedDiskWAL(t *testing.T) {
+	dir := t.TempDir()
+	db, err := os.Create(filepath.Join(dir, "test.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	w := newWal(db.Name()+"-wal", 4096)
+	w.inProcess = true
+	require.NoError(t, w.open())
+	commitPage(t, w, 1, make([]byte, w.pageSize))
+	require.NoError(t, w.close(false))
+
+	err = w.checkpointWithMode(db, nil, CheckpointPassive, nil)
+	assert.EqualError(t, err, "btree: WAL file closed")
+	assert.Zero(t, w.index.nBackfill.Load())
+	assert.Zero(t, w.index.nBackfillAttempted.Load(), "the closed WAL is rejected before anything is published")
+	assert.Empty(t, w.index.shm.(*inProcessShm).regions, "the closed WAL is rejected before the index is read")
+	info, err := db.Stat()
+	require.NoError(t, err)
+	assert.Zero(t, info.Size(), "a failed checkpoint must not resize the database")
+
+	require.NoError(t, w.index.lock(lockRead0, lockExclusive))
+	require.NoError(t, w.index.unlock(lockRead0, lockExclusive))
+}
+
+func TestCheckpointNativeWalIndexAfterRecovery(t *testing.T) {
+	writer, db := openWalForDedupTest(t)
+	frames := []page{
+		{pgno: 0x0101, data: bytes.Repeat([]byte{0x11}, int(writer.pageSize))},
+		{pgno: 0x0102, data: bytes.Repeat([]byte{0x22}, int(writer.pageSize))},
+		{pgno: 0x0102, data: bytes.Repeat([]byte{0x33}, int(writer.pageSize))},
+	}
+	commitPage(t, writer, frames[0].pgno, frames[0].data)
+	commitPage(t, writer, frames[1].pgno, frames[1].data)
+	require.NoError(t, writer.close(true)) // discard the index so open rebuilds it from the WAL
+
+	w := newWal(writer.path, writer.pageSize)
+	require.NoError(t, w.open())
+	t.Cleanup(func() { _ = w.close(true) })
+	commitPage(t, w, frames[2].pgno, frames[2].data)
+
+	region, err := w.index.shm.region(0, false)
+	require.NoError(t, err)
+	for slot, p := range frames {
+		frame := uint32(slot + 1)
+		assert.Equal(t, p.pgno, binary.NativeEndian.Uint32(region[htPgnoOffset(0, slot):]))
+		assert.Equal(t, frame, mustShmHashGet(t, w.index, p.pgno, frame, 1))
+	}
+
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointTruncate, nil))
+	info, err := w.file.Stat()
+	require.NoError(t, err)
+	require.Zero(t, info.Size())
+	got := make([]byte, w.pageSize)
+	for _, p := range []page{frames[0], frames[2]} {
+		_, err := db.ReadAt(got, int64(p.pgno-1)*int64(w.pageSize))
+		require.NoError(t, err)
+		assert.True(t, bytes.Equal(p.data, got), "payload of database page %d", p.pgno)
+	}
+}
+
+// Page 2's second version is beyond the pinned reader. SQLite skips page 2
+// altogether on the first checkpoint and still advances nBackfill. It copies
+// that page once the reader finishes, even though its first frame is backfilled.
+func TestCheckpointSkipsPageShadowedBeyondReadMark(t *testing.T) {
+	w, db := openWalForDedupTest(t)
 	t.Cleanup(func() { _ = w.close(false) })
-
-	pageData := make([]byte, w.pageSize)
-	const nFrames = 10
-	for p := uint32(1); p <= nFrames; p++ {
-		pageData[0] = byte(p)
-		commitPage(t, w, p, pageData)
-	}
-
-	latest, err := w.buildBackfillMap(0, w.nFrame.Load())
-	if err != nil {
-		t.Fatalf("buildBackfillMap: %v", err)
-	}
-	if uint32(len(latest)) != nFrames {
-		t.Fatalf("expected %d entries (one per fresh pgno), got %d", nFrames, len(latest))
-	}
-	// Each pgno p was committed in exactly the (p-1)th commit → frame (p-1).
-	for p := uint32(1); p <= nFrames; p++ {
-		if got := latest[p]; got != p-1 {
-			t.Fatalf("pgno %d: expected frame %d, got %d", p, p-1, got)
+	buf := make([]byte, w.pageSize)
+	buf[0] = 11
+	commitPage(t, w, 1, buf)
+	buf[0] = 21
+	commitPage(t, w, 2, buf)
+	snap, slot, err := w.beginRead()
+	require.NoError(t, err)
+	defer func() {
+		if slot >= 0 {
+			w.endRead(slot)
 		}
+	}()
+	require.Equal(t, uint32(2), snap)
+	buf[0] = 22
+	commitPage(t, w, 2, buf)
+
+	readPage := func(pgno uint32) byte {
+		_, err := db.ReadAt(buf, int64(pgno-1)*int64(w.pageSize))
+		require.NoError(t, err)
+		return buf[0]
 	}
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointPassive, nil))
+	require.Equal(t, snap, w.index.liveNBackfill())
+	require.Equal(t, byte(11), readPage(1))
+	require.Zero(t, readPage(2))
+	require.NoError(t, w.readFrameRaw(snap, buf))
+	require.Equal(t, byte(21), buf[0], "pinned version remains in the WAL")
+
+	w.endRead(slot)
+	slot = -1
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointPassive, nil))
+	require.Equal(t, uint32(3), w.index.liveNBackfill())
+	require.Equal(t, byte(22), readPage(2))
 }
 
 // TestCheckpoint_RewriteHeavyEndToEnd is an end-to-end sanity check:
@@ -635,7 +703,7 @@ func TestCheckpoint_RewriteHeavyEndToEnd(t *testing.T) {
 // shrinking commit (dbSize=shrunk) logically dropped still physically reside in
 // the append-only WAL. SQLite's walCheckpoint skips them via iDbpage>mxPage
 // (mxPage = pWal->hdr.nPage; wal.c:2228, wal.c:2306) so they are never copied to
-// the DB file past the committed end. Without the filter, buildBackfillMap keeps
+// the DB file past the committed end. Without the filter, the iterator returns
 // the orphan frames' latest version and the write loop copies them to
 // (pgno-1)*pageSize, materializing stale pages SQLite would never expose.
 //
@@ -706,17 +774,14 @@ func TestCheckpoint_SkipsOrphanFramesPastCommittedNPage(t *testing.T) {
 	}
 	w.endWrite()
 
-	// Sanity: buildBackfillMap (no nPage bound) still tracks the orphan pgnos,
-	// proving the skip filter — not the dedup map — is what protects the DB file.
-	latest, err := w.buildBackfillMap(0, w.nFrame.Load())
-	if err != nil {
-		t.Fatalf("buildBackfillMap: %v", err)
-	}
-	for p := uint32(shrunk + 1); p <= grown; p++ {
-		if _, ok := latest[p]; !ok {
-			t.Fatalf("precondition: expected orphan pgno %d present in backfill map; "+
-				"test no longer exercises the iDbpage>mxPage skip", p)
-		}
+	// The orphan pages are present in the iterator. It is the checkpoint's
+	// committed-size guard that excludes them from the database.
+	iter, err := w.index.newWalIterator(0, w.nFrame.Load())
+	require.NoError(t, err)
+	for p := uint32(1); p <= grown; p++ {
+		pgno, frame := iter.next()
+		require.NotZero(t, frame)
+		require.Equal(t, p, pgno)
 	}
 
 	if err := w.checkpointWithMode(dbFile, nil, CheckpointFull, nil); err != nil {
@@ -758,4 +823,239 @@ func TestCheckpoint_SkipsOrphanFramesPastCommittedNPage(t *testing.T) {
 	if _, err := dbFile.ReadAt(buf, int64(shrunk)*int64(w.pageSize)); err == nil {
 		t.Fatalf("expected EOF reading past committed nPage=%d; orphan region still present", shrunk)
 	}
+}
+
+// requireReadSlot0Free fails the test unless reader slot 0 can be taken
+// exclusive now: no checkpoint left it locked.
+func requireReadSlot0Free(t *testing.T, wi *walIndex) {
+	t.Helper()
+	require.NoError(t, wi.lock(lockRead0, lockExclusive), "reader slot 0 is still held")
+	require.NoError(t, wi.unlock(lockRead0, lockExclusive))
+}
+
+// slot0ReaderDB returns a database with a read transaction on reader slot 0
+// (it began with the whole log backfilled) and commits made after it, so
+// that the log has frames no checkpoint can copy until the reader ends.
+func slot0ReaderDB(t *testing.T, m restartMode) (*DB, *ReadTx) {
+	t.Helper()
+	db, _ := openRestartDB(t, m)
+	restartPut(t, db, 0, 60, 1)
+	require.NoError(t, db.Checkpoint(CheckpointTruncate))
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+	require.Zero(t, rtx.walSlot, "setup: the reader is on slot 0")
+	restartPut(t, db, 60, 300, 2)
+	require.Zero(t, db.pager.wal.index.liveNBackfill())
+	return db, rtx
+}
+
+// A checkpoint that a reader on slot 0 blocks finds that out before it
+// builds the iterator over the WAL index: it allocates nothing, publishes no
+// nBackfillAttempted, and leaves the reader's lock alone. With the iterator
+// built first, as walCheckpoint does (wal.c:2247-2255), every commit's
+// automatic checkpoint sorted the whole log to copy nothing.
+func TestCheckpointBlockedBySlot0BuildsNoIterator(t *testing.T) {
+	forEachRestartMode(t, func(t *testing.T, m restartMode) {
+		db, rtx := slot0ReaderDB(t, m)
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+
+		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		if !raceEnabled {
+			allocs := testing.AllocsPerRun(20, func() {
+				_ = p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
+			})
+			require.Zero(t, allocs, "a blocked checkpoint allocated: it built the iterator")
+		}
+		for _, mode := range []CheckpointMode{CheckpointFull, CheckpointRestart, CheckpointTruncate} {
+			require.ErrorIs(t, p.wal.checkpointWithMode(p.file, p.master, mode, nil), ErrBusy)
+		}
+		require.Zero(t, wi.liveNBackfill())
+		require.Zero(t, wi.nBackfillAttempted.Load(), "a checkpoint that copied nothing published nBackfillAttempted")
+		require.Equal(t, mx, wi.mxCommitFrame.LoadLocal())
+		require.ErrorIs(t, wi.lock(lockRead0, lockExclusive), ErrBusy, "the reader still holds slot 0")
+
+		// The reader leaves: the next checkpoint copies the log.
+		ns, err := rtx.GetNamespace("t1")
+		require.NoError(t, err)
+		got, err := rtx.Get(ns, binary.BigEndian.AppendUint32(nil, 59))
+		require.NoError(t, err)
+		require.Equal(t, bytes.Repeat([]byte{1}, 300), got)
+		_, err = rtx.Get(ns, binary.BigEndian.AppendUint32(nil, 60))
+		require.Error(t, err, "the reader's snapshot is from before the later commits")
+		require.NoError(t, rtx.Rollback())
+		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		require.Equal(t, mx, wi.liveNBackfill())
+		requireReadSlot0Free(t, wi)
+		restartCheck(t, db, 0, 60, 1)
+		restartCheck(t, db, 60, 300, 2)
+	})
+}
+
+// The wait for reader slot 0 comes before the iterator now. A busy handler
+// with a timeout waits as long as it did: it gives up after its time with
+// the reader still there, and the checkpoint runs to the end when the reader
+// leaves during the wait.
+func TestCheckpointWaitsForSlot0WithBusyTimeout(t *testing.T) {
+	forEachRestartMode(t, func(t *testing.T, m restartMode) {
+		db, rtx := slot0ReaderDB(t, m)
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+
+		const timeout = 60 * time.Millisecond
+		start := time.Now()
+		err := p.wal.checkpointWithMode(p.file, p.master, CheckpointFull, DefaultBusyTimeout(timeout))
+		waited := time.Since(start)
+		require.ErrorIs(t, err, ErrBusy)
+		require.GreaterOrEqual(t, waited, timeout*3/4, "the busy handler was not waited out")
+		require.Zero(t, wi.liveNBackfill())
+		require.Zero(t, wi.nBackfillAttempted.Load())
+
+		// The reader leaves once the checkpoint has found slot 0 busy and
+		// asked the handler.
+		result := make(chan error, 1)
+		busy := make(chan struct{})
+		var once sync.Once
+		wait := DefaultBusyTimeout(30 * time.Second)
+		go func() {
+			result <- p.wal.checkpointWithMode(p.file, p.master, CheckpointFull, func(n int) bool {
+				once.Do(func() { close(busy) })
+				return wait(n)
+			})
+		}()
+		select {
+		case <-busy:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not wait for slot 0")
+		}
+		require.NoError(t, rtx.Rollback())
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not go on once the reader left slot 0")
+		}
+		require.Equal(t, mx, wi.liveNBackfill())
+		requireReadSlot0Free(t, wi)
+		restartCheck(t, db, 60, 300, 2)
+	})
+}
+
+// The salt exit of a checkpoint (the log was started over since it read the
+// header) releases reader slot 0 and publishes no nBackfillAttempted.
+func TestCheckpointSaltMismatchReleasesSlot0(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("the salts are compared with shared memory only")
+	}
+	db, _ := openRestartDB(t, restartModes[0]) // shared memory: the salts are in the wal-index header
+	restartPut(t, db, 0, 60, 1)
+	w := db.pager.wal
+
+	wrapped := false
+	testCheckpointRead0Hook = func() {
+		if wrapped {
+			return
+		}
+		wrapped = true
+		require.ErrorIs(t, w.index.lock(lockRead0, lockShared), ErrBusy, "setup: the checkpoint holds slot 0")
+		hdr, valid := w.index.readHeader()
+		require.True(t, valid)
+		require.NoError(t, w.restartHeaderStateLocked(false, hdr.nPage, hdr.aSalt[0]+1, &hdr))
+	}
+	defer func() { testCheckpointRead0Hook = nil }()
+
+	require.NoError(t, db.Checkpoint(CheckpointPassive))
+	require.True(t, wrapped, "setup: the hook ran")
+	requireReadSlot0Free(t, w.index)
+	require.Zero(t, w.index.nBackfillAttempted.Load())
+}
+
+// A closed disk WAL is rejected before reader slot 0 is asked for: with the
+// slot held, the checkpoint neither reports a busy reader nor waits for one.
+func TestCheckpointClosedDiskWALWithSlot0Busy(t *testing.T) {
+	dir := t.TempDir()
+	db, err := os.Create(filepath.Join(dir, "test.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	w := newWal(db.Name()+"-wal", 4096)
+	w.inProcess = true
+	require.NoError(t, w.open())
+	commitPage(t, w, 1, make([]byte, w.pageSize))
+	require.NoError(t, w.index.lock(lockRead0, lockShared))
+	require.NoError(t, w.close(false))
+	require.ErrorIs(t, w.index.lock(lockRead0, lockExclusive), ErrBusy, "setup: slot 0 is held across the close")
+
+	for _, mode := range []CheckpointMode{CheckpointPassive, CheckpointFull} {
+		calls := 0
+		err = w.checkpointWithMode(db, nil, mode, func(int) bool { calls++; return false })
+		require.EqualError(t, err, "btree: WAL file closed", "mode %d", mode)
+		require.Zero(t, calls, "mode %d: the busy handler was asked about a closed WAL", mode)
+	}
+	require.Zero(t, w.index.nBackfillAttempted.Load())
+	require.NoError(t, w.index.unlock(lockRead0, lockShared))
+}
+
+// A checkpoint releases reader slot 0 once its backfill is done, before the
+// RESTART/TRUNCATE tail (wal.c:2337, then 2346-2383): while a TRUNCATE
+// checkpoint waits for the readers of the log, a reader can take slot 0.
+func TestCheckpointReleasesSlot0BeforeTruncateTail(t *testing.T) {
+	forEachRestartMode(t, func(t *testing.T, m restartMode) {
+		db, _ := openRestartDB(t, m)
+		restartPut(t, db, 0, 60, 1)
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+		require.Zero(t, wi.liveNBackfill(), "setup: the checkpoint has frames to copy")
+
+		// A reader of the last commit: it does not hold the backfill back,
+		// and the tail waits for it to leave its slot.
+		rtx, err := db.BeginRead()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rtx.Rollback() })
+		require.NotZero(t, rtx.walSlot, "setup: the reader's snapshot is in the log")
+
+		// The first busy callback is the tail's: nothing before it waits.
+		type probe struct {
+			backfill uint32
+			err      error
+		}
+		probed := make(chan probe, 1)
+		var once sync.Once
+		wait := DefaultBusyTimeout(30 * time.Second)
+		result := make(chan error, 1)
+		go func() {
+			result <- p.wal.checkpointWithMode(p.file, p.master, CheckpointTruncate, func(n int) bool {
+				once.Do(func() {
+					pr := probe{backfill: wi.liveNBackfill(), err: wi.lock(lockRead0, lockShared)}
+					if pr.err == nil {
+						pr.err = wi.unlock(lockRead0, lockShared)
+					}
+					probed <- pr
+				})
+				return wait(n)
+			})
+		}()
+		select {
+		case pr := <-probed:
+			require.Equal(t, mx, pr.backfill, "setup: the wait is the tail's, after the backfill")
+			require.NoError(t, pr.err, "slot 0 is still held while the checkpoint waits for the log's readers")
+		case err := <-result:
+			t.Fatalf("the checkpoint did not wait for the reader: %v", err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not reach its tail")
+		}
+		require.NoError(t, rtx.Rollback())
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not go on once the reader left")
+		}
+		require.Zero(t, wi.mxCommitFrame.LoadLocal(), "the log was reset")
+		restartCheck(t, db, 0, 60, 1)
+	})
 }

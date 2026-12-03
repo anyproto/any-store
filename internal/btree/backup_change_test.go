@@ -9,8 +9,12 @@ package btree
 // the source: all rows of one fill.
 
 import (
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -572,4 +576,57 @@ func TestBackupChange_DoneIsTerminal(t *testing.T) {
 		f.dst = restartReopen(t, f.dst, f.dstPath, restartModes[0])
 		check(f.dst)
 	})
+}
+
+// Three schema cookies distinguish page 1 in the main file, the opener's
+// pinned frame, and the destination write transaction that runs the backup.
+func TestBackupAfterOpenBesidePartialCheckpoint(t *testing.T) {
+	if os.Getenv(createChildRoleEnv) == "backup-destination" {
+		testReadSlotClaimedHook = func() {
+			testReadSlotClaimedHook = nil
+			childSay("PINNED")
+			childWait(t, bufio.NewReader(os.Stdin), "RESUME")
+		}
+		dst, err := testOpen(t, os.Getenv(createChildPathEnv), restartModes[0].opts)
+		require.NoError(t, err)
+		defer func() { _ = dst.Close() }()
+		childSay(fmt.Sprintf("COOKIE %d", dst.LocalSchemaCookie()))
+
+		src, _ := openRestartDB(t, restartModes[2])
+		restartPut(t, src, 0, 1, 42)
+		b, err := dst.BackupInit(src)
+		require.NoError(t, err)
+		defer func() { _ = b.Finish() }()
+		require.ErrorIs(t, b.Step(context.Background(), -1), ErrBackupDone)
+		require.NoError(t, b.Finish())
+		childSay("COPIED")
+		return
+	}
+
+	writer, path := openRestartDB(t, restartModes[0])
+	counterDDL(t, writer, "on-disk")
+	diskCookie := writer.LocalSchemaCookie()
+	require.NoError(t, writer.Checkpoint(CheckpointFull))
+	counterDDL(t, writer, "pinned")
+	pinnedCookie := writer.LocalSchemaCookie()
+	require.Equal(t, diskCookie+1, pinnedCookie)
+	pinnedFrame := writer.pager.wal.authoritativeMxFrame()
+
+	peer := startCreateChild(t, "backup-destination", path, "", "")
+	peer.expect("PINNED")
+	counterDDL(t, writer, "latest")
+	latestCookie := writer.LocalSchemaCookie()
+	require.Equal(t, pinnedCookie+1, latestCookie)
+	require.NoError(t, writer.Checkpoint(CheckpointPassive))
+	require.Equal(t, pinnedFrame, writer.pager.wal.index.liveNBackfill())
+	var cookie [4]byte
+	_, err := writer.pager.file.ReadAt(cookie[:], 40)
+	require.NoError(t, err)
+	require.Equal(t, diskCookie, binary.BigEndian.Uint32(cookie[:]), "the checkpoint skipped page 1")
+
+	peer.send("RESUME")
+	peer.expect(fmt.Sprintf("COOKIE %d", pinnedCookie))
+	peer.expect("COPIED")
+	require.NoError(t, peer.cmd.Wait())
+	counterNow(t, writer, latestCookie+1, []string{"t1"}, []string{"latest"})
 }

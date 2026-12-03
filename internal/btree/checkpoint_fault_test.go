@@ -1179,7 +1179,7 @@ func TestMinFrameFilter_SuccessThenFailThenRead(t *testing.T) {
 	// The partial checkpoint writes new page versions to the DB that overwrite
 	// the CORRECT data from the successful checkpoint. With ~100 new docs the
 	// backfill writes >>2 distinct pages, so failing after 2 leaves a genuine
-	// partial state. (One WriteAt per distinct page — buildBackfillMap dedup,
+	// partial state. (One WriteAt per distinct page — WAL iterator,
 	// wal.go:2862; the per-frame thresholds the old test used no longer fire.)
 	ff.enableFault(2) // write 2 pages, then fail on the 3rd
 	err = db.Checkpoint(CheckpointFull)
@@ -1402,7 +1402,7 @@ func TestMinFrameFilter_OverwriteCheckpointedPages(t *testing.T) {
 	// Phase 3: Failed checkpoint — writes some updated pages to the DB, then
 	// fails. Updating 50 docs dirties several distinct pages, so failing after
 	// 2 page-writes leaves a genuine partial overwrite. (One WriteAt per
-	// distinct page after the buildBackfillMap dedup at wal.go:2862; the old
+	// distinct page after WAL iteration; the old
 	// per-frame threshold of 4 no longer fires on a small DB.)
 	ff.enableFault(2)
 	err = db.Checkpoint(CheckpointFull)
@@ -1835,9 +1835,8 @@ func TestRegression_CloseKeepsWALAfterFailedCheckpoint(t *testing.T) {
 // loss on reopen.
 //
 // The test arranges a DB large enough that a checkpoint backfills several
-// distinct pages (~17 for 200 docs — see the dedup in buildBackfillMap at
-// wal.go:2862), injects a WriteAt fault that fires after only 8 of those
-// page-writes, and asserts the engine does the SAFE thing:
+// distinct pages (~17 for 200 docs), injects a WriteAt fault after eight
+// page-writes, and checks that:
 //
 //   - the checkpoint returns the injected I/O error (backfill aborts);
 //   - nBackfill is NOT advanced past the safely-written prefix
@@ -1868,7 +1867,7 @@ func TestRegression_PartialCheckpointKeepsBackfillAndWAL(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// 200 docs → a CheckpointFull backfills ~17 distinct pages (frames dedup
-	// to pages via buildBackfillMap). Enough that failing after 8 page-writes
+	// to pages by the WAL iterator). Enough that failing after 8 page-writes
 	// leaves a genuine PARTIAL backfill (some pages written, some not).
 	writeDocuments(t, db, "data", 0, 200)
 
@@ -1932,4 +1931,134 @@ func TestRegression_PartialCheckpointKeepsBackfillAndWAL(t *testing.T) {
 
 	// SAFE behavior #4: ZERO data loss — every document survives the crash.
 	verifyDocuments(t, db2, "data", 200)
+}
+
+type checkpointReadFile struct {
+	File
+	offsets []int64
+	sizes   []int
+}
+
+func (f *checkpointReadFile) ReadAt(buf []byte, off int64) (int, error) {
+	f.offsets = append(f.offsets, off)
+	f.sizes = append(f.sizes, len(buf))
+	return f.File.ReadAt(buf, off)
+}
+
+func TestCheckpointReadsOnlySelectedPagePayloads(t *testing.T) {
+	w, db := openWalForDedupTest(t)
+	t.Cleanup(func() { _ = w.close(false) })
+	data := make([]byte, w.pageSize)
+	for _, page := range []uint32{2, 1, 2} {
+		commitPage(t, w, page, data)
+	}
+	file := &checkpointReadFile{File: w.file}
+	w.file = file
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointPassive, nil))
+	size := int64(w.pageSize) + walFrameSize
+	firstPayload := int64(walHeaderSize + walFrameSize)
+	require.Equal(t, []int64{firstPayload + size, firstPayload + 2*size}, file.offsets)
+	require.Equal(t, []int{int(w.pageSize), int(w.pageSize)}, file.sizes)
+}
+
+// ckptExitFile is a database file that fails, or panics in, one operation of
+// a checkpoint.
+type ckptExitFile struct {
+	File
+	op      string // "stat", "write", "truncate"
+	panics  bool
+	reached bool
+}
+
+func (f *ckptExitFile) hit(op string) error {
+	if f.op != op {
+		return nil
+	}
+	f.reached = true
+	if f.panics {
+		panic(errInjectedIO)
+	}
+	return errInjectedIO
+}
+
+func (f *ckptExitFile) Stat() (os.FileInfo, error) {
+	if err := f.hit("stat"); err != nil {
+		return nil, err
+	}
+	return f.File.Stat()
+}
+
+func (f *ckptExitFile) WriteAt(b []byte, off int64) (int, error) {
+	if err := f.hit("write"); err != nil {
+		return 0, err
+	}
+	return f.File.WriteAt(b, off)
+}
+
+func (f *ckptExitFile) Truncate(size int64) error {
+	if err := f.hit("truncate"); err != nil {
+		return err
+	}
+	return f.File.Truncate(size)
+}
+
+// Reader slot 0 is free after every way out of a checkpoint's backfill: the
+// WAL sync, the database file's stat, a page copy, the truncate and the
+// database sync, each failing with an error or with a panic that the caller
+// recovers. Left held, the slot would make every later checkpoint, in every
+// process, busy until the handle closed. The failed checkpoint advances no
+// nBackfill, and the next one copies the log.
+func TestCheckpointFailureReleasesSlot0(t *testing.T) {
+	for _, m := range restartModes[:2] { // the modes with files
+		for _, op := range []string{"wal-sync", "stat", "write", "truncate", "db-sync"} {
+			for _, panics := range []bool{false, true} {
+				name := m.name + "/" + op
+				if panics {
+					name += "/panic"
+				}
+				t.Run(name, func(t *testing.T) {
+					db, _ := openRestartDB(t, m)
+					restartPut(t, db, 0, 60, 1)
+					p := db.pager
+					wi := p.wal.index
+					mx := wi.mxCommitFrame.LoadLocal()
+
+					dbFile := &ckptExitFile{File: p.file, op: op, panics: panics}
+					SetVFS(VFS{Fdatasync: func(f File) error {
+						syncOp := "wal-sync"
+						if f == File(dbFile) {
+							syncOp = "db-sync"
+						}
+						if err := dbFile.hit(syncOp); err != nil {
+							return err
+						}
+						return defaultFdatasync(f)
+					}})
+					t.Cleanup(ResetVFS)
+
+					checkpoint := func() (err error, panicked any) {
+						defer func() { panicked = recover() }()
+						return p.wal.checkpointWithMode(dbFile, p.master, CheckpointPassive, nil), nil
+					}
+					err, panicked := checkpoint()
+					require.True(t, dbFile.reached, "setup: the checkpoint reached the failing step")
+					if panics {
+						require.Equal(t, errInjectedIO, panicked)
+					} else {
+						require.Nil(t, panicked)
+						require.ErrorIs(t, err, errInjectedIO)
+					}
+					requireReadSlot0Free(t, wi)
+					require.Zero(t, wi.liveNBackfill(), "a failed checkpoint advanced nBackfill")
+
+					dbFile.op = ""
+					require.NoError(t, db.Checkpoint(CheckpointPassive))
+					require.Equal(t, mx, wi.liveNBackfill())
+					requireReadSlot0Free(t, wi)
+					restartCheck(t, db, 0, 60, 1)
+					require.NoError(t, db.IntegrityCheck())
+				})
+			}
+		}
+	}
 }

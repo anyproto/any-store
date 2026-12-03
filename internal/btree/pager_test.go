@@ -5587,18 +5587,14 @@ func TestCheckpointWithMode_FileReadPageDataError(t *testing.T) {
 	require.NoError(t, err)
 	p.endRead(slot)
 
-	// Cut the WAL inside the page of its last frame: every frame header is
-	// whole, so the checkpoint's scan of the headers (buildBackfillMap)
-	// passes and its copy of the pages reads the last one short. The
-	// commit wrote the allocated page and page 1, a frame each.
+	// The WAL index still identifies the last frame after its payload is cut
+	// short. Checkpoint must surface the copy error and leave it recoverable.
 	walPath := path + "-wal"
 	nf := p.wal.nFrame.Load()
 	require.Greater(t, nf, uint32(1))
 	frameSize := int64(walFrameSize) + 4096
 	truncateSize := int64(walHeaderSize) + int64(nf-1)*frameSize + walFrameSize + 100
 	require.NoError(t, os.Truncate(walPath, truncateSize))
-	_, err = p.wal.buildBackfillMap(0, nf)
-	require.NoError(t, err, "the frame headers are whole")
 
 	// Re-open the WAL file to reflect truncated size
 	p.wal.file.Close()
