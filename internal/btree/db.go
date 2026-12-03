@@ -127,8 +127,12 @@ type Options struct {
 	// a backup, whose destination must have its source's format.
 	SchemaFormat uint32
 
-	// DisableAutoCheckpoint disables auto-checkpoint entirely (manual Checkpoint() only).
+	// DisableAutoCheckpoint disables the commit-time WAL checkpoint.
 	DisableAutoCheckpoint bool
+
+	// DisableCheckpointOnClose skips this handle's final WAL checkpoint,
+	// like SQLite's SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE.
+	DisableCheckpointOnClose bool
 
 	// InProcess uses heap-backed shared memory for the WAL index instead of
 	// mmap'd files with POSIX fcntl locks. Faster, but restricts access to a
@@ -714,6 +718,7 @@ func Open(path string, opts Options) (*DB, error) {
 	p.writerCache.useSlab = useSlab
 	p.inProcess = opts.InProcess
 	p.noCommitSync = opts.NoCommitSync
+	p.disableCheckpointOnClose = opts.DisableCheckpointOnClose
 	p.inMemory = opts.InMemory
 	p.mmapSize = opts.MmapSize
 
@@ -961,8 +966,8 @@ func (db *DB) Close() error {
 // held the exclusive DB-file lock, so no other process was attached, and its
 // checkpoint completed (the branch of sqlite3WalClose that sets isDelete,
 // wal.c:2522-2540). It reports false for a close that left the log to the
-// processes still attached, for a database file that was moved, and for a
-// checkpoint that failed: commits may then exist only in the log. An
+// processes still attached, for DisableCheckpointOnClose, for a moved file,
+// and for a failed checkpoint: commits may then exist only in the log. An
 // in-memory database has no database file and reports false.
 //
 // When the close checkpointed, onCheckpointed (if not nil) runs after the

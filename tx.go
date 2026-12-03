@@ -612,6 +612,16 @@ func (w writeTx) commit() error {
 		if schemaChange || len(w.commonTx.sketches) > 0 {
 			w.writeTx.OnCommitted(w.commonTx.committed)
 		}
+		if gate := w.db.commitBeforeClose; gate != nil {
+			gate.Lock()
+			defer gate.Unlock()
+			if w.db.closed.Load() {
+				if err := w.unwind(); err != nil {
+					return err
+				}
+				return ErrDBIsClosed
+			}
+		}
 		if testHookBeforeBtreeCommit != nil {
 			testHookBeforeBtreeCommit(w.writeTx)
 		}

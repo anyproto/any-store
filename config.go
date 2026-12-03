@@ -113,9 +113,15 @@ type Config struct {
 	// at the cost of losing the last committed transaction(s) on power loss.
 	CommitSync bool
 
-	// DisableAutoCheckpoint disables WAL auto-checkpoint entirely.
-	// When true, checkpoint must be triggered manually or via durability auto-flush.
+	// DisableAutoCheckpoint disables the commit-time WAL checkpoint.
 	DisableAutoCheckpoint bool
+
+	// DisableCheckpointOnClose skips the final WAL checkpoint when this handle
+	// closes. By default the last handle checkpoints and truncates the WAL.
+	// When enabled, keep the WAL with the database to reopen it. A dirty
+	// durability sentinel stays set. Flush and commit-time checkpoints work
+	// independently of this option.
+	DisableCheckpointOnClose bool
 
 	// InMemory keeps the entire database in memory with no files on disk.
 	// The database does not survive process crashes. When true, InProcess

@@ -317,22 +317,23 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 	// is authoritative on reopen — existing plain DBs stay plain
 	// regardless of this default.
 	opts := btree.Options{
-		PageSize:              4096,
-		CacheSize:             cacheSize,
-		MaxReaders:            readConcurrency,
-		InProcess:             false,
-		NoCommitSync:          !config.CommitSync,
-		InMemory:              config.InMemory,
-		DisableAutoCheckpoint: config.DisableAutoCheckpoint,
-		AutoCheckpointAfter:   config.AutoCheckpointAfter,
-		UsePageSlab:           config.UseGlobalPageBuffer,
-		Passphrase:            passphrase,
-		Key:                   key,
-		KDFIterations:         config.Encryption.KDFIterations,
-		CipherType:            config.Encryption.CipherType,
-		MmapSize:              config.MmapSize,
-		Checksum:              !config.Encryption.Enabled() && !config.InMemory,
-		SchemaFormat:          createFormat,
+		PageSize:                 4096,
+		CacheSize:                cacheSize,
+		MaxReaders:               readConcurrency,
+		InProcess:                false,
+		NoCommitSync:             !config.CommitSync,
+		InMemory:                 config.InMemory,
+		DisableAutoCheckpoint:    config.DisableAutoCheckpoint,
+		DisableCheckpointOnClose: config.DisableCheckpointOnClose,
+		AutoCheckpointAfter:      config.AutoCheckpointAfter,
+		UsePageSlab:              config.UseGlobalPageBuffer,
+		Passphrase:               passphrase,
+		Key:                      key,
+		KDFIterations:            config.Encryption.KDFIterations,
+		CipherType:               config.Encryption.CipherType,
+		MmapSize:                 config.MmapSize,
+		Checksum:                 !config.Encryption.Enabled() && !config.InMemory,
+		SchemaFormat:             createFormat,
 	}
 	if cb := config.OnIntegrityError; cb != nil {
 		// Determine the kind discriminator at Open time. The actual codec
@@ -421,6 +422,9 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 			_ = ds.btreeDB.Close()
 			return nil, err
 		}
+		if config.DisableCheckpointOnClose && config.Durability.Sentinel && !config.InMemory {
+			ds.commitBeforeClose = new(sync.Mutex)
+		}
 	}
 
 	// Bring range indexes older releases built up to the current format
@@ -448,6 +452,10 @@ type db struct {
 	btreeDB            *btree.DB
 	systemNS           *btree.Namespace
 	recoveryController *durability.Controller
+
+	// On a handle that retains the WAL and tracks dirty writes, Close waits
+	// for a publishing commit to set its sentinel before stopping the tracker.
+	commitBeforeClose *sync.Mutex
 
 	syncPool *syncpool.SyncPool
 
@@ -1984,6 +1992,11 @@ func (db *db) Close() error {
 		}
 	}
 
+	if gate := db.commitBeforeClose; gate != nil {
+		// closed is already set. Later commits roll back at the gate.
+		gate.Lock()
+		gate.Unlock()
+	}
 	if err := db.recoveryController.Stop(); err != nil {
 		log.Printf("recovery controller stop error: %v", err)
 	}

@@ -219,6 +219,8 @@ func (db *DB) BackupDestinationOptions() Options {
 		opts.NoCommitSync = false
 	}
 	opts.InMemory = false
+	// The backup destination is a separate handle with its own close checkpoint.
+	opts.DisableCheckpointOnClose = false
 	opts.OnIntegrityError = nil
 	opts.PageSize = db.pager.pageSize
 	opts.Checksum = db.codecKind() == IntegrityChecksum

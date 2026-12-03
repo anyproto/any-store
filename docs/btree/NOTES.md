@@ -2923,6 +2923,13 @@ length but never unlinking it. The consequence is that after the last client clo
 zero-length `-wal` file is left behind on disk rather than being removed as stock SQLite would
 do; this is benign in operation but diverges from SQLite's default file-lifecycle cleanup.
 
+With `DisableCheckpointOnClose`, both engines skip the exclusive-lock attempt and retain the WAL. SQLite’s `sqlite3PagerClose` passes a null buffer to `sqlite3WalClose`, which closes the WAL and unmaps its index with deletion disabled. [SQLite pager](https://github.com/sqlite/sqlite/blob/2bcdb878590e9eb6acc928bfa6314d787040cdd3/src/pager.c#L4250-L4255) · [SQLite WAL close](https://github.com/sqlite/sqlite/blob/2bcdb878590e9eb6acc928bfa6314d787040cdd3/src/wal.c#L2611-L2646)
+
+<a id="drift-retained-wal-close-errors"></a>
+### Drift: Errors closing a retained WAL
+
+SQLite’s pager discards the result of WAL close. An any-store handle that opted out of the checkpoint returns a WAL teardown error after releasing the database file and its open registration. A VFS can persist buffered writes in `File.Close`, and the retained WAL can hold the only copy of a committed page.
+
 <a id="drift-58-wal-read-begin-backoff-off-by-one"></a>
 ### Drift: WAL Read Begin Backoff Off By One
 - **Category:** changed-logic  -  **Severity:** low

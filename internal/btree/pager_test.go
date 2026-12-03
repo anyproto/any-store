@@ -5815,6 +5815,20 @@ func (s *errorCloseShm) close(isLastClient bool) error {
 	return s.closeErr
 }
 
+func TestDisableCheckpointOnClose_WALCloseError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	opts := Options{DisableCheckpointOnClose: true, InProcess: true}
+	db, err := Open(path, opts)
+	require.NoError(t, err)
+	idx := db.pager.wal.index
+	idx.shm = &errorCloseShm{shm: idx.shm, closeErr: os.ErrClosed}
+	require.ErrorIs(t, db.Close(), os.ErrClosed)
+
+	db, err = Open(path, opts)
+	require.NoError(t, err, "close releases the database even when WAL teardown fails")
+	require.NoError(t, db.Close())
+}
+
 func TestWalClose_IndexCloseError(t *testing.T) {
 	dir := t.TempDir()
 	w := newWal(filepath.Join(dir, "test.db"), 4096)

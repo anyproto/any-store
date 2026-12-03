@@ -54,6 +54,16 @@ func requireBackupOf(t *testing.T, path string, docs int) {
 	require.Equal(t, docs, n)
 }
 
+func TestBackupPublic_SourceDisablesCheckpointOnClose(t *testing.T) {
+	src := openPublicDB(t, &anystore.Config{DisableCheckpointOnClose: true})
+	path := filepath.Join(t.TempDir(), "backup.db")
+	require.NoError(t, src.Backup(context.Background(), path))
+	// Open just the backup's main file under a fresh name.
+	standalone := filepath.Join(t.TempDir(), "standalone.db")
+	require.NoError(t, os.Rename(path, standalone))
+	requireBackupOf(t, standalone, 200)
+}
+
 // The busy budgets of these tests: the destination's and the source's begins
 // wait budget through their busy handler, and Backup retries busy Steps for
 // the same time.

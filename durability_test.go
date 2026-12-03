@@ -149,3 +149,66 @@ func TestRecovery_InMemoryHasNoSentinelFile(t *testing.T) {
 	require.False(t, stats.DirtyOnOpen)
 	require.NoError(t, db.Close())
 }
+
+func TestDisableCheckpointOnClose(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+	cfg := &Config{
+		DisableAutoCheckpoint:    true,
+		DisableCheckpointOnClose: true,
+		Durability:               DurabilityConfig{Sentinel: true},
+	}
+	d, err := Open(ctx, path, cfg)
+	require.NoError(t, err)
+	c, err := d.CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	require.NoError(t, d.Flush(ctx, 0, FlushModeCheckpointTruncate))
+	require.NoFileExists(t, path+".lock")
+	require.NoError(t, d.Close())
+
+	read := func(name string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(name)
+		require.NoError(t, err)
+		return data
+	}
+	mainBefore := read(path)
+	d, err = Open(ctx, path, cfg)
+	require.NoError(t, err)
+	c, err = d.OpenCollection(ctx, "docs")
+	require.NoError(t, err)
+	// Pause after publication, before the writer reports the dirty WAL.
+	// Start Close in that window, then let Insert finish.
+	published, resume := make(chan struct{}), make(chan struct{})
+	testHookAfterBtreeCommit = func() { close(published); <-resume }
+	t.Cleanup(func() { testHookAfterBtreeCommit = nil })
+	inserted := make(chan error, 1)
+	go func() { inserted <- c.Insert(ctx, anyenc.MustParseJson(`{"id":"wal-only"}`)) }()
+	<-published
+	walBefore := read(path + "-wal")
+	closed := make(chan error, 1)
+	go func() { closed <- d.Close() }()
+	require.Eventually(t, d.(*db).closed.Load, 5*time.Second, time.Millisecond)
+	close(resume)
+	require.NoError(t, <-inserted)
+	require.NoError(t, <-closed)
+	testHookAfterBtreeCommit = nil
+	require.NotEmpty(t, walBefore)
+	require.Equal(t, mainBefore, read(path), "close backfilled the main file")
+	require.Equal(t, walBefore, read(path+"-wal"), "close changed the WAL")
+	require.FileExists(t, path+".lock")
+
+	d, err = Open(ctx, path, &Config{Durability: DurabilityConfig{Sentinel: true}})
+	require.NoError(t, err)
+	stats, err := d.Stats(ctx)
+	require.NoError(t, err)
+	require.True(t, stats.DirtyOnOpen)
+	c, err = d.OpenCollection(ctx, "docs")
+	require.NoError(t, err)
+	_, err = c.FindId(ctx, "wal-only")
+	require.NoError(t, err)
+	require.NoError(t, d.Close())
+	require.Empty(t, read(path+"-wal"), "the default last close truncates the WAL")
+	require.NotEqual(t, mainBefore, read(path), "the default last close backfills the commit")
+	require.NoFileExists(t, path+".lock")
+}

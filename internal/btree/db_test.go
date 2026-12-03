@@ -224,6 +224,19 @@ func TestOpen_CacheSizeDefault(t *testing.T) {
 	// Should use default cache size
 }
 
+func TestDisableCheckpointOnClose_CommitStillCheckpoints(t *testing.T) {
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "test.db"),
+		Options{DisableCheckpointOnClose: true, AutoCheckpointAfter: 1, InProcess: true})
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	_, err = tx.CreateNamespace("data")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.Positive(t, db.pager.wal.index.nBackfill.Load())
+	require.NoError(t, db.Close())
+}
+
 // DisableAutoCheckpoint turns commit-time checkpoints off whatever
 // AutoCheckpointAfter says, as wal_autocheckpoint=0 does in SQLite: with a
 // threshold of one frame set alongside it, commits leave every frame in the

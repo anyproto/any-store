@@ -49,12 +49,15 @@ func sentinelPeer(t *testing.T) bool {
 		return false
 	}
 	ctx := context.Background()
-	d, err := Open(ctx, path, sentinelConfig())
+	mode := os.Getenv(sentinelPeerEnvMode)
+	cfg := sentinelConfig()
+	cfg.DisableCheckpointOnClose = mode == "write-and-close-without-checkpoint"
+	d, err := Open(ctx, path, cfg)
 	require.NoError(t, err)
 	coll, err := d.OpenCollection(ctx, "c")
 	require.NoError(t, err)
-	switch mode := os.Getenv(sentinelPeerEnvMode); mode {
-	case "write-and-close": // commits once and closes while the parent is attached
+	switch mode {
+	case "write-and-close-without-checkpoint": // commits once and closes while the parent is attached
 		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"peer-1"}`)))
 		require.NoError(t, d.Close())
 	case "commit-twice-then-wait": // commits, waits for the parent's close, commits again, waits to be killed
@@ -196,12 +199,16 @@ func TestDurabilitySentinel_LastCloseRemovesAPeersMarker(t *testing.T) {
 
 	// Another process writes and closes first: its close is not the last,
 	// and the marker stays.
-	peer := startSentinelPeer(t, "TestDurabilitySentinel_LastCloseRemovesAPeersMarker", path, "write-and-close")
+	peer := startSentinelPeer(t, "TestDurabilitySentinel_LastCloseRemovesAPeersMarker", path, "write-and-close-without-checkpoint")
 	require.NoError(t, peer.Wait())
 	_, err = os.Stat(marker)
 	require.NoError(t, err, "setup: the peer's close, not the last, kept its marker")
 
-	// The reader's close is the last and checkpoints the peer's commit.
+	// The peer opted out on its handle. This reader still sees its commit,
+	// and its own last close checkpoints it with the default settings.
+	n, err = coll.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 	require.NoError(t, reader.Close())
 	_, err = os.Stat(marker)
 	require.True(t, os.IsNotExist(err), "the last close, which checkpointed, left another process's marker: %v", err)
