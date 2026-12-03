@@ -4579,7 +4579,11 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// is durable on disk before we start overwriting the database file with it.
 	// Always sync regardless of noCommitSync: noCommitSync only skips per-commit
 	// syncs (like SQLite synchronous=NORMAL), but checkpoint always syncs.
-	if w.file != nil {
+	if !w.inMemory {
+		if w.file == nil {
+			_ = w.index.unlock(lockRead0, lockExclusive)
+			return errors.New("btree: WAL file closed")
+		}
 		if err := w.syncFile(); err != nil {
 			_ = w.index.unlock(lockRead0, lockExclusive)
 			return err
@@ -4683,9 +4687,6 @@ func (w *wal) copyCheckpointPage(dbFile fileHandle, master *masterStore, pgno, f
 	if w.inMemory {
 		pageData = w.memFrames[frame-1].data
 	} else {
-		if w.file == nil {
-			return errors.New("btree: WAL file closed")
-		}
 		if w.ckptBuf == nil {
 			w.ckptBuf = make([]byte, w.pageSize)
 		}

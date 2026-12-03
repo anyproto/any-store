@@ -553,6 +553,31 @@ func TestWalIteratorSegments(t *testing.T) {
 	}
 }
 
+// Closing the in-process WAL clears its index pages but leaves the committed
+// frame count. A checkpoint that sees no pages must still reject the closed WAL.
+func TestCheckpointClosedDiskWAL(t *testing.T) {
+	dir := t.TempDir()
+	db, err := os.Create(filepath.Join(dir, "test.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	w := newWal(db.Name()+"-wal", 4096)
+	w.inProcess = true
+	require.NoError(t, w.open())
+	commitPage(t, w, 1, make([]byte, w.pageSize))
+	require.NoError(t, w.close(false))
+
+	err = w.checkpointWithMode(db, nil, CheckpointPassive, nil)
+	assert.EqualError(t, err, "btree: WAL file closed")
+	assert.Zero(t, w.index.nBackfill.Load())
+	info, err := db.Stat()
+	require.NoError(t, err)
+	assert.Zero(t, info.Size(), "a failed checkpoint must not resize the database")
+
+	require.NoError(t, w.index.lock(lockRead0, lockExclusive))
+	require.NoError(t, w.index.unlock(lockRead0, lockExclusive))
+}
+
 func TestCheckpointNativeWalIndexAfterRecovery(t *testing.T) {
 	writer, db := openWalForDedupTest(t)
 	frames := []page{
