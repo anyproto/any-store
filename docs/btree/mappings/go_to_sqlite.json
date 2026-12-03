@@ -2896,10 +2896,6 @@
     "sqlite": [],
     "note": ""
   },
-  "wal.go:*wal.buildBackfillMap": {
-    "sqlite": [],
-    "note": ""
-  },
   "wal.go:*wal.checkpoint": {
     "sqlite": [
       "wal.c:sqlite3WalCheckpoint"
@@ -2921,12 +2917,9 @@
   "wal.go:*wal.checkpointWithMode": {
     "sqlite": [
       "wal.c:sqlite3WalCheckpoint",
-      "wal.c:walCheckpoint",
-      "wal.c:walIteratorInit",
-      "wal.c:walIteratorNext",
-      "wal.c:walMergesort"
+      "wal.c:walCheckpoint"
     ],
-    "note": "includes the salt re-check after read lock 0 (version-3.52.0 wal.c:2256-2267); copies frames verbatim as walCheckpoint does (wal.c:2311-2315), except that page 1 reaches the main file with the keyed KDF salt (drift-2026-11-21-19)"
+    "note": "includes the salt re-check after read lock 0 and the frame and page bounds for the backfill"
   },
   "wal.go:*wal.close": {
     "sqlite": [
@@ -2937,6 +2930,12 @@
   "wal.go:*wal.committedSize": {
     "sqlite": [],
     "note": "the size a commit records: the pager's, or the last commit's for a caller that passes none"
+  },
+  "wal.go:*wal.copyCheckpointPage": {
+    "sqlite": [
+      "wal.c:walCheckpoint"
+    ],
+    "note": "copies the selected frame payload, restoring the keyed KDF salt on page 1 (drift-2026-11-21-19)"
   },
   "wal.go:*wal.doResetWAL": {
     "sqlite": [
@@ -3161,6 +3160,13 @@
   },
   "wal.go:*walIndex.lock": {
     "sqlite": [],
+    "note": ""
+  },
+  "wal.go:*walIndex.lookupSegment": {
+    "sqlite": [
+      "wal.c:walHashGet",
+      "wal.c:walIndexPage"
+    ],
     "note": ""
   },
   "wal.go:*walIndex.mapSegmentForLookup": {
@@ -3388,6 +3394,31 @@
     "sqlite": [
       "os_unix.c:unixShmBarrier",
       "wal.c:walShmBarrier"
+    ],
+    "note": ""
+  },
+  "wal_iterator.go:*walIndex.newWalIterator": {
+    "sqlite": [
+      "wal.c:walIteratorInit"
+    ],
+    "note": ""
+  },
+  "wal_iterator.go:*walIterator.next": {
+    "sqlite": [
+      "wal.c:walIteratorNext"
+    ],
+    "note": ""
+  },
+  "wal_iterator.go:walSegment.pgno": {
+    "sqlite": [
+      "wal.c:walIteratorNext"
+    ],
+    "note": "aPgno lookup within a wal-index segment"
+  },
+  "wal_iterator.go:walSegment.sortSlots": {
+    "sqlite": [
+      "wal.c:walMerge",
+      "wal.c:walMergesort"
     ],
     "note": ""
   },

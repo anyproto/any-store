@@ -519,74 +519,77 @@ func commitPage(t *testing.T, w *wal, pgno uint32, data []byte) {
 	w.endWrite()
 }
 
-// TestWalBuildBackfillMap_DedupsRewrites asserts that for a rewrite-heavy
-// workload (same pgno committed many times), the backfill dedup helper
-// returns exactly one entry per distinct pgno, holding the LATEST frame
-// index for that page. Matches SQLite's walIteratorNext semantics
-// (wal.c:1758-1786).
-func TestWalBuildBackfillMap_DedupsRewrites(t *testing.T) {
-	w, _ := openWalForDedupTest(t)
-	t.Cleanup(func() { _ = w.close(false) })
-
-	pageData := make([]byte, w.pageSize)
-	const nPgnos = 3
-	const nRewrites = 5
-	for r := 0; r < nRewrites; r++ {
-		for p := uint32(1); p <= nPgnos; p++ {
-			pageData[0] = byte(r)
-			pageData[1] = byte(p)
-			commitPage(t, w, p, pageData)
+// The latest committed frame wins within and across segments. Start once in
+// each segment and leave a newer, uncommitted frame above the snapshot.
+func TestWalIteratorSegments(t *testing.T) {
+	wi, err := newWalIndex("", true)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = wi.close(true) })
+	const last = uint32(htNPageOne + htNPage + 3)
+	const distinct = 37
+	for f := uint32(1); f <= last+1; f++ {
+		require.NoError(t, wi.set(1+(f*13)%distinct, f))
+	}
+	for _, backfill := range []uint32{0, htNPageOne - 1, htNPageOne, htNPageOne + 1, last - 1, last} {
+		want := make(map[uint32]uint32)
+		for f := backfill + 1; f <= last; f++ {
+			want[1+(f*13)%distinct] = f
 		}
-	}
-
-	latest, err := w.buildBackfillMap(0, w.nFrame.Load())
-	if err != nil {
-		t.Fatalf("buildBackfillMap: %v", err)
-	}
-	if len(latest) != nPgnos {
-		t.Fatalf("expected %d distinct pgnos, got %d: %v", nPgnos, len(latest), latest)
-	}
-	// Total frames = nPgnos * nRewrites = 15. The latest frame for each
-	// pgno is the one in the final rewrite round; each round commits
-	// nPgnos frames in order (1,2,3), so:
-	//   pgno 1 → frame (nRewrites-1)*nPgnos + 0 = 12
-	//   pgno 2 → frame (nRewrites-1)*nPgnos + 1 = 13
-	//   pgno 3 → frame (nRewrites-1)*nPgnos + 2 = 14
-	expect := map[uint32]uint32{1: 12, 2: 13, 3: 14}
-	for pgno, frame := range expect {
-		if got := latest[pgno]; got != frame {
-			t.Fatalf("pgno %d: expected frame %d, got %d", pgno, frame, got)
+		iter, err := wi.newWalIterator(backfill, last)
+		require.NoError(t, err)
+		var prev uint32
+		for pgno, frame := iter.next(); frame != 0; pgno, frame = iter.next() {
+			require.Greater(t, pgno, prev)
+			prev = pgno
+			if frame <= backfill {
+				continue
+			} // the first segment can include older frames
+			require.Equal(t, want[pgno], frame)
+			delete(want, pgno)
 		}
+		require.Empty(t, want)
 	}
 }
 
-// TestWalBuildBackfillMap_InsertHeavyIsIdentity asserts that an
-// insert-only workload (every frame a fresh pgno) produces a map with
-// one entry per frame — the already-optimal case must not regress.
-func TestWalBuildBackfillMap_InsertHeavyIsIdentity(t *testing.T) {
-	w, _ := openWalForDedupTest(t)
+// Page 2's second version is beyond the pinned reader. SQLite skips page 2
+// altogether on the first checkpoint and still advances nBackfill. It copies
+// that page once the reader finishes, even though its first frame is backfilled.
+func TestCheckpointSkipsPageShadowedBeyondReadMark(t *testing.T) {
+	w, db := openWalForDedupTest(t)
 	t.Cleanup(func() { _ = w.close(false) })
-
-	pageData := make([]byte, w.pageSize)
-	const nFrames = 10
-	for p := uint32(1); p <= nFrames; p++ {
-		pageData[0] = byte(p)
-		commitPage(t, w, p, pageData)
-	}
-
-	latest, err := w.buildBackfillMap(0, w.nFrame.Load())
-	if err != nil {
-		t.Fatalf("buildBackfillMap: %v", err)
-	}
-	if uint32(len(latest)) != nFrames {
-		t.Fatalf("expected %d entries (one per fresh pgno), got %d", nFrames, len(latest))
-	}
-	// Each pgno p was committed in exactly the (p-1)th commit → frame (p-1).
-	for p := uint32(1); p <= nFrames; p++ {
-		if got := latest[p]; got != p-1 {
-			t.Fatalf("pgno %d: expected frame %d, got %d", p, p-1, got)
+	buf := make([]byte, w.pageSize)
+	buf[0] = 11
+	commitPage(t, w, 1, buf)
+	buf[0] = 21
+	commitPage(t, w, 2, buf)
+	snap, slot, err := w.beginRead()
+	require.NoError(t, err)
+	defer func() {
+		if slot >= 0 {
+			w.endRead(slot)
 		}
+	}()
+	require.Equal(t, uint32(2), snap)
+	buf[0] = 22
+	commitPage(t, w, 2, buf)
+
+	readPage := func(pgno uint32) byte {
+		_, err := db.ReadAt(buf, int64(pgno-1)*int64(w.pageSize))
+		require.NoError(t, err)
+		return buf[0]
 	}
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointPassive, nil))
+	require.Equal(t, snap, w.index.liveNBackfill())
+	require.Equal(t, byte(11), readPage(1))
+	require.Zero(t, readPage(2))
+	require.NoError(t, w.readFrameRaw(snap, buf))
+	require.Equal(t, byte(21), buf[0], "pinned version remains in the WAL")
+
+	w.endRead(slot)
+	slot = -1
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointPassive, nil))
+	require.Equal(t, uint32(3), w.index.liveNBackfill())
+	require.Equal(t, byte(22), readPage(2))
 }
 
 // TestCheckpoint_RewriteHeavyEndToEnd is an end-to-end sanity check:
@@ -635,7 +638,7 @@ func TestCheckpoint_RewriteHeavyEndToEnd(t *testing.T) {
 // shrinking commit (dbSize=shrunk) logically dropped still physically reside in
 // the append-only WAL. SQLite's walCheckpoint skips them via iDbpage>mxPage
 // (mxPage = pWal->hdr.nPage; wal.c:2228, wal.c:2306) so they are never copied to
-// the DB file past the committed end. Without the filter, buildBackfillMap keeps
+// the DB file past the committed end. Without the filter, the iterator returns
 // the orphan frames' latest version and the write loop copies them to
 // (pgno-1)*pageSize, materializing stale pages SQLite would never expose.
 //
@@ -706,17 +709,14 @@ func TestCheckpoint_SkipsOrphanFramesPastCommittedNPage(t *testing.T) {
 	}
 	w.endWrite()
 
-	// Sanity: buildBackfillMap (no nPage bound) still tracks the orphan pgnos,
-	// proving the skip filter — not the dedup map — is what protects the DB file.
-	latest, err := w.buildBackfillMap(0, w.nFrame.Load())
-	if err != nil {
-		t.Fatalf("buildBackfillMap: %v", err)
-	}
-	for p := uint32(shrunk + 1); p <= grown; p++ {
-		if _, ok := latest[p]; !ok {
-			t.Fatalf("precondition: expected orphan pgno %d present in backfill map; "+
-				"test no longer exercises the iDbpage>mxPage skip", p)
-		}
+	// The orphan pages are present in the iterator. It is the checkpoint's
+	// committed-size guard that excludes them from the database.
+	iter, err := w.index.newWalIterator(0, w.nFrame.Load())
+	require.NoError(t, err)
+	for p := uint32(1); p <= grown; p++ {
+		pgno, frame := iter.next()
+		require.NotZero(t, frame)
+		require.Equal(t, p, pgno)
 	}
 
 	if err := w.checkpointWithMode(dbFile, nil, CheckpointFull, nil); err != nil {

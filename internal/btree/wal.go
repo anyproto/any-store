@@ -49,7 +49,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"runtime"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1432,11 +1431,9 @@ func (wi *walIndex) shmHashGet(pgno, maxFrame, minFrame uint32) (uint32, error) 
 		// iHash, &sLoc); if( rc!=SQLITE_OK ){ return rc; }`). Going on to
 		// the older segments, or reporting the page as not in the WAL, would
 		// hand the caller the page from before a commit.
-		region, err := wi.shm.region(seg, false)
+		region, err := wi.lookupSegment(seg)
 		if err != nil {
-			if region, err = wi.mapSegmentForLookup(seg); err != nil {
-				return 0, fmt.Errorf("btree: wal-index segment %d: %w", seg, err)
-			}
+			return 0, err
 		}
 
 		pgnoBase, nEntry, iZero := htSegmentInfo(seg)
@@ -1484,6 +1481,18 @@ func (wi *walIndex) shmHashGet(pgno, maxFrame, minFrame uint32) (uint32, error) 
 	}
 
 	return 0, nil
+}
+
+// lookupSegment returns the existing wal-index segment, mapping peer-written
+// regions on first use (walHashGet -> walIndexPage).
+func (wi *walIndex) lookupSegment(seg int) ([]byte, error) {
+	region, err := wi.shm.region(seg, false)
+	if err != nil {
+		if region, err = wi.mapSegmentForLookup(seg); err != nil {
+			return nil, fmt.Errorf("btree: wal-index segment %d: %w", seg, err)
+		}
+	}
+	return region, nil
 }
 
 // mapSegmentForLookup maps a wal-index segment this process has not mapped
@@ -1729,14 +1738,6 @@ type wal struct {
 	// SQLite's use of pTmpSpace in walCheckpoint (wal.c:2285-2304), though
 	// SQLite passes pTmpSpace from the pager rather than storing it on the WAL.
 	ckptBuf []byte
-
-	// ckptLatest and ckptPgnos are scratch for the checkpoint dedup pass
-	// (buildBackfillMap + pgno-sorted iterate). Reused across checkpoints
-	// because only one checkpoint runs at a time (lockCheckpoint exclusive).
-	// Clear-and-reuse avoids the per-checkpoint map/slice allocation that
-	// otherwise shows up in BatchUpdate benches.
-	ckptLatest map[uint32]uint32
-	ckptPgnos  []uint32
 
 	// dirSync is set when open opens the WAL file, with the create flag, as
 	// unixOpen sets UNIXFILE_DIRSYNC on every WAL it opens so
@@ -4190,55 +4191,6 @@ func (w *wal) checkpointPassive(dbFile fileHandle, master *masterStore) error {
 	return nil
 }
 
-// checkpointWithMode writes WAL frames back to the database file using
-// the specified checkpoint mode and optional busy handler.
-//
-// Checkpoint modes (issue 6.2):
-//   - CheckpointPassive: never blocks, skips frames locked by readers.
-//     Does NOT acquire the write lock. The busy handler is never invoked.
-//   - CheckpointFull: acquires write lock to block new writers, uses busy
-//     handler to wait for readers blocking progress.
-//   - CheckpointRestart: like Full, but also waits until no reader uses the
-//     WAL, so that the next writer starts it over.
-//   - CheckpointTruncate: like Restart, but also resets the WAL and
-//     truncates its file.
-//
-// The busy handler (issue 1.7 + 6.3) is invoked when waiting for reader locks
-// in FULL/RESTART/TRUNCATE modes. In PASSIVE mode it is never called.
-//
-// buildBackfillMap scans WAL frame headers in the range [lo, hi) and
-// populates w.ckptLatest with pgno → latest frame index. Reuses the
-// scratch map across checkpoints — safe because lockCheckpoint is held
-// exclusive while buildBackfillMap runs. Disk-mode WAL only.
-// Matches SQLite's walIteratorNext (wal.c:1758-1786).
-// Complexity: O((hi-lo) * walFrameSize) I/O.
-func (w *wal) buildBackfillMap(lo, hi uint32) (map[uint32]uint32, error) {
-	if w.ckptLatest == nil {
-		// First checkpoint: allocate with a capacity hint.
-		w.ckptLatest = make(map[uint32]uint32, hi-lo)
-	} else {
-		clear(w.ckptLatest)
-	}
-	if hi <= lo {
-		return w.ckptLatest, nil
-	}
-	frameSize := int64(walFrameSize) + int64(w.pageSize)
-	frameBuf := make([]byte, walFrameSize)
-	var frame walFrame
-	for i := lo; i < hi; i++ {
-		off := int64(walHeaderSize) + int64(i)*frameSize
-		if n, err := w.file.ReadAt(frameBuf, off); err != nil || n < len(frameBuf) {
-			if err = frameReadResult(len(frameBuf), n, err); err != nil {
-				return nil, err
-			}
-		}
-		frame.deserialize(frameBuf)
-		// Overwrite keeps the latest frame, since i increases monotonically.
-		w.ckptLatest[frame.pgno] = i
-	}
-	return w.ckptLatest, nil
-}
-
 // rewriteChecksums re-reads frames [w.iReCksum..iLast] and rewrites
 // each frame header with a freshly computed checksum chain. Called
 // from writeFrames on commit when w.iReCksum > 0.
@@ -4343,6 +4295,22 @@ func (w *wal) rewriteChecksums(iLast uint32) error {
 	return nil
 }
 
+// checkpointWithMode writes WAL frames back to the database file using
+// the specified checkpoint mode and optional busy handler.
+//
+// Checkpoint modes (issue 6.2):
+//   - CheckpointPassive: never blocks, skips frames locked by readers.
+//     Does NOT acquire the write lock. The busy handler is never invoked.
+//   - CheckpointFull: acquires write lock to block new writers, uses busy
+//     handler to wait for readers blocking progress.
+//   - CheckpointRestart: like Full, but also waits until no reader uses the
+//     WAL, so that the next writer starts it over.
+//   - CheckpointTruncate: like Restart, but also resets the WAL and
+//     truncates its file.
+//
+// The busy handler (issue 1.7 + 6.3) is invoked when waiting for reader locks
+// in FULL/RESTART/TRUNCATE modes. In PASSIVE mode it is never called.
+//
 // mxFrame source (multi-process): `nf` comes from the header indexReadHdr
 // returns under lockCheckpoint (repaired first if torn). This mirrors SQLite's
 // walCheckpoint using pWal->hdr.mxFrame. Reading the process-local
@@ -4553,6 +4521,14 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 		return downgradeResult(w.checkpointPost(mode, xBusy))
 	}
 
+	// walCheckpoint initializes the iterator before locking reader slot 0
+	// (src/wal.c:2247-2255). Its upper bound is the committed frontier;
+	// mxSafeFrame is tested only after selecting the newest frame per page.
+	iter, err := w.index.newWalIterator(nBackfill, nf)
+	if err != nil {
+		return err
+	}
+
 	// Acquire exclusive lock on reader slot 0 before backfilling,
 	// matching SQLite's walCheckpoint() which calls
 	// walBusyLock(pWal, xBusy, pBusyArg, WAL_READ_LOCK(0), 1).
@@ -4624,159 +4600,21 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 		}
 	}
 
-	// Copy frames (nBackfill+1)..mxSafeFrame to DB
-	pageSz := int64(w.pageSize)
-	var backfillErr error
+	// walCheckpoint (src/wal.c:2298-2316). A page whose newest committed
+	// version is beyond the reader's safe frame stays in the WAL.
 	skippedOrphans := 0
-
-	if w.inMemory {
-		// Phase 1: latest frame per pgno. Same reasoning as disk mode
-		// (see SQLite walIteratorNext wal.c:1758-1786). Reuse the same
-		// w.ckptLatest / w.ckptPgnos scratch the disk path uses —
-		// lockCheckpoint serializes this caller.
-		if w.ckptLatest == nil {
-			w.ckptLatest = make(map[uint32]uint32, mxSafeFrame-nBackfill)
-		} else {
-			clear(w.ckptLatest)
+	for pgno, frame := iter.next(); frame != 0; pgno, frame = iter.next() {
+		if frame <= nBackfill || frame > mxSafeFrame {
+			continue
 		}
-		latest := w.ckptLatest
-		for i := nBackfill; i < mxSafeFrame; i++ {
-			latest[w.memFrames[i].pgno] = i
+		if mxPage != 0 && pgno > mxPage {
+			skippedOrphans++
+			continue
 		}
-
-		// Phase 2: pgno-sorted iteration for write locality.
-		pgnos := w.ckptPgnos[:0]
-		if cap(pgnos) < len(latest) {
-			pgnos = make([]uint32, 0, len(latest))
-		}
-		for pgno := range latest {
-			pgnos = append(pgnos, pgno)
-		}
-		w.ckptPgnos = pgnos
-		slices.Sort(pgnos)
-
-		for _, pgno := range pgnos {
-			// Skip orphan frames past the committed DB size (iDbpage>mxPage,
-			// wal.c:2306). mxPage==0 means "unbounded" — see where
-			// mxPage is read above.
-			if mxPage != 0 && pgno > mxPage {
-				skippedOrphans++
-				continue
-			}
-			mf := &w.memFrames[latest[pgno]]
-			if dbFile != nil {
-				pageOffset := int64(mf.pgno-1) * pageSz
-				n, err := dbFile.WriteAt(mf.data, pageOffset)
-				if err != nil {
-					backfillErr = err
-					break
-				}
-				if n != len(mf.data) {
-					backfillErr = io.ErrShortWrite
-					break
-				}
-			} else if master != nil {
-				master.writePage(mf.pgno, mf.data)
-			}
-		}
-	} else {
-		if w.file == nil {
+		if err := w.copyCheckpointPage(dbFile, master, pgno, frame); err != nil {
 			_ = w.index.unlock(lockRead0, lockExclusive)
-			return errors.New("btree: WAL file closed")
+			return err
 		}
-		frameSize := int64(walFrameSize) + int64(w.pageSize)
-		// Reuse w.ckptBuf for page data reads, avoiding per-checkpoint allocations.
-		// Matches SQLite's walCheckpoint (wal.c:2285-2304) which reuses the
-		// pager's pTmpSpace buffer across the entire backfill loop.
-		if w.ckptBuf == nil {
-			w.ckptBuf = make([]byte, w.pageSize)
-		}
-		pageData := w.ckptBuf
-
-		// Phase 1: scan frames (nBackfill..mxSafeFrame), keep the latest
-		// frame per pgno. Matches SQLite walIteratorNext semantics
-		// (wal.c:1758-1786) — a page that appears multiple times in the
-		// WAL only needs its last version written to the DB file.
-		latest, err := w.buildBackfillMap(nBackfill, mxSafeFrame)
-		if err != nil {
-			backfillErr = err
-		} else {
-			// Phase 2: iterate pgnos in ascending order for sequential
-			// DB-file write locality (matches SQLite walIteratorNext which
-			// sorts per-segment and emits in pgno asc). Reuse w.ckptPgnos
-			// scratch — lockCheckpoint serializes this caller.
-			pgnos := w.ckptPgnos[:0]
-			if cap(pgnos) < len(latest) {
-				pgnos = make([]uint32, 0, len(latest))
-			}
-			for pgno := range latest {
-				pgnos = append(pgnos, pgno)
-			}
-			w.ckptPgnos = pgnos
-			slices.Sort(pgnos)
-
-			// BEGIN ENCRYPTION
-			// Checkpoint uses copy-verbatim: if a codec is installed, the WAL
-			// frame payload is already ciphertext produced by the same codec,
-			// with the same per-page-1 plaintext-prefix handling as the DB
-			// file expects. Writing the bytes unchanged to the DB file
-			// produces a valid encrypted DB page. No decrypt-then-re-encrypt
-			// roundtrip is needed because (a) nonce reuse is safe here — each
-			// (key, pgno) pair only sees a given plaintext once per frame,
-			// since each new modification gets a fresh WAL frame with a fresh
-			// nonce — and (b) WAL ciphertext and DB-file ciphertext share
-			// codec, key, and layout. See any-store-tests:docs/any-store/btree/plans/encryption-plan.md Task 8.
-			// Matches SQLCipher wal.c:2309-2315 (OsRead → OsWrite with no
-			// codec hook between them), except for the KDF salt in page 1's
-			// header, below.
-			// END ENCRYPTION
-			for _, pgno := range pgnos {
-				// Skip orphan frames past the committed DB size (iDbpage>mxPage,
-				// wal.c:2306). mxPage==0 means "unbounded" — see where
-				// mxPage is read above.
-				if mxPage != 0 && pgno > mxPage {
-					skippedOrphans++
-					continue
-				}
-				frameIdx := latest[pgno]
-				off := int64(walHeaderSize) + int64(frameIdx)*frameSize
-				if n, err := w.file.ReadAt(pageData, off+walFrameSize); err != nil || n < len(pageData) {
-					if backfillErr = frameReadResult(len(pageData), n, err); backfillErr != nil {
-						break
-					}
-				}
-				// Page 1 reaches the main file with the keyed salt, as every
-				// write of page 1 does (encryptPageWithCodec), whatever its
-				// frame names: a frame of page 1 written before every write
-				// carried the keyed salt can name another (a backup's copy of
-				// its source's), and the next Open derives its key from the
-				// main file's salt. Bytes 72-87 are in the plaintext header,
-				// which the AEAD does not cover (drift-2026-06-25-14), so the
-				// page stays valid. In its default header mode SQLCipher
-				// writes the ctx's salt into every frame of page 1
-				// (sqlcipher.c:3312), so its checkpoint copies each selected
-				// frame as it is (wal.c:2306-2315).
-				// DRIFT: the checkpoint writes the keyed KDF salt over page 1's salt bytes; SQLite copies each selected frame verbatim. See docs/btree/NOTES.md#drift-2026-11-21-19-the-kdf-salt-belongs-to-the-key-setup-not-to-page-1
-				if pgno == 1 && w.keySalt != ([SaltLen]byte{}) {
-					copy(pageData[dbHeaderSaltOff:dbHeaderSaltOff+SaltLen], w.keySalt[:])
-				}
-				pageOffset := int64(pgno-1) * pageSz
-				n, err := dbFile.WriteAt(pageData, pageOffset)
-				if err != nil {
-					backfillErr = err
-					break
-				}
-				if n != len(pageData) {
-					backfillErr = io.ErrShortWrite
-					break
-				}
-			}
-		}
-	}
-
-	if backfillErr != nil {
-		_ = w.index.unlock(lockRead0, lockExclusive)
-		return backfillErr
 	}
 
 	// No DB-file sync here: SQLite syncs the db once per checkpoint, post-truncate
@@ -4834,6 +4672,56 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	_ = w.index.unlock(lockRead0, lockExclusive)
 
 	return downgradeResult(w.checkpointPost(mode, xBusy))
+}
+
+// copyCheckpointPage copies the selected one-based frame verbatim. Encrypted
+// WAL payloads are already in the database page format (SQLCipher wal.c:2309-2315).
+func (w *wal) copyCheckpointPage(dbFile fileHandle, master *masterStore, pgno, frame uint32) error {
+	var pageData []byte
+	if w.inMemory {
+		pageData = w.memFrames[frame-1].data
+	} else {
+		if w.file == nil {
+			return errors.New("btree: WAL file closed")
+		}
+		if w.ckptBuf == nil {
+			w.ckptBuf = make([]byte, w.pageSize)
+		}
+		pageData = w.ckptBuf
+		frameSize := int64(walFrameSize) + int64(w.pageSize)
+		offset := int64(walHeaderSize) + int64(frame-1)*frameSize + walFrameSize
+		if n, err := w.file.ReadAt(pageData, offset); err != nil || n < len(pageData) {
+			if err := frameReadResult(len(pageData), n, err); err != nil {
+				return err
+			}
+		}
+		// Page 1 reaches the main file with the keyed salt, as every
+		// write of page 1 does (encryptPageWithCodec), whatever its
+		// frame names: a frame of page 1 written before every write
+		// carried the keyed salt can name another (a backup's copy of
+		// its source's), and the next Open derives its key from the
+		// main file's salt. Bytes 72-87 are in the plaintext header,
+		// which the AEAD does not cover (drift-2026-06-25-14), so the
+		// page stays valid. In its default header mode SQLCipher
+		// writes the ctx's salt into every frame of page 1
+		// (sqlcipher.c:3312), so its checkpoint copies each selected
+		// frame as it is (wal.c:2306-2315).
+		// DRIFT: the checkpoint writes the keyed KDF salt over page 1's salt bytes; SQLite copies each selected frame verbatim. See docs/btree/NOTES.md#drift-2026-11-21-19-the-kdf-salt-belongs-to-the-key-setup-not-to-page-1
+		if pgno == 1 && w.keySalt != ([SaltLen]byte{}) {
+			copy(pageData[dbHeaderSaltOff:dbHeaderSaltOff+SaltLen], w.keySalt[:])
+		}
+	}
+	if dbFile == nil {
+		if master != nil {
+			master.writePage(pgno, pageData)
+		}
+		return nil
+	}
+	n, err := dbFile.WriteAt(pageData, int64(pgno-1)*int64(w.pageSize))
+	if err == nil && n != len(pageData) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 // checkpointPost is what a checkpoint does after its backfill, for the modes

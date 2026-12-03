@@ -1179,7 +1179,7 @@ func TestMinFrameFilter_SuccessThenFailThenRead(t *testing.T) {
 	// The partial checkpoint writes new page versions to the DB that overwrite
 	// the CORRECT data from the successful checkpoint. With ~100 new docs the
 	// backfill writes >>2 distinct pages, so failing after 2 leaves a genuine
-	// partial state. (One WriteAt per distinct page — buildBackfillMap dedup,
+	// partial state. (One WriteAt per distinct page — WAL iterator,
 	// wal.go:2862; the per-frame thresholds the old test used no longer fire.)
 	ff.enableFault(2) // write 2 pages, then fail on the 3rd
 	err = db.Checkpoint(CheckpointFull)
@@ -1402,7 +1402,7 @@ func TestMinFrameFilter_OverwriteCheckpointedPages(t *testing.T) {
 	// Phase 3: Failed checkpoint — writes some updated pages to the DB, then
 	// fails. Updating 50 docs dirties several distinct pages, so failing after
 	// 2 page-writes leaves a genuine partial overwrite. (One WriteAt per
-	// distinct page after the buildBackfillMap dedup at wal.go:2862; the old
+	// distinct page after WAL iteration; the old
 	// per-frame threshold of 4 no longer fires on a small DB.)
 	ff.enableFault(2)
 	err = db.Checkpoint(CheckpointFull)
@@ -1835,9 +1835,8 @@ func TestRegression_CloseKeepsWALAfterFailedCheckpoint(t *testing.T) {
 // loss on reopen.
 //
 // The test arranges a DB large enough that a checkpoint backfills several
-// distinct pages (~17 for 200 docs — see the dedup in buildBackfillMap at
-// wal.go:2862), injects a WriteAt fault that fires after only 8 of those
-// page-writes, and asserts the engine does the SAFE thing:
+// distinct pages (~17 for 200 docs), injects a WriteAt fault after eight
+// page-writes, and checks that:
 //
 //   - the checkpoint returns the injected I/O error (backfill aborts);
 //   - nBackfill is NOT advanced past the safely-written prefix
@@ -1868,7 +1867,7 @@ func TestRegression_PartialCheckpointKeepsBackfillAndWAL(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// 200 docs → a CheckpointFull backfills ~17 distinct pages (frames dedup
-	// to pages via buildBackfillMap). Enough that failing after 8 page-writes
+	// to pages by the WAL iterator). Enough that failing after 8 page-writes
 	// leaves a genuine PARTIAL backfill (some pages written, some not).
 	writeDocuments(t, db, "data", 0, 200)
 
@@ -1932,4 +1931,32 @@ func TestRegression_PartialCheckpointKeepsBackfillAndWAL(t *testing.T) {
 
 	// SAFE behavior #4: ZERO data loss — every document survives the crash.
 	verifyDocuments(t, db2, "data", 200)
+}
+
+type checkpointReadFile struct {
+	File
+	offsets []int64
+	sizes   []int
+}
+
+func (f *checkpointReadFile) ReadAt(buf []byte, off int64) (int, error) {
+	f.offsets = append(f.offsets, off)
+	f.sizes = append(f.sizes, len(buf))
+	return f.File.ReadAt(buf, off)
+}
+
+func TestCheckpointReadsOnlySelectedPagePayloads(t *testing.T) {
+	w, db := openWalForDedupTest(t)
+	t.Cleanup(func() { _ = w.close(false) })
+	data := make([]byte, w.pageSize)
+	for _, page := range []uint32{2, 1, 2} {
+		commitPage(t, w, page, data)
+	}
+	file := &checkpointReadFile{File: w.file}
+	w.file = file
+	require.NoError(t, w.checkpointWithMode(db, nil, CheckpointPassive, nil))
+	size := int64(w.pageSize) + walFrameSize
+	firstPayload := int64(walHeaderSize + walFrameSize)
+	require.Equal(t, []int64{firstPayload + size, firstPayload + 2*size}, file.offsets)
+	require.Equal(t, []int{int(w.pageSize), int(w.pageSize)}, file.sizes)
 }

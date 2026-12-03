@@ -54,6 +54,20 @@ func mapErrorDB(t *testing.T) (db *DB, failSegment, restore func()) {
 	return db, failSegment, restore
 }
 
+func TestWalIndexMapError_CheckpointRetries(t *testing.T) {
+	db, fail, restore := mapErrorDB(t)
+	wi := db.pager.wal.index
+	before := wi.liveNBackfill()
+	fail()
+	defer restore()
+	require.ErrorIs(t, db.Checkpoint(CheckpointPassive), errSegmentMap)
+	require.Equal(t, before, wi.liveNBackfill())
+	restore()
+	require.NoError(t, db.Checkpoint(CheckpointPassive))
+	require.Equal(t, wi.mxCommitFrame.LoadLocal(), wi.liveNBackfill())
+	restartCheck(t, db, 0, 1, 2)
+}
+
 // The reader's transaction and namespace are open before the segment fails,
 // and the leaf of row 0 is not in its cache: the failure is the Get's.
 func TestWalIndexMapError_ReaderFails(t *testing.T) {

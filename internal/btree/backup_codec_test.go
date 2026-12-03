@@ -386,13 +386,9 @@ func TestCheckpoint_WALPage1WithAnotherSaltAtClose(t *testing.T) {
 
 const saltReaderChildEnv = "BTREE_TEST_SALT_READER_CHILD"
 
-// A backup over a legacyDestination while another process reads the
-// destination at the commit whose page 1 names the other salt, through the
-// backup, a passive checkpoint and the destination's close. The checkpoint
-// may copy only the frames that reader can see, so the page 1 it writes into
-// the main file is that old one, and it writes it with the keyed salt and
-// every other byte as the frame has it: once the reader is gone the file
-// opens with the passphrase and holds the copy.
+// A reader pins the destination before a backup replaces page 1. Its legacy
+// frame and the newer backup frame must both stay in the WAL until the reader
+// ends. The main file keeps its keyed salt throughout the partial checkpoint.
 func TestBackup_WALPage1WithAnotherSaltUnderAReader(t *testing.T) {
 	if path := os.Getenv(saltReaderChildEnv); path != "" {
 		saltReaderChild(t, path)
@@ -409,7 +405,6 @@ func TestBackup_WALPage1WithAnotherSaltUnderAReader(t *testing.T) {
 	opts := passphraseOptions(CipherAES256GCM)
 	srcPath, dstPath := filepath.Join(dir, "src.db"), filepath.Join(dir, "dst.db")
 	keyed := legacyDestination(t, dstPath, opts)
-	legacy := walPage1(t, dstPath+"-wal", nil)
 
 	// given: another process reads the destination at that commit
 	cmd := exec.Command(os.Args[0], "-test.run=^TestBackup_WALPage1WithAnotherSaltUnderAReader$", "-test.timeout=60s")
@@ -435,26 +430,35 @@ func TestBackup_WALPage1WithAnotherSaltUnderAReader(t *testing.T) {
 	// when: the backup and a passive checkpoint of its destination, under the reader
 	dst, err := testOpen(t, dstPath, opts)
 	require.NoError(t, err)
+	before := make([]byte, dst.pager.pageSize)
+	_, err = dst.pager.file.ReadAt(before, 0)
+	require.NoError(t, err)
+	require.Equal(t, keyed[:], before[dbHeaderSaltOff:dbHeaderSaltOff+SaltLen])
 	b, err := dst.BackupInit(src)
 	require.NoError(t, err)
 	require.ErrorIs(t, b.Step(ctx, -1), ErrBackupDone)
 	require.NoError(t, b.Finish())
 	require.NoError(t, dst.Checkpoint(CheckpointPassive))
 
-	// then: the checkpoint wrote the reader's page 1 (read through the
-	// handle, which holds the file's lock), and the close leaves it
-	requireStampedPage1(t, dst.pager.file, legacy, keyed)
+	// Page 1 is shadowed beyond the read mark. Both the explicit checkpoint
+	// and Close leave every byte of its previous main-file image in place.
+	after := make([]byte, len(before))
+	_, err = dst.pager.file.ReadAt(after, 0)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 	require.NoError(t, dst.Close())
-	requireStampedPage1File(t, dstPath, legacy, keyed)
-	got, found := walPage1Salt(t, dstPath+"-wal", nil)
-	require.True(t, found)
-	require.Equal(t, keyed, got, "setup: the backup's page 1 is in the WAL, past the checkpoint")
+	requireStampedPage1File(t, dstPath, before, keyed)
+	latest := walPage1(t, dstPath+"-wal", nil)
+	require.NotEmpty(t, latest)
+	require.Equal(t, keyed[:], latest[dbHeaderSaltOff:dbHeaderSaltOff+SaltLen])
 	// The reader ends without a checkpoint of its own.
 	require.NoError(t, stdin.Close())
 	require.NoError(t, cmd.Wait())
 	dst, err = testOpen(t, dstPath, opts)
 	require.NoError(t, err)
 	codecRequire(t, dst, 40)
+	require.NoError(t, dst.Checkpoint(CheckpointFull))
+	requireStampedPage1(t, dst.pager.file, latest, keyed)
 	require.NoError(t, dst.Close())
 }
 
@@ -472,6 +476,10 @@ func saltReaderChild(t *testing.T, path string) {
 	require.NoError(t, err)
 	fmt.Println("READING")
 	_, _ = io.Copy(io.Discard, os.Stdin)
+	// The namespace added by the legacy commit is absent from both the old
+	// main file and the replacement backup. This snapshot still sees it.
+	_, err = rtx.GetNamespace("t0")
+	require.NoError(t, err)
 	require.NoError(t, rtx.Rollback())
 	rawClose(db)
 }
