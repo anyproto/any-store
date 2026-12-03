@@ -914,11 +914,23 @@ func TestCheckpointWaitsForSlot0WithBusyTimeout(t *testing.T) {
 		require.Zero(t, wi.liveNBackfill())
 		require.Zero(t, wi.nBackfillAttempted.Load())
 
+		// The reader leaves once the checkpoint has found slot 0 busy and
+		// asked the handler.
 		result := make(chan error, 1)
+		busy := make(chan struct{})
+		var once sync.Once
+		wait := DefaultBusyTimeout(30 * time.Second)
 		go func() {
-			result <- p.wal.checkpointWithMode(p.file, p.master, CheckpointFull, DefaultBusyTimeout(30*time.Second))
+			result <- p.wal.checkpointWithMode(p.file, p.master, CheckpointFull, func(n int) bool {
+				once.Do(func() { close(busy) })
+				return wait(n)
+			})
 		}()
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-busy:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not wait for slot 0")
+		}
 		require.NoError(t, rtx.Rollback())
 		select {
 		case err := <-result:
@@ -935,6 +947,9 @@ func TestCheckpointWaitsForSlot0WithBusyTimeout(t *testing.T) {
 // The salt exit of a checkpoint (the log was started over since it read the
 // header) releases reader slot 0 and publishes no nBackfillAttempted.
 func TestCheckpointSaltMismatchReleasesSlot0(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("the salts are compared with shared memory only")
+	}
 	db, _ := openRestartDB(t, restartModes[0]) // shared memory: the salts are in the wal-index header
 	restartPut(t, db, 0, 60, 1)
 	w := db.pager.wal
@@ -956,4 +971,56 @@ func TestCheckpointSaltMismatchReleasesSlot0(t *testing.T) {
 	require.True(t, wrapped, "setup: the hook ran")
 	requireReadSlot0Free(t, w.index)
 	require.Zero(t, w.index.nBackfillAttempted.Load())
+}
+
+// A closed disk WAL is rejected before reader slot 0 is asked for: with the
+// slot held, the checkpoint neither reports a busy reader nor waits for one.
+func TestCheckpointClosedDiskWALWithSlot0Busy(t *testing.T) {
+	dir := t.TempDir()
+	db, err := os.Create(filepath.Join(dir, "test.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	w := newWal(db.Name()+"-wal", 4096)
+	w.inProcess = true
+	require.NoError(t, w.open())
+	commitPage(t, w, 1, make([]byte, w.pageSize))
+	require.NoError(t, w.index.lock(lockRead0, lockShared))
+	require.NoError(t, w.close(false))
+	require.ErrorIs(t, w.index.lock(lockRead0, lockExclusive), ErrBusy, "setup: slot 0 is held across the close")
+
+	for _, mode := range []CheckpointMode{CheckpointPassive, CheckpointFull} {
+		calls := 0
+		err = w.checkpointWithMode(db, nil, mode, func(int) bool { calls++; return false })
+		require.EqualError(t, err, "btree: WAL file closed", "mode %d", mode)
+		require.Zero(t, calls, "mode %d: the busy handler was asked about a closed WAL", mode)
+	}
+	require.Zero(t, w.index.nBackfillAttempted.Load())
+	require.NoError(t, w.index.unlock(lockRead0, lockShared))
+}
+
+// A checkpoint releases reader slot 0 once its backfill is done, before the
+// RESTART/TRUNCATE tail (wal.c:2337, then 2346-2383): a reader can take the
+// slot while a TRUNCATE checkpoint resets the log.
+func TestCheckpointReleasesSlot0BeforeTruncateTail(t *testing.T) {
+	forEachRestartMode(t, func(t *testing.T, m restartMode) {
+		db, _ := openRestartDB(t, m)
+		restartPut(t, db, 0, 60, 1)
+		wi := db.pager.wal.index
+		require.Zero(t, wi.liveNBackfill(), "setup: the checkpoint has frames to copy")
+
+		probed := false
+		testResetWALHook = func(string) {
+			if probed {
+				return
+			}
+			probed = true
+			require.NoError(t, wi.lock(lockRead0, lockShared), "slot 0 is still held in the checkpoint's tail")
+			require.NoError(t, wi.unlock(lockRead0, lockShared))
+		}
+		defer func() { testResetWALHook = nil }()
+		require.NoError(t, db.Checkpoint(CheckpointTruncate))
+		require.True(t, probed, "setup: the log was reset")
+		restartCheck(t, db, 0, 60, 1)
+	})
 }

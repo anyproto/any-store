@@ -150,6 +150,128 @@ func TestWalIndexMapError_ChangedSaltsAreMetBeforeTheIterator(t *testing.T) {
 	require.Zero(t, w.index.nBackfillAttempted.Load())
 }
 
+// tearHeaderAsACommitDoes leaves the wal-index header as a peer's commit in
+// the same log has it between its two copies (walIndexWriteHdr writes the
+// second copy first, wal.c:942-954): the second copy is one commit ahead,
+// the first, salts included, is as it was. It returns the undo.
+func tearHeaderAsACommitDoes(t *testing.T, wi *walIndex) (restore func()) {
+	t.Helper()
+	region, err := wi.shm.region(0, false)
+	require.NoError(t, err)
+	hdr, valid := wi.readHeader()
+	require.True(t, valid)
+	second := region[walIndexHdrSize : 2*walIndexHdrSize]
+	saved := bytes.Clone(second)
+	hdr.mxFrame++
+	hdr.iChange++
+	hdr.computeCksum()
+	hdr.serialize(second)
+	_, valid = wi.readHeader()
+	require.False(t, valid, "setup: the header is torn")
+	return func() { copy(second, saved) }
+}
+
+// A header torn by a commit in the same log does not end the checkpoint at
+// the salt check: walCheckpoint compares the salts of the first copy alone
+// (wal.c:2257, 2266), and they are unchanged. The checkpoint goes on to its
+// iterator, so a segment that cannot be mapped is reported, and without one
+// the log is copied.
+func TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint(t *testing.T) {
+	for _, failing := range []bool{true, false} {
+		db, fail, restore := mapErrorDB(t)
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+
+		var mend func()
+		testCheckpointRead0Hook = func() {
+			if mend == nil {
+				mend = tearHeaderAsACommitDoes(t, wi)
+			}
+		}
+		if failing {
+			fail()
+		}
+		err := p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
+		testCheckpointRead0Hook = nil
+		restore()
+		require.NotNil(t, mend, "setup: the hook ran")
+		mend()
+		if failing {
+			require.ErrorIs(t, err, errSegmentMap)
+			require.Zero(t, wi.liveNBackfill())
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, mx, wi.liveNBackfill(), "the checkpoint stopped at a torn header with the salts unchanged")
+		}
+		requireReadSlot0Free(t, wi)
+		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		restartCheck(t, db, 0, 1, 2)
+		restartCheck(t, db, 1, 2, 1)
+	}
+}
+
+// The automatic checkpoint of a commit, with a reader on slot 0 and a
+// segment that cannot be mapped: it reports busy (the log is not all
+// copied) while the reader is there, and the mapping error on the first
+// commit after the reader has left.
+func TestWalIndexMapError_AutoCheckpointBehindSlot0Reader(t *testing.T) {
+	opts := restartModes[0].opts // shared memory
+	opts.NoCommitSync = true
+	opts.DisableAutoCheckpoint = false
+	opts.AutoCheckpointAfter = 1
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "test.db"), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wi := db.pager.wal.index
+
+	restartPut(t, db, 0, 2, 1)
+	require.NoError(t, db.LastAutoCheckpointError())
+	require.Equal(t, wi.mxCommitFrame.LoadLocal(), wi.liveNBackfill(), "setup: the log is backfilled")
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	require.Zero(t, rtx.walSlot, "setup: the reader is on slot 0")
+
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.GetNamespace("t1")
+	require.NoError(t, err)
+	big := bytes.Repeat([]byte{7}, 3000)
+	for i := 0; i < htNPageOne+200; i++ {
+		require.NoError(t, wtx.Put(ns, binary.BigEndian.AppendUint32(nil, uint32(1000+i)), big))
+	}
+	require.NoError(t, wtx.Commit())
+	require.Greater(t, wi.mxCommitFrame.LoadLocal(), uint32(htNPageOne), "setup: the log reaches the second segment")
+	require.ErrorIs(t, db.LastAutoCheckpointError(), ErrBusy)
+
+	// The segment fails from the commit's publication on: for its
+	// checkpoint, not for the commit.
+	orig := wi.shm
+	testCommitPostPublishHook = func() {
+		wi.shm = &errorRegionShm{shm: orig, failRegion: 1, regionErr: errSegmentMap}
+	}
+	defer func() { testCommitPostPublishHook, wi.shm = nil, orig }()
+
+	restartPut(t, db, 0, 1, 2)
+	wi.shm = orig
+	require.ErrorIs(t, db.LastAutoCheckpointError(), ErrBusy)
+	require.NotErrorIs(t, db.LastAutoCheckpointError(), errSegmentMap)
+	require.Zero(t, wi.liveNBackfill())
+
+	require.NoError(t, rtx.Rollback())
+	restartPut(t, db, 0, 1, 3)
+	wi.shm = orig
+	require.ErrorIs(t, db.LastAutoCheckpointError(), errSegmentMap)
+	requireReadSlot0Free(t, wi)
+
+	testCommitPostPublishHook = nil
+	restartPut(t, db, 0, 1, 4)
+	require.NoError(t, db.LastAutoCheckpointError())
+	require.Equal(t, wi.mxCommitFrame.LoadLocal(), wi.liveNBackfill())
+	restartCheck(t, db, 0, 1, 4)
+}
+
 // The reader's transaction and namespace are open before the segment fails,
 // and the leaf of row 0 is not in its cache: the failure is the Get's.
 func TestWalIndexMapError_ReaderFails(t *testing.T) {

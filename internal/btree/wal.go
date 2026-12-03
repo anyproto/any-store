@@ -4539,14 +4539,19 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// each commit's checkpoint would pay for that sort and copy nothing.
 	// Taking the lock first is safe: while this checkpoint holds
 	// lockCheckpoint, nBackfill stays below mxFrame (only a checkpoint raises
-	// it, and every restart of the log holds lockCheckpoint too), so no
-	// reader with a current view asks for slot 0; one with a stale view gets
-	// busy and goes to slots 1-4, as it does during the copy.
-	// DRIFT: reader slot 0 is locked and the salts are checked before the checkpoint iterator is built; C builds the iterator first (wal.c:2247-2255), so an iterator error no longer comes before a busy slot 0 or changed salts. See docs/btree/NOTES.md#drift-2026-12-03-2-checkpoint-locks-reader-slot-0-before-building-its-iterator
+	// it, and every restart of the log holds lockCheckpoint too), so a read
+	// begin with a current view does not take its slot-0 path; one with a
+	// stale view gets busy and goes to slots 1-4, as it does during the
+	// copy. The in-process read begin does ask for slot 0 with a current
+	// view when none of slots 1-4 is usable (tryBeginReadInProcessHdr's
+	// fallback): it gets busy and retries, for the longer hold too.
+	// DRIFT: reader slot 0 is locked and the salts are checked before the checkpoint iterator is built; C builds the iterator first (wal.c:2247-2255), so an iterator error no longer comes before a busy slot 0, a slot-0 lock error or changed salts, and a closed WAL is reported with slot 0 busy. See docs/btree/NOTES.md#drift-2026-12-03-2-checkpoint-locks-reader-slot-0-before-building-its-iterator
 	lockErr := walBusyLock(w.index, xBusy, lockRead0, lockExclusive)
 	if lockErr == ErrBusy {
 		// Reader on slot 0 active; can't backfill but not a fatal error.
-		// Nothing was built or allocated for it.
+		// No iterator was built for it and neither backfill counter moved.
+		// With no busy handler, or one that declines at once, a reader
+		// that would have left during the sort is met here.
 		return downgradeResult(w.checkpointPost(mode, xBusy))
 	}
 	if lockErr != nil {
@@ -4574,11 +4579,27 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// frames. Every restart in this code base holds the checkpoint lock
 	// (restartLogLocked's DRIFT), so this is reached only against a writer
 	// that follows SQLite's protocol to the letter.
+	//
+	// The salts are read from the first header copy as they are, without
+	// the two-copy validation: walCheckpoint compares walIndexHdr(pWal)'s
+	// aSalt and nothing else (wal.c:2257, 2266). A peer between the two
+	// copies of a commit's header leaves the header torn and the salts as
+	// they were, in both copies: the log is the same one, and the checkpoint
+	// goes on. Ending it there would also hide an iterator error behind
+	// every such commit.
 	if testCheckpointRead0Hook != nil {
 		testCheckpointRead0Hook()
 	}
 	if multiProcess {
-		if live, valid := w.index.readHeader(); !valid || live.aSalt != ckptHdr.aSalt {
+		region, err := w.index.shm.region(0, false)
+		if err != nil {
+			return err
+		}
+		liveSalt := [2]uint32{
+			binary.LittleEndian.Uint32(region[32:36]),
+			binary.LittleEndian.Uint32(region[36:40]),
+		}
+		if liveSalt != ckptHdr.aSalt {
 			releaseRead0()
 			return downgradeResult(w.checkpointPost(mode, xBusy))
 		}
