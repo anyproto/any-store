@@ -1268,8 +1268,18 @@ func TestFreeOverflowChain_CorruptPageNumbers(t *testing.T) {
 }
 
 // ============================================================
-// readHeaderCounters — branches (89.3%)
+// Read the page-1 counters under a pager read transaction.
 // ============================================================
+
+func readPagerCounters(t *testing.T, p *pager) (uint32, uint32) {
+	t.Helper()
+	_, maxFrame, minFrame, slot, err := p.beginReadHdr()
+	require.NoError(t, err)
+	defer p.endRead(slot)
+	fcc, sc, err := p.readHeaderCountersAt(maxFrame, minFrame)
+	require.NoError(t, err)
+	return fcc, sc
+}
 
 func TestReadHeaderCounters_InProcess(t *testing.T) {
 	dir := t.TempDir()
@@ -1278,8 +1288,7 @@ func TestReadHeaderCounters_InProcess(t *testing.T) {
 	require.NoError(t, p.open())
 	defer p.close()
 
-	fcc, sc, err := p.readHeaderCounters(0)
-	require.NoError(t, err)
+	fcc, sc := readPagerCounters(t, p)
 	assert.Equal(t, p.header.FileChangeCount, fcc)
 	assert.Equal(t, p.header.SchemaCookie, sc)
 }
@@ -1291,10 +1300,7 @@ func TestReadHeaderCounters_FromFile(t *testing.T) {
 	require.NoError(t, p.open())
 	defer p.close()
 
-	fcc, sc, err := p.readHeaderCounters(0)
-	require.NoError(t, err)
-	_ = fcc
-	_ = sc
+	readPagerCounters(t, p)
 }
 
 func TestReadHeaderCounters_InMemoryNoWAL(t *testing.T) {
@@ -1305,11 +1311,7 @@ func TestReadHeaderCounters_InMemoryNoWAL(t *testing.T) {
 	require.NoError(t, p.open())
 	defer p.close()
 
-	// No WAL frames -> should read from pcache or header
-	fcc, sc, err := p.readHeaderCounters(0)
-	require.NoError(t, err)
-	_ = fcc
-	_ = sc
+	readPagerCounters(t, p)
 }
 
 func TestReadHeaderCounters_WithWALFrames(t *testing.T) {
@@ -1331,14 +1333,9 @@ func TestReadHeaderCounters_WithWALFrames(t *testing.T) {
 	require.NoError(t, err)
 	p.endRead(slot)
 
-	// Now readHeaderCounters should find page 1 in WAL
-	mf2, slot2, err := p.beginRead()
-	require.NoError(t, err)
-	fcc, sc, err := p.readHeaderCounters(mf2)
-	require.NoError(t, err)
+	// The new snapshot finds page 1 in the WAL.
+	fcc, _ := readPagerCounters(t, p)
 	assert.Greater(t, fcc, uint32(0))
-	_ = sc
-	p.endRead(slot2)
 }
 
 // ============================================================
@@ -2728,7 +2725,7 @@ func TestWalIndex_ReadWriteHeader_NotInProcess(t *testing.T) {
 }
 
 // ============================================================
-// readHeaderCounters non-inProcess path (shmHashGet)
+// Page-1 counters through the shared WAL index
 // ============================================================
 
 func TestReadHeaderCounters_NonInProcess_WithWAL(t *testing.T) {
@@ -2750,14 +2747,7 @@ func TestReadHeaderCounters_NonInProcess_WithWAL(t *testing.T) {
 	require.NoError(t, err)
 	p.endRead(slot)
 
-	// Read counters with non-inProcess (uses shmHashGet + readHeader)
-	mf2, slot2, err := p.beginRead()
-	require.NoError(t, err)
-	fcc, sc, err := p.readHeaderCounters(mf2)
-	require.NoError(t, err)
-	_ = fcc
-	_ = sc
-	p.endRead(slot2)
+	readPagerCounters(t, p)
 }
 
 // ============================================================
@@ -3530,7 +3520,7 @@ func TestWALWriteHeader_WriteError(t *testing.T) {
 }
 
 // ============================================================
-// Additional: readHeaderCounters InMemory with pcache (line 944-949)
+// Page-1 counters from the in-memory WAL
 // ============================================================
 
 func TestReadHeaderCounters_InMemory_FromPcache(t *testing.T) {
@@ -3553,11 +3543,7 @@ func TestReadHeaderCounters_InMemory_FromPcache(t *testing.T) {
 	require.NoError(t, err)
 	p.endRead(slot)
 
-	// readHeaderCounters should find page 1 in WAL via inProcess path
-	fcc, sc, err := p.readHeaderCounters(p.walMaxFrame.Load())
-	require.NoError(t, err)
-	_ = fcc
-	_ = sc
+	readPagerCounters(t, p)
 }
 
 // ============================================================
@@ -3998,7 +3984,7 @@ func TestAllocateFromFreelist_TrunkGetError(t *testing.T) {
 	p.endRead(slot)
 }
 
-// --- pager.go:950 readHeaderCounters() InMemory masterStore fallback ---
+// In-memory page-1 counters after a checkpoint.
 func TestReadHeaderCounters_InMemory_PcacheMiss(t *testing.T) {
 	dir := t.TempDir()
 	p := newPager(filepath.Join(dir, "test.db"), 4096, 100, true)
@@ -4006,10 +3992,6 @@ func TestReadHeaderCounters_InMemory_PcacheMiss(t *testing.T) {
 	p.inMemory = true
 	require.NoError(t, p.open())
 	defer p.close()
-
-	mf, slot, err := p.beginRead()
-	require.NoError(t, err)
-	p.walMaxFrame.Store(mf)
 
 	// Write page 1 into masterStore with known counter values.
 	// This simulates the state after a checkpoint: WAL is cleared and
@@ -4028,13 +4010,10 @@ func TestReadHeaderCounters_InMemory_PcacheMiss(t *testing.T) {
 	p.wal.index.mxCommitFrame.Store(0)
 	p.wal.index.maxFrame.Store(0)
 
-	fcc, sc, err := p.readHeaderCounters(mf)
-	require.NoError(t, err)
+	fcc, sc := readPagerCounters(t, p)
 	// Should read from masterStore (RWMutex-protected), not p.header directly.
 	assert.Equal(t, uint32(42), fcc)
 	assert.Equal(t, uint32(7), sc)
-
-	p.endRead(slot)
 }
 
 // --- pager.go:976-978 readWalFrameData() file nil ---
@@ -6952,8 +6931,7 @@ func TestCorruptPageSizeNonPowerOfTwo(t *testing.T) {
 }
 
 func TestReadHeaderCountersIgnoresSpilledFrames(t *testing.T) {
-	// Verify that readHeaderCounters uses mxCommitFrame (not maxFrame),
-	// so spilled uncommitted page 1 updates are invisible to readers.
+	// A snapshot ends at the committed frame, before any uncommitted spill.
 	dir := t.TempDir()
 	p := newPager(filepath.Join(dir, "test.db"), 4096, 100, true)
 	p.inProcess = true
@@ -6975,9 +6953,7 @@ func TestReadHeaderCountersIgnoresSpilledFrames(t *testing.T) {
 	// Verify mxCommitFrame is now 1
 	assert.Equal(t, uint32(1), p.wal.index.mxCommitFrame.LoadLocal())
 
-	// readHeaderCounters should see FileChangeCount=100, SchemaCookie=200
-	fcc, sc, err := p.readHeaderCounters(0)
-	require.NoError(t, err)
+	fcc, sc := readPagerCounters(t, p)
 	assert.Equal(t, uint32(100), fcc, "committed FileChangeCount")
 	assert.Equal(t, uint32(200), sc, "committed SchemaCookie")
 
@@ -6991,10 +6967,7 @@ func TestReadHeaderCountersIgnoresSpilledFrames(t *testing.T) {
 	assert.Equal(t, uint32(2), p.wal.index.maxFrame.Load())
 	assert.Equal(t, uint32(1), p.wal.index.mxCommitFrame.LoadLocal())
 
-	// readHeaderCounters should still see the COMMITTED values (100, 200)
-	// because inProcess mode uses mxCommitFrame to bound WAL lookups.
-	fcc, sc, err = p.readHeaderCounters(0)
-	require.NoError(t, err)
+	fcc, sc = readPagerCounters(t, p)
 	assert.Equal(t, uint32(100), fcc, "should see committed FileChangeCount, not spilled")
 	assert.Equal(t, uint32(200), sc, "should see committed SchemaCookie, not spilled")
 

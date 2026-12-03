@@ -1163,12 +1163,12 @@ func TestIO_FreeTreePages_WithOverflow(t *testing.T) {
 	db.Close()
 }
 
-// --- db.go L140-143, L146-149: Open beginRead/readHeaderCounters error ---
+// --- db.go L140-143, L146-149: Open beginRead/readHeaderCountersAt error ---
 // These lines handle errors during DB initialization.
 // Extremely hard to trigger without mocking pager internals.
 
 func TestIO_Open_InitErrors(t *testing.T) {
-	t.Skip("BUG: Open's beginRead error (L140-143) and readHeaderCounters error (L146-149) require pager failures during initialization, not testable without mocking")
+	t.Skip("BUG: Open's beginRead error (L140-143) and readHeaderCountersAt error (L146-149) require pager failures during initialization, not testable without mocking")
 }
 
 // --- wal.go L971-973, L976-978: wal.open lock errors ---

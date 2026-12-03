@@ -556,8 +556,27 @@ func TestBackup_BumpsDstSchemaCookie(t *testing.T) {
 	rtx1, err := dst.BeginRead()
 	require.NoError(t, err)
 	defer rtx1.Rollback()
-	require.NotEqual(t, dstCookieBefore, rtx1.DiskSchemaCookie(),
-		"post-backup dst schema cookie must differ from pre-backup (backup.c:423 bump)")
+	require.Equal(t, dstCookieBefore+1, rtx1.DiskSchemaCookie())
+}
+
+func TestBackup_BumpsDestinationWriteSnapshotCookie(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("requires a shared WAL index")
+	}
+	src, dst := backupPair(t)
+	b, err := dst.BackupInit(src)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = b.Finish() })
+
+	// BackupInit leaves the destination unlocked. A peer changes the
+	// schema before the first Step takes the destination write lock.
+	runP1Child(t, dst.Path(), dst.Options(), "create:peer")
+	before := counterCookie(t, dst)
+	require.Equal(t, dst.LocalSchemaCookie()+1, before, "the peer advanced the destination cookie")
+
+	require.ErrorIs(t, b.Step(context.Background(), -1), ErrBackupDone)
+	require.NoError(t, b.Finish())
+	counterNow(t, dst, before+1, []string{"data"}, []string{"peer"})
 }
 
 // TestBackup_PreservesSrcPage1HeaderFields verifies that a full backup carries

@@ -23,9 +23,10 @@
   },
   "backup.go:*Backup.Step": {
     "sqlite": [
-      "backup.c:sqlite3_backup_step"
+      "backup.c:sqlite3_backup_step",
+      "btree.c:sqlite3BtreeBeginTrans"
     ],
-    "note": "copies up to nPage pages under the source's process write lock (try-lock, ErrBusy); DONE and every error other than a busy one and the ctx's own are sticky; restarts by the change epoch"
+    "note": "captures the destination write transaction's cookie at first lock (backup.c:366-371) and copies up to nPage pages under the source's process write lock (try-lock, ErrBusy). DONE and every error other than a busy one and the ctx's own are sticky. Restarts by the change epoch."
   },
   "backup.go:*Backup.finalize": {
     "sqlite": [
@@ -997,7 +998,7 @@
   },
   "db.go:*DB.LocalSchemaCookie": {
     "sqlite": [],
-    "note": "any-store: the schema cookie of this process's last commit"
+    "note": "the schema cookie of the handle's opening snapshot or its last commit"
   },
   "db.go:*DB.Options": {
     "sqlite": [],
@@ -2143,6 +2144,13 @@
     "sqlite": [],
     "note": "sqlite3VdbeHalt's end of the cursors (closeAllCursors, vdbeaux.c:3335; sqlite3RollbackAll's trip, vdbeaux.c:3378, through sqlite3BtreeTripAllCursors, btree.c:4467-4492) as a call of the write transaction returns in the error state: every writer cursor faulted with pager.errCode, none saved"
   },
+  "pager.go:*pager.headerCountersAt": {
+    "sqlite": [
+      "pager.c:readDbPage",
+      "wal.c:sqlite3WalFindFrame"
+    ],
+    "note": "reads page 1's counters from a WAL frame within the pinned bounds or from the database file"
+  },
   "pager.go:*pager.headerErrorOfUnwritableFile": {
     "sqlite": [
       "btree.c:lockBtree",
@@ -2249,9 +2257,11 @@
     ],
     "note": "the database-file branch of readDbPage; a read that did not return the whole page goes to dbFileReadErr (drift-7)"
   },
-  "pager.go:*pager.readHeaderCounters": {
-    "sqlite": [],
-    "note": "page-1 counters at the newest committed state, for Open; a transaction has its snapshot's (readHeaderCountersAt, the counters memo)"
+  "pager.go:*pager.readHeaderCountersAt": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeBeginTrans"
+    ],
+    "note": "Open and read transactions read the schema cookie from page 1 of their pinned snapshot (btree.c:3785-3786)"
   },
   "pager.go:*pager.readOverflowAt": {
     "sqlite": [

@@ -2813,10 +2813,10 @@ snapshot gets:
   `lockBtree` only when page 1 is not in its cache, which it may evict between
   transactions.
 
-`readHeaderCounters`, which raises the frame bound to the live header, is left for `Open`.
-`Open` holds a reader slot for that read (`db.go`, after `wal.onPublish` is set), but what
-it reads seeds the handle's schema cookie (`LocalSchemaCookie`), not a transaction's
-snapshot pair.
+`Open` also reads page 1 within the bounds it pinned with `beginReadHdr`. That read
+initializes `LocalSchemaCookie`. A peer can commit another schema change or advance the
+checkpoint while the slot is held. SQLite likewise looks up page 1 using the transaction's
+WAL frame ceiling and its captured floor (`wal.c:3234-3253, 3560-3589`, SQLite 3.53.0).
 
 <a id="drift-46-public-multi-process-staleness-api-diverges-from-sqlite-auto"></a>
 ### Drift: Public Multi Process Staleness API Diverges From SQLite Auto Tracking
@@ -2855,9 +2855,12 @@ would mark another process's DDL as seen that the snapshot never held) and the
 index-visibility checks (admitting an index whose namespace the snapshot cannot resolve
 returns wrong results).
 
-The handle also keeps the schema cookie of its own last commit (`LocalSchemaCookie()`; of
-the file as opened before it commits). No transaction takes its counters from it: it serves
-a backup's capture of the destination's schema (`backup.go`, `iDestSchema`).
+`LocalSchemaCookie()` exposes the cookie of the handle's opening snapshot until its
+first commit, then the cookie of its last commit. The root package uses it to initialize
+its schema epoch. A backup captures the destination write transaction's cookie on its
+first successful lock and adds one at finalization. SQLite reads that cookie from the
+locked destination's page 1 and applies the same increment (`backup.c:366-371, 423`,
+`btree.c:3785-3786`, SQLite 3.53.0).
 
 <a id="drift-47-checkpoint-omits-open-transaction-guard"></a>
 ### Drift: Checkpoint Omits Open Transaction Guard
@@ -4341,13 +4344,13 @@ cheaper data-only flush, while other platforms pay for full metadata fsync.
 - **Category:** platform-support  -  **Severity:** low
 - **Affected functions:** `pager.go` (`internal/btree/pager.go:43` masterStore type, `:49` readPageInto,
   `:60` writePage, `:84` master field comment, `:455-456` open creates masterStore,
-  `:1368-1373` readRawPage fallback, `:2130-2142` readHeaderCounters InMemory branch).
+  `:1368-1373` readRawPage fallback, `headerCountersAt` InMemory branch).
 
 For InMemory databases there is no file on disk, so `pager.open` creates a `masterStore` (`pager.go:455-456`) — an `RWMutex`-protected
 `map[uint32][]byte` (`pager.go:43`) — that REPLACES the database file as the "disk" backing, holding checkpointed
 page data flushed out of the WAL. Its `readPageInto`/`writePage` (`pager.go:49,60`) form a VFS-disk emulation:
 `checkpointPassive` writes pages into the map, and the page-read paths (`readRawPage` at `:1368-1373`,
-`readHeaderCounters` at `:2130-2142`) fall back to it whenever `p.file == nil`. This is an in-process stand-in for the
+`headerCountersAt`) fall back to it whenever `p.file == nil`. This is an in-process stand-in for the
 real file VFS with no SQLite analogue, and it is entirely undocumented in NOTES.md. The consequence is that a
 maintainer tracing where checkpointed pages physically land for an InMemory DB has no documentation pointing at the
 map-backed "disk", and any reasoning about durability or post-checkpoint page state must reverse-engineer this layer.

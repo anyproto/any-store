@@ -39,7 +39,7 @@ func TestSetClosing(t *testing.T) {
 
 // === BeginRead error paths (line 182) — 73.1% ===
 // Uncovered: the second closing check after mu.RLock (line 187-189),
-// and readHeaderCounters error path (line 200-204).
+// and readHeaderCountersAt error path (line 200-204).
 
 func TestBeginRead_ClosingDuringLock(t *testing.T) {
 	// Cover the double-check of closing inside mu.RLock.
@@ -57,7 +57,7 @@ func TestBeginRead_ClosingDuringLock(t *testing.T) {
 // - closing check after lockWriter (line 228-230)
 // - closing check after mu.RLock (line 232-236)
 // - beginRead error (line 239-243)
-// - readHeaderCounters error (line 246-252)
+// - readHeaderCountersAt error (line 246-252)
 // - beginWrite error (line 254-258)
 
 func TestBeginWrite_ClosingAfterWriteMuLock(t *testing.T) {
@@ -1491,7 +1491,7 @@ func TestAppendValue_OverflowMVCCRead(t *testing.T) {
 // === Cover pager error paths in BeginRead ===
 
 func TestBeginRead_HeaderCountersError(t *testing.T) {
-	// Cover lines 199-203: readHeaderCounters fails.
+	// Cover lines 199-203: readHeaderCountersAt fails.
 	// Corrupt the database file so reading page 1 header fails.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -1509,10 +1509,10 @@ func TestBeginRead_HeaderCountersError(t *testing.T) {
 	require.NoError(t, db.Checkpoint(CheckpointFull))
 	require.NoError(t, db.Close())
 
-	// Truncate the db file so readHeaderCounters fails reading from file
+	// Truncate the db file so readHeaderCountersAt fails reading from file
 	require.NoError(t, os.Truncate(path, 10))
 
-	// Reopen — Open itself tries readHeaderCounters, which should fail
+	// Reopen — Open itself tries readHeaderCountersAt, which should fail
 	_, err = testOpen(t, path, opts)
 	assert.Error(t, err)
 }
@@ -1575,11 +1575,11 @@ func TestBeginWrite_ReadHeaderCountersError(t *testing.T) {
 	db2, err := testOpen(t, path, opts)
 	require.NoError(t, err)
 
-	// Now truncate the db file — readHeaderCounters reads page 1 from disk
+	// Now truncate the db file — readHeaderCountersAt reads page 1 from disk
 	// when no WAL frames exist for page 1.
 	require.NoError(t, db2.pager.file.Truncate(10))
 
-	// BeginRead should fail at readHeaderCounters (reads on-disk page 1).
+	// BeginRead should fail at readHeaderCountersAt (reads on-disk page 1).
 	_, err = db2.BeginRead()
 	assert.Error(t, err)
 
@@ -1646,7 +1646,7 @@ func TestCreateNamespace_GetNamespaceError(t *testing.T) {
 }
 
 // === Cover Open init error paths ===
-// Cover lines 140-148: beginRead or readHeaderCounters fail during Open init.
+// Cover lines 140-148: beginRead or readHeaderCountersAt fail during Open init.
 
 func TestOpen_InitBeginReadError(t *testing.T) {
 	// Create a valid database, then corrupt the WAL file so beginRead fails.
@@ -1677,7 +1677,7 @@ func TestOpen_InitBeginReadError(t *testing.T) {
 		require.NoError(t, os.WriteFile(walPath, walData, 0644))
 	}
 
-	// Open should fail because beginRead or readHeaderCounters encounters corrupt WAL
+	// Open should fail because beginRead or readHeaderCountersAt encounters corrupt WAL
 	// (This may or may not fail depending on how the WAL recovery handles corruption)
 	db2, err := testOpen(t, path, opts)
 	if err != nil {
@@ -2061,8 +2061,8 @@ func TestOpen_InitBeginReadError2(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// === Cover Open init readHeaderCounters error (lines 146-149) ===
-// Need beginRead() to succeed but readHeaderCounters to fail.
+// === Cover Open init readHeaderCountersAt error (lines 146-149) ===
+// Need beginRead() to succeed but readHeaderCountersAt to fail.
 // This can happen with a corrupt page 1 that WAL can still read,
 // but the header parsing fails.
 
@@ -2086,7 +2086,7 @@ func TestOpen_InitReadHeaderCountersError(t *testing.T) {
 
 	// Corrupt page 1 of the db file (first 100 bytes are the header).
 	// The WAL still has frames. beginRead should succeed (WAL intact),
-	// but readHeaderCounters may fail if we corrupt the right bytes.
+	// but readHeaderCountersAt may fail if we corrupt the right bytes.
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	if len(data) >= 100 {
@@ -3134,9 +3134,9 @@ func TestCov2_Open_BeginReadError(t *testing.T) {
 	assert.Error(t, err)
 }
 
-// --- db.go L146-149: readHeaderCounters error in Open ---
+// --- db.go L146-149: readHeaderCountersAt error in Open ---
 func TestCov2_Open_ReadHeaderCountersError(t *testing.T) {
-	t.Skip("BUG: L146-149 requires beginRead to succeed but readHeaderCounters to fail - structurally very hard to trigger through Open()")
+	t.Skip("BUG: L146-149 requires beginRead to succeed but readHeaderCountersAt to fail - structurally very hard to trigger through Open()")
 }
 
 // --- db.go L380-382: error in DeleteNamespace bt.Delete ---
