@@ -1960,3 +1960,105 @@ func TestCheckpointReadsOnlySelectedPagePayloads(t *testing.T) {
 	require.Equal(t, []int64{firstPayload + size, firstPayload + 2*size}, file.offsets)
 	require.Equal(t, []int{int(w.pageSize), int(w.pageSize)}, file.sizes)
 }
+
+// ckptExitFile is a database file that fails, or panics in, one operation of
+// a checkpoint.
+type ckptExitFile struct {
+	File
+	op      string // "stat", "write", "truncate"
+	panics  bool
+	reached bool
+}
+
+func (f *ckptExitFile) hit(op string) error {
+	if f.op != op {
+		return nil
+	}
+	f.reached = true
+	if f.panics {
+		panic(errInjectedIO)
+	}
+	return errInjectedIO
+}
+
+func (f *ckptExitFile) Stat() (os.FileInfo, error) {
+	if err := f.hit("stat"); err != nil {
+		return nil, err
+	}
+	return f.File.Stat()
+}
+
+func (f *ckptExitFile) WriteAt(b []byte, off int64) (int, error) {
+	if err := f.hit("write"); err != nil {
+		return 0, err
+	}
+	return f.File.WriteAt(b, off)
+}
+
+func (f *ckptExitFile) Truncate(size int64) error {
+	if err := f.hit("truncate"); err != nil {
+		return err
+	}
+	return f.File.Truncate(size)
+}
+
+// Reader slot 0 is free after every way out of a checkpoint's backfill: the
+// WAL sync, the database file's stat, a page copy, the truncate and the
+// database sync, each failing with an error or with a panic that the caller
+// recovers. Left held, the slot would make every later checkpoint, in every
+// process, busy until the handle closed. The failed checkpoint advances no
+// nBackfill, and the next one copies the log.
+func TestCheckpointFailureReleasesSlot0(t *testing.T) {
+	for _, m := range restartModes[:2] { // the modes with files
+		for _, op := range []string{"wal-sync", "stat", "write", "truncate", "db-sync"} {
+			for _, panics := range []bool{false, true} {
+				name := m.name + "/" + op
+				if panics {
+					name += "/panic"
+				}
+				t.Run(name, func(t *testing.T) {
+					db, _ := openRestartDB(t, m)
+					restartPut(t, db, 0, 60, 1)
+					p := db.pager
+					wi := p.wal.index
+					mx := wi.mxCommitFrame.LoadLocal()
+
+					dbFile := &ckptExitFile{File: p.file, op: op, panics: panics}
+					SetVFS(VFS{Fdatasync: func(f File) error {
+						syncOp := "wal-sync"
+						if f == File(dbFile) {
+							syncOp = "db-sync"
+						}
+						if err := dbFile.hit(syncOp); err != nil {
+							return err
+						}
+						return defaultFdatasync(f)
+					}})
+					t.Cleanup(ResetVFS)
+
+					checkpoint := func() (err error, panicked any) {
+						defer func() { panicked = recover() }()
+						return p.wal.checkpointWithMode(dbFile, p.master, CheckpointPassive, nil), nil
+					}
+					err, panicked := checkpoint()
+					require.True(t, dbFile.reached, "setup: the checkpoint reached the failing step")
+					if panics {
+						require.Equal(t, errInjectedIO, panicked)
+					} else {
+						require.Nil(t, panicked)
+						require.ErrorIs(t, err, errInjectedIO)
+					}
+					requireReadSlot0Free(t, wi)
+					require.Zero(t, wi.liveNBackfill(), "a failed checkpoint advanced nBackfill")
+
+					dbFile.op = ""
+					require.NoError(t, db.Checkpoint(CheckpointPassive))
+					require.Equal(t, mx, wi.liveNBackfill())
+					requireReadSlot0Free(t, wi)
+					restartCheck(t, db, 0, 60, 1)
+					require.NoError(t, db.IntegrityCheck())
+				})
+			}
+		}
+	}
+}

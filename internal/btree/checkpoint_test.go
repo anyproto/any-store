@@ -570,6 +570,8 @@ func TestCheckpointClosedDiskWAL(t *testing.T) {
 	err = w.checkpointWithMode(db, nil, CheckpointPassive, nil)
 	assert.EqualError(t, err, "btree: WAL file closed")
 	assert.Zero(t, w.index.nBackfill.Load())
+	assert.Zero(t, w.index.nBackfillAttempted.Load(), "the closed WAL is rejected before anything is published")
+	assert.Empty(t, w.index.shm.(*inProcessShm).regions, "the closed WAL is rejected before the index is read")
 	info, err := db.Stat()
 	require.NoError(t, err)
 	assert.Zero(t, info.Size(), "a failed checkpoint must not resize the database")
@@ -821,4 +823,137 @@ func TestCheckpoint_SkipsOrphanFramesPastCommittedNPage(t *testing.T) {
 	if _, err := dbFile.ReadAt(buf, int64(shrunk)*int64(w.pageSize)); err == nil {
 		t.Fatalf("expected EOF reading past committed nPage=%d; orphan region still present", shrunk)
 	}
+}
+
+// requireReadSlot0Free fails the test unless reader slot 0 can be taken
+// exclusive now: no checkpoint left it locked.
+func requireReadSlot0Free(t *testing.T, wi *walIndex) {
+	t.Helper()
+	require.NoError(t, wi.lock(lockRead0, lockExclusive), "reader slot 0 is still held")
+	require.NoError(t, wi.unlock(lockRead0, lockExclusive))
+}
+
+// slot0ReaderDB returns a database with a read transaction on reader slot 0
+// (it began with the whole log backfilled) and commits made after it, so
+// that the log has frames no checkpoint can copy until the reader ends.
+func slot0ReaderDB(t *testing.T, m restartMode) (*DB, *ReadTx) {
+	t.Helper()
+	db, _ := openRestartDB(t, m)
+	restartPut(t, db, 0, 60, 1)
+	require.NoError(t, db.Checkpoint(CheckpointTruncate))
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+	require.Zero(t, rtx.walSlot, "setup: the reader is on slot 0")
+	restartPut(t, db, 60, 300, 2)
+	require.Zero(t, db.pager.wal.index.liveNBackfill())
+	return db, rtx
+}
+
+// A checkpoint that a reader on slot 0 blocks finds that out before it
+// builds the iterator over the WAL index: it allocates nothing, publishes no
+// nBackfillAttempted, and leaves the reader's lock alone. With the iterator
+// built first, as walCheckpoint does (wal.c:2247-2255), every commit's
+// automatic checkpoint sorted the whole log to copy nothing.
+func TestCheckpointBlockedBySlot0BuildsNoIterator(t *testing.T) {
+	forEachRestartMode(t, func(t *testing.T, m restartMode) {
+		db, rtx := slot0ReaderDB(t, m)
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+
+		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		if !raceEnabled {
+			allocs := testing.AllocsPerRun(20, func() {
+				_ = p.wal.checkpointWithMode(p.file, p.master, CheckpointPassive, nil)
+			})
+			require.Zero(t, allocs, "a blocked checkpoint allocated: it built the iterator")
+		}
+		for _, mode := range []CheckpointMode{CheckpointFull, CheckpointRestart, CheckpointTruncate} {
+			require.ErrorIs(t, p.wal.checkpointWithMode(p.file, p.master, mode, nil), ErrBusy)
+		}
+		require.Zero(t, wi.liveNBackfill())
+		require.Zero(t, wi.nBackfillAttempted.Load(), "a checkpoint that copied nothing published nBackfillAttempted")
+		require.Equal(t, mx, wi.mxCommitFrame.LoadLocal())
+		require.ErrorIs(t, wi.lock(lockRead0, lockExclusive), ErrBusy, "the reader still holds slot 0")
+
+		// The reader leaves: the next checkpoint copies the log.
+		ns, err := rtx.GetNamespace("t1")
+		require.NoError(t, err)
+		got, err := rtx.Get(ns, binary.BigEndian.AppendUint32(nil, 59))
+		require.NoError(t, err)
+		require.Equal(t, bytes.Repeat([]byte{1}, 300), got)
+		_, err = rtx.Get(ns, binary.BigEndian.AppendUint32(nil, 60))
+		require.Error(t, err, "the reader's snapshot is from before the later commits")
+		require.NoError(t, rtx.Rollback())
+		require.NoError(t, db.Checkpoint(CheckpointPassive))
+		require.Equal(t, mx, wi.liveNBackfill())
+		requireReadSlot0Free(t, wi)
+		restartCheck(t, db, 0, 60, 1)
+		restartCheck(t, db, 60, 300, 2)
+	})
+}
+
+// The wait for reader slot 0 comes before the iterator now. A busy handler
+// with a timeout waits as long as it did: it gives up after its time with
+// the reader still there, and the checkpoint runs to the end when the reader
+// leaves during the wait.
+func TestCheckpointWaitsForSlot0WithBusyTimeout(t *testing.T) {
+	forEachRestartMode(t, func(t *testing.T, m restartMode) {
+		db, rtx := slot0ReaderDB(t, m)
+		p := db.pager
+		wi := p.wal.index
+		mx := wi.mxCommitFrame.LoadLocal()
+
+		const timeout = 60 * time.Millisecond
+		start := time.Now()
+		err := p.wal.checkpointWithMode(p.file, p.master, CheckpointFull, DefaultBusyTimeout(timeout))
+		waited := time.Since(start)
+		require.ErrorIs(t, err, ErrBusy)
+		require.GreaterOrEqual(t, waited, timeout*3/4, "the busy handler was not waited out")
+		require.Zero(t, wi.liveNBackfill())
+		require.Zero(t, wi.nBackfillAttempted.Load())
+
+		result := make(chan error, 1)
+		go func() {
+			result <- p.wal.checkpointWithMode(p.file, p.master, CheckpointFull, DefaultBusyTimeout(30*time.Second))
+		}()
+		time.Sleep(20 * time.Millisecond)
+		require.NoError(t, rtx.Rollback())
+		select {
+		case err := <-result:
+			require.NoError(t, err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("the checkpoint did not go on once the reader left slot 0")
+		}
+		require.Equal(t, mx, wi.liveNBackfill())
+		requireReadSlot0Free(t, wi)
+		restartCheck(t, db, 60, 300, 2)
+	})
+}
+
+// The salt exit of a checkpoint (the log was started over since it read the
+// header) releases reader slot 0 and publishes no nBackfillAttempted.
+func TestCheckpointSaltMismatchReleasesSlot0(t *testing.T) {
+	db, _ := openRestartDB(t, restartModes[0]) // shared memory: the salts are in the wal-index header
+	restartPut(t, db, 0, 60, 1)
+	w := db.pager.wal
+
+	wrapped := false
+	testCheckpointRead0Hook = func() {
+		if wrapped {
+			return
+		}
+		wrapped = true
+		require.ErrorIs(t, w.index.lock(lockRead0, lockShared), ErrBusy, "setup: the checkpoint holds slot 0")
+		hdr, valid := w.index.readHeader()
+		require.True(t, valid)
+		require.NoError(t, w.restartHeaderStateLocked(false, hdr.nPage, hdr.aSalt[0]+1, &hdr))
+	}
+	defer func() { testCheckpointRead0Hook = nil }()
+
+	require.NoError(t, db.Checkpoint(CheckpointPassive))
+	require.True(t, wrapped, "setup: the hook ran")
+	requireReadSlot0Free(t, w.index)
+	require.Zero(t, w.index.nBackfillAttempted.Load())
 }

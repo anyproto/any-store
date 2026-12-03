@@ -68,6 +68,88 @@ func TestWalIndexMapError_CheckpointRetries(t *testing.T) {
 	restartCheck(t, db, 0, 1, 2)
 }
 
+// The checkpoint builds its iterator with reader slot 0 held. A segment that
+// cannot be mapped fails the build: slot 0 is released (held, it would make
+// every later checkpoint in every process busy) and nBackfillAttempted is
+// not published, as walCheckpoint publishes it only once it has an iterator
+// and the lock (wal.c:2268).
+func TestWalIndexMapError_CheckpointReleasesSlot0(t *testing.T) {
+	for _, mode := range []CheckpointMode{CheckpointPassive, CheckpointFull, CheckpointTruncate} {
+		db, fail, restore := mapErrorDB(t)
+		p := db.pager
+		wi := p.wal.index
+		fail()
+		require.ErrorIs(t, p.wal.checkpointWithMode(p.file, p.master, mode, nil), errSegmentMap)
+		restore()
+		requireReadSlot0Free(t, wi)
+		require.Zero(t, wi.liveNBackfill())
+		require.Zero(t, wi.nBackfillAttempted.Load(), "a checkpoint without an iterator published nBackfillAttempted")
+		require.NoError(t, p.wal.checkpointWithMode(p.file, p.master, mode, nil))
+		restartCheck(t, db, 0, 1, 2)
+		restartCheck(t, db, 1, 2, 1)
+	}
+}
+
+// A reader on slot 0 and a segment that cannot be mapped: the checkpoint
+// meets the reader first and never builds the iterator, so it reports what a
+// blocked checkpoint reports (nothing for PASSIVE, busy above it) and not
+// the mapping error. walCheckpoint builds the iterator first and returns its
+// error (wal.c:2247-2255). Nothing is copied either way; the mapping error
+// is reported by the first checkpoint after the reader has left.
+func TestWalIndexMapError_Slot0ReaderIsMetBeforeTheIterator(t *testing.T) {
+	for _, mode := range []CheckpointMode{CheckpointPassive, CheckpointFull, CheckpointTruncate} {
+		db, fail, restore := mapErrorDB(t)
+		p := db.pager
+		wi := p.wal.index
+		// The lock a read transaction on slot 0 holds.
+		require.NoError(t, wi.lock(lockRead0, lockShared))
+		fail()
+		err := p.wal.checkpointWithMode(p.file, p.master, mode, nil) // no busy handler: no wait
+		if mode == CheckpointPassive {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, ErrBusy)
+		}
+		require.Zero(t, wi.liveNBackfill())
+		require.Zero(t, wi.nBackfillAttempted.Load())
+
+		require.NoError(t, wi.unlock(lockRead0, lockShared))
+		require.ErrorIs(t, p.wal.checkpointWithMode(p.file, p.master, mode, nil), errSegmentMap)
+		requireReadSlot0Free(t, wi)
+		restore()
+		require.NoError(t, p.wal.checkpointWithMode(p.file, p.master, mode, nil))
+		restartCheck(t, db, 0, 1, 2)
+	}
+}
+
+// The same for the salts: a log started over since the checkpoint read the
+// header ends the checkpoint before the iterator is built, so the segment
+// that cannot be mapped is not reported.
+func TestWalIndexMapError_ChangedSaltsAreMetBeforeTheIterator(t *testing.T) {
+	db, fail, restore := mapErrorDB(t)
+	w := db.pager.wal
+	wrapped := false
+	testCheckpointRead0Hook = func() {
+		if wrapped {
+			return
+		}
+		wrapped = true
+		// What walRestartHdr publishes, by a writer that does not take the
+		// checkpoint lock (TestWalCheckpoint_SkipsBackfillAfterLogWrapped).
+		hdr, valid := w.index.readHeader()
+		require.True(t, valid)
+		require.NoError(t, w.restartHeaderStateLocked(false, hdr.nPage, hdr.aSalt[0]+1, &hdr))
+	}
+	defer func() { testCheckpointRead0Hook = nil }()
+	fail()
+	defer restore()
+	require.NoError(t, db.Checkpoint(CheckpointPassive))
+	require.True(t, wrapped, "setup: the hook ran")
+	restore()
+	requireReadSlot0Free(t, w.index)
+	require.Zero(t, w.index.nBackfillAttempted.Load())
+}
+
 // The reader's transaction and namespace are open before the segment fails,
 // and the leaf of row 0 is not in its cache: the failure is the Get's.
 func TestWalIndexMapError_ReaderFails(t *testing.T) {
