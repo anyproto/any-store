@@ -1892,17 +1892,9 @@ func (p *pager) beginWrite(readSnap WalIndexHdr) error {
 			p.wal.endWrite()
 		}
 	}()
-	// If another process changed WAL state (committed or checkpointed),
-	// our writerCache has stale pages and must be cleared. We must also
-	// refresh p.header and p.dbSize from the new page 1 — without this,
-	// commit() would serialize our stale header back into page 1
-	// (corrupting the freelist / DatabaseSize) and allocatePage would
-	// hand out pgno slots the other process already wrote to.
-	//
-	// Mirrors SQLite's sqlite3PagerSharedLock pattern: on state change,
-	// reset cache and re-read page 1 (pager.c:5390-5449). Uses the same
-	// lookup pattern as readHeaderCounters so cross-process SHM hash
-	// tables are consulted in multi-process mode.
+	// A peer's commit or checkpoint invalidates the writer cache, as in
+	// pagerBeginReadTransaction (pager.c:3246-3267). A failed header
+	// refresh also requires a fresh read of page 1 on the next attempt.
 	if stateChanged || p.headerStale {
 		p.writerCache.clear()
 	}
@@ -3333,74 +3325,29 @@ func (p *pager) adoptHeader(h dbHeader) {
 	p.header = h
 }
 
-// committedCounters returns the FileChangeCount and SchemaCookie from the
-// in-memory header. It is only valid to call while holding the writer
-// (BeginWrite holds the write lock and the pager is in pagerWriter state after
-// beginWrite, so p.header is owned exclusively by this writer — no data race
-// with concurrent readers). The values reflect the latest committed page 1:
-// beginWrite refreshes p.header via refreshHeaderFromPage1 on the stateChanged
-// edge that signals a peer commit/checkpoint, so this returns exactly what
-// readHeaderCounters would read from page 1 — without the per-tx WAL hash
-// lookup + frame read. Mirrors SQLite keeping the header in the in-memory
-// page-1 PgHdr rather than re-reading it from the WAL per statement.
+// committedCounters returns the counters from the header beginWrite
+// refreshed from page 1. The caller must hold the write lock.
 func (p *pager) committedCounters() (fileChangeCount, schemaCookie uint32) {
 	return p.header.FileChangeCount, p.header.SchemaCookie
 }
 
-// readHeaderCounters reads the FileChangeCount and SchemaCookie from page 1
-// at the newest committed state: the frame bound is raised from walMaxFrame
-// to the live wal-index header's (frames written by other processes
-// included) and the floor is the live one. For a caller that holds no
-// snapshot to stay within: Open, which seeds the handle's schema cookie.
-// A transaction never uses it — its counters are its snapshot's
-// (readHeaderCountersAt).
-//
-// For inProcess mode (heap SHM), the in-process Go map (walIndex.get) is used
-// instead of shmHashGet to avoid data races on the raw SHM byte regions.
-// The SHM hash tables are written without synchronization (best-effort for
-// cross-process readers), but in single-process mode the Go map with its
-// RWMutex provides safe concurrent access.
-func (p *pager) readHeaderCounters(walMaxFrame uint32) (fileChangeCount, schemaCookie uint32, err error) {
-	// For inProcess mode, the SHM header is not updated by writers
-	// (writeFrames skips writeHeader when inProcess=true), so we use
-	// the in-process walIndex.maxFrame directly.
-	effectiveMaxFrame := walMaxFrame
-	if p.inProcess {
-		// Use mxCommitFrame (not maxFrame) so spilled uncommitted frames are invisible to readers.
-		if mf := p.wal.index.mxCommitFrame.LoadLocal(); mf > effectiveMaxFrame {
-			effectiveMaxFrame = mf
-		}
-	} else if hdr, valid := p.wal.index.readHeader(); valid && hdr.mxFrame > effectiveMaxFrame {
-		effectiveMaxFrame = hdr.mxFrame
-	}
-	return p.readHeaderCountersAt(effectiveMaxFrame, p.wal.index.liveMinFrame())
-}
-
-// readHeaderCountersAt reads the FileChangeCount and SchemaCookie of page 1
-// strictly within [minFrame, maxFrame]: from page 1's newest WAL frame in
-// that window, else from the database file. A read transaction passing its
-// begin-captured bounds gets the counters its snapshot actually contains,
-// as SQLite reads the cookie from the transaction's own page 1
-// (btree.c:3786). Both sides matter: the max side excludes commits past the
-// snapshot; the min side must be the snapshot's captured floor, NOT
-// liveMinFrame (see its doc) — a WAL restart racing a slot-0 reader
-// recycles new-generation frame numbers below the old maxFrame, and a live
-// floor would admit them, serving post-restart counters.
-func (p *pager) readHeaderCountersAt(effectiveMaxFrame, minFrame uint32) (fileChangeCount, schemaCookie uint32, err error) {
-	return p.headerCountersAt(effectiveMaxFrame, minFrame, true)
+// readHeaderCountersAt reads the FileChangeCount and SchemaCookie from the
+// snapshot's newest page-1 frame in [minFrame, maxFrame], or from the file
+// if the window holds none. Both bounds come from the reader's begin. A
+// later commit may add a new page-1 frame, a checkpoint may advance past
+// one the reader still needs, and a WAL restart may reuse frame numbers
+// under a slot-0 reader (wal.c:3234-3253, 3538-3541, 3582-3590).
+func (p *pager) readHeaderCountersAt(maxFrame, minFrame uint32) (fileChangeCount, schemaCookie uint32, err error) {
+	return p.headerCountersAt(maxFrame, minFrame, true)
 }
 
 // headerCountersAt is readHeaderCountersAt; faultHook false reads the WAL
 // frame past the test-only fault hook, for the test-build check of the
 // counters memo (checkSnapshotCounters), which must not use up a fault a
 // test aimed at the code under test.
-func (p *pager) headerCountersAt(effectiveMaxFrame, minFrame uint32, faultHook bool) (fileChangeCount, schemaCookie uint32, err error) {
-	// Look up page 1's latest frame.
-	// walIndex.get() merges the local page map with SHM, preferring newer SHM
-	// frames. After an external state change, beginWrite rebuilds the local page
-	// map from the WAL so page-1 refreshes do not depend solely on SHM hashes.
-	if effectiveMaxFrame > 0 {
-		frame, gerr := p.wal.index.get(1, effectiveMaxFrame, minFrame)
+func (p *pager) headerCountersAt(maxFrame, minFrame uint32, faultHook bool) (fileChangeCount, schemaCookie uint32, err error) {
+	if maxFrame > 0 {
+		frame, gerr := p.wal.index.get(1, maxFrame, minFrame)
 		if gerr != nil {
 			// ErrCorrupt from a full/over-probed SHM hash chain is a hard error,
 			// not a "WAL has no page 1" miss: fail rather than reading stale

@@ -2,17 +2,42 @@ package btree
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// SnapshotHeaderCounters must be bounded by the reader's own snapshot on the
-// MAX side: a commit that lands after the reader began is invisible to it,
-// while a read raised to the newest committed frame (pager.readHeaderCounters,
-// which Open uses) sees it. A regression that routes the snapshot read
-// through the raised path returns the post-commit cookie here.
+func TestOpen_SchemaCookieAtPinnedSnapshot(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("requires a shared WAL index")
+	}
+	path := filepath.Join(t.TempDir(), "db")
+	opts := DefaultOptions()
+	db, err := testOpen(t, path, opts)
+	require.NoError(t, err)
+	counterDDL(t, db, "seed")
+	before := db.LocalSchemaCookie()
+	require.NoError(t, db.Close())
+
+	// Open has pinned page 1 in the database file. The peer commits its
+	// new cookie to the WAL while that snapshot is still held.
+	testReadSlotClaimedHook = func() {
+		testReadSlotClaimedHook = nil
+		runP1Child(t, path, opts, "create:peer")
+	}
+	t.Cleanup(func() { testReadSlotClaimedHook = nil })
+	db, err = Open(path, opts)
+	require.NoError(t, err)
+	defer db.Close()
+	require.Nil(t, testReadSlotClaimedHook, "the peer committed during Open")
+	require.Equal(t, before, db.LocalSchemaCookie(), "cookie at open")
+	counterNow(t, db, before+1, []string{"peer"}, nil)
+}
+
+// The reader keeps the cookie at its frame ceiling when another transaction
+// commits a schema change. A new reader sees the change.
 func TestSnapshotHeaderCounters_BoundedByReaderSnapshot(t *testing.T) {
 	db := tempDB(t)
 
@@ -41,12 +66,8 @@ func TestSnapshotHeaderCounters_BoundedByReaderSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, baseSC, sc, "snapshot counters must not see a post-begin commit")
 
-	// The raised read at the same frame bound DOES see it, and the reader
-	// has one pair: the name the write paths use gives the snapshot's too.
 	assert.Equal(t, baseSC, rtx.DiskSchemaCookie())
-	_, raisedSC, err := db.pager.readHeaderCounters(rtx.WalMaxFrame())
-	require.NoError(t, err)
-	assert.Equal(t, baseSC+1, raisedSC, "raised read should see the newer commit")
+	assert.Equal(t, baseSC+1, counterCookie(t, db), "a new snapshot sees the schema change")
 
 	require.NoError(t, rtx.Rollback())
 }

@@ -408,10 +408,8 @@ type DB struct {
 	// Format: each cell in the master B-tree maps namespace name -> root page number (4 bytes).
 	masterBT *btree
 
-	// The schema cookie of this handle's last commit, or of the file as it
-	// was opened: LocalSchemaCookie, a backup's capture of the destination's
-	// schema. No transaction takes its counters from it. Written by Commit
-	// (under the write lock + mu.RLock).
+	// LocalSchemaCookie records the cookie from this handle's opening
+	// snapshot until its first commit, then the cookie from its last commit.
 	localSchemaCookie atomic.Uint32
 
 	// dataVersion is a monotonically increasing counter incremented on every
@@ -890,13 +888,16 @@ func Open(path string, opts Options) (*DB, error) {
 		}
 	}
 
-	// Initialize local counters from the on-disk state (reading through WAL).
-	maxFrame, slot, err := p.beginRead()
+	// Seed LocalSchemaCookie from page 1 of the snapshot pinned here.
+	_, maxFrame, minFrame, slot, err := p.beginReadHdr()
 	if err != nil {
 		p.close()
 		return nil, err
 	}
-	_, sc, err := p.readHeaderCounters(maxFrame)
+	if testReadSlotClaimedHook != nil {
+		testReadSlotClaimedHook()
+	}
+	_, sc, err := p.readHeaderCountersAt(maxFrame, minFrame)
 	p.endRead(slot)
 	if err != nil {
 		p.close()
@@ -1463,18 +1464,8 @@ func (db *DB) BeginWriteContext(ctx context.Context) (*WriteTx, error) {
 		attempt++
 	}
 
-	// Read the committed page-1 counters for staleness detection from the
-	// in-memory header instead of re-reading page 1 from the WAL on every
-	// write tx. After beginWrite, p.header is authoritative: beginWrite
-	// invokes refreshHeaderFromPage1 on the exact stateChanged edge
-	// (wal.beginWriteWithSnapshot: live SHM hdr != writerHdr) that signals a
-	// peer process committed or checkpointed — the same WAL-index-change edge
-	// SQLite uses to pager_reset and re-read page 1 (pager.c:3246-3267
-	// pagerBeginReadTransaction). When stateChanged is false the SHM header
-	// equals what this process last wrote, so the on-disk counters are
-	// unchanged and p.header still matches. SQLite likewise keeps the header
-	// in the in-memory page-1 PgHdr and does not re-read it from the WAL per
-	// statement.
+	// beginWrite refreshed the header from the write transaction's page 1,
+	// as sqlite3BtreeBeginTrans reads the schema cookie (btree.c:3785-3786).
 	fcc, sc := db.pager.committedCounters()
 
 	// Register the write transaction and reset its cleanup guard, unless
@@ -1567,8 +1558,8 @@ func (db *DB) Checkpoint(mode CheckpointMode) error {
 	return db.pager.checkpointWithMode(mode)
 }
 
-// LocalSchemaCookie returns the schema cookie of this process's last commit,
-// or of the database as it was opened if it has not committed.
+// LocalSchemaCookie returns the schema cookie of this handle's last commit,
+// or of the snapshot it pinned at open if it has not committed.
 func (db *DB) LocalSchemaCookie() uint32 {
 	return db.localSchemaCookie.Load()
 }
@@ -2834,9 +2825,8 @@ func (tx *WriteTx) Delete(ns *Namespace, key []byte) error {
 // an automatic passive checkpoint is triggered.
 var AutoCheckpointThreshold = 10000
 
-// testReadSlotClaimedHook, when non-nil, runs inside beginRead once the
-// reader slot and the snapshot bounds are taken, before the page-1 counters
-// are read. Test-only.
+// testReadSlotClaimedHook runs in Open and beginRead after the reader slot
+// is claimed and before the snapshot's page-1 counters are read. Test-only.
 var testReadSlotClaimedHook func()
 
 // testBeginWriteRetryHook, when non-nil, runs inside BeginWriteContext after

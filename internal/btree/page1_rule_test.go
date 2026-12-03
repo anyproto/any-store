@@ -622,6 +622,7 @@ const p1ChildEnv = "BTREE_TEST_P1_CHILD"
 //
 //	get:NS:K   print "GET NS K <first byte> <length>" of key K in NS
 //	put:NS:K   commit one big value (fill 6) at key K in NS
+//	create:NS  create NS and bump the schema cookie
 //	check      IntegrityCheck
 //	cookie     print "GET cookie <schema cookie>" of a read transaction
 //
@@ -685,6 +686,8 @@ func TestPage1Rule_Child(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, tx.Put(ns, p1Key(k), p1Big(6)))
 			require.NoError(t, tx.Commit())
+		case "create":
+			counterDDL(t, db, f[1])
 		case "check":
 			require.NoError(t, db.IntegrityCheck())
 		case "cookie":

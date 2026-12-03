@@ -391,7 +391,7 @@ func (b *Backup) Step(ctx context.Context, nPage int) error {
 			return b.stepBusy(err)
 		}
 		b.dstWriteTx = wtx
-		b.iDstSchema = b.dst.localSchemaCookie.Load() // ~ iDestSchema capture
+		b.iDstSchema = wtx.DiskSchemaCookie()
 		b.dstLocked = true
 	}
 

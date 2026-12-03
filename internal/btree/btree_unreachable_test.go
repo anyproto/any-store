@@ -37,11 +37,11 @@ func TestGap_DB_Open_BeginReadError(t *testing.T) {
 	t.Skip("BUG: L140-143 requires beginRead to fail after successful pager.open - structurally unreachable in single-process mode")
 }
 
-// --- db.go L146-149: readHeaderCounters error during Open ---
-// readHeaderCounters can only fail if getPageAt(1) fails, which would require
+// --- db.go L146-149: readHeaderCountersAt error during Open ---
+// readHeaderCountersAt can only fail if getPageAt(1) fails, which would require
 // page 1 to be unreadable after a successful open and beginRead.
 func TestGap_DB_Open_ReadHeaderCountersError(t *testing.T) {
-	t.Skip("BUG: L146-149 requires readHeaderCounters to fail after successful beginRead - page 1 is always readable at this point")
+	t.Skip("BUG: L146-149 requires readHeaderCountersAt to fail after successful beginRead - page 1 is always readable at this point")
 }
 
 // --- db.go L380-382: bt.Delete error in DeleteNamespace ---
