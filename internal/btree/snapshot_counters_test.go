@@ -15,7 +15,7 @@ func TestOpen_SchemaCookieAtPinnedSnapshot(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "db")
 	opts := DefaultOptions()
-	db, err := Open(path, opts)
+	db, err := testOpen(t, path, opts)
 	require.NoError(t, err)
 	counterDDL(t, db, "seed")
 	before := db.LocalSchemaCookie()

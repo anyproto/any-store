@@ -20,7 +20,7 @@ func backupPair(t *testing.T) (src, dst *DB) {
 	dir := t.TempDir()
 	opts := DefaultOptions()
 
-	s, err := Open(filepath.Join(dir, "src.db"), opts)
+	s, err := testOpen(t, filepath.Join(dir, "src.db"), opts)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })
 
