@@ -224,6 +224,19 @@ func TestOpen_CacheSizeDefault(t *testing.T) {
 	// Should use default cache size
 }
 
+func TestDisableCheckpointOnClose_CommitStillCheckpoints(t *testing.T) {
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "test.db"),
+		Options{DisableCheckpointOnClose: true, AutoCheckpointAfter: 1, InProcess: true})
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	_, err = tx.CreateNamespace("data")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.Positive(t, db.pager.wal.index.nBackfill.Load())
+	require.NoError(t, db.Close())
+}
+
 // DisableAutoCheckpoint turns commit-time checkpoints off whatever
 // AutoCheckpointAfter says, as wal_autocheckpoint=0 does in SQLite: with a
 // threshold of one frame set alongside it, commits leave every frame in the
@@ -4287,6 +4300,30 @@ func TestOpen_RefusedUntilCloseCompletes(t *testing.T) {
 	db3, err := testOpen(t, path, Options{})
 	require.NoError(t, err)
 	require.NoError(t, db3.Close())
+}
+
+func TestCloseCheckpointed_OptOutRecoversWAL(t *testing.T) {
+	for _, mode := range restartModes {
+		if mode.opts.InMemory {
+			continue
+		}
+		t.Run(mode.name, func(t *testing.T) {
+			mode.opts.DisableCheckpointOnClose = true
+			db, path := openRestartDB(t, mode)
+			restartPut(t, db, 0, 10, 7)
+			called := false
+			checkpointed, err := db.CloseCheckpointed(func() { called = true })
+			require.NoError(t, err)
+			require.False(t, checkpointed)
+			require.False(t, called)
+
+			mode.opts.DisableCheckpointOnClose = false
+			next, err := testOpen(t, path, mode.opts)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, next.Close()) }()
+			restartCheck(t, next, 0, 10, 7)
+		})
+	}
 }
 
 // An in-memory database has no database file, so its close persists nothing

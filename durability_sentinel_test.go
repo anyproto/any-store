@@ -49,14 +49,40 @@ func sentinelPeer(t *testing.T) bool {
 		return false
 	}
 	ctx := context.Background()
-	d, err := Open(ctx, path, sentinelConfig())
+	mode := os.Getenv(sentinelPeerEnvMode)
+	cfg := sentinelConfig()
+	cfg.DisableCheckpointOnClose = mode == "write-and-close-without-checkpoint"
+	d, err := Open(ctx, path, cfg)
 	require.NoError(t, err)
 	coll, err := d.OpenCollection(ctx, "c")
 	require.NoError(t, err)
-	switch mode := os.Getenv(sentinelPeerEnvMode); mode {
-	case "write-and-close": // commits once and closes while the parent is attached
+	switch mode {
+	case "write-and-close", "write-and-close-without-checkpoint":
 		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"peer-1"}`)))
 		require.NoError(t, d.Close())
+	case "close-during-commit":
+		// Hold the commit after WAL publication until Close reaches its wait,
+		// or returns (the regression: tracking stopped before notification).
+		waiting, closed := make(chan struct{}), make(chan struct{})
+		var closeErr error
+		testHookCloseWaitingCommit = func() { close(waiting) }
+		testHookAfterBtreeCommit = func() {
+			go func() {
+				closeErr = d.Close()
+				close(closed)
+			}()
+			select {
+			case <-waiting:
+			case <-closed:
+			}
+		}
+		t.Cleanup(func() {
+			testHookAfterBtreeCommit = nil
+			testHookCloseWaitingCommit = nil
+		})
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"peer-1"}`)))
+		<-closed
+		require.NoError(t, closeErr)
 	case "commit-twice-then-wait": // commits, waits for the parent's close, commits again, waits to be killed
 		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"peer-1"}`)))
 		require.NoError(t, os.WriteFile(path+".peer-ready", nil, 0o644))
@@ -172,6 +198,25 @@ func TestDurabilitySentinel_LastCloseRemovesAPeersMarker(t *testing.T) {
 	if sentinelPeer(t) {
 		return
 	}
+	testName := t.Name()
+	for _, mode := range []string{"write-and-close", "write-and-close-without-checkpoint"} {
+		t.Run(mode, func(t *testing.T) {
+			testSentinelPeerWrite(t, testName, mode, sentinelConfig())
+		})
+	}
+}
+
+func TestDurabilitySentinel_OptOutLastCloseKeepsDefaultPeersCommit(t *testing.T) {
+	if sentinelPeer(t) {
+		return
+	}
+	cfg := sentinelConfig()
+	cfg.DisableCheckpointOnClose = true
+	testSentinelPeerWrite(t, t.Name(), "close-during-commit", cfg)
+}
+
+func testSentinelPeerWrite(t *testing.T, testName, peerMode string, readerCfg *Config) {
+	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "test.db")
 	marker := path + ".lock"
@@ -186,7 +231,7 @@ func TestDurabilitySentinel_LastCloseRemovesAPeersMarker(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "setup: the last close left the sentinel: %v", err)
 
 	// This process opens and only reads.
-	reader, err := Open(ctx, path, sentinelConfig())
+	reader, err := Open(ctx, path, readerCfg)
 	require.NoError(t, err)
 	coll, err := reader.OpenCollection(ctx, "c")
 	require.NoError(t, err)
@@ -196,21 +241,30 @@ func TestDurabilitySentinel_LastCloseRemovesAPeersMarker(t *testing.T) {
 
 	// Another process writes and closes first: its close is not the last,
 	// and the marker stays.
-	peer := startSentinelPeer(t, "TestDurabilitySentinel_LastCloseRemovesAPeersMarker", path, "write-and-close")
+	peer := startSentinelPeer(t, testName, path, peerMode)
 	require.NoError(t, peer.Wait())
 	_, err = os.Stat(marker)
 	require.NoError(t, err, "setup: the peer's close, not the last, kept its marker")
 
-	// The reader's close is the last and checkpoints the peer's commit.
+	// The reader sees the commit. Its policy governs the last close.
+	n, err = coll.Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 	require.NoError(t, reader.Close())
-	_, err = os.Stat(marker)
-	require.True(t, os.IsNotExist(err), "the last close, which checkpointed, left another process's marker: %v", err)
+	if readerCfg.DisableCheckpointOnClose {
+		wal, err := os.Stat(path + "-wal")
+		require.NoError(t, err)
+		require.Positive(t, wal.Size())
+		require.FileExists(t, marker)
+	} else {
+		require.NoFileExists(t, marker)
+	}
 
 	next, err := Open(ctx, path, sentinelConfig())
 	require.NoError(t, err)
 	stats, err := next.Stats(ctx)
 	require.NoError(t, err)
-	require.False(t, stats.DirtyOnOpen)
+	require.Equal(t, readerCfg.DisableCheckpointOnClose, stats.DirtyOnOpen)
 	coll, err = next.OpenCollection(ctx, "c")
 	require.NoError(t, err)
 	n, err = coll.Count(ctx)

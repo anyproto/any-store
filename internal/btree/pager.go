@@ -223,6 +223,8 @@ type pager struct {
 	// inProcess uses heap-backed shm (faster, single-process only)
 	inProcess bool
 
+	disableCheckpointOnClose bool
+
 	// closeCheckpointed is set by close when it was the last client's close
 	// and its checkpoint completed: the arm of sqlite3WalClose that sets
 	// isDelete (wal.c:2531-2540). Every commit is then in the synced database
@@ -4852,19 +4854,24 @@ func (p *pager) databaseIsUnmoved() bool {
 }
 
 // close closes the pager, WAL, and database file.
-// Matches SQLite's sqlite3PagerClose() -> sqlite3WalClose(): checkpoint the WAL,
-// then truncate the WAL file to zero bytes before closing.
+// By default the last client checkpoints the WAL and truncates it before closing.
+// See sqlite3PagerClose (pager.c:4187-4194) and sqlite3WalClose (wal.c:2522-2555).
 // DRIFT: last-client close truncates -wal to zero but never unlinks it (SQLite deletes) See docs/btree/NOTES.md#drift-55-wal-file-truncated-but-never-unlinked-on-last-client-close
 func (p *pager) close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	var walCloseErr error
 	if p.wal != nil {
 		isLastClient := false
-		if p.inMemory {
+		switch {
+		case p.inMemory:
 			// InMemory: no peers, always last.
 			isLastClient = true
-		} else if !p.databaseIsUnmoved() {
+		case p.disableCheckpointOnClose:
+			// SQLITE_NoCkptOnClose leaves the buffer NULL (pager.c:4187-4194),
+			// skipping the exclusive lock, checkpoint and sidecar deletion.
+		case !p.databaseIsUnmoved():
 			// databaseIsUnmoved gate: matches SQLite's sqlite3PagerClose
 			// (pager.c:4189-4191), which passes a non-NULL buffer to
 			// sqlite3WalClose (enabling the close-time checkpoint) only when
@@ -4879,7 +4886,7 @@ func (p *pager) close() error {
 			if debugTrace {
 				trace("close: skipping close-time checkpoint, DB file moved/unlinked since open (path=%s)", p.path)
 			}
-		} else {
+		default:
 			// The exclusive lock on the database file comes first, as in
 			// sqlite3WalClose (wal.c:2522-2523 `SQLITE_OK==(rc =
 			// sqlite3OsLock(pWal->pDbFd, SQLITE_LOCK_EXCLUSIVE))`): every
@@ -4985,7 +4992,7 @@ func (p *pager) close() error {
 				}
 			}
 		}
-		_ = p.wal.close(isLastClient)
+		walCloseErr = p.wal.close(isLastClient)
 	}
 
 	if p.wgate.closed() {
@@ -5027,6 +5034,10 @@ func (p *pager) close() error {
 	if p.registryKey != "" {
 		openDBs.CompareAndDelete(p.registryKey, p)
 		p.registryKey = ""
+	}
+	if !p.inMemory && !p.closeCheckpointed && walCloseErr != nil {
+		// DRIFT: report retained WAL close errors. See docs/btree/NOTES.md#drift-2026-12-03-1-retained-wal-close-errors
+		return errors.Join(walCloseErr, err)
 	}
 	return err
 }
