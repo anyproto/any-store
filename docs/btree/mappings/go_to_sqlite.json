@@ -2919,7 +2919,7 @@
       "wal.c:sqlite3WalCheckpoint",
       "wal.c:walCheckpoint"
     ],
-    "note": "includes the salt re-check after read lock 0 and the frame and page bounds for the backfill"
+    "note": "includes the salt re-check after read lock 0 and the frame and page bounds for the backfill; read lock 0 and the salt re-check come before the iterator is built, where walCheckpoint builds it first (drift-2026-12-03-2)"
   },
   "wal.go:*wal.close": {
     "sqlite": [
