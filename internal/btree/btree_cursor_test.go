@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -2034,4 +2035,122 @@ func TestDelCurCov_DirectPreviousEmptyInterior(t *testing.T) {
 		_ = cur.Previous()
 	}
 	cur.Close()
+}
+
+// KeyLocal returns a key its leaf holds whole, and of one that spills the
+// bytes the leaf holds with the key's length. It reads no overflow page.
+func TestCursor_KeyLocal(t *testing.T) {
+	for _, pageSize := range []uint32{512, 4096} {
+		t.Run(fmt.Sprintf("page-%d", pageSize), func(t *testing.T) {
+			db := tempDBWithPageSize(t, pageSize)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			ns, err := tx.CreateNamespace("t")
+			require.NoError(t, err)
+			keys := [][]byte{
+				[]byte("a-short"),
+				append([]byte("b-"), bytes.Repeat([]byte{'k'}, 3*int(pageSize))...),
+				append([]byte("c-"), bytes.Repeat([]byte{'k'}, 40*int(pageSize))...),
+				[]byte("d-its-value-spills"),
+			}
+			require.NoError(t, tx.Put(ns, keys[0], []byte{1}))
+			require.NoError(t, tx.Put(ns, keys[1], []byte{1}))
+			require.NoError(t, tx.Put(ns, keys[2], nil))
+			require.NoError(t, tx.Put(ns, keys[3], make([]byte, 3*int(pageSize))))
+
+			check := func(cur *Cursor) {
+				require.NoError(t, cur.First())
+				for i, want := range keys {
+					require.True(t, cur.Valid(), "key %d", i)
+					local, size, err := cur.KeyLocal()
+					require.NoError(t, err, "key %d", i)
+					assert.Equal(t, len(want), size, "key %d", i)
+					if spills := i == 1 || i == 2; spills {
+						assert.NotEmpty(t, local, "key %d", i)
+						assert.Less(t, len(local), int(pageSize), "key %d", i)
+						assert.True(t, bytes.HasPrefix(want, local), "key %d", i)
+					} else {
+						assert.Equal(t, want, local, "key %d", i)
+					}
+					whole, err := cur.Key()
+					require.NoError(t, err, "key %d", i)
+					assert.Equal(t, want, whole, "key %d", i)
+					require.NoError(t, cur.Next())
+				}
+				// Past the last entry, as Key.
+				require.NoError(t, cur.Last())
+				require.NoError(t, cur.Next())
+				_, kerr := cur.Key()
+				_, _, lerr := cur.KeyLocal()
+				require.Error(t, kerr)
+				assert.Equal(t, kerr, lerr)
+			}
+
+			// The writer's own cursor, before and after a write saves it.
+			wcur := tx.NewCursor(ns)
+			check(wcur)
+			require.NoError(t, wcur.Last())
+			require.NoError(t, tx.Put(ns, []byte("e-later"), nil))
+			local, size, err := wcur.KeyLocal()
+			require.NoError(t, err)
+			assert.Equal(t, keys[3], local)
+			assert.Equal(t, len(keys[3]), size)
+			wcur.Close()
+			require.NoError(t, tx.Commit())
+
+			rtx, err := db.BeginRead()
+			require.NoError(t, err)
+			defer func() { _ = rtx.Rollback() }()
+			cur := rtx.NewCursor(ns)
+			defer cur.Close()
+			check(cur)
+
+			// On the longest key: nothing is allocated, so no chain is read.
+			require.NoError(t, cur.Seek(keys[2]))
+			require.True(t, cur.Valid())
+			assert.Zero(t, testing.AllocsPerRun(20, func() {
+				if _, size, err := cur.KeyLocal(); err != nil || size != len(keys[2]) {
+					t.Fatal(size, err)
+				}
+			}))
+		})
+	}
+}
+
+// leafLocalKey bounds what it returns by the page, as leafFullKey bounds a
+// key: one whose bytes on the page, or whose overflow pointer when it
+// spills, run past the page's end is corrupt.
+func TestLeafLocalKey_Bounds(t *testing.T) {
+	p := tempPagerWithPageSize(t, 512)
+	usable := p.usableSize()
+	lim := p.leafLimits()
+	cell := func(off int, keyLen, valLen uint64) []byte {
+		data := make([]byte, usable)
+		var hdr [20]byte
+		n := putVarint(hdr[:], keyLen)
+		n += putVarint(hdr[n:], valLen)
+		copy(data[off:], hdr[:n])
+		return data
+	}
+	local, size, err := leafLocalKey(cell(10, 20, 1), 10, lim)
+	require.NoError(t, err)
+	assert.Len(t, local, 20)
+	assert.Equal(t, 20, size)
+	_, _, err = leafLocalKey(cell(usable-10, 20, 1), usable-10, lim)
+	assert.ErrorIs(t, err, ErrCorrupt, "a local key past the page's end")
+	_, _, err = leafLocalKey(make([]byte, usable), usable, lim)
+	assert.ErrorIs(t, err, ErrCorrupt, "a cell past the page's end")
+	_, _, err = leafLocalKey(cell(10, uint64(payloadLimit)+1, 0), 10, lim)
+	assert.ErrorIs(t, err, ErrCorrupt, "a key longer than a payload")
+
+	// A spilled key: three header bytes, its local part, the pointer.
+	keyLen := uint64(3 * usable)
+	nLocal := spilledLocalSize(keyLen, 0, lim)
+	fits := usable - 3 - nLocal - overflowPtrSize
+	local, size, err = leafLocalKey(cell(fits, keyLen, 0), fits, lim)
+	require.NoError(t, err)
+	assert.Len(t, local, nLocal)
+	assert.Equal(t, int(keyLen), size)
+	_, _, err = leafLocalKey(cell(fits+2, keyLen, 0), fits+2, lim)
+	assert.ErrorIs(t, err, ErrCorrupt, "the overflow pointer past the page's end")
 }

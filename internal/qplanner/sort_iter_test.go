@@ -2,10 +2,15 @@ package qplanner
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -702,5 +707,609 @@ func TestSortNeedsCompact(t *testing.T) {
 		{math.MaxInt, math.MaxInt / 4, true},
 	} {
 		assert.Equal(t, tc.want, sortNeedsCompact(tc.arena, tc.live), "arena %d, live %d", tc.arena, tc.live)
+	}
+}
+
+// groupRow is one input row of the group-mode tests: three string fields and
+// the row's id.
+type groupRow struct {
+	a, b, c, id string
+	mk          bool // its entry is flagged multikey
+}
+
+// groupSource yields rows the way a fetch stage does: every row's document
+// is built in one buffer, which the next row overwrites, and the docId slice
+// is reused. pulls counts the Next calls.
+type groupSource struct {
+	plan   *Plan
+	rows   []groupRow
+	i      int
+	pulls  int
+	arena  anyenc.Arena
+	idBuf  []byte
+	noDoc  bool  // yield docIds only: the sort fetches the documents itself
+	failAt int   // the pull that fails, 0 for none
+	err    error // what it fails with
+}
+
+func (s *groupSource) build(r groupRow) *anyenc.Value {
+	s.arena.Reset()
+	o := s.arena.NewObject()
+	o.Set("a", s.arena.NewString(r.a))
+	o.Set("b", s.arena.NewString(r.b))
+	o.Set("c", s.arena.NewString(r.c))
+	return o
+}
+
+func (s *groupSource) Next() ([]byte, []byte, bool, error) {
+	s.pulls++
+	if s.failAt > 0 && s.pulls == s.failAt {
+		return nil, nil, false, s.err
+	}
+	if s.i >= len(s.rows) {
+		return nil, nil, false, nil
+	}
+	r := s.rows[s.i]
+	s.i++
+	if !s.noDoc {
+		s.plan.DocParsed = s.build(r)
+	}
+	s.idBuf = anyenc.AppendAnyValue(s.idBuf[:0], r.id)
+	return s.idBuf, s.idBuf, r.mk, nil
+}
+
+// clobber overwrites the buffer the last document was built in, as the
+// caller's Doc does when it fetches a row the sort yielded.
+func (s *groupSource) clobber() { s.build(groupRow{a: "~", b: "~", c: "~"}) }
+
+func (s *groupSource) Close()         {}
+func (s *groupSource) String() string { return "group-fake" }
+
+// groupDoc is r as a document that outlives the source's buffer.
+func groupDoc(r groupRow) *anyenc.Value {
+	a := &anyenc.Arena{}
+	o := a.NewObject()
+	o.Set("a", a.NewString(r.a))
+	o.Set("b", a.NewString(r.b))
+	o.Set("c", a.NewString(r.c))
+	return o
+}
+
+// groupRows builds groups of the given sizes on a, in ascending a (descending
+// when desc), the rows of a group in a shuffled order with b and c drawn
+// from a few values, so ties on b fall to c and then to the id.
+func groupRows(sizes []int, desc bool, seed int64) []groupRow {
+	rng := rand.New(rand.NewSource(seed))
+	var rows []groupRow
+	n := 0
+	for g, size := range sizes {
+		gi := g
+		if desc {
+			gi = len(sizes) - 1 - g
+		}
+		for range size {
+			rows = append(rows, groupRow{
+				a:  fmt.Sprintf("a%03d", gi),
+				b:  fmt.Sprintf("b%0*d", 1+rng.Intn(3), rng.Intn(4)),
+				c:  fmt.Sprintf("c%d", rng.Intn(3)),
+				id: fmt.Sprintf("id-%04d", rng.Intn(10000)*100+n),
+			})
+			n++
+		}
+	}
+	return rows
+}
+
+// groupWant is the order a sort of all rows gives, cut to topK.
+func groupWant(srt query.Sort, rows []groupRow, topK int) []string {
+	type keyed struct {
+		key []byte
+		id  string
+	}
+	all := make([]keyed, len(rows))
+	for i, r := range rows {
+		k := srt.AppendKey(nil, groupDoc(r))
+		all[i] = keyed{key: anyenc.AppendAnyValue(k, r.id), id: r.id}
+	}
+	slices.SortFunc(all, func(x, y keyed) int { return bytes.Compare(x.key, y.key) })
+	if topK > 0 && topK < len(all) {
+		all = all[:topK]
+	}
+	ids := make([]string, len(all))
+	for i, k := range all {
+		ids[i] = k.id
+	}
+	return ids
+}
+
+// drainGroup runs it to its end, overwriting the source's buffer after every
+// row as a caller reading the row's document would.
+func drainGroup(t *testing.T, it *SortIter, src *groupSource) []string {
+	t.Helper()
+	var ids []string
+	for {
+		_, docId, _, err := it.Next()
+		require.NoError(t, err)
+		if docId == nil {
+			return ids
+		}
+		require.Nil(t, it.Plan.DocParsed, "a yielded row leaves no upstream document behind")
+		ids = append(ids, string(anyenc.MustParse(docId).GetStringBytes()))
+		src.clobber()
+	}
+}
+
+// A group-wise sort yields the rows a sort of the whole stream yields, for
+// every TopK, and under TopK reads the source no further than the row after
+// the group that holds the TopK-th row.
+func TestSortIter_Group_MatchesFullSort(t *testing.T) {
+	sizes := []int{1, 5, 2, 13, 1, 1, 7, 3}
+	total := 0
+	for _, s := range sizes {
+		total += s
+	}
+	for _, tc := range []struct {
+		sort   []any
+		fields int
+		desc   bool
+	}{
+		{sort: []any{"a", "b"}, fields: 1},
+		{sort: []any{"a", "-b"}, fields: 1},
+		{sort: []any{"-a", "b"}, fields: 1, desc: true},
+		{sort: []any{"-a", "-b", "c"}, fields: 1, desc: true},
+		{sort: []any{"a", "b", "c"}, fields: 1},
+	} {
+		srt := query.MustParseSort(tc.sort...)
+		rows := groupRows(sizes, tc.desc, 11)
+		for _, topK := range []int{0, 1, 2, 5, 6, 7, 8, 21, 22, total, total + 5} {
+			name := fmt.Sprintf("sort=%v topK=%d", tc.sort, topK)
+			plan := &Plan{}
+			src := &groupSource{plan: plan, rows: rows}
+			it := &SortIter{Source: src, Sorter: srt, Plan: plan, TopK: topK, GroupFields: tc.fields}
+			got := drainGroup(t, it, src)
+			require.Equal(t, groupWant(srt, rows, topK), got, name)
+
+			wantPulls := total + 1
+			if topK > 0 {
+				read := 0
+				for _, s := range sizes {
+					if read += s; read >= topK {
+						break
+					}
+				}
+				wantPulls = read + 1
+			}
+			assert.Equal(t, wantPulls, src.pulls, name)
+			// The pull a LimitIter makes past its last row reads nothing.
+			_, docId, _, err := it.Next()
+			require.NoError(t, err)
+			assert.Nil(t, docId, name)
+			assert.Equal(t, wantPulls, src.pulls, name)
+			assert.Nil(t, it.arena, "%s: a drained group-wise sort keeps no rows", name)
+			it.Close()
+		}
+	}
+}
+
+// armWatch is a source that notes the pull at which it first finds its stop
+// armed.
+type armWatch struct {
+	*groupSource
+	stop    *GroupStop
+	armedAt int
+}
+
+func (w *armWatch) Next() ([]byte, []byte, bool, error) {
+	if w.armedAt == 0 && w.stop.armed {
+		w.armedAt = w.pulls + 1
+	}
+	return w.groupSource.Next()
+}
+
+// A group-wise sort arms its source scan's stop with the row that fills
+// TopK: the group that row is in is the last one read. Without a limit it
+// never does.
+func TestSortIter_Group_ArmsTheStop(t *testing.T) {
+	sizes := []int{1, 5, 2, 13, 1}
+	srt := query.MustParseSort("a", "b")
+	rows := groupRows(sizes, false, 11)
+	for topK, wantAt := range map[int]int{
+		0:  0,
+		1:  2,  // the first row fills it
+		2:  3,  // the first group yields one row: the first of the second fills it
+		5:  6,  // one row and four of the second group
+		6:  7,  // the second group's last row
+		7:  8,  // the third group's first
+		22: 23, // the last row of all
+		23: 0,  // more than there are
+	} {
+		name := fmt.Sprintf("topK=%d", topK)
+		plan := &Plan{}
+		stop := &GroupStop{Fields: 1}
+		src := &armWatch{groupSource: &groupSource{plan: plan, rows: rows}, stop: stop}
+		it := &SortIter{Source: src, Sorter: srt, Plan: plan, TopK: topK, GroupFields: 1, Stop: stop}
+		got := drainGroup(t, it, src.groupSource)
+		require.Equal(t, groupWant(srt, rows, topK), got, name)
+		assert.Equal(t, wantAt, src.armedAt, name)
+		it.Close()
+	}
+}
+
+// Two leading fields from the source's order: the groups are the runs of
+// equal (a, b).
+func TestSortIter_Group_TwoFields(t *testing.T) {
+	srt := query.MustParseSort("a", "b", "c")
+	rows := groupRows([]int{4, 9, 1, 6}, false, 5)
+	// The source orders by (a, b); c and the id stay shuffled.
+	slices.SortStableFunc(rows, func(x, y groupRow) int {
+		return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(x.b, y.b))
+	})
+	for _, topK := range []int{0, 1, 3, 10, 50} {
+		plan := &Plan{}
+		src := &groupSource{plan: plan, rows: rows}
+		it := &SortIter{Source: src, Sorter: srt, Plan: plan, TopK: topK, GroupFields: 2}
+		assert.Equal(t, groupWant(srt, rows, topK), drainGroup(t, it, src), "topK=%d", topK)
+		it.Close()
+	}
+}
+
+// A standard sort is cut after the fields the source orders, through nested
+// lists and past a relevance sort. A sort that holds a custom sorter is not
+// cut anywhere: its key is its own, and the whole stream is sorted.
+func TestSortIter_Group_SplitSort(t *testing.T) {
+	a, b, c := query.MustParseSort("a"), query.MustParseSort("-b"), query.MustParseSort("c")
+	custom := &sortFieldStub{fields: []query.SortField{{Field: "b"}}}
+	doc := groupDoc(groupRow{a: "x", b: "y", c: "z"})
+	for _, tc := range []struct {
+		name     string
+		sort     query.Sort
+		n        int
+		ok       bool
+		standard bool
+	}{
+		{name: "flat", sort: query.Sorts{a, b, c}, n: 1, ok: true, standard: true},
+		{name: "flat two", sort: query.Sorts{a, b, c}, n: 2, ok: true, standard: true},
+		{name: "nested", sort: query.Sorts{query.Sorts{a, b}, c}, n: 1, ok: true, standard: true},
+		{name: "nested deep", sort: query.Sorts{query.Sorts{a, query.Sorts{b}}, c}, n: 2, ok: true, standard: true},
+		{name: "relevance inside", sort: query.Sorts{a, query.TextScoreSort{}, b}, n: 1, ok: true, standard: true},
+		{name: "relevance first", sort: query.Sorts{&query.TextScoreSort{}, a, b}, n: 1, ok: true, standard: true},
+		{name: "every field", sort: query.Sorts{a, b}, n: 2, standard: true},
+		{name: "past the end", sort: query.Sorts{a, b}, n: 3, standard: true},
+		{name: "none", sort: query.Sorts{a, b}, n: 0, standard: true},
+		{name: "single field", sort: a, n: 1, standard: true},
+		{name: "custom first", sort: query.Sorts{custom, c}, n: 1},
+		{name: "custom after the cut", sort: query.Sorts{a, custom}, n: 1},
+		{name: "custom inside the cut", sort: query.Sorts{a, custom, c}, n: 2},
+		{name: "custom nested", sort: query.Sorts{a, query.Sorts{b, custom}}, n: 1},
+		{name: "custom alone", sort: custom, n: 1},
+	} {
+		prefix, suffix, ok := splitSort(tc.sort, tc.n)
+		require.Equal(t, tc.ok, ok, tc.name)
+		assert.Equal(t, tc.standard, StandardSort(tc.sort), tc.name)
+		if !ok {
+			continue
+		}
+		assert.Len(t, prefix.Fields(), tc.n, tc.name)
+		key := suffix.AppendKey(prefix.AppendKey(nil, doc), doc)
+		assert.Equal(t, []byte(tc.sort.AppendKey(nil, doc)), []byte(key), tc.name)
+	}
+
+	// An unordered source under a sorter that cannot be cut: the whole stream
+	// is sorted, whatever GroupFields says.
+	srt := query.Sorts{a, custom}
+	rows := groupRows([]int{3, 4, 2}, true, 3)
+	slices.Reverse(rows)
+	rows[0], rows[5] = rows[5], rows[0]
+	plan := &Plan{}
+	src := &groupSource{plan: plan, rows: rows}
+	it := &SortIter{Source: src, Sorter: srt, Plan: plan, GroupFields: 1}
+	defer it.Close()
+	assert.Equal(t, groupWant(srt, rows, 0), drainGroup(t, it, src))
+}
+
+// Without a parsed document from upstream a group-wise sort fetches each row
+// itself, and skips a row whose document is gone.
+func TestSortIter_Group_FetchesRows(t *testing.T) {
+	rows := groupRows([]int{2, 3, 1}, false, 9)
+	path := filepath.Join(t.TempDir(), "group.db")
+	db, err := btree.Open(path, btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("group")
+	require.NoError(t, err)
+	gone := rows[3]
+	for _, r := range rows {
+		if r == gone {
+			continue
+		}
+		require.NoError(t, wtx.Put(ns, anyenc.AppendAnyValue(nil, r.id), groupDoc(r).MarshalTo(nil)))
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+
+	sp := syncpool.NewSyncPool(1024)
+	buf := sp.GetDocBuf()
+	defer sp.ReleaseDocBuf(buf)
+	srt := query.MustParseSort("a", "-b")
+	kept := slices.DeleteFunc(slices.Clone(rows), func(r groupRow) bool { return r == gone })
+	for _, topK := range []int{0, 4} {
+		plan := &Plan{}
+		src := &groupSource{plan: plan, rows: rows, noDoc: true}
+		it := &SortIter{
+			Source: src, Data: &CursorSource{Tx: rtx, Ns: ns}, Sorter: srt, Buf: buf, Plan: plan,
+			TopK: topK, GroupFields: 1,
+		}
+		var ids []string
+		for {
+			_, docId, _, err := it.Next()
+			require.NoError(t, err)
+			if docId == nil {
+				break
+			}
+			ids = append(ids, string(anyenc.MustParse(docId).GetStringBytes()))
+		}
+		it.Close()
+		assert.Equal(t, groupWant(srt, kept, topK), ids, "topK=%d", topK)
+	}
+}
+
+// A source error ends a group-wise sort with that error, whichever row of a
+// group it comes at, after the groups read in full before it, and releases
+// what the sort held.
+func TestSortIter_Group_SourceError(t *testing.T) {
+	boom := errors.New("boom")
+	srt := query.MustParseSort("a", "b")
+	const size = 3
+	rows := groupRows([]int{size, size, size}, false, 1)
+	for failAt := 1; failAt <= len(rows)+1; failAt++ {
+		plan := &Plan{}
+		src := &groupSource{plan: plan, rows: rows, failAt: failAt, err: boom}
+		it := &SortIter{Source: src, Sorter: srt, Plan: plan, GroupFields: 1}
+		var err error
+		yielded := 0
+		for {
+			var docId []byte
+			if _, docId, _, err = it.Next(); err != nil || docId == nil {
+				break
+			}
+			yielded++
+		}
+		require.ErrorIs(t, err, boom, "failAt=%d", failAt)
+		// A group is yielded once the pull after its last row came back.
+		wantYielded := 0
+		if failAt > size+1 {
+			wantYielded = (failAt - 2) / size * size
+		}
+		assert.Equal(t, wantYielded, yielded, "failAt=%d", failAt)
+		assert.Nil(t, it.arena, "failAt=%d", failAt)
+		// The sort is over: it reads no more of its source.
+		_, docId, _, err := it.Next()
+		require.NoError(t, err, "failAt=%d", failAt)
+		assert.Nil(t, docId, "failAt=%d", failAt)
+		assert.Equal(t, failAt, src.pulls, "failAt=%d", failAt)
+		it.Close()
+	}
+}
+
+// A row of an entry flagged multikey is of a document written since the plan
+// was made, and its sort key need not be its index group's. It ends no group
+// and opens none: it is sorted with the group the scan met it in, and the
+// rows around it keep their order.
+func TestSortIter_Group_ForeignRow(t *testing.T) {
+	srt := query.MustParseSort("a", "b")
+	row := func(a, b, id string, mk bool) groupRow { return groupRow{a: a, b: b, c: "c", id: id, mk: mk} }
+	for _, tc := range []struct {
+		name string
+		rows []groupRow
+		want map[int][]string // by TopK
+	}{
+		{name: "inside a group", rows: []groupRow{
+			row("a1", "b3", "r1", false),
+			row("a0", "b9", "f1", true),
+			row("a1", "b1", "r2", false),
+			row("a1", "b2", "r3", false),
+			row("a2", "b1", "r4", false),
+		}, want: map[int][]string{
+			0: {"r2", "r3", "r1", "f1", "r4"},
+			1: {"r2"},
+			2: {"r2", "r3"},
+			4: {"r2", "r3", "r1", "f1"},
+		}},
+		{name: "first in the stream", rows: []groupRow{
+			row("a9", "b0", "f1", true),
+			row("a1", "b2", "r1", false),
+			row("a1", "b1", "r2", false),
+			row("a2", "b1", "r3", false),
+		}, want: map[int][]string{
+			0: {"f1", "r2", "r1", "r3"},
+			1: {"f1"},
+			3: {"f1", "r2", "r1"},
+		}},
+		{name: "between two groups", rows: []groupRow{
+			row("a1", "b2", "r1", false),
+			row("a7", "b0", "f1", true),
+			row("a2", "b1", "r2", false),
+		}, want: map[int][]string{
+			0: {"f1", "r1", "r2"},
+			1: {"f1"},
+		}},
+		{name: "alone", rows: []groupRow{
+			row("a3", "b2", "f1", true),
+			row("a1", "b1", "f2", true),
+		}, want: map[int][]string{
+			0: {"f2", "f1"},
+		}},
+	} {
+		for topK, want := range tc.want {
+			plan := &Plan{}
+			src := &groupSource{plan: plan, rows: tc.rows}
+			it := &SortIter{Source: src, Sorter: srt, Plan: plan, TopK: topK, GroupFields: 1}
+			assert.Equal(t, want, drainGroup(t, it, src), "%s, TopK=%d", tc.name, topK)
+			it.Close()
+		}
+	}
+}
+
+// uniqueRows yields its source's rows without their multikey flag, as a
+// dedup stage does.
+type uniqueRows struct{ Iterator }
+
+func (u uniqueRows) Next() ([]byte, []byte, bool, error) {
+	key, docId, _, err := u.Iterator.Next()
+	return key, docId, false, err
+}
+
+// The stop tells the sort the flag of the entry it yielded last, where a
+// stage between them drops it.
+func TestSortIter_Group_ForeignRowBehindADedup(t *testing.T) {
+	srt := query.MustParseSort("a", "b")
+	rows := []groupRow{
+		{a: "a1", b: "b3", id: "r1"},
+		{a: "a0", b: "b9", id: "f1", mk: true},
+		{a: "a1", b: "b1", id: "r2"},
+		{a: "a2", b: "b1", id: "r3"},
+	}
+	plan := &Plan{}
+	src := &groupSource{plan: plan, rows: rows}
+	stop := &GroupStop{Source: src, Fields: 1}
+	it := &SortIter{Source: uniqueRows{stop}, Sorter: srt, Plan: plan, GroupFields: 1, Stop: stop}
+	assert.Equal(t, []string{"r2", "r1", "f1", "r3"}, drainGroup(t, it, src))
+	assert.False(t, (*GroupStop)(nil).Multi())
+
+	// Without the stop's word the row is taken for another group's first.
+	plan = &Plan{}
+	src = &groupSource{plan: plan, rows: rows}
+	it = &SortIter{Source: uniqueRows{src}, Sorter: srt, Plan: plan, GroupFields: 1}
+	assert.Equal(t, []string{"r1", "f1", "r2", "r3"}, drainGroup(t, it, src))
+}
+
+// pollCtx is a context that ends at its endAt-th poll.
+type pollCtx struct {
+	context.Context
+	polls, endAt int
+}
+
+func (c *pollCtx) Err() error {
+	if c.polls++; c.polls >= c.endAt {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A group-wise sort polls its context once per group it collects: a context
+// that ended while a group was read ends the sort before that group is
+// yielded. A sort without a context polls nothing.
+func TestSortIter_Group_PollsItsContext(t *testing.T) {
+	srt := query.MustParseSort("a", "b")
+	const size, groups = 3, 3
+	rows := groupRows([]int{size, size, size}, false, 1)
+	for endAt := 1; endAt <= groups+1; endAt++ {
+		plan := &Plan{}
+		src := &groupSource{plan: plan, rows: rows}
+		ctx := &pollCtx{Context: context.Background(), endAt: endAt}
+		it := &SortIter{Source: src, Sorter: srt, Plan: plan, GroupFields: 1, Data: &CursorSource{Ctx: ctx}}
+		var err error
+		yielded := 0
+		for {
+			var docId []byte
+			if _, docId, _, err = it.Next(); err != nil || docId == nil {
+				break
+			}
+			yielded++
+		}
+		if endAt <= groups {
+			require.ErrorIs(t, err, context.Canceled, "endAt=%d", endAt)
+			assert.Equal(t, (endAt-1)*size, yielded, "endAt=%d", endAt)
+			assert.Nil(t, it.arena, "endAt=%d", endAt)
+		} else {
+			require.NoError(t, err)
+			assert.Equal(t, groups*size, yielded)
+			assert.Equal(t, groups, ctx.polls, "one poll per group")
+		}
+		it.Close()
+	}
+
+	plan := &Plan{}
+	src := &groupSource{plan: plan, rows: rows}
+	it := &SortIter{Source: src, Sorter: srt, Plan: plan, GroupFields: 1, Data: &CursorSource{}}
+	assert.Len(t, drainGroup(t, it, src), groups*size)
+}
+
+// A closed group-wise sort reads nothing more: Next reports the end.
+func TestSortIter_Group_NextAfterClose(t *testing.T) {
+	plan := &Plan{}
+	src := &groupSource{plan: plan, rows: groupRows([]int{3, 3, 3}, false, 1)}
+	it := &SortIter{Source: src, Sorter: query.MustParseSort("a", "b"), Plan: plan, GroupFields: 1}
+	_, docId, _, err := it.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	pulls := src.pulls
+	it.Close()
+	_, docId, _, err = it.Next()
+	require.NoError(t, err)
+	assert.Nil(t, docId)
+	assert.Equal(t, pulls, src.pulls)
+}
+
+// The arena limit bounds one group, not the stream.
+func TestSortIter_Group_ArenaLimit(t *testing.T) {
+	srt := query.MustParseSort("a", "b")
+	rows := groupRows([]int{2, 2, 2}, false, 4)
+	// Every row packs to the same length.
+	for i := range rows {
+		rows[i].b, rows[i].id = "b", fmt.Sprintf("id-%02d", i)
+	}
+	suffix := query.MustParseSort("b")
+	e := len(anyenc.AppendAnyValue(suffix.AppendKey(nil, groupDoc(rows[0])), rows[0].id))
+	run := func() error {
+		plan := &Plan{}
+		src := &groupSource{plan: plan, rows: rows}
+		it := &SortIter{Source: src, Sorter: srt, Plan: plan, GroupFields: 1}
+		defer it.Close()
+		for {
+			_, docId, _, err := it.Next()
+			if err != nil || docId == nil {
+				return err
+			}
+		}
+	}
+	setSortArenaLimit(t, 2*e)
+	require.NoError(t, run(), "three groups of two rows fit a limit of two rows")
+	setSortArenaLimit(t, 2*e-1)
+	require.ErrorIs(t, run(), errSortTooLarge)
+
+	// A row past the limit fails the sort when its own group is collected:
+	// the group before it, read to its end by then, is yielded first.
+	setSortArenaLimit(t, 2*e)
+	rows[2].b = strings.Repeat("x", 3*e)
+	plan := &Plan{}
+	src := &groupSource{plan: plan, rows: rows}
+	it := &SortIter{Source: src, Sorter: srt, Plan: plan, GroupFields: 1}
+	defer it.Close()
+	for i := range 2 {
+		_, docId, _, err := it.Next()
+		require.NoError(t, err, "row %d", i)
+		require.NotNil(t, docId, "row %d", i)
+	}
+	_, _, _, err := it.Next()
+	require.ErrorIs(t, err, errSortTooLarge)
+}
+
+func TestSortIter_String(t *testing.T) {
+	src := &groupSource{}
+	for _, tc := range []struct {
+		it   SortIter
+		want string
+	}{
+		{SortIter{Source: src}, "group-fake -> Sort"},
+		{SortIter{Source: src, TopK: 5}, "group-fake -> TopK(5)"},
+		{SortIter{Source: src, GroupFields: 1}, "group-fake -> Sort(group)"},
+		{SortIter{Source: src, TopK: 5, GroupFields: 2}, "group-fake -> TopK(5,group)"},
+	} {
+		assert.Equal(t, tc.want, tc.it.String())
 	}
 }
