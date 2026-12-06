@@ -1542,6 +1542,103 @@ func TestBuildPlan_PartialSort_PricedOnlyWhereItCanWin(t *testing.T) {
 	}
 }
 
+// twoIndexTrees is two index trees over the same documents, counts[i] of
+// pairs[i], with their sketches: one on the first field of the pairs, one
+// on both.
+func twoIndexTrees(t *testing.T, pairs [][2]any, counts []int) (rtx *btree.ReadTx, one, both *btree.Namespace, oneSk, bothSk *IndexSketch) {
+	t.Helper()
+	db, err := btree.Open(filepath.Join(t.TempDir(), "two.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	one, err = wtx.CreateNamespace("one")
+	require.NoError(t, err)
+	both, err = wtx.CreateNamespace("both")
+	require.NoError(t, err)
+	oneSk, bothSk = NewIndexSketch(DefaultSketchSize, 1), NewIndexSketch(DefaultSketchSize, 2)
+	doc := 0
+	for i, pr := range pairs {
+		first := anyenc.AppendAnyValue(nil, pr[0])
+		pair := anyenc.AppendAnyValue(bytes.Clone(first), pr[1])
+		for range counts[i] {
+			id := fmt.Sprintf("d%05d", doc)
+			doc++
+			require.NoError(t, wtx.Put(one, anyenc.AppendAnyValue(bytes.Clone(first), id), IndexValueScalar))
+			require.NoError(t, wtx.Put(both, anyenc.AppendAnyValue(bytes.Clone(pair), id), IndexValueScalar))
+			oneSk.Increment(0, first)
+			bothSk.Increment(0, first)
+			bothSk.Increment(1, pair)
+		}
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err = db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+	return rtx, one, both, oneSk, bothSk
+}
+
+// twoCandidates plans a sort by m with a limit of one row over the trees of
+// twoIndexTrees, as two group-wise candidates: m,x on the tree that holds
+// the pairs' second values behind m, m,y on the other. myFirst has m,y come
+// first. It returns the parameters planned with, the plan, and the cost of
+// each candidate the plan lists.
+func twoCandidates(t *testing.T, pairs [][2]any, counts []int) func(myFirst bool, hints ...IndexHintParam) (*PlanParams, *Plan, map[string]float64) {
+	t.Helper()
+	mxInfo := &IndexInfo{Name: "m,x", FieldNames: []string{"m", "x"}, FieldPaths: [][]string{{"m"}, {"x"}}}
+	myInfo := &IndexInfo{Name: "m,y", FieldNames: []string{"m", "y"}, FieldPaths: [][]string{{"m"}, {"y"}}}
+	rtx, one, both, oneSk, bothSk := twoIndexTrees(t, pairs, counts)
+	return func(myFirst bool, hints ...IndexHintParam) (*PlanParams, *Plan, map[string]float64) {
+		mx := CBOIndex{Info: mxInfo, Sketch: bothSk, Ns: both, PartialSort: true, GroupFields: 1, ScalarProven: true}
+		my := CBOIndex{Info: myInfo, Sketch: oneSk, Ns: one, PartialSort: true, GroupFields: 1, ScalarProven: true}
+		p := &PlanParams{Tx: rtx, Filter: query.All{}, Sorter: query.MustParseSort("m", "name"), Limit: 1, TotalDocs: 40,
+			Indexes: []CBOIndex{mx, my}, IndexHints: hints}
+		if myFirst {
+			p.Indexes[0], p.Indexes[1] = my, mx
+		}
+		plan := BuildPlan(p)
+		costs := map[string]float64{}
+		for _, c := range plan.Explain.Candidates {
+			costs[c.Name] = c.Cost
+		}
+		return p, plan, costs
+	}
+}
+
+// Of two candidates that read the same two entries the second could not beat
+// the first by what locating it costs: it is not located, and the first is
+// the lower name, whatever order they come in. A boost is weighed with the
+// rest: one worth a locating has the other located, and chosen.
+func TestBuildPlan_PartialSort_LocatedAgainstTheBest(t *testing.T) {
+	var pairs [][2]any
+	var counts []int
+	for m := range 40 {
+		pairs, counts = append(pairs, [2]any{m, "0"}), append(counts, 1)
+	}
+	build := twoCandidates(t, pairs, counts)
+	located := func(p *PlanParams) (names []string) {
+		for i := range p.groupStats {
+			if p.groupStats[i].located {
+				names = append(names, p.groupStats[i].idx.Info.Name)
+			}
+		}
+		return names
+	}
+	for _, myFirst := range []bool{false, true} {
+		p, plan, costs := build(myFirst)
+		require.Len(t, costs, 2, plan.ExplainString())
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,x)"), plan.ExplainString())
+		assert.Equal(t, []string{"m,x"}, located(p), "myFirst=%v", myFirst)
+
+		p, plan, _ = build(myFirst, IndexHintParam{IndexName: "m,y", Boost: 1})
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,x)"), plan.ExplainString())
+		assert.Equal(t, []string{"m,x"}, located(p), "myFirst=%v", myFirst)
+		p, plan, _ = build(myFirst, IndexHintParam{IndexName: "m,y", Boost: int(CostGroupLocate) + 1})
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,y)"), plan.ExplainString())
+		assert.ElementsMatch(t, []string{"m,x", "m,y"}, located(p), "myFirst=%v", myFirst)
+	}
+}
+
 // Predicates on one field that exclude one another leave the candidate one
 // predicate's bounds and the others a residual: its entries are not the
 // filter's rows, and it is priced as no group-wise plan.

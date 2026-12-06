@@ -609,27 +609,45 @@ func buildPlan(params *PlanParams) *Plan {
 
 	// The first round prices every candidate with its rows sorted whole. A
 	// candidate that can feed a group-wise sort is priced again in a second
-	// round, as that plan ([group]), against the best cost of the first
-	// (ceiling): only where the entries its limit needs, with what a
-	// group-wise plan costs before it saves one (CostGroupPlan) and what
-	// pricing it costs this plan either way (CostGroupLocate), cost less is
-	// its proof read and its scan located on the index (groupScan), and it
-	// is a candidate only when that scan is found to end before its range
-	// does. A plan that reads the range whole sorts it no cheaper in groups
-	// than at once.
-	rounds, ceiling := 1, 0.0
+	// round, as that plan ([group]), against the best plan so far: only
+	// where the entries its limit needs, with what a group-wise plan costs
+	// before it saves one (CostGroupPlan) and what pricing it costs this
+	// plan either way (CostGroupLocate), cost less is its proof read and its
+	// scan located on the index (groupScan), and it is a candidate only when
+	// that scan is found to end before its range does. A plan that reads the
+	// range whole sorts it no cheaper in groups than at once.
+	//
+	// The second round prices its candidates lowest name first (byName). One
+	// that could not beat the best plan so far by more than its locating
+	// costs is not located, so between candidates that close the order
+	// decides: by name it is one order, whatever order the indexes come in.
+	rounds := 1
+	var byNameBuf [8]int
+	byName := byNameBuf[:0]
 	if groupWise {
 		rounds = 2
+		for i := range params.Indexes {
+			if params.Indexes[i].GroupFields > 0 {
+				byName = append(byName, i)
+			}
+		}
+		slices.SortFunc(byName, func(a, b int) int {
+			return strings.Compare(params.Indexes[a].Info.Name, params.Indexes[b].Info.Name)
+		})
 	}
 	bestGrouped := false
 	for round := range rounds {
 		groupRound := round == 1
+		priced := len(params.Indexes)
 		if groupRound {
-			ceiling = bestCost
+			priced = len(byName)
 		}
 
 		// ---- Plan B: Index Seek (Filtering Priority) ----
-		for i := range params.Indexes {
+		for i := range priced {
+			if groupRound {
+				i = byName[i]
+			}
 			idx := &params.Indexes[i]
 			if groupRound && (idx.GroupFields == 0 || !needSort || params.Limit <= 0) {
 				continue
@@ -724,7 +742,7 @@ func buildPlan(params *PlanParams) *Plan {
 					floor := max(min(s, e), 1)
 					least := (nSeeks * CostIndexSeek) + (floor * fetchCost) + (floor * CostFilter)
 					var early bool
-					if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= ceiling || !params.groupProven(idx) {
+					if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= bestCost || !params.groupProven(idx) {
 						continue
 					}
 					if s, group, early = groupScan(params, idx, s, e); !early {
@@ -816,7 +834,10 @@ func buildPlan(params *PlanParams) *Plan {
 		// or orders its leading fields under a LIMIT: the scan then feeds a
 		// group-wise sort.
 		if needSort {
-			for i := range params.Indexes {
+			for i := range priced {
+				if groupRound {
+					i = byName[i]
+				}
 				idx := &params.Indexes[i]
 				grouped := groupRound
 				if (grouped && idx.GroupFields == 0) || (!grouped && !idx.ExactSort) {
@@ -888,7 +909,7 @@ func buildPlan(params *PlanParams) *Plan {
 							least = (floor * CostSeqRead) + (floor * coverSel * fetchCost) + (floor * CostFilter)
 						}
 						var early bool
-						if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= ceiling || !params.groupProven(idx) {
+						if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= bestCost || !params.groupProven(idx) {
 							continue
 						}
 						if s, group, early = groupScan(params, idx, s, scanPopulation); !early {

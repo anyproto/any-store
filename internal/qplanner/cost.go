@@ -51,8 +51,8 @@ const (
 	// CostGroupLocate is the part of CostGroupPlan the plan pays to price a
 	// group-wise candidate, chosen or not: the proof and the probe, nearly
 	// all of it. A candidate is located only where the most it could save
-	// repays that too: one that is located and loses leaves the plan it lost
-	// to that much slower.
+	// over the best plan so far repays that too: one that is located and
+	// loses leaves the plan it lost to that much slower.
 	CostGroupLocate = 15.0
 
 	// Full-text cost weights — calibrated against the 50k-doc fts_restrict
