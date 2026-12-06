@@ -3137,13 +3137,11 @@ if this open is the one that writes page 1.
   second process that creates a database at the old path deletes the `-wal` name, which was the
   attached process's log, and attaches to the attached process's live `-wal-shm`. In SQLite this
   corrupts too ("unlinking or renaming a database file while in use", howtocorrupt §2.4; SQLite
-  only logs `file unlinked while open`, `os_unix.c:1657`). One thing is worse here: the new
-  opener finds its WAL shorter than a header and initializes the shared wal-index
-  (`wal.open` → `initHeaderStateLocked`), which SQLite does not do to an index whose header is
-  valid (`walIndexReadHdr` recovers only `if( badHdr )`, `wal.c:2694-2723`). The attached process
-  then loses sight of its commits that were not checkpointed. That reset is
-  [drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content):
-  every fresh attach rebuilds or initializes the index.
+  only logs `file unlinked while open`, `os_unix.c:1657`). An attach
+  that finds the index's header valid leaves it as it is, here as in SQLite (`walIndexReadHdr`
+  recovers only `if( badHdr )`, `wal.c:2694-2723`); until 2026-12-06 every attach rebuilt or
+  initialized the index
+  ([drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content)).
 - *A database path replaced while an open waits for the lock.* The pending test is made on the
   descriptor and the WAL is deleted by name, as `pagerOpenWalIfPresent` does (`pager.c:3352-3356`).
 - *Two spellings of one database file through a symbolic link* give two `-wal` names, two
@@ -3615,8 +3613,9 @@ wrong, where C's cannot:
   extends a short file with zeros and maps them: a segment missing from the file read as "no page here"
   instead of failing. C passes `pWal->writeLock` as the extend flag (`wal.c:784-786`), `unixShmMap` leaves the
   region unmapped for a reader (`os_unix.c:5163-5164`), and `walHashGet` makes that an error
-  (`wal.c:1185-1187`). `shmHashGet` now takes what is mapped (`region(seg, false)`) and otherwise goes through
-  `mapSegmentForLookup`, which fails with `errShmSegmentMissing` when the file does not reach the end of the
+  (`wal.c:1185-1187`). `shmHashGet` now maps with `region(seg, false)`
+  (`lookupSegment`), which, since 2026-12-06, is `unixShmMap` without the extend flag: it fails with
+  `errShmSegmentMissing` when the file does not reach the end of the
   segment's mapping group and maps the segment otherwise. The group is what `region(seg, true)` maps: one
   segment, or several when the OS page is larger than a segment (64 KiB pages), so a 32 KiB file reaches the
   end of segment 0 and still fails the lookup there; `unixShmMap` compares the file's size with
@@ -4512,10 +4511,49 @@ SQLite's `unixLockSharedMemory` returns `SQLITE_BUSY` when it observes a peer mi
 
 <a id="drift-2026-07-10-3-region-create-false-never-maps-existing-content"></a>
 ### Drift: region(create=false) Never Maps Existing Shm Content On A Fresh Attach
-- **Category:** changed-logic  -  **Severity:** medium
-- **Affected functions:** `shm_mmap.go:*mmapShm.region` (the `!create` early return), `wal.go:*walIndex.readHeader` (first caller on the open path).
+- **Category:** changed-logic  -  **Severity:** medium  -  **Status:** RESOLVED 2026-12-06
+- **Affected functions:** `shm_mmap.go:*mmapShm.region`, `wal.go:*wal.open`, `wal.go:*wal.indexReadHdr`, `wal.go:*walIndex.lookupSegment`.
 
-C `unixShmMap` with `isWrite==0` still maps *existing* regions of the shm file — a fresh attacher can read a peer-written (or crash-persisted) wal-index header through it. Go's `mmapShm.region(index, create=false)` returns "region not available" for any region not already mapped *by this instance* and never maps existing file content on demand. Consequence: on a fresh attach, `readHeader` (which starts with `region(0, false)`) always reports invalid, so `wal.open`'s adopt fast paths are dead on a cold start and every fresh multi-process attach funnels into `recoverLocked`. This accident is what kept the crash-stale-shm hazard (drift-2026-06-25-25) latent rather than live before the DMS election landed; it also means a cold attach pays a full WAL scan where C would adopt a live peer's header. **Sequencing constraint:** any future alignment of `region()` with `unixShmMap`'s map-existing behavior is safe ONLY because the DMS first-attacher election (2026-07-10) now provides the structural stale-shm guarantee — do not revert the election. Adjacent follow-up (separate issue): `recoverLocked` publishes a reset `aReadMark` without taking the reader-slot locks, so recovery triggered by a late attach while peers hold read slots could stomp a live reader's mark; C's `walIndexRecover` resets each `aReadMark[i]` only after taking `WAL_READ_LOCK(i)` EXCLUSIVE for that slot and leaves BUSY (live-reader-held) slots untouched (`wal.c:1575-1587`, 3.52.0). **RESOLVED (2026-07-17):** all SHM read-mark publication now goes through `walIndex.shmPublishReadMarks`, which either relies on the caller's slots-1-4 exclusive locks (RESTART/TRUNCATE path, `wal.c:2361`) or per-slot try-locks that skip BUSY slots (recovery/open paths, `wal.c:1573-1588`); the same pass removed the larger hazard of `shmWriteCkptInfo` bulk-rewriting marks on every checkpoint's counter publish — checkpoints now publish `nBackfill`/`nBackfillAttempted` as single words (`shmWriteNBackfill`/`shmWriteNBackfillAttempted`, `wal.c:2331`/`wal.c:2268`), restoring the `wal.c:367-370` invariant. Regression: `TestMultiProcessCheckpointPreservesPeerReadMark`.
+**What it was.** C `unixShmMap` without `bExtend` still maps *existing* regions of the shm file (`os_unix.c:5141-5165`, 3.52.0): a fresh attacher reads a peer-written wal-index header through it. Go's `mmapShm.region(index, create=false)` returned "region not available" for any region not already mapped *by this instance*. On a fresh attach `readHeader` (which starts with `region(0, false)`) therefore always reported invalid, the two adopt checks in `wal.open` never ran, and every multi-process open took `lockWrite` (busy handler), `lockCheckpoint` and `lockRecover` (bare try-locks) and rebuilt the wal-index from the WAL file (`recoverLocked`, or `initHeaderStateLocked` for a WAL shorter than its header). With a live peer that meant:
+
+- an open failed with `ErrBusy` at once while a peer checkpointed, and waited up to the busy timeout behind a peer's write transaction;
+- every open scanned the whole WAL;
+- the rebuild replaced state the peer maintained: `nBackfill` and `iChange` went to 0 (the next checkpoint copied the frames again, the peer's caches were dropped, a peer's snapshot was stale to its next write, `ErrBusySnapshot`); after a peer's TRUNCATE checkpoint the header lost its database size and got new salts; a peer's restarted log (`restartLogLocked`) whose WAL header was not written yet was replaced by the previous log read back from the file (harmless to the data, every such frame being in the database file already, but the checkpoint had to copy them again).
+
+No committed data was lost by any of it: recovery rebuilds the committed state from the WAL file.
+
+**Now.** As in SQLite:
+
+- `mmapShm.region(index, false)` is `unixShmMap` without `bExtend`: a region the file holds (the file reaches the end of the region's mapping group, `shmLookupFileSize`) is mapped, with what a peer wrote; one it does not hold is `errShmSegmentMissing` and the file is left as it is. `mapSegmentForLookup`, the lookup's workaround, is gone.
+- `indexReadHdr` is `walIndexReadHdr` including its mapping of page 0 (`wal.c:2663`, `2716`): the lock-free read maps region 0 if it is there, and under the write lock region 0 is created (`region(0, true)`, `pWal->writeLock = 2`).
+- `wal.open` in multi-process mode reads the header through `indexReadHdr` under the rules of a read begin (`tryReadHdr`: `WAL_RETRY` with `walTryBeginRead`'s waits, `ErrBusyRecovery` to the busy handler) and adopts it (`adoptSHMState`). A valid header takes no lock and changes nothing in shared memory. Recovery runs only for a header that is invalid under the write lock. A consistent header of another wal-index version is refused from the lock-free read.
+
+**The stale-shm guarantee** is the DMS first-attacher election's (`newPlatformShm`, [drift-2026-06-25-25](#drift-2026-06-25-25-first-opener-does-not-reset-a-stale-persisted-shm-trusts-checksum-vali)), as the sequencing constraint of this entry required: a process that finds no other holder of the DMS truncates the shm to a 3-byte stump, so its `region(0, false)` finds no region, the header reads invalid, and under the write lock the region is created as zeros and recovery runs. Do not revert the election. A non-first attacher joins a shm a live process maintains. Mapping what the file holds cannot fault: the file is shortened only by that election, with no other process attached.
+
+**Remaining differences**, each with its own entry: the header is read at open ([drift-2026-12-06-1](#drift-2026-12-06-1-wal-open-reads-the-wal-index-header)); a region missing from the file is an error, not `(NULL, OK)` ([drift-2026-06-25-27](#drift-2026-06-25-27-region-create-false-never-maps-an-existing-on-disk-region-and-returns-)); `shmClearHash` and `shmCleanupFromFrame` now reach every segment in the file, a peer's included, where they reached only this process's mappings before (SQLite zeroes a segment when the new log first writes to it, `wal.c:1324-1330`, which `shmHashWrite` does as well).
+
+**Measured** (2026-12-06, Apple silicon macOS, 4 KiB pages, a peer attached with auto-checkpoint off, the time of `Open` in a second process, median of 5): WAL of 9 MiB 3.15 ms → 0.16 ms; 65 MiB 20.9 ms → 0.17 ms; 257 MiB 99 ms → 0.16 ms. The cost of an attach no longer depends on the WAL's size.
+
+Regression tests (`multiprocess_open_adopt_test.go`, two processes): `TestOpenAdopt_DuringPeerCheckpoint`, `TestOpenAdopt_DuringPeerWriteTransaction`, `TestOpenAdopt_KeepsBackfillAfterPassiveCheckpoint`, `TestOpenAdopt_KeepsHeaderAfterTruncateCheckpoint`, `TestOpenAdopt_PeerSnapshotsSurviveOpen`, `TestOpenAdopt_KeepsPeerRestart`; where adopting would be wrong: `TestOpenAdopt_TornHeaderIsRecovered`, `TestOpenAdopt_TornHeaderWaitsForWriter`, `TestOpenAdopt_FirstAttacherRecoversFromStub`, with the stale-shm and election tests of drift-2026-06-25-25 and `TestWalIndexFutureVersionRefusedAtOpen`.
+
+**History.** The read-mark follow-up recorded here (recovery published a reset `aReadMark` without the reader-slot locks) was resolved 2026-07-17: all SHM read-mark publication goes through `walIndex.shmPublishReadMarks`, which either relies on the caller's slots-1-4 exclusive locks (RESTART/TRUNCATE path, `wal.c:2361`) or per-slot try-locks that skip BUSY slots (recovery/open paths, `wal.c:1573-1588`); checkpoints publish `nBackfill`/`nBackfillAttempted` as single words (`shmWriteNBackfill`/`shmWriteNBackfillAttempted`, `wal.c:2331`/`wal.c:2268`). Regression: `TestMultiProcessCheckpointPreservesPeerReadMark`.
+
+
+<a id="drift-2026-12-06-1-wal-open-reads-the-wal-index-header"></a>
+### Drift: wal.open Reads The Wal-Index Header; SQLite Reads It At The First Read Transaction
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `wal.go:*wal.open`, `wal.go:*wal.openReadHdrLocked`, `wal.go:*wal.adoptSHMState`.
+
+`sqlite3WalOpen` (`wal.c:1641-1735`, 3.52.0) opens the WAL file and nothing else: no shared memory is mapped, no lock taken, no header read. A connection's first read transaction does all of it (`walTryBeginRead` → `walIndexReadHdr`, `wal.c:3073-3108`). `wal.open` in multi-process mode attaches the shm (the DMS election) and reads the header there, by the same protocol and with the same busy handling as a read begin (`openReadHdrLocked` → `tryReadHdr` → `indexReadHdr`).
+
+Why it stays at open:
+
+- One `*wal` serves every transaction of the process, and keeps process-wide copies of the header's fields that a `Wal` keeps per connection in `pWal->hdr`: `nFrame`, the salts and frame checksums, `mxCommitFrame`, `writerHdr`, and the change state's first header (`w.chg`, [drift-2026-11-13-1](#drift-2026-11-13-1-the-change-state-is-one-value-under-compare-and-swap)). They are read before a transaction of this process has read a header (the committed size, the writer's frame count, the checkpoint's bounds), so they are seeded once, before the handle is used (`adoptSHMState`). An earlier attempt at a `wal.open` that read nothing is recorded under "Per-connection `walHdr`" above.
+- `pager.open` opens a read transaction as soon as the WAL is open, to read page 1 and settle the page count (`readPage1AtOpen`), so a process's first read is at its open in any case and the header read would only move a few lines.
+
+What an observer sees is SQLite's first read: no lock for a valid header; the write lock, then the checkpoint and recover locks, as try-locks, for an invalid one; `ErrProtocol` after `WAL_RETRY_PROTOCOL_LIMIT` retries; `ErrBusyRecovery` once the busy handler has given up on another process's recovery. The mirrors can be behind the live header by the time the open returns, as after any commit of a peer; a write begin re-reads them under the write lock (`beginWriteWithSnapshot`) and readers use the header of their own snapshot.
+
+In-process mode is not part of this: its index is heap memory that only this process has, empty at open, and is built from the WAL file there, as before.
 
 
 <a id="drift-2026-10-15-1-empty-file-registry-key-is-the-path"></a>
@@ -4761,7 +4799,7 @@ any-store's shm fcntl wrapper allowlists only a transient errno set — `EACCES,
 
 <a id="drift-2026-06-25-27-region-create-false-never-maps-an-existing-on-disk-region-and-returns-"></a>
 ### Drift: region(create=false) never maps an existing on-disk region and returns an error instead of (nil, OK)
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-06 except for the return shape: `mmapShm.region(index, false)` maps a region the file holds and leaves the file alone otherwise, as `unixShmMap` without `bExtend` (see [drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content)). A region the file does not hold is still an error (`errShmSegmentMissing`) where C returns `(NULL, SQLITE_OK)`: every caller treats the two the same way (a lookup fails, as `walHashGet` does at `wal.c:1185-1187`; a header read is torn, as `page0==0` is at `wal.c:2693`), and an error cannot be mistaken for a region.
 - **Affected functions:** `shm_mmap.go:*mmapShm.region` (`internal/btree/shm_mmap.go:115-125`).
 
 `mmapShm.region` returns an already-mapped region (`shm_mmap.go:120-121`) but, when `create=false` and the region is not yet mapped in this process, returns an error (`shm_mmap.go:124-125`) instead of mapping an existing on-disk region or returning `(nil, OK)` for a region past EOF. SQLite's `unixShmMap` (`os_unix.c:5159-5230`) maps any region already present in the shm file even when not extending, and returns `(NULL, SQLITE_OK)` for a not-yet-allocated region. The WAL lookup works around this without extending the file: it checks the file's size and only then maps with `create=true` (`mapSegmentForLookup`, 2026-11-19; until then it passed `create=true` outright, which also extended a short file); the remaining impact is on best-effort callers (`shmClearHash`, `shmCleanupFromFrame`, `shmReadCkptInfo`). The consequence is that a peer process's freshly-extended region is unreachable to a `create=false` caller, and the mapping/return semantics diverge from the ported function.
@@ -4922,7 +4960,7 @@ Three further rules of the same SQLite routines were ported with it (2026-11-11)
 
 - **A read error during the recovery scan is an error.** `recoverLocked` used to `break` on a failed frame read and publish the prefix it had as the whole log; with recovery now reachable from attached readers and checkpointers, a transient I/O error would have presented an earlier commit as the end of the log and let the next TRUNCATE delete the commits behind it (open-time recovery had the same defect). `walIndexRecover` keeps the read's `rc` (`wal.c:1502-1503`) and publishes only under `rc==SQLITE_OK` (`wal.c:1561-1566`); `recoverLocked` now returns the error with nothing published. Tests (`-tags vfs`): `TestRecoverReadErrorNotEndOfLog_AttachedRecovery`, `_Open`.
 - **Reset decisions read the shared `nBackfill`.** `checkpointPost`, `checkpointPassive`'s completeness result (which gates the close-time WAL truncate) and `tryCheckpoint`'s restart test compared the process-local `walIndex.nBackfill` mirror with the shared frontier. The mirror is refreshed only at some begins, so after a peer's WAL restart it can hold the previous generation's larger count; `checkpointPost` is reached without any backfill when reader slot 0 is busy, and then reset a log none of which had been copied. `walCheckpoint` tests `pInfo->nBackfill` in shared memory (`wal.c:2355`); the three sites now go through `walIndex.liveNBackfill`. Test: `TestCheckpointResetUsesSharedBackfill`.
-- **A wal-index of another version is refused, not rebuilt.** `readHeader` reported a consistent, checksummed header with a foreign `iVersion` as invalid, which `indexReadHdr` would have "repaired" over another build's live index. `walIndexReadHdr` returns `SQLITE_CANTOPEN` for it without recovery (`wal.c:2740-2741`); `readHeaderState` separates the case and `indexReadHdr` returns an error matching `ErrWALVersion`. `wal.open` refuses it the same way, under its recovery locks and before it rebuilds anything: a process attaching to a database a newer build keeps open must not overwrite that build's index. On a fresh attach `region(create=false)` maps none of the peer's index ([drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content)), so the gate maps region 0 first, as `walIndexReadHdr` does through `walIndexPage`; a consistent header of this version still goes to recovery, as before. Tests: `TestWalIndexFutureVersionRefused`, `TestWalIndexFutureVersionRefusedAtOpen` (two processes).
+- **A wal-index of another version is refused, not rebuilt.** `readHeader` reported a consistent, checksummed header with a foreign `iVersion` as invalid, which `indexReadHdr` would have "repaired" over another build's live index. `walIndexReadHdr` returns `SQLITE_CANTOPEN` for it without recovery (`wal.c:2740-2741`); `readHeaderState` separates the case and `indexReadHdr` returns an error matching `ErrWALVersion`. `wal.open` refuses it the same way: a process attaching to a database a newer build keeps open must not overwrite that build's index. Since 2026-12-06 the open reads the header through `indexReadHdr` itself ([drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content)), so the refusal comes from the lock-free read, and a consistent header of this version is adopted. Tests: `TestWalIndexFutureVersionRefused`, `TestWalIndexFutureVersionRefusedAtOpen` (two processes).
 
 Regression tests (`internal/btree/walindex_torn_header_test.go`): `TestTornWalIndexHeader_CheckpointKeepsPeerCommits`, `_PassiveCheckpointKeepsPeerCommits`, `_CloseKeepsPeerCommits`, `_ReaderRecovers`, `_WriterRecovers` (two processes: the writer dies between the header copies), `_ReaderRetriesWhileWriteLockBusy`, `_BusyRecoveryWhenRecoverLockHeld`, `_CheckpointBusyWhenWriteLockHeld`.
 

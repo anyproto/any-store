@@ -2707,12 +2707,6 @@
     ],
     "note": ""
   },
-  "shm_mmap.go:*mmapShm.regionsPerMap": {
-    "sqlite": [
-      "os_unix.c:unixShmRegionPerMap"
-    ],
-    "note": "the segments one mapping covers, for the size check of a lookup (shmFile)"
-  },
   "shm_mmap.go:*mmapShm.unlock": {
     "sqlite": [
       "os_unix.c:unixShmLock"
@@ -2850,7 +2844,7 @@
   },
   "wal.go:*wal.adoptSHMState": {
     "sqlite": [],
-    "note": ""
+    "note": "seeds the process-wide copies of the header's fields from the header wal.open read (drift-2026-12-06-1)"
   },
   "wal.go:*wal.authoritativeMxFrame": {
     "sqlite": [],
@@ -2965,6 +2959,12 @@
     ],
     "note": "validated header read; rebuilds the wal-index under the write lock when the header is invalid, and returns the rebuild's error as walIndexReadHdr returns walIndexRecover's (wal.c:2724)"
   },
+  "wal.go:*wal.indexReadHdrMu": {
+    "sqlite": [
+      "wal.c:walIndexReadHdr"
+    ],
+    "note": "indexReadHdr for a caller that may hold w.mu (wal.open); maps region 0 as walIndexPage does, created only under the write lock"
+  },
   "wal.go:*wal.initHeaderStateLocked": {
     "sqlite": [],
     "note": "lazy WAL header init without disk write; returns the wal-index header's publication error"
@@ -2973,7 +2973,20 @@
     "sqlite": [
       "wal.c:sqlite3WalOpen"
     ],
-    "note": ""
+    "note": "multi-process mode also reads the wal-index header, by the first read's protocol (drift-2026-12-06-1)"
+  },
+  "wal.go:*wal.openReadHdrLocked": {
+    "sqlite": [
+      "wal.c:walBeginReadTransaction",
+      "wal.c:walTryBeginRead"
+    ],
+    "note": "the open's header read with a read begin's busy handling: ErrBusyRecovery goes to the busy handler"
+  },
+  "wal.go:*wal.openReadHdrRetryLocked": {
+    "sqlite": [
+      "wal.c:walBeginReadTransaction"
+    ],
+    "note": "walTryBeginRead's WAL_RETRY loop around the open's header read"
   },
   "wal.go:*wal.pos": {
     "sqlite": [
@@ -3087,6 +3100,12 @@
     ],
     "note": "multi-process (mmap shm) arm of tryBeginReadHdr"
   },
+  "wal.go:*wal.tryReadHdr": {
+    "sqlite": [
+      "wal.c:walTryBeginRead"
+    ],
+    "note": "the header step (wal.c:3073-3108): a busy lock becomes WAL_RETRY, or ErrBusyRecovery when the recover lock is held"
+  },
   "wal.go:*wal.waitReadersAndTruncate": {
     "sqlite": [
       "wal.c:walCheckpoint"
@@ -3163,13 +3182,6 @@
     "note": ""
   },
   "wal.go:*walIndex.lookupSegment": {
-    "sqlite": [
-      "wal.c:walHashGet",
-      "wal.c:walIndexPage"
-    ],
-    "note": ""
-  },
-  "wal.go:*walIndex.mapSegmentForLookup": {
     "sqlite": [
       "wal.c:walHashGet",
       "wal.c:walIndexPage"
@@ -3389,6 +3401,12 @@
   "wal.go:walPageChecksum": {
     "sqlite": [],
     "note": "CRC32 helper (test-only); not used by WAL protocol"
+  },
+  "wal.go:walRetryWait": {
+    "sqlite": [
+      "wal.c:walTryBeginRead"
+    ],
+    "note": "the wait before a WAL_RETRY (wal.c:3043-3051)"
   },
   "wal.go:walShmBarrier": {
     "sqlite": [

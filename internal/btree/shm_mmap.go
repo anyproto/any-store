@@ -123,11 +123,13 @@ func shmRegionsPerMap() int {
 //     if the exclusive holder dies just before truncating, the joiner
 //     attaches an untruncated — possibly crash-corrupted — shm.
 //
-// The 3-byte stump is deliberately smaller than walIndexHdrSize (48); the
-// first region() call re-grows the file with zero-fill, so readHeader's
-// dual-copy compare (and the isInit/aCksum checks behind it) can never
-// validate stale content, and recoverLocked rebuilds the wal-index from the
-// authoritative WAL file.
+// The 3-byte stump is deliberately smaller than walIndexHdrSize (48): the
+// first attacher's lock-free header read finds no region 0 (region without
+// create maps only what the file holds), and under the write lock region 0
+// is re-grown with zero-fill (indexReadHdr), so readHeader's dual-copy
+// compare (and the isInit/aCksum checks behind it) can never validate stale
+// content, and recoverLocked rebuilds the wal-index from the authoritative
+// WAL file.
 //
 // Retry policy: bounded 100×10ms in-open loop; exhaustion wraps ErrBusy.
 // (C surfaces SQLITE_BUSY to the caller, walTryBeginRead, which takes it for
@@ -258,6 +260,24 @@ func (s *mmapShm) fcntlGetLock(offset int64) (int16, error) {
 	return flock.Type, nil
 }
 
+// region returns segment index of the wal-index, mapping it on first use, as
+// unixShmMap does (os_unix.c:5106-5240). create is its bExtend:
+//
+//   - A segment this process has mapped is returned as it is.
+//   - A segment the file holds is mapped, with whatever a peer wrote to it.
+//     The file holds it when it reaches the end of the segment's mapping
+//     group (`sStat.st_size<nByte`, nByte = nReqRegion*szRegion,
+//     os_unix.c:5141-5161; shmLookupFileSize).
+//   - A segment the file does not hold is added to it only with create,
+//     which a caller passes under the write lock (walIndexPageRealloc passes
+//     pWal->writeLock, wal.c:784-786). Without create the file is left as it
+//     is and the error is errShmSegmentMissing, where unixShmMap returns OK
+//     and no region (os_unix.c:5163-5164).
+//
+// Mapping what the file holds is safe from SIGBUS: the file is shortened
+// only by the first-attacher election (newPlatformShm), which runs while no
+// other process holds the DMS, and this process holds it for as long as the
+// shm is open.
 func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,9 +286,8 @@ func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 	if index < len(s.regions) && s.regions[index] != nil {
 		return s.regions[index], nil
 	}
-
-	if !create {
-		return nil, fmt.Errorf("btree: shm region %d not available", index)
+	if s.file == nil {
+		return nil, fmt.Errorf("btree: shm file closed")
 	}
 
 	// On systems whose page size is >= shmRegionSize, a single mmap must span
@@ -282,13 +301,16 @@ func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 	nMap := regionsPerMap * shmRegionSize
 	offset := int64(base) * int64(shmRegionSize) // always a multiple of os.Getpagesize()
 
-	// Extend the file to back the whole group before mapping.
-	requiredSize := int64(base+regionsPerMap) * int64(shmRegionSize)
+	// The file must back the whole group before it is mapped.
+	requiredSize := shmLookupFileSize(index, regionsPerMap)
 	info, err := s.file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if info.Size() < requiredSize {
+		if !create {
+			return nil, fmt.Errorf("%w: segment %d: the wal-index file has %d bytes, the segment's mapping ends at %d", errShmSegmentMissing, index, info.Size(), requiredSize)
+		}
 		oldSize := info.Size()
 		if err := s.file.Truncate(requiredSize); err != nil {
 			return nil, fmt.Errorf("btree: extend shm file: %w", err)
@@ -460,9 +482,6 @@ func (s *mmapShm) fcntlLock(lockType int, offset int64) error {
 	}
 	return nil
 }
-
-// regionsPerMap returns the number of segments one mapping covers (shmFile).
-func (s *mmapShm) regionsPerMap() int { return shmRegionsPerMap() }
 
 // fileInfo returns the FileInfo of the shm file (shmFile).
 func (s *mmapShm) fileInfo() (os.FileInfo, error) {

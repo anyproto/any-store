@@ -387,13 +387,13 @@ func TestChangeEpoch_RecoveryAndIChange(t *testing.T) {
 	hdr, _ = w.index.readHeader()
 	require.Equal(t, base+2, hdr.iChange, "iChange counts commits")
 
-	// A peer attaches, which rebuilds the wal-index (iChange 0), and commits
-	// once. This process, which did not write since, resets the log:
-	// iChange is the peer's, kept.
+	// A peer attaches, which leaves the live wal-index as it is, and commits
+	// once: iChange goes on from this process's count. This process, which
+	// did not write since, resets the log: iChange is the peer's, kept.
 	runChangePeer(t, path, "commit", 4)
 	peerHdr, valid := w.index.readHeader()
 	require.True(t, valid)
-	require.Equal(t, uint32(1), peerHdr.iChange)
+	require.Equal(t, base+3, peerHdr.iChange, "an attach does not rebuild the wal-index")
 	require.NoError(t, db.Checkpoint(CheckpointTruncate))
 	hdr, _ = w.index.readHeader()
 	require.Zero(t, hdr.mxFrame)
