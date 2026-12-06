@@ -95,11 +95,20 @@ type orderedWAL struct {
 	onChunk func(n int) // after the n-th chunk landed, outside mu
 }
 
+// syncThroughFile sends the data syncs (VFS.Fdatasync) to the file's own
+// Sync, where a wrapper the test put under the WAL sees them: by default
+// Linux syncs the descriptor and skips the wrapper.
+func syncThroughFile(t *testing.T) {
+	SetVFS(VFS{Fdatasync: func(f File) error { return f.Sync() }})
+	t.Cleanup(ResetVFS)
+}
+
 // wrapWAL puts an orderedWAL under w and logs the writer steps in it.
 func wrapWAL(t *testing.T, w *wal) *orderedWAL {
 	t.Helper()
 	ow := &orderedWAL{File: w.file, w: w, shm: !w.inProcess && !w.inMemory, frameSize: int(walFrameSize) + int(w.pageSize)}
 	w.file = ow
+	syncThroughFile(t)
 	testRestartLogHook = func(step string) { ow.step(step) }
 	testCommitPublishErrHook = func() error { ow.step("pre-publish"); return nil }
 	t.Cleanup(func() {
