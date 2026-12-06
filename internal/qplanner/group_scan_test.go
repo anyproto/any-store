@@ -45,47 +45,47 @@ func TestGroupScan(t *testing.T) {
 
 	t.Run("sketch", func(t *testing.T) {
 		idx := partial(single, groupSketch(20000, 5, 0), 1)
-		rows, group := groupScan(params, idx, 50, pop, true)
+		rows, group, _ := groupScan(params, idx, 50, pop)
 		assert.InEpsilon(t, 5, group, 0.2)
 		assert.InDelta(t, 51, rows, 6)
 	})
 	t.Run("groups larger than the need", func(t *testing.T) {
-		rows, group := groupScan(params, partial(single, groupSketch(20000, 1000, 0), 1), 50, pop, true)
+		rows, group, _ := groupScan(params, partial(single, groupSketch(20000, 1000, 0), 1), 50, pop)
 		assert.InEpsilon(t, 1000, group, 0.2)
 		assert.InDelta(t, group+1, rows, 1e-6)
 	})
 	t.Run("one value", func(t *testing.T) {
-		rows, group := groupScan(params, partial(single, groupSketch(0, 1, 20000), 1), 50, pop, true)
+		rows, group, _ := groupScan(params, partial(single, groupSketch(0, 1, 20000), 1), 50, pop)
 		assert.Equal(t, pop, group)
 		assert.Equal(t, pop, rows, "the limit's rows cost the whole group")
 	})
 	t.Run("a narrower range caps the group", func(t *testing.T) {
-		rows, group := groupScan(params, partial(single, groupSketch(20000, 1000, 0), 1), 50, 300, true)
+		rows, group, _ := groupScan(params, partial(single, groupSketch(20000, 1000, 0), 1), 50, 300)
 		assert.Equal(t, 300.0, group)
 		assert.Equal(t, 300.0, rows)
 	})
 	t.Run("unique full key", func(t *testing.T) {
 		unique := &IndexInfo{Name: "u", FieldNames: []string{"u"}, Unique: true}
-		rows, group := groupScan(params, partial(unique, mockSketch(900), 1), 50, pop, true)
+		rows, group, _ := groupScan(params, partial(unique, mockSketch(900), 1), 50, pop)
 		assert.Equal(t, 1.0, group)
 		assert.Equal(t, 51.0, rows)
 		// A prefix of a unique compound key is no key.
 		uab := &IndexInfo{Name: "uab", FieldNames: []string{"a", "b"}, Unique: true}
-		_, group = groupScan(params, partial(uab, nil, 1), 50, pop, true)
+		_, group, _ = groupScan(params, partial(uab, nil, 1), 50, pop)
 		assert.Equal(t, 10.0, group)
 	})
 	t.Run("no statistics", func(t *testing.T) {
 		for groupEnd, want := range map[uint8]float64{1: 10, 2: 9, 5: 6, 6: 5, 9: 5} {
 			wide := &IndexInfo{Name: "w", FieldNames: make([]string, 9)}
-			_, group := groupScan(params, partial(wide, nil, groupEnd), 50, pop, true)
+			_, group, _ := groupScan(params, partial(wide, nil, groupEnd), 50, pop)
 			assert.Equal(t, want, group, "fields=%d", groupEnd)
 			// A sketch with no entry count is no statistics either.
-			_, group = groupScan(params, partial(wide, mockSketch(7), groupEnd), 50, pop, true)
+			_, group, _ = groupScan(params, partial(wide, mockSketch(7), groupEnd), 50, pop)
 			assert.Equal(t, want, group, "fields=%d", groupEnd)
 		}
-		rows, _ := groupScan(params, partial(single, nil, 1), 50, pop, true)
+		rows, _, _ := groupScan(params, partial(single, nil, 1), 50, pop)
 		assert.Equal(t, 51.0, rows)
-		rows, _ = groupScan(params, partial(single, nil, 1), 55, pop, true)
+		rows, _, _ = groupScan(params, partial(single, nil, 1), 55, pop)
 		assert.Equal(t, 61.0, rows)
 	})
 }
@@ -98,7 +98,8 @@ func groupScanOn(rtx *btree.ReadTx, ns *btree.Namespace, sk *IndexSketch, info *
 	if cond != "" {
 		idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds(info.FieldNames[0], cond)), 1
 	}
-	return groupScan(params, idx, need, pop, true)
+	rows, group, _ = groupScan(params, idx, need, pop)
+	return rows, group
 }
 
 // probeOn is a probe of the tree with leaves to read.
@@ -172,7 +173,7 @@ func TestGroupScan_FirstGroup(t *testing.T) {
 	// Without the tree the average group prices the scan: heavy weighs in by
 	// its share of the entries.
 	params := &PlanParams{Sorter: query.MustParseSort("-v", "name")}
-	rows, _ = groupScan(params, &CBOIndex{Info: info, Sketch: sk, PartialSort: true, GroupFields: 1}, 50, all, true)
+	rows, _, _ = groupScan(params, &CBOIndex{Info: info, Sketch: sk, PartialSort: true, GroupFields: 1}, 50, all)
 	assert.Greater(t, rows, 900.0)
 }
 
@@ -427,7 +428,8 @@ func TestGroupScan_GroupAcrossBounds(t *testing.T) {
 			k := pair(pt[0], pt[1])
 			idx.Bounds = append(idx.Bounds, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
 		}
-		return groupScan(params, idx, need, 1000, true)
+		rows, group, _ = groupScan(params, idx, need, 1000)
+		return rows, group
 	}
 	// The limit's last row lies in the first piece: the second is read too.
 	rows, group := scan("a", 10, [2]int{1, 1}, [2]int{1, 3})
@@ -873,7 +875,7 @@ func TestGroupScan_HeadNotCounted(t *testing.T) {
 		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
 		idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 		truth, pop := groupTruth(t, params, idx, tc.need)
-		rows, _ := groupScan(params, idx, float64(tc.need), float64(pop), true)
+		rows, _, _ := groupScan(params, idx, float64(tc.need), float64(pop))
 		assert.GreaterOrEqual(t, rows, 0.9*float64(truth), "%s: the scan reads %d", tc.name, truth)
 		// Past what was counted the heaviest group is priced too.
 		assert.LessOrEqual(t, rows, 1.5*float64(truth)+float64(slices.Max(tc.counts)), "%s: the scan reads %d", tc.name, truth)
@@ -909,14 +911,14 @@ func TestGroupScan_HeaviestGroupPastTheCount(t *testing.T) {
 		idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 		truth, pop := groupTruth(t, params, idx, tc.need)
 		require.Greater(t, truth, heavy, tc.name)
-		rows, _ := groupScan(params, idx, float64(tc.need), float64(pop), true)
+		rows, _, _ := groupScan(params, idx, float64(tc.need), float64(pop))
 		assert.GreaterOrEqual(t, rows, 0.9*float64(truth), "%s: the scan reads %d", tc.name, truth)
 	}
 	// A need counted to its end is priced as counted, whatever the index holds.
 	rtx, ns, sk := groupTree(t, false, append([]any{-2, -1}, tail...), append([]int{20, heavy}, tailCounts...))
 	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
 	idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
-	rows, _ := groupScan(params, idx, 10, heavy+320, true)
+	rows, _, _ := groupScan(params, idx, 10, heavy+320)
 	assert.Equal(t, 21.0, rows)
 }
 
@@ -944,7 +946,7 @@ func TestGroupScan_LongPieces(t *testing.T) {
 		}
 		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")}
 		truth, pop := groupTruth(t, params, idx, tc.need)
-		rows, _ := groupScan(params, idx, float64(tc.need), float64(pop), true)
+		rows, _, _ := groupScan(params, idx, float64(tc.need), float64(pop))
 		assert.InDelta(t, truth, rows, 0.01*float64(truth), "counts=%v need=%d", tc.counts, tc.need)
 	}
 }
@@ -966,7 +968,7 @@ func TestGroupScan_EmptyPointsOnLongKeys(t *testing.T) {
 	require.Len(t, idx.Bounds, maxGroupBounds)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	groupScan(params, idx, 50, 40, true)
+	groupScan(params, idx, 50, 40)
 	runtime.ReadMemStats(&after)
 	// One seek and the key it lands on, where every bound paid them.
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(24*size))
@@ -1007,7 +1009,7 @@ func TestGroupScan_ReverseEntryOnLongKeys(t *testing.T) {
 			idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true, BoundFields: 1}
 			idx.Bounds = ComputeSingleFieldBounds(info, mustParseBounds("v", cond))
 			truth, pop := groupTruth(t, params, idx, 3)
-			rows, _ := groupScan(params, idx, 3, float64(pop), true)
+			rows, _, _ := groupScan(params, idx, 3, float64(pop))
 			assert.GreaterOrEqual(t, rows, float64(truth)-1, "x=%d %s", x, op)
 			assert.LessOrEqual(t, rows, float64(truth)+8, "x=%d %s: the range holds %d", x, op, pop)
 		}
@@ -1022,19 +1024,19 @@ func TestGroupScan_WholeRangeLocatesNothing(t *testing.T) {
 	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
 	idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 	for _, need := range []float64{15, 16, 4000} {
-		rows, group := groupScan(params, idx, need, 15, true)
+		rows, group, _ := groupScan(params, idx, need, 15)
 		assert.Equal(t, 15.0, rows, "need=%v", need)
 		assert.InDelta(t, 5, group, 1, "need=%v", need)
 	}
 	require.Len(t, params.groupStats, 1)
 	assert.False(t, params.groupStats[0].located)
-	rows, _ := groupScan(params, idx, 14, 15, true)
+	rows, _, _ := groupScan(params, idx, 14, 15)
 	assert.True(t, params.groupStats[0].located)
 	assert.Equal(t, 15.0, rows)
 
 	ranged := *idx
 	ranged.Bounds, ranged.BoundFields = ComputeSingleFieldBounds(idx.Info, mustParseBounds("v", `{"v":{"$lte":1}}`)), 1
-	rows, _ = groupScan(params, &ranged, 50, 3, true)
+	rows, _, _ = groupScan(params, &ranged, 50, 3)
 	assert.True(t, params.groupStats[1].located)
 	assert.Equal(t, 10.0, rows, "the range holds the ten entries the probe met")
 
@@ -1042,7 +1044,7 @@ func TestGroupScan_WholeRangeLocatesNothing(t *testing.T) {
 	point.Info = &IndexInfo{Name: "vx", FieldNames: []string{"v", "x"}}
 	point.Bounds, point.BoundFields, point.PointLookup = ComputeSingleFieldBounds(idx.Info, mustParseBounds("v", `{"v":1}`)), 1, true
 	point.SortMatchStart = 1
-	rows, _ = groupScan(params, &point, 50, 5, true)
+	rows, _, _ = groupScan(params, &point, 50, 5)
 	assert.False(t, params.groupStats[2].located)
 	assert.Equal(t, 5.0, rows)
 }
@@ -1054,13 +1056,13 @@ func TestPlanParams_GroupStatMemo(t *testing.T) {
 	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
 	idx := &CBOIndex{Info: &IndexInfo{Name: "v", FieldNames: []string{"v"}}, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 	other := *idx
-	first := params.groupStat(idx, 0)
-	require.True(t, first.profiled)
-	assert.Same(t, first, params.groupStat(idx, 0))
-	assert.NotSame(t, params.groupStat(idx, 0), params.groupStat(&other, 0))
+	first := params.groupStat(idx)
+	require.True(t, first.profile(idx, 0))
+	assert.Same(t, first, params.groupStat(idx))
+	assert.NotSame(t, params.groupStat(idx), params.groupStat(&other))
 	assert.Len(t, params.groupStats, 2)
 
-	first = params.groupStat(idx, 0)
+	first = params.groupStat(idx)
 	m := first.read(params, idx, 1, 7)
 	require.True(t, m.measured)
 	assert.Equal(t, 10.0, m.entries)
@@ -1249,7 +1251,6 @@ func TestGateGroupSort(t *testing.T) {
 		}},
 		{name: "$text", noPlan: true, change: func(p *PlanParams, _ *CBOIndex) { p.Fts = &FtsQuerySpec{} }},
 		{name: "$knn", noPlan: true, change: func(p *PlanParams, _ *CBOIndex) { p.Vector = &VectorQuerySpec{} }},
-		{name: "an index without the proof", change: func(_ *PlanParams, idx *CBOIndex) { idx.ScalarProven = false }},
 		{name: "the ordered second candidate", change: func(_ *PlanParams, idx *CBOIndex) { idx.Ordered = true }},
 		{name: "no partial match", change: func(_ *PlanParams, idx *CBOIndex) { idx.PartialSort = false }},
 		{name: "an exact match", change: func(_ *PlanParams, idx *CBOIndex) { idx.ExactSort = true }},
@@ -1345,25 +1346,57 @@ func TestBuildPlan_PartialSort_Seek(t *testing.T) {
 	plan := BuildPlan(params)
 	assert.Contains(t, plan.String(), "IndexScan(m)[bounds=", plan.ExplainString())
 	assert.Contains(t, plan.String(), "-> TopK(50,group) -> Limit(50)", plan.ExplainString())
-	var seek *CandidatePlan
+	var seek, whole *CandidatePlan
 	for i := range plan.Explain.Candidates {
-		if c := &plan.Explain.Candidates[i]; c.Name == "IndexSeek(m)" {
+		switch c := &plan.Explain.Candidates[i]; c.Name {
+		case "IndexSeek(m)[group]":
 			seek = c
+		case "IndexSeek(m)":
+			whole = c
 		}
 	}
 	require.NotNil(t, seek, plan.ExplainString())
 	assert.Less(t, seek.EstRows, 100.0, "the seek stops a group past the limit's rows")
+	// The entry that ends the scan is read alone: the breakdown, which
+	// charges it one read, adds up to the cost.
+	assert.Contains(t, seek.Details(), fmt.Sprintf(" = %.1f", seek.Cost))
+	assert.True(t, plan.Grouped)
+	// The same seek with its rows sorted whole is priced beside it, as it
+	// is without the group-wise sort.
+	require.NotNil(t, whole, plan.ExplainString())
+	plain := partialSortParams(20000, 5, 50)
+	plain.Filter = params.Filter
+	plain.Indexes[0].Bounds, plain.Indexes[0].BoundFields = mustParseBounds("m", `{"m":{"$gt":100}}`), 1
+	plain.Indexes[0].GroupFields = 0
+	assert.Equal(t, BuildPlan(plain).Cost, whole.Cost)
+	assert.Contains(t, plan.ExplainString(), "+ 1×read(0.1) + sort=", "the entry that ends the scan is read, not fetched")
+	assert.Contains(t, plan.ExplainString(), "+ group(25) ", "the breakdown shows what the group-wise plan costs")
 }
 
-// A candidate that cannot cost less than the best of the other plans is
-// priced without a read of its index or its sketch, and is not chosen; one
-// that can is located.
-func TestBuildPlan_PartialSort_NotLocatedWhereItCannotWin(t *testing.T) {
+// tightBounds are the bounds a proven index is seeked with for field: the
+// intersection of the filter's predicates on it.
+func tightBounds(f query.Filter, field string) query.Bounds {
+	bs, _ := query.TightIndexBounds(f, field)
+	return bs
+}
+
+// A candidate is priced as a group-wise sort only where it can win: where
+// the entries its limit needs, with what such a plan costs before it saves
+// one, cost less than the best of the plans that sort whole. Otherwise
+// neither its proof, its sketch nor its index is read, and the plan and its
+// report are those of the same candidates without the group-wise sort.
+func TestBuildPlan_PartialSort_PricedOnlyWhereItCanWin(t *testing.T) {
 	rtx, ns, sk := groupTree(t, false, []any{0, 1, 2, 3, 4, 5, 6, 7}, []int{5, 5, 5, 5, 5, 5, 5, 5})
+	asked := 0
 	mk := func() *PlanParams {
 		p := partialSortParams(40, 5, 3)
 		p.Tx = rtx
 		p.Indexes[0].Sketch, p.Indexes[0].Ns = sk, ns
+		p.Indexes[0].ScalarProven = false
+		p.ScalarProof = func(info *IndexInfo) bool {
+			asked++
+			return info == p.Indexes[0].Info
+		}
 		// Another index orders the whole sort.
 		p.Indexes = append(p.Indexes, CBOIndex{
 			Info:      &IndexInfo{Name: "m,name", FieldNames: []string{"m", "name"}, FieldPaths: [][]string{{"m"}, {"name"}}},
@@ -1374,16 +1407,31 @@ func TestBuildPlan_PartialSort_NotLocatedWhereItCannotWin(t *testing.T) {
 	p := mk()
 	plan := BuildPlan(p)
 	assert.Equal(t, "IndexScan(m,name) -> Dedup(docid) -> Fetch -> Limit(3)", plan.String(), plan.ExplainString())
-	assert.Contains(t, plan.ExplainString(), "IndexScan(m) ", "the candidate is listed")
 	assert.Empty(t, p.groupStats, "neither its index nor its sketch was read")
+	assert.Zero(t, asked, "nor its proof")
+	plain := mk()
+	plain.Indexes[0].GroupFields = 0
+	assert.Equal(t, BuildPlan(plain).ExplainString(), plan.ExplainString())
 
-	// Without the exact index the same candidate is located, and chosen.
+	// Without the exact index the same candidate is proven, located, and
+	// chosen. The proof is read once for its seek and its scan.
 	p = mk()
 	p.Indexes = p.Indexes[:1]
 	plan = BuildPlan(p)
-	assert.Contains(t, plan.String(), "TopK(3,group)", plan.ExplainString())
+	assert.Equal(t, "IndexScan(m) -> Fetch -> Dedup(canonical) -> TopK(3,group) -> Limit(3)", plan.String(), plan.ExplainString())
+	assert.Contains(t, plan.ExplainString(), "IndexScan(m)[group] ", plan.ExplainString())
+	assert.True(t, plan.Grouped)
 	require.Len(t, p.groupStats, 1)
 	assert.True(t, p.groupStats[0].located)
+	assert.Equal(t, 1, asked)
+	// Both fetch the first group; the entry that ends the scan is read alone.
+	for i := range plan.Explain.Candidates {
+		c := &plan.Explain.Candidates[i]
+		if strings.HasSuffix(c.Name, "[group]") {
+			assert.Equal(t, 5.0, c.EstRows, c.Name)
+			assert.Contains(t, c.Details(), fmt.Sprintf(" = %.1f", c.Cost), c.Name)
+		}
+	}
 
 	// A boost that makes it the cheapest has it located beside the exact one.
 	p = mk()
@@ -1392,6 +1440,162 @@ func TestBuildPlan_PartialSort_NotLocatedWhereItCannotWin(t *testing.T) {
 	assert.Contains(t, plan.String(), "TopK(3,group)", plan.ExplainString())
 	require.Len(t, p.groupStats, 1)
 	assert.True(t, p.groupStats[0].located)
+
+	// An index that is not proven scalar sorts whole, whatever it would
+	// save: the plan is the one without the group-wise sort.
+	for _, proof := range []func(*IndexInfo) bool{nil, func(*IndexInfo) bool { return false }} {
+		p = mk()
+		p.Indexes, p.ScalarProof = p.Indexes[:1], proof
+		plain = mk()
+		plain.Indexes = plain.Indexes[:1]
+		plain.Indexes[0].GroupFields = 0
+		plan = BuildPlan(p)
+		assert.Equal(t, BuildPlan(plain).ExplainString(), plan.ExplainString())
+		assert.NotContains(t, plan.String(), "group")
+	}
+}
+
+// Predicates on one field that exclude one another leave the candidate one
+// predicate's bounds and the others a residual: its entries are not the
+// filter's rows, and it is priced as no group-wise plan.
+func TestBuildPlan_PartialSort_ExcludingPredicates(t *testing.T) {
+	mk := func(cond, bound string, group uint8) *PlanParams {
+		p := partialSortParams(20000, 5, 50)
+		p.Filter = query.MustParseCondition(cond)
+		p.Indexes[0].Bounds, p.Indexes[0].BoundFields = mustParseBounds("m", bound), 1
+		p.Indexes[0].GroupFields = group
+		return p
+	}
+	const excluding, bound = `{"m":{"$gt":900,"$lt":3}}`, `{"m":{"$gt":900}}`
+	p := mk(excluding, bound, 1)
+	plan := BuildPlan(p)
+	assert.False(t, plan.Grouped, plan.ExplainString())
+	assert.Equal(t, BuildPlan(mk(excluding, bound, 0)).ExplainString(), plan.ExplainString())
+	require.Len(t, p.groupStats, 1, "the candidate was asked")
+	assert.False(t, p.groupStats[0].proven)
+	assert.False(t, p.groupStats[0].located)
+
+	// Predicates that meet are the bounds: the candidate is priced.
+	const meeting = `{"m":{"$gt":900,"$lt":3000}}`
+	p = mk(meeting, meeting, 1)
+	plan = BuildPlan(p)
+	assert.Contains(t, plan.ExplainString(), "[group]")
+	require.Len(t, p.groupStats, 1)
+	assert.True(t, p.groupStats[0].proven)
+}
+
+// A scan that reads its range whole sorts it whole: the group-wise plan is a
+// candidate only where its scan ends before the range does. A range that is
+// one group, and a limit no smaller than the range, keep the plan they have
+// without the group-wise sort.
+func TestBuildPlan_PartialSort_WholeRangeSortsWhole(t *testing.T) {
+	values, counts := []any{0, 1, 2, 3}, []int{40, 40, 40, 40}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	for _, tc := range []struct {
+		name  string
+		cond  string
+		limit int
+		group bool
+	}{
+		{name: "a range of one group", cond: `{"m":{"$gte":1,"$lt":2}}`, limit: 3},
+		{name: "a limit past the range", cond: `{"m":{"$gte":1,"$lt":3}}`, limit: 200},
+		{name: "a limit the first group fills", cond: `{"m":{"$gte":1,"$lt":4}}`, limit: 3, group: true},
+	} {
+		mk := func(groupFields uint8) *PlanParams {
+			p := partialSortParams(160, 40, tc.limit)
+			p.Tx = rtx
+			p.Filter = query.MustParseCondition(tc.cond)
+			idx := &p.Indexes[0]
+			idx.Sketch, idx.Ns, idx.GroupFields = sk, ns, groupFields
+			idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(idx.Info, tightBounds(p.Filter, "m")), 1
+			return p
+		}
+		plan, plain := BuildPlan(mk(1)), BuildPlan(mk(0))
+		if tc.group {
+			assert.Contains(t, plan.String(), fmt.Sprintf("TopK(%d,group)", tc.limit), "%s:\n%s", tc.name, plan.ExplainString())
+			continue
+		}
+		assert.Equal(t, plain.ExplainString(), plan.ExplainString(), tc.name)
+		assert.NotContains(t, plan.String(), "group", tc.name)
+	}
+}
+
+// What the probe met of a range tells a scan that ends before it from one
+// that reads it whole, whatever the range is rated at: an entry of the range
+// behind the located group makes the scan early, and a group read to its end
+// with none behind it is the range's last.
+func TestGroupScan_EarlyIsWhatTheProbeMet(t *testing.T) {
+	rtx, ns, sk := groupTree(t, false, []any{0, 1, 2}, []int{40, 40, 40})
+	scan := func(cond string, sort string, need, pop float64) (rows float64, early bool) {
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(sort, "name")}
+		idx := &CBOIndex{
+			Info:   &IndexInfo{Name: "m", FieldNames: []string{"m"}, FieldPaths: [][]string{{"m"}}},
+			Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true,
+		}
+		if cond != "" {
+			idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(idx.Info, tightBounds(query.MustParseCondition(cond), "m")), 1
+		}
+		rows, _, early = groupScan(params, idx, need, pop)
+		return rows, early
+	}
+	// One group, in a range rated at many times its entries.
+	rows, early := scan(`{"m":{"$gte":1,"$lt":2}}`, "m", 3, 1000)
+	assert.Equal(t, 40.0, rows)
+	assert.False(t, early)
+	// The last group of the index, in either direction.
+	rows, early = scan(`{"m":{"$gte":2}}`, "m", 3, 1000)
+	assert.Equal(t, 40.0, rows)
+	assert.False(t, early)
+	rows, early = scan(`{"m":{"$lt":1}}`, "-m", 3, 1000)
+	assert.Equal(t, 40.0, rows)
+	assert.False(t, early)
+	// Two groups, in a range rated at fewer entries than the first holds.
+	rows, early = scan(`{"m":{"$gte":1}}`, "m", 3, 30)
+	assert.Equal(t, 41.0, rows)
+	assert.True(t, early)
+	rows, early = scan(`{"m":{"$lte":1}}`, "-m", 3, 30)
+	assert.Equal(t, 41.0, rows)
+	assert.True(t, early)
+	// The whole index: nothing bounds the entry past the group.
+	rows, early = scan("", "m", 3, 30)
+	assert.Equal(t, 41.0, rows)
+	assert.True(t, early)
+}
+
+// A range rated to hold a few rows is not located: the plan would cost more
+// to price than a group-wise sort of it could save (CostGroupPlan,
+// CostGroupLocate).
+func TestBuildPlan_PartialSort_SmallRangeIsNotLocated(t *testing.T) {
+	var values []any
+	var counts []int
+	for v := range 60 {
+		values, counts = append(values, v), append(counts, 2)
+	}
+	rtx, ns, sk := groupTree(t, false, values, counts)
+	mk := func(cond string) *PlanParams {
+		p := partialSortParams(120, 2, 1)
+		p.Tx = rtx
+		p.Filter = query.MustParseCondition(cond)
+		idx := &p.Indexes[0]
+		idx.Sketch, idx.Ns = sk, ns
+		idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(idx.Info, tightBounds(p.Filter, "m")), 1
+		return p
+	}
+	p := mk(`{"m":{"$gte":10,"$lt":12}}`)
+	plan := BuildPlan(p)
+	assert.NotContains(t, plan.ExplainString(), "group", plan.ExplainString())
+	assert.Empty(t, p.groupStats)
+
+	// Ten rows: a group-wise plan could save more than it costs, and less
+	// than it costs to find out.
+	p = mk(`{"m":{"$gte":10,"$lt":15}}`)
+	plan = BuildPlan(p)
+	assert.NotContains(t, plan.ExplainString(), "group", plan.ExplainString())
+	assert.Empty(t, p.groupStats)
+
+	p = mk(`{"m":{"$gte":10,"$lt":40}}`)
+	plan = BuildPlan(p)
+	assert.Contains(t, plan.String(), "TopK(1,group)", plan.ExplainString())
 }
 
 // Behind an equality prefix a group is a run of the pinned fields and the
@@ -1403,10 +1607,19 @@ func TestBuildPlan_PartialSort_EqualityPrefix(t *testing.T) {
 	idx.Info = &IndexInfo{Name: "km", FieldNames: []string{"k", "m"}, FieldPaths: [][]string{{"k"}, {"m"}}}
 	idx.Bounds, idx.PointLookup, idx.BoundFields = mustParseBounds("k", `{"k":3}`), true, 1
 	idx.SortMatchStart = 1
+	// k=3 holds 5,000 entries, in runs of five by m.
+	idx.Sketch = NewIndexSketch(DefaultSketchSize, 2)
+	k := anyenc.AppendAnyValue(nil, 3)
+	for m := range 1000 {
+		for range 5 {
+			idx.Sketch.Increment(0, k)
+			idx.Sketch.Increment(1, anyenc.AppendAnyValue(append([]byte(nil), k...), m))
+		}
+	}
 	plan := BuildPlan(params)
 	sortIter, ok := plan.Root.(*LimitIter).Source.(*SortIter)
 	require.True(t, ok, plan.String())
-	assert.Equal(t, 1, sortIter.GroupFields)
+	assert.Equal(t, 1, sortIter.GroupFields, plan.ExplainString())
 	require.NotNil(t, sortIter.Stop, plan.String())
 	assert.Equal(t, 2, sortIter.Stop.Fields)
 	assert.True(t, sortIter.Stop.Whole, "the two fields are the index's")

@@ -73,8 +73,9 @@ type sgCase struct {
 	windows [][2]uint // {limit, offset}; nil for the default set
 }
 
-// sgWindows cut a group, end on a group's last row, skip into a group, and
-// leave the tail open: without a LIMIT the rows are sorted whole.
+// sgWindows cut a group, end on a group's last row, skip into a group, leave
+// the tail open, and reach past the last row: without a LIMIT, and under one
+// the scan would read its whole range for, the rows are sorted whole.
 var sgWindows = [][2]uint{{0, 0}, {7, 0}, {5, 0}, {10, 3}, {1, 0}, {0, 4}, {600, 0}}
 
 func sgWindow(q anystore.Query, w [2]uint) anystore.Query {
@@ -102,7 +103,9 @@ func sgCheck(t *testing.T, coll anystore.Collection, docs []spDoc, tc sgCase) {
 		if w == windows[0] || w == windows[1] {
 			t.Logf("%s: %s", name, line)
 		}
-		if tc.index != "" && w[0] > 0 {
+		// A group-wise sort is planned for a scan that ends before its
+		// range does: one whose window holds every row sorts them whole.
+		if matched := len(sgWant(docs, tc.keep, tc.order, 0, 0)); tc.index != "" && w[0] > 0 && int(w[0]+w[1]) < matched {
 			assert.Contains(t, line, "IndexScan("+tc.index+")", name)
 			assert.True(t, groupWise(line), "%s: %s", name, line)
 		} else {
@@ -210,10 +213,13 @@ func TestSortGroup_CompoundIndex(t *testing.T) {
 		{sort: sortArgs("a", "-b", "name"), index: "a,b", order: func(x, y spDoc) int {
 			return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(y.b, x.b), cmp.Compare(x.name, y.name))
 		}},
-		// a pinned: the scan yields b's runs inside it.
-		{filter: fmt.Sprintf(`{"a":%d}`, pa), sort: sortArgs("b", "name"), index: "a,b", keep: keepA,
+		// a pinned: the scan yields b's runs inside it. The point holds a
+		// few rows, fewer than a group-wise plan costs to price: they are
+		// sorted whole (TestSortGroup_FetchBoundBehindAnEqualityPrefix sorts
+		// a larger point in groups).
+		{filter: fmt.Sprintf(`{"a":%d}`, pa), sort: sortArgs("b", "name"), keep: keepA,
 			order: func(x, y spDoc) int { return cmp.Or(cmp.Compare(x.b, y.b), cmp.Compare(x.name, y.name)) }},
-		{filter: fmt.Sprintf(`{"a":%d}`, pa), sort: sortArgs("-b", "name"), index: "a,b", keep: keepA,
+		{filter: fmt.Sprintf(`{"a":%d}`, pa), sort: sortArgs("-b", "name"), keep: keepA,
 			order: func(x, y spDoc) int { return cmp.Or(cmp.Compare(y.b, x.b), cmp.Compare(x.name, y.name)) }},
 		// The sort names the pinned field: one group, sorted whole.
 		{filter: fmt.Sprintf(`{"a":%d}`, pa), sort: sortArgs("a", "name"), keep: keepA,
@@ -239,8 +245,8 @@ func TestSortGroup_CompoundIndex(t *testing.T) {
 		// whole.
 		{filter: `{"b":1}`, sort: sortArgs("a", "name"), keep: func(d spDoc) bool { return d.b == 1 },
 			order: func(x, y spDoc) int { return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(x.name, y.name)) }},
-		// a pinned and a range of b: the bounds carry both.
-		{filter: fmt.Sprintf(`{"a":%d,"b":{"$gte":1}}`, pa), sort: sortArgs("b", "name"), index: "a,b",
+		// a pinned and a range of b: the bounds carry both, over a few rows.
+		{filter: fmt.Sprintf(`{"a":%d,"b":{"$gte":1}}`, pa), sort: sortArgs("b", "name"),
 			keep:  func(d spDoc) bool { return d.a == pa && d.b >= 1 },
 			order: func(x, y spDoc) int { return cmp.Or(cmp.Compare(x.b, y.b), cmp.Compare(x.name, y.name)) }},
 		// A sort that starts at the second field with the first one free.
@@ -376,6 +382,7 @@ func TestSortGroup_FetchBoundBehindAnEqualityPrefix(t *testing.T) {
 	require.NoError(t, err)
 	line := iteratorLine(t, ex)
 	require.True(t, strings.HasPrefix(line, "IndexScan(c,m)") && groupWise(line), ex.Plan)
+	assert.NotContains(t, line, "Dedup", "a proven index yields a document once")
 	pipeperf.Reset()
 	rows := collectIdsString(t, q)
 	fetched := qplannerSnapshot().Planner.FetchYields
@@ -495,10 +502,13 @@ func TestSortGroup_HeavyGroupAfterTheFirst(t *testing.T) {
 		if filter == nil {
 			assert.True(t, strings.HasPrefix(line, "FullScan"), "%s: %s\n%s", name, line, ex.Plan)
 		}
+		// Under the upper bound the heavy group is the range's last: the
+		// scan reads the range whole, and its rows are sorted whole.
 		forced := mk().IndexHint(anystore.IndexHint{IndexName: "e", Boost: 1_000_000_000})
 		ex, err = forced.Explain(ctx)
 		require.NoError(t, err, name)
-		require.True(t, groupWise(iteratorLine(t, ex)), "%s: %s", name, ex.Plan)
+		require.Contains(t, iteratorLine(t, ex), "IndexScan(e)", "%s: %s", name, ex.Plan)
+		require.Equal(t, filter == nil, groupWise(iteratorLine(t, ex)), "%s: %s", name, ex.Plan)
 		assert.Equal(t, sgFullScan(t, mk, indexes), collectIdsString(t, forced), name)
 	}
 
@@ -529,6 +539,34 @@ func TestSortGroup_OneGroup(t *testing.T) {
 	}
 }
 
+// A range that is one group is sorted whole: its scan would read the range
+// to its end, and the plan is the one it has without the group-wise sort.
+// So is a range whose predicates exclude one another.
+func TestSortGroup_OneGroupRange(t *testing.T) {
+	const n, ties = 4096, 64
+	coll, indexes := sgCollection(t, n, ties, nil, anystore.IndexInfo{Fields: []string{"m"}})
+	for _, tc := range []struct {
+		name   string
+		filter string
+		limit  uint
+		group  bool
+	}{
+		{"one group", `{"m":{"$gte":3,"$lt":4}}`, 1, false},
+		{"one group, between its neighbours", `{"m":{"$gt":2,"$lte":3}}`, 1, false},
+		{"the last group of the index", `{"m":{"$gte":63}}`, 1, false},
+		{"a limit past the range", `{"m":{"$gte":3,"$lt":5}}`, 2 * ties, false},
+		{"predicates that exclude one another", `{"m":{"$gt":5,"$lt":2}}`, 1, false},
+		{"two groups", `{"m":{"$gte":3,"$lt":5}}`, 1, true},
+	} {
+		mk := func() anystore.Query { return coll.Find(tc.filter).Sort("m", "name").Limit(tc.limit) }
+		ex, err := mk().Explain(ctx)
+		require.NoError(t, err, tc.name)
+		assert.Equal(t, tc.group, groupWise(iteratorLine(t, ex)), "%s: %s", tc.name, ex.Plan)
+		assert.Equal(t, tc.group, strings.Contains(ex.Plan, "[group]"), "%s: %s", tc.name, ex.Plan)
+		assert.Equal(t, sgFullScan(t, mk, indexes), collectIdsString(t, mk()), tc.name)
+	}
+}
+
 // Strings that continue one another across a NUL are distinct groups in
 // both byte orders: the encoding of "ab" is a prefix of that of "ab\x00c".
 func TestSortGroup_NulContinuation(t *testing.T) {
@@ -548,16 +586,19 @@ func TestSortGroup_NulContinuation(t *testing.T) {
 		for _, tc := range []struct {
 			filter any
 			sort   []any
+			ranged bool
 		}{
 			{sort: sortArgs("s", "name")},
 			{sort: sortArgs("-s", "name")},
 			{sort: sortArgs("-s", "-name")},
-			{filter: `{"s":{"$gte":"ab","$lt":"abc"}}`, sort: sortArgs("s", "name")},
-			{filter: `{"s":{"$gte":"ab","$lt":"abc"}}`, sort: sortArgs("-s", "name")},
-			{filter: `{"s":{"$gt":"ab","$lte":"ab\u0000c"}}`, sort: sortArgs("-s", "name")},
+			{filter: `{"s":{"$gte":"ab","$lt":"abc"}}`, sort: sortArgs("s", "name"), ranged: true},
+			{filter: `{"s":{"$gte":"ab","$lt":"abc"}}`, sort: sortArgs("-s", "name"), ranged: true},
+			{filter: `{"s":{"$gt":"ab","$lte":"ab\u0000c"}}`, sort: sortArgs("-s", "name"), ranged: true},
 			{filter: `{"s":{"$ne":"ab\u0000"}}`, sort: sortArgs("s", "name")},
 			{filter: `{"s":{"$ne":"ab\u0000"}}`, sort: sortArgs("-s", "-name")},
 		} {
+			matched, err := coll.Find(tc.filter).Count(ctx)
+			require.NoError(t, err)
 			for _, w := range [][2]uint{{40, 0}, {40, 130}, {1, 0}, {700, 0}} {
 				name := fmt.Sprintf("index=%s filter=%v sort=%v limit=%d offset=%d", field, tc.filter, tc.sort, w[0], w[1])
 				mk := func() anystore.Query { return sgWindow(coll.Find(tc.filter).Sort(tc.sort...), w) }
@@ -565,7 +606,12 @@ func TestSortGroup_NulContinuation(t *testing.T) {
 				ex, err := q.Explain(ctx)
 				require.NoError(t, err, name)
 				line := iteratorLine(t, ex)
-				require.True(t, groupWise(line), "%s: %s", name, line)
+				// A window that holds every row is sorted whole. So is a
+				// range the descending index rates at about its first
+				// group: the plan then reads it whole.
+				if !tc.ranged || field == "s" {
+					assert.Equal(t, int(w[0]+w[1]) < matched, groupWise(line), "%s: %s", name, line)
+				}
 				assert.Equal(t, sgFullScan(t, mk, []string{field}), collectIdsString(t, q), "%s: %s", name, line)
 			}
 		}
@@ -901,7 +947,7 @@ func TestSortGroup_NestedSorts(t *testing.T) {
 		ex, err := q.Explain(ctx)
 		require.NoError(t, err)
 		line := iteratorLine(t, ex)
-		assert.Equal(t, w[0] > 0, strings.HasPrefix(line, "IndexScan(a,b)") && groupWise(line), line)
+		assert.Equal(t, w[0] > 0 && int(w[0]+w[1]) < len(docs), strings.HasPrefix(line, "IndexScan(a,b)") && groupWise(line), line)
 		assert.Equal(t, sgWant(docs, nil, func(x, y spDoc) int {
 			return cmp.Or(cmp.Compare(x.a, y.a), cmp.Compare(y.b, x.b), cmp.Compare(x.name, y.name))
 		}, w[0], w[1]), collectIdsString(t, q), "limit=%d offset=%d", w[0], w[1])
@@ -1017,9 +1063,15 @@ func TestSortGroup_SortPathIsNotTheIndexPath(t *testing.T) {
 	coll, err := fx.CreateCollection(ctx, "path")
 	require.NoError(t, err)
 	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a.b"}}))
-	require.NoError(t, coll.Insert(ctx,
+	docs := []*anyenc.Value{
 		anyenc.MustParseJson(`{"id":"A","a":{"b":1},"a.b":9,"name":"x"}`),
-		anyenc.MustParseJson(`{"id":"Z","a":{"b":2},"a.b":0,"name":"y"}`)))
+		anyenc.MustParseJson(`{"id":"Z","a":{"b":2},"a.b":0,"name":"y"}`),
+	}
+	// Groups behind the two, by either key.
+	for i := range 600 {
+		docs = append(docs, anyenc.MustParseJson(fmt.Sprintf(`{"id":"f%03d","a":{"b":%d},"a.b":%d,"name":"n%03d"}`, i, 10+i/3, 10+i/3, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, docs...))
 	useIndex := anystore.IndexHint{IndexName: "a.b", Boost: 1_000_000_000}
 
 	literal := coll.Find(nil).Sort(&query.SortField{Field: "a.b", Path: []string{"a.b"}}, "name").Limit(1).IndexHint(useIndex)
@@ -1029,7 +1081,7 @@ func TestSortGroup_SortPathIsNotTheIndexPath(t *testing.T) {
 	assert.Equal(t, []string{"Z"}, collectIdsString(t, literal))
 
 	// The nested path is the index's.
-	nested := coll.Find(nil).Sort("a.b", "name").Limit(1).IndexHint(useIndex)
+	nested := coll.Find(nil).Sort("a.b", "name").Limit(1)
 	ex, err = nested.Explain(ctx)
 	require.NoError(t, err)
 	line := iteratorLine(t, ex)
@@ -1331,22 +1383,22 @@ func sgOpenCost(t testing.TB, q anystore.Query) (allocs, size uint64) {
 // value's group or behind it, as the bound has it: the plan prices the group
 // it reads, in both directions.
 func TestSortGroup_LongEntryEdge(t *testing.T) {
-	const heavy = 800
+	const heavy, side = 800, 800
 	fx := newFixture(t)
 	coll, err := fx.CreateCollection(ctx, "longentry")
 	require.NoError(t, err)
 	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"g"}}))
 	long := "m" + strings.Repeat("G", 5000)
 	var vals []*anyenc.Value
-	for i := range heavy + 400 {
+	for i := range heavy + 2*side {
 		g := long
 		switch {
-		case i >= heavy+200:
+		case i >= heavy+side:
 			g = fmt.Sprintf("z%04d", i) // above the long value
 		case i >= heavy:
 			g = fmt.Sprintf("a%04d", i) // below it
 		}
-		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","g":"%s","k":%d}`, i, g, 2000-i)))
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","g":"%s","k":%d}`, i, g, 4000-i)))
 	}
 	for start := 0; start < len(vals); start += 100 {
 		require.NoError(t, coll.Insert(ctx, vals[start:start+100]...))
@@ -1356,37 +1408,40 @@ func TestSortGroup_LongEntryEdge(t *testing.T) {
 		name   string
 		filter string
 		sort   []any
+		group  bool // the plan sorts in groups
 		whole  bool // the scan begins with the long value's group, and reads it whole
-		rated  bool // the plan's estimate is checked
 	}{
 		// A key read in part does not show where its group ends: the group
 		// is priced from the statistics, within what the range is rated to
-		// hold, and the range of an inclusive end is rated on its own.
-		{"backwards from an inclusive end", fmt.Sprintf(`{"g":{"$lte":"%s"}}`, long), sortArgs("-g", "k"), true, false},
-		{"backwards from an exclusive end", fmt.Sprintf(`{"g":{"$lt":"%s"}}`, long), sortArgs("-g", "k"), false, true},
+		// hold. The range under the long value is rated at less than that
+		// group, so its scan is priced to read it whole, and sorts whole.
+		{"backwards from an inclusive end", fmt.Sprintf(`{"g":{"$lte":"%s"}}`, long), sortArgs("-g", "k"), false, true},
+		{"backwards from an exclusive end", fmt.Sprintf(`{"g":{"$lt":"%s"}}`, long), sortArgs("-g", "k"), true, false},
 		{"forwards from an inclusive start", fmt.Sprintf(`{"g":{"$gte":"%s"}}`, long), sortArgs("g", "k"), true, true},
-		{"forwards from an exclusive start", fmt.Sprintf(`{"g":{"$gt":"%s"}}`, long), sortArgs("g", "k"), false, true},
+		{"forwards from an exclusive start", fmt.Sprintf(`{"g":{"$gt":"%s"}}`, long), sortArgs("g", "k"), true, false},
 	} {
 		mk := func() anystore.Query { return coll.Find(tc.filter).Sort(tc.sort...).Limit(1) }
 		q := mk().IndexHint(anystore.IndexHint{IndexName: "g", Boost: 1_000_000_000})
 		ex, err := q.Explain(ctx)
 		require.NoError(t, err, tc.name)
-		require.True(t, groupWise(iteratorLine(t, ex)), "%s: %s", tc.name, ex.Plan)
+		require.Equal(t, tc.group, groupWise(iteratorLine(t, ex)), "%s: %s", tc.name, ex.Plan)
 		pipeperf.Reset()
 		got := collectIdsString(t, q)
 		fetched := qplannerSnapshot().Planner.FetchYields
 		assert.Equal(t, sgFullScan(t, mk, []string{"g"}), got, tc.name)
-		if tc.whole {
+		switch {
+		case !tc.group:
+			assert.Equal(t, uint64(heavy+side), fetched, tc.name)
+		case tc.whole:
 			assert.Equal(t, uint64(heavy), fetched, tc.name)
-		} else {
+		default:
 			assert.LessOrEqual(t, fetched, uint64(2), tc.name)
 		}
-		for _, est := range estRows(t, ex, "(g)") {
-			switch {
-			case !tc.rated:
-			case tc.whole:
-				assert.GreaterOrEqual(t, est, float64(heavy)/2, "%s: %s", tc.name, ex.Plan)
-			default:
+		for _, est := range estRows(t, ex, "(g)[group]") {
+			if tc.whole {
+				// The mean group of an entry.
+				assert.GreaterOrEqual(t, est, float64(heavy*heavy/(heavy+2*side)), "%s: %s", tc.name, ex.Plan)
+			} else {
 				assert.LessOrEqual(t, est, 4.0, "%s: %s", tc.name, ex.Plan)
 			}
 		}
@@ -1398,41 +1453,42 @@ func TestSortGroup_LongEntryEdge(t *testing.T) {
 // padded as the scan pads it.
 func TestSortGroup_PlanCopiesNoBounds(t *testing.T) {
 	const n = 4000
-	scalar, _ := sgCollection(t, n, 1, nil, anystore.IndexInfo{Fields: []string{"m"}})
+	// Half the values sort under a megabyte of "a", and half above it.
+	coll, _ := sgCollection(t, n, 1, func(i int) string {
+		if i%2 == 0 {
+			return fmt.Sprintf(`,"s":"A%04d"`, i)
+		}
+		return fmt.Sprintf(`,"s":"b%04d"`, i)
+	}, anystore.IndexInfo{Fields: []string{"s"}})
 	megabyte := strings.Repeat("a", 1<<20)
-	long := `{"m":{"$gte":"` + megabyte + `","$lt":"zz"}}`
-	longEnd := `{"m":{"$lte":"` + megabyte + `"}}`
-	// The candidate priced and not chosen: the full scan runs.
-	rejected := anystore.IndexHint{IndexName: "m", Boost: -1_000_000_000}
+	from := `{"s":{"$gte":"` + megabyte + `"}}`
+	upTo := `{"s":{"$lte":"` + megabyte + `"}}`
+	rejected := anystore.IndexHint{IndexName: "s", Boost: -1_000_000_000}
 	for _, tc := range []struct {
-		name string
-		q    anystore.Query
+		name    string
+		q       anystore.Query
+		located bool
+		copies  int // megabytes the open copies
 	}{
-		{"a long bound", scalar.Find(long).Sort("m", "name").Limit(1)},
-		{"a long end", scalar.Find(longEnd).Sort("m", "name").Limit(1).IndexHint(rejected)},
+		// A start is seeked as it is, in either direction.
+		{"left at the long start", coll.Find(from).Sort("-s", "name").Limit(1), true, 0},
+		{"entered at the long start", coll.Find(from).Sort("s", "name").Limit(1), true, 0},
+		// An end is padded by the scan that runs, and where the candidate
+		// is located when the scan enters at it.
+		{"entered at the long end", coll.Find(upTo).Sort("-s", "name").Limit(1), true, 2},
+		{"left at the long end", coll.Find(upTo).Sort("s", "name").Limit(1), true, 1},
+		// A candidate that cannot win is not located, and copies nothing.
+		{"not located", coll.Find(upTo).Sort("-s", "name").Limit(1).IndexHint(rejected), false, 0},
 	} {
 		ex, err := tc.q.Explain(ctx)
 		require.NoError(t, err, tc.name)
-		require.NotEmpty(t, estRows(t, ex, "IndexScan(m)"), "%s: the candidate is priced\n%s", tc.name, ex.Plan)
+		assert.Equal(t, tc.located, len(estRows(t, ex, "(s)[group]")) > 0, "%s: %.2000s", tc.name, ex.Plan)
 		allocs, size := sgOpenCost(t, tc.q)
 		t.Logf("%s: %d allocations, %d bytes", tc.name, allocs, size)
-		// A copy of the long bound is its megabyte.
 		assert.Less(t, allocs, uint64(500), tc.name)
-		assert.Less(t, size, uint64(1<<18), tc.name)
+		assert.GreaterOrEqual(t, size, uint64(tc.copies)<<20, tc.name)
+		assert.Less(t, size, uint64(tc.copies)<<20+1<<18, tc.name)
 	}
-	// Read backwards the scan enters at the long end, and that one is padded
-	// where the candidate is located: once to price it, and once for the
-	// scan it then runs. A candidate that cannot win is not located, and
-	// copies nothing.
-	entry := scalar.Find(longEnd).Sort("-m", "name").Limit(1)
-	allocs, size := sgOpenCost(t, entry)
-	t.Logf("a long entry end: %d allocations, %d bytes", allocs, size)
-	assert.Less(t, allocs, uint64(500))
-	assert.Greater(t, size, uint64(1<<20))
-	assert.Less(t, size, uint64(4<<20))
-	allocs, size = sgOpenCost(t, scalar.Find(longEnd).Sort("-m", "name").Limit(1).IndexHint(rejected))
-	t.Logf("a long entry end, not located: %d allocations, %d bytes", allocs, size)
-	assert.Less(t, size, uint64(1<<18))
 }
 
 // ownCond is a filter of the caller's own: a condition under another type.

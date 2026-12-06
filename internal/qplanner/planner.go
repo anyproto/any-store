@@ -71,6 +71,7 @@ type Plan struct {
 	Cost      float64 // computed cost
 	IndexName string  // name of the index used (empty for full scan)
 	Ordered   bool    // the index's ordered-channel candidate was chosen (CBOIndex.Ordered)
+	Grouped   bool    // the candidate was chosen as its group-wise plan ([group])
 
 	Explain ExplainInfo // rich explain data
 
@@ -143,18 +144,18 @@ func (p *Plan) ExplainString() string {
 	return sb.String()
 }
 
-// formatGroupScanDetails is formatScanDetails for a scan under a LIMIT that
-// feeds a group-wise sort of cost sortCost. One that tests filter fields on
-// the index key (covered) reads its entries in sequence and fetches the
-// share coverSel of them.
-func formatGroupScanDetails(scanRows, fetchCost, sortCost float64, covered bool, coverSel float64) string {
-	label, read, fetched := "seek", CostIndexSeek, scanRows
-	if covered {
-		label, read, fetched = "read", CostSeqRead, scanRows*coverSel
+// formatGroupDetails returns the cost formula of a [group] plan: reads
+// steps into the index (seeks, or read: sequential steps), the rows fetched
+// and filtered, the entry that ends the scan, the sort of the groups, and
+// what a group-wise plan costs before it saves a row (CostGroupPlan).
+func formatGroupDetails(label string, reads, rows, fetched, fetchCost, sortCost float64) string {
+	read := CostIndexSeek
+	if label == "read" {
+		read = CostSeqRead
 	}
-	total := (scanRows * read) + (fetched * fetchCost) + (scanRows * CostFilter) + sortCost
-	return fmt.Sprintf("%.0f×%s(%g) + %.0f×fetch(%g) + %.0f×filter(%g) + sort=%.1f [limit-optimized] = %.1f",
-		scanRows, label, read, fetched, fetchCost, scanRows, CostFilter, sortCost, total)
+	total := (reads * read) + (fetched * fetchCost) + (rows * CostFilter) + CostSeqRead + sortCost + CostGroupPlan
+	return fmt.Sprintf("%.0f×%s(%g) + %.0f×fetch(%g) + %.0f×filter(%g) + 1×read(%g) + sort=%.1f + group(%g) [limit-optimized] = %.1f",
+		reads, label, read, fetched, fetchCost, rows, CostFilter, CostSeqRead, sortCost, float64(CostGroupPlan), total)
 }
 
 // formatFullScanDetails returns a cost formula string for a full scan plan.
@@ -256,6 +257,13 @@ type PlanParams struct {
 	// source and ignores all other indexes. Filter (the residual, minus the
 	// $text clause) and Sorter still apply as downstream stages.
 	Fts *FtsQuerySpec
+
+	// ScalarProof, when set, reads whether an index holds one entry per
+	// document in the plan's snapshot (the query layer's isScalarProven).
+	// The plan asks it for a candidate of a group-wise sort that carries no
+	// proof of its own, and only once that candidate may be chosen
+	// (groupProven).
+	ScalarProof func(*IndexInfo) bool
 
 	// groupStats memoizes groupStat per candidate. Planner-internal.
 	groupStats []groupStat
@@ -380,12 +388,18 @@ type CBOIndex struct {
 // candidateName is the Explain name of this candidate: kind(index) for the
 // primary, kind(index)[ordered] for the index's ordered-channel candidate.
 func (idx *CBOIndex) candidateName(kind string) string {
-	return candidateName(kind, idx.Info.Name, idx.Ordered)
+	return candidateName(kind, idx.Info.Name, idx.Ordered, false)
 }
 
-func candidateName(kind, index string, ordered bool) string {
-	if ordered {
+// candidateName names a candidate: kind(index), with [ordered] for the
+// index's ordered-channel candidate, or [group] for the plan that sorts the
+// candidate's rows in groups.
+func candidateName(kind, index string, ordered, grouped bool) string {
+	switch {
+	case ordered:
 		return kind + "(" + index + ")[ordered]"
+	case grouped:
+		return kind + "(" + index + ")[group]"
 	}
 	return kind + "(" + index + ")"
 }
@@ -398,7 +412,7 @@ func (p *Plan) chosenCandidateName() string {
 	case "FullScan":
 		return p.Name
 	case "IndexSeek", "IndexScan":
-		return candidateName(p.Name, p.IndexName, p.Ordered)
+		return candidateName(p.Name, p.IndexName, p.Ordered, p.Grouped)
 	}
 	return ""
 }
@@ -593,15 +607,21 @@ func buildPlan(params *PlanParams) *Plan {
 		fieldSelectivity = fieldSelBuf[:nFieldSel]
 	}
 
-	// Candidates that feed a group-wise sort are priced in a second round,
-	// after all the others. One that cannot cost less than the best of those
-	// (ceiling) is priced at the default group size, without a read of its
-	// index or its sketch, and is not chosen: the plan is then the one it is
-	// without it.
+	// The first round prices every candidate with its rows sorted whole. A
+	// candidate that can feed a group-wise sort is priced again in a second
+	// round, as that plan ([group]), against the best cost of the first
+	// (ceiling): only where the entries its limit needs, with what a
+	// group-wise plan costs before it saves one (CostGroupPlan) and what
+	// pricing it costs this plan either way (CostGroupLocate), cost less is
+	// its proof read and its scan located on the index (groupScan), and it
+	// is a candidate only when that scan is found to end before its range
+	// does. A plan that reads the range whole sorts it no cheaper in groups
+	// than at once.
 	rounds, ceiling := 1, 0.0
 	if groupWise {
 		rounds = 2
 	}
+	bestGrouped := false
 	for round := range rounds {
 		groupRound := round == 1
 		if groupRound {
@@ -611,7 +631,7 @@ func buildPlan(params *PlanParams) *Plan {
 		// ---- Plan B: Index Seek (Filtering Priority) ----
 		for i := range params.Indexes {
 			idx := &params.Indexes[i]
-			if (idx.GroupFields > 0) != groupRound {
+			if groupRound && (idx.GroupFields == 0 || !needSort || params.Limit <= 0) {
 				continue
 			}
 			if len(idx.Bounds) == 0 && !PresenceScan(idx, params.Filter) {
@@ -683,12 +703,12 @@ func buildPlan(params *PlanParams) *Plan {
 			// LimitIter to see limit matches (the credit FullScan gets through
 			// fullScanEffective, the logic Plan C applies), after the stretch an
 			// ordered candidate walks before its first possible match
-			// (orderedLeadIn). An index that orders part of the sort stops as
-			// well, at the end of the group that holds the last of those rows
-			// (groupScan): gateGroupSort leaves such a candidate only to a plan
-			// that reaches this branch.
-			grouped := needSort && idx.GroupFields > 0
-			group, located := 0.0, true
+			// (orderedLeadIn). In the second round an index that orders part of
+			// the sort stops as well, at the end of the group that holds the
+			// last of those rows (groupScan): gateGroupSort leaves such a
+			// candidate only to a plan that reaches this branch.
+			grouped := groupRound
+			group, edge := 0.0, 0.0
 			if params.Limit > 0 && (!needSort || idx.ExactSort || grouped) && !isCovering && !presenceCount {
 				scanSel := pTotal / idxSel
 				if scanSel > 1.0 {
@@ -700,20 +720,28 @@ func buildPlan(params *PlanParams) *Plan {
 				s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel
 				if grouped {
 					// The scan reads the limit's entries at least, or all of its
-					// range. A candidate that cannot cost less than the best of
-					// the other plans at that is not located on its index, and
-					// not chosen.
+					// range.
 					floor := max(min(s, e), 1)
-					located = (nSeeks*CostIndexSeek)+(floor*fetchCost)+(floor*CostFilter)-float64(hintBoosts[idx.Info.Name]) < ceiling
-					s, group = groupScan(params, idx, s, e, located)
+					least := (nSeeks * CostIndexSeek) + (floor * fetchCost) + (floor * CostFilter)
+					var early bool
+					if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= ceiling || !params.groupProven(idx) {
+						continue
+					}
+					if s, group, early = groupScan(params, idx, s, e); !early {
+						continue
+					}
+					// The entry that ends the scan is read and not fetched.
+					s, edge = s-1, CostSeqRead
 				} else if s > e {
 					s = e
 				}
 				if s < 1 {
 					s = 1
 				}
-				seekCost = (nSeeks * CostIndexSeek) + (s * fetchCost) + (s * CostFilter)
+				seekCost = (nSeeks * CostIndexSeek) + (s * fetchCost) + (s * CostFilter) + edge
 				rows, walkRows = s, 0
+			} else if grouped {
+				continue
 			}
 
 			seekSortCost := 0.0
@@ -724,6 +752,7 @@ func buildPlan(params *PlanParams) *Plan {
 					// group at a time.
 					pass := filteredYield / e
 					seekSortCost = min(seekSortCost, groupSortCost(rows*pass, group*pass, topK))
+					seekCost += CostGroupPlan
 				}
 				seekCost += seekSortCost
 			}
@@ -737,16 +766,18 @@ func buildPlan(params *PlanParams) *Plan {
 			if collectExplain {
 				seekNS, seekE, seekFetchCost, seekSC, seekWalk := nSeeks, rows, fetchCost, seekSortCost, walkRows
 				candidates = append(candidates, CandidatePlan{
-					Name:    idx.candidateName("IndexSeek"),
+					Name:    candidateName("IndexSeek", idx.Info.Name, idx.Ordered, grouped),
 					Cost:    seekCost,
 					EstRows: rows,
-					details: func() string { return formatSeekDetails(seekNS, seekE, seekFetchCost, seekSC, seekWalk) },
+					details: func() string {
+						if grouped {
+							return formatGroupDetails("seek", seekNS, seekE, seekE, seekFetchCost, seekSC)
+						}
+						return formatSeekDetails(seekNS, seekE, seekFetchCost, seekSC, seekWalk)
+					},
 				})
 			}
 
-			if !located {
-				continue
-			}
 			isBetter := seekCost < bestCost
 			if !isBetter && seekCost == bestCost {
 				// Tie-breaking: prefer index seek over full scan, unique over
@@ -776,7 +807,7 @@ func buildPlan(params *PlanParams) *Plan {
 			if isBetter {
 				bestCost = seekCost
 				bestPlanName = "IndexSeek"
-				bestIndex = idx
+				bestIndex, bestGrouped = idx, grouped
 			}
 		}
 
@@ -787,8 +818,8 @@ func buildPlan(params *PlanParams) *Plan {
 		if needSort {
 			for i := range params.Indexes {
 				idx := &params.Indexes[i]
-				grouped := idx.GroupFields > 0
-				if (!idx.ExactSort && !grouped) || grouped != groupRound {
+				grouped := groupRound
+				if (grouped && idx.GroupFields == 0) || (!grouped && !idx.ExactSort) {
 					continue
 				}
 				// Same sparse-completeness gate as Plan B: a sparse index that omits
@@ -842,7 +873,7 @@ func buildPlan(params *PlanParams) *Plan {
 
 				var scanCost float64
 				var scanRows float64
-				group, located := 0.0, true
+				group, edge := 0.0, 0.0
 				if params.Limit > 0 {
 					// With LIMIT: expected rows to scan = LIMIT / scanSel entries per
 					// matching document, after an ordered candidate's lead-in,
@@ -850,14 +881,21 @@ func buildPlan(params *PlanParams) *Plan {
 					// end of the group that holds the last of them (groupScan).
 					s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel*entriesPerDoc
 					if grouped {
-						// As in Plan B: not located where it cannot win.
+						// As in Plan B: located only where it can win.
 						floor := max(min(s, scanPopulation), 1)
 						least := (floor * CostIndexSeek) + (floor * fetchCost) + (floor * CostFilter)
 						if len(coverFilters) > 0 {
 							least = (floor * CostSeqRead) + (floor * coverSel * fetchCost) + (floor * CostFilter)
 						}
-						located = least-float64(hintBoosts[idx.Info.Name]) < ceiling
-						s, group = groupScan(params, idx, s, scanPopulation, located)
+						var early bool
+						if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= ceiling || !params.groupProven(idx) {
+							continue
+						}
+						if s, group, early = groupScan(params, idx, s, scanPopulation); !early {
+							continue
+						}
+						// As in Plan B: the entry that ends the scan is read alone.
+						s, edge = s-1, CostSeqRead
 					} else if s > scanPopulation {
 						s = scanPopulation
 					}
@@ -867,10 +905,12 @@ func buildPlan(params *PlanParams) *Plan {
 					scanRows = s
 					if len(coverFilters) > 0 {
 						// Covering filter: sequential index reads + fetch only matching docs
-						scanCost = (s * CostSeqRead) + (s * coverSel * fetchCost) + (s * CostFilter)
+						scanCost = (s * CostSeqRead) + (s * coverSel * fetchCost) + (s * CostFilter) + edge
 					} else {
-						scanCost = (s * CostIndexSeek) + (s * fetchCost) + (s * CostFilter)
+						scanCost = (s * CostIndexSeek) + (s * fetchCost) + (s * CostFilter) + edge
 					}
+				} else if grouped {
+					continue
 				} else {
 					// Without LIMIT: scan all docs in the index range (no sort penalty)
 					scanRows = scanPopulation
@@ -888,7 +928,7 @@ func buildPlan(params *PlanParams) *Plan {
 				if grouped {
 					pass := scanSel / entriesPerDoc
 					scanSortCost = groupSortCost(scanRows*pass, group*pass, topK)
-					scanCost += scanSortCost
+					scanCost += scanSortCost + CostGroupPlan
 				}
 
 				// Apply index hint boost
@@ -900,21 +940,21 @@ func buildPlan(params *PlanParams) *Plan {
 					scanSR, scanFC, scanHL, scanSC := scanRows, fetchCost, params.Limit > 0, scanSortCost
 					covered, scanCS := len(coverFilters) > 0, coverSel
 					candidates = append(candidates, CandidatePlan{
-						Name:    idx.candidateName("IndexScan"),
+						Name:    candidateName("IndexScan", idx.Info.Name, idx.Ordered, grouped),
 						Cost:    scanCost,
 						EstRows: scanRows,
 						details: func() string {
 							if grouped {
-								return formatGroupScanDetails(scanSR, scanFC, scanSC, covered, scanCS)
+								if covered {
+									return formatGroupDetails("read", scanSR, scanSR, scanSR*scanCS, scanFC, scanSC)
+								}
+								return formatGroupDetails("seek", scanSR, scanSR, scanSR, scanFC, scanSC)
 							}
 							return formatScanDetails(scanSR, scanFC, scanHL)
 						},
 					})
 				}
 
-				if !located {
-					continue
-				}
 				isBetter := scanCost < bestCost
 				if !isBetter && scanCost == bestCost &&
 					bestPlanName == "IndexScan" && bestIndex != nil {
@@ -926,9 +966,20 @@ func buildPlan(params *PlanParams) *Plan {
 				if isBetter {
 					bestCost = scanCost
 					bestPlanName = "IndexScan"
-					bestIndex = idx
+					bestIndex, bestGrouped = idx, grouped
 				}
 			}
+		}
+	}
+
+	// The chosen candidate sorts in groups only as the [group] plan: its
+	// index is then proven scalar (groupProven), and otherwise its chain is
+	// the one it has without the group-wise sort.
+	if bestIndex != nil {
+		if bestGrouped {
+			bestIndex.ScalarProven = true
+		} else {
+			bestIndex.GroupFields = 0
 		}
 	}
 
@@ -971,6 +1022,7 @@ func buildPlan(params *PlanParams) *Plan {
 		Cost:      bestCost,
 		IndexName: indexName,
 		Ordered:   bestIndex != nil && indexName != "" && bestIndex.Ordered,
+		Grouped:   bestIndex != nil && indexName != "" && bestGrouped,
 		Explain: ExplainInfo{
 			TotalDocs:   params.TotalDocs,
 			Selectivity: pTotal,

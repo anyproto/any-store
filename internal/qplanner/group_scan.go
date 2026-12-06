@@ -32,11 +32,12 @@ func groupSortCost(n, g, topK float64) float64 {
 //   - the filter holds no filter of the caller's own (query.HasCustomFilter),
 //     whose bounds come in no particular order;
 //   - the query has no $text or $knn clause and no primary-key bounds;
-//   - the candidate qualifies (GroupSortCandidate), over an index proven to
-//     hold one entry per document (ScalarProven): a document is then met
-//     once, at the entry its sort key is built from.
+//   - the candidate qualifies (GroupSortCandidate).
 //
-// It reports whether a candidate is left that does.
+// It reports whether a candidate is left that does. The plan sorts one in
+// groups only over an index proven to hold one entry per document
+// (groupProven): a document is then met once, at the entry its sort key is
+// built from. That proof is read last, for a candidate the plan may choose.
 func gateGroupSort(params *PlanParams) (groupWise bool) {
 	checked, ok := false, false
 	var fields []query.SortField
@@ -53,7 +54,7 @@ func gateGroupSort(params *PlanParams) (groupWise bool) {
 				fields = params.sortFields()
 			}
 		}
-		if !ok || !idx.ScalarProven || !GroupSortCandidate(idx, fields, params.Filter) {
+		if !ok || !GroupSortCandidate(idx, fields, params.Filter) {
 			idx.GroupFields = 0
 			continue
 		}
@@ -62,19 +63,51 @@ func gateGroupSort(params *PlanParams) (groupWise bool) {
 	return groupWise
 }
 
+// groupProven reports whether a scan of the candidate yields the filter's
+// rows, once each: its bounds are the intersection of the filter's
+// predicates (boundsMeet), and its index is proven to hold one entry per
+// document, by the proof the candidate carries or by the query layer's
+// (PlanParams.ScalarProof). Read once per candidate. A candidate keeps the
+// proof it came with: its chain without the group-wise sort is the one it
+// has in a plan that never asked.
+func (p *PlanParams) groupProven(idx *CBOIndex) bool {
+	st := p.groupStat(idx)
+	if !st.proofRead {
+		st.proofRead = true
+		st.proven = boundsMeet(idx, p.Filter) &&
+			(idx.ScalarProven || (p.ScalarProof != nil && p.ScalarProof(idx.Info)))
+	}
+	return st.proven
+}
+
+// boundsMeet reports whether the predicates the filter holds on each bound
+// field leave it a range. Several predicates on one field are carried by the
+// intersection of their bounds, which a proven index is seeked with. An
+// empty one seeks nothing: the bounds are then one predicate's, the others
+// are a residual, and the entries the scan reads are not the filter's rows.
+func boundsMeet(idx *CBOIndex, filter query.Filter) bool {
+	for _, field := range idx.Info.FieldNames[:min(idx.BoundFields, len(idx.Info.FieldNames))] {
+		if countFilterFieldPreds(filter, field) > 1 {
+			if _, empty := query.TightIndexBounds(filter, field); empty {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // GroupSortable is the part of gateGroupSort a query answers before its
 // candidates are built: whether a query with this limit, sorter, filter and
-// primary-key bounds can sort in groups at all. The query layer reads an
-// index's scalar proof for a partial match only when it can, and the
-// candidate qualifies (GroupSortCandidate): a proof read for another
-// candidate would change that candidate's chain.
+// primary-key bounds can sort in groups at all. The query layer leaves a
+// partial match its group fields only when it can, and the candidate
+// qualifies (GroupSortCandidate).
 func GroupSortable(limit int, sorter query.Sort, filter query.Filter, idBounds query.Bounds) bool {
 	return limit > 0 && sorter != nil && len(idBounds) == 0 && StandardSort(sorter) &&
 		!query.HasCustomFilter(filter)
 }
 
-// GroupSortCandidate reports whether a scan of the candidate, over an index
-// proven scalar, serves a group-wise sort by the first GroupFields of
+// GroupSortCandidate reports whether a scan of the candidate, once its index
+// is proven scalar, serves a group-wise sort by the first GroupFields of
 // fields, the sort's:
 //
 //   - the index orders that run and no more of the sort (a partial match);
@@ -87,8 +120,9 @@ func GroupSortable(limit int, sorter query.Sort, filter query.Filter, idBounds q
 //     lookup yields them in bound order. One point that pins every grouping
 //     field leaves one group, and so do bounds that reach a field behind
 //     them: its sort is the whole sort;
-//   - its bounds are one range or two, the pieces of a $ne: a scan of more
-//     pays a seek for each, which the plan does not charge;
+//   - its bounds are one range or two (the pieces of a $ne, a range under
+//     each of two $in values): a scan of more pays a seek for each, which
+//     the plan does not charge;
 //   - the index is not a sparse one over a path through objects, whose order
 //     the proof does not settle (see gateCandidate in the query layer), and a
 //     sparse index holds every document filter can match
@@ -120,7 +154,8 @@ func GroupSortCandidate(idx *CBOIndex, fields []query.SortField, filter query.Fi
 // predicates whose bounds are their exact image (filterFieldsCoveredBy), and
 // reads the document along that index field's own path (keysOnPaths), or the
 // filter asks for nothing but the presence of the fields of a sparse index
-// the scan reads whole.
+// the scan reads whole. Predicates on one field that exclude one another are
+// told apart where the candidate is priced (boundsMeet).
 func boundsCarryFilter(idx *CBOIndex, filter query.Filter) bool {
 	if filter == nil || isAllFilter(filter) {
 		return true
@@ -180,32 +215,36 @@ func keysOnPaths(f query.Filter, paths [][]string) bool {
 // the range of one point, that the sketch rates to hold no more than the
 // need is read whole wherever its groups end, and nothing is located for it;
 // a range between two values is rated by interpolation, and is located all
-// the same: it holds what the probe meets of it. A candidate the plan cannot
-// choose (locate is false) reads neither the tree nor the sketch: the
-// default group prices it, for the report. A need the probe
+// the same: it holds what the probe meets of it. A need the probe
 // follows only part of the way, to entryWalk or the end of its budget, is
 // located that far and the rest priced from the sketch: whole groups of the
 // mean size without the fullest bucket, and that bucket whole unless the
 // located group falls in it. The heaviest group may begin where the count
 // ended, and a scan priced without it would read it at random where a full
 // scan reads the collection in sequence.
-func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64, locate bool) (rows, group float64) {
+//
+// early says the scan ends before its range does, at the first entry of the
+// next group, read and not fetched: the probe met that entry, or rows is
+// less than the range is rated to hold. A scan the probe followed to the end
+// of its range is not early, whatever the range was rated at.
+func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64) (rows, group float64, early bool) {
 	pop = max(pop, 1)
 	groupEnd := idx.SortMatchStart + int(idx.GroupFields)
-	whole := func(g float64) (float64, float64) {
+	whole := func(g float64) (float64, float64, bool) {
 		g = min(max(g, 1), pop)
-		return min(math.Ceil(need/g)*g+1, pop), g
+		rows := math.Ceil(need/g)*g + 1
+		return min(rows, pop), g, rows < pop
 	}
 	unknown := max(float64(11-groupEnd), 5)
 	switch {
 	case idx.Info.Unique && groupEnd >= len(idx.Info.FieldNames):
 		// A unique full key is one entry.
 		return whole(1)
-	case idx.Sketch == nil || !locate:
+	case idx.Sketch == nil:
 		return whole(unknown)
 	}
-	st := params.groupStat(idx, min(groupEnd, idx.Sketch.NumLevels())-1)
-	if !st.profiled {
+	st := params.groupStat(idx)
+	if !st.profile(idx, min(groupEnd, idx.Sketch.NumLevels())-1) {
 		return whole(unknown)
 	}
 	prof := &st.prof
@@ -219,12 +258,12 @@ func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64, locate bool
 	case !m.measured:
 		return whole(prof.Mean)
 	case m.ended:
-		return min(m.entries, pop), min(max(m.group, 1), pop)
+		return min(m.entries, pop), min(max(m.group, 1), pop), false
 	case m.open:
-		return pop, min(max(prof.Mean, 1), pop)
+		return pop, min(max(prof.Mean, 1), pop), false
 	case m.rest <= 0:
 		// What was counted on the tree holds the need.
-		return min(m.entries+1, pop), min(max(m.group, 1), pop)
+		return min(m.entries+1, pop), min(max(m.group, 1), pop), m.beyond || m.entries+1 < pop
 	}
 	// The scan may read on behind the located group: the sketch's upper
 	// bound on that group does not show that it ends the scan. Whole mean
@@ -236,7 +275,7 @@ func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64, locate bool
 	if !m.fullest {
 		rows += prof.Max
 	}
-	return min(rows, pop), min(max(m.group, mean), pop)
+	return min(rows, pop), min(max(m.group, mean), pop), rows < pop
 }
 
 const (
@@ -550,17 +589,21 @@ func (p *groupProbe) spanCount(lo []byte, loIncl bool, hi []byte, hiIncl bool) (
 	return min(moved+1, groupCount), !ended, nil
 }
 
-// groupStat is what groupScan reads for one candidate: the profile of the
-// level its groups are counted at, and where its scan stops for a need.
-// Memoized for the plan (PlanParams.groupStat): the seek and the scan of one
-// index mostly ask for the same need.
+// groupStat is what the plan reads for one candidate of a group-wise sort:
+// whether its scan yields the filter's rows once each (groupProven), the
+// profile of the level its groups are counted at, and where its scan stops
+// for a need. Memoized for the plan (PlanParams.groupStat): the seek and the
+// scan of one index mostly ask for the same need.
 type groupStat struct {
-	idx      *CBOIndex
-	profiled bool // prof is set: the level has statistics
-	prof     GroupProfile
-	located  bool // loc answers need
-	need     float64
-	loc      groupRead
+	idx       *CBOIndex
+	proofRead bool // proven is set
+	proven    bool // groupProven's answer
+	profRead  bool // the profile was asked for
+	profiled  bool // prof is set: the level has statistics
+	prof      GroupProfile
+	located   bool // loc answers need
+	need      float64
+	loc       groupRead
 }
 
 // groupRead is where a group-wise scan stops for a LIMIT, as located on the
@@ -568,6 +611,7 @@ type groupStat struct {
 type groupRead struct {
 	measured bool    // false without a read tx or the index's tree, and on a read error
 	ended    bool    // the scan's range holds no more than entries
+	beyond   bool    // an entry of the range was met behind the group located
 	open     bool    // the budget was spent before the scan's first entry was read: nothing is located
 	fullest  bool    // the last group falls in the level's fullest bucket
 	entries  float64 // read through the end of the group of the entry located, at the sketch's upper bound where the group was too long to count
@@ -577,18 +621,25 @@ type groupRead struct {
 	seen     float64 // entries of the scan's range the probe met: the range holds that many
 }
 
-// groupStat returns the candidate's memoized group statistics, reading the
-// profile on first use.
-func (p *PlanParams) groupStat(idx *CBOIndex, level int) *groupStat {
+// groupStat returns the candidate's memoized group statistics.
+func (p *PlanParams) groupStat(idx *CBOIndex) *groupStat {
 	for i := range p.groupStats {
 		if p.groupStats[i].idx == idx {
 			return &p.groupStats[i]
 		}
 	}
 	p.groupStats = append(p.groupStats, groupStat{idx: idx})
-	st := &p.groupStats[len(p.groupStats)-1]
-	st.prof, st.profiled = idx.Sketch.GroupProfile(level)
-	return st
+	return &p.groupStats[len(p.groupStats)-1]
+}
+
+// profile reads the sketch's profile of level, once, and reports whether the
+// level has statistics.
+func (st *groupStat) profile(idx *CBOIndex, level int) bool {
+	if !st.profRead {
+		st.profRead = true
+		st.prof, st.profiled = idx.Sketch.GroupProfile(level)
+	}
+	return st.profiled
 }
 
 // read locates where the candidate's scan stops for need, once per need.
@@ -861,18 +912,32 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, group
 		return c < 0 || (c == 0 && pHiIncl)
 	}
 	behind, behindMore := 0, true
+	// beyond says the walk met an entry of the bound past the group, and
+	// final that it read the group to its end, in the scan's last bound,
+	// and met none: the first entry past a group is among those a walk that
+	// ends there reads.
+	beyond, final := false, false
 	if !p.spent() {
 		if !onKey {
 			if err := p.cur.Seek(key); err != nil {
 				return groupRead{}
 			}
 		}
+		b := scanBound(found)
+		along := func(k []byte) bool {
+			if within(k) {
+				return true
+			}
+			beyond = beyond || len(b) == 0 || p.within(b, k)
+			return false
+		}
 		// One entry past groupCount tells that many from more.
-		moved, _, ended, pos, err := p.advance(key, groupCount+1, reverse, within, p.walkBuf[:0])
+		moved, _, ended, pos, err := p.advance(key, groupCount+1, reverse, along, p.walkBuf[:0])
 		if err != nil {
 			return groupRead{}
 		}
 		behind, behindMore = min(moved, groupCount), !ended
+		final = ended && !beyond && found == n-1
 		if !counted && !p.spent() {
 			// Back onto the entry, then against the scan to the piece's
 			// first: the cursor is at hand, and no seek is paid.
@@ -948,16 +1013,21 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, group
 	if err := priorOf(); err != nil {
 		return groupRead{}
 	}
+	seen := walked + tree
+	if beyond {
+		seen++
+	}
 	return groupRead{
 		measured: true,
-		// The cut pieces ran through the scan's last bound: nothing
-		// follows the group.
-		ended:   in == n && !whole,
+		// The cut pieces ran through the scan's last bound, or the group
+		// is the last of the range: nothing follows it.
+		ended:   (in == n && !whole) || final,
+		beyond:  beyond,
 		fullest: fullest,
 		entries: float64(walked) + after,
 		rest:    short - float64(tree),
 		tail:    max(short-least, 0),
 		group:   float64(headLo+priorLo) + 1 + after,
-		seen:    float64(walked + tree),
+		seen:    float64(seen),
 	}
 }

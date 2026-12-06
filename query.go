@@ -498,6 +498,19 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 	groupSort := !opts.countOnly && (opts.forWrite || !btx.IsWriteTx()) &&
 		qplanner.GroupSortable(int(q.limit), sorter, q.cond, idBounds)
 	cboIndexes := q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, totalDocs, sortFields, groupSort)
+	// The plan reads an index's proof for a group-wise sort itself, once the
+	// candidate may be chosen.
+	var scalarProof func(*qplanner.IndexInfo) bool
+	if groupSort && slices.ContainsFunc(cboIndexes, func(c qplanner.CBOIndex) bool { return c.GroupFields > 0 }) {
+		scalarProof = func(info *qplanner.IndexInfo) bool {
+			for _, idx := range idxs {
+				if idx.cboInfo == info {
+					return idx.isScalarProven(btx)
+				}
+			}
+			return false
+		}
+	}
 	// sorter is q.sort or nil (writeSorter), so its fields are these.
 	var planSortFields []query.SortField
 	if sorter != nil {
@@ -521,6 +534,7 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 		CountOnly:   opts.countOnly,
 		NoExplain:   !opts.wantCandidates,
 		FieldBounds: &br,
+		ScalarProof: scalarProof,
 	})
 	if opts.wantCandidates {
 		cbo = cboIndexes
@@ -1481,9 +1495,10 @@ func ratesBefore(a, b *index) bool {
 //
 // groupSort says the query can sort in groups (qplanner.GroupSortable): a
 // candidate that orders part of the sort and qualifies
-// (qplanner.GroupSortCandidate) then has its proof read, and feeds a
-// group-wise sort when it holds. Otherwise its partial match is the flag it
-// is without this, and no proof is read for it.
+// (qplanner.GroupSortCandidate) then keeps its group fields, for the plan to
+// price it as a group-wise sort once its index is proven scalar
+// (PlanParams.ScalarProof). No proof is read for it here: the candidate's
+// own chain is the one it has without that sort.
 func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.BoundsResult, idxs []*index, tx *btree.ReadTx, countOnly bool, totalDocs int, sortFields []query.SortField, groupSort bool) []qplanner.CBOIndex {
 	// One candidate per index, allocated once; the rare ordered second
 	// candidate grows it.
@@ -1514,7 +1529,7 @@ func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.Bo
 		cboIdx := q.buildCBOIndex(idx, br, sortFields, br.Lookup, maxFields)
 		wantsOrder := cboIdx.ExactSort
 		cboIdx = q.gateCandidate(cboIdx, idx, br, br.Lookup, sortFields, countOnly, totalDocs, maxFields, scalarProven)
-		if cboIdx.GroupFields > 0 && !(groupSort && qplanner.GroupSortCandidate(&cboIdx, sortFields, q.cond) && scalarProven()) {
+		if cboIdx.GroupFields > 0 && !(groupSort && qplanner.GroupSortCandidate(&cboIdx, sortFields, q.cond)) {
 			cboIdx.GroupFields = 0
 		}
 		cboIdx.ScalarProven = proven

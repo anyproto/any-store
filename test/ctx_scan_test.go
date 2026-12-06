@@ -115,7 +115,7 @@ func TestCtxScan_GroupSortPolls(t *testing.T) {
 	fx, coll := newScanFixture(t)
 	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "a", Fields: []string{"a"}}))
 	mk := func() anystore.Query {
-		return coll.Find(nil).Sort("a", "-id").Limit(scanDocs).
+		return coll.Find(nil).Sort("a", "-id").Limit(scanDocs / 2).
 			IndexHint(anystore.IndexHint{IndexName: "a", Boost: 1_000_000})
 	}
 	// The plan's own reads of the index poll the context first.
@@ -134,7 +134,7 @@ func TestCtxScan_GroupSortPolls(t *testing.T) {
 	require.ErrorIs(t, it.Err(), context.Canceled)
 	require.Positive(t, n, "the groups read before the poll trips are yielded")
 	require.Zero(t, n%(scanDocs/100), "whole groups only")
-	require.Less(t, n, scanDocs)
+	require.Less(t, n, scanDocs/2)
 	require.NoError(t, it.Close())
 	slotFree(t, fx)
 }

@@ -39,6 +39,21 @@ const (
 	// full-scan sort path.
 	CostMaterialize = 1.0
 
+	// CostGroupPlan is what a group-wise plan costs before it saves a row:
+	// the index's proof, its sketch's profile and the probe that locates the
+	// scan's end at plan time, the stop and the two keys per row at run time.
+	// Measured at 4.3 µs, against 0.6 µs for a row of a small document
+	// fetched through the index (CostDocFetch + CostFilter): seven rows. The
+	// unit is the small document's, where the work weighs most.
+	CostGroupPlan = 25.0
+
+	// CostGroupLocate is the part of CostGroupPlan the plan pays to price a
+	// group-wise candidate, chosen or not: the proof, the profile and the
+	// probe, measured at 3.6 µs. A candidate is located only where the most
+	// it could save repays that too: one that is located and loses leaves the
+	// plan it lost to that much slower.
+	CostGroupLocate = 21.0
+
 	// Full-text cost weights — calibrated against the 50k-doc fts_restrict
 	// benchmarks (≈0.9 µs per cost unit, anchored by CostDocFetch ≈ 2.7 µs
 	// for a 4 KB fetch+parse).
