@@ -350,11 +350,19 @@ build per query and carry no such guarantee.
     the document cannot hold, through a field of a scalar or a name in an
     array (`a.b` on `{"a":1}`, `items.bad.tags` on `{"items":[]}`), is a
     no-op for `$unset` and an error for `$rename`'s source, `$pop`, `$pull`
-    and `$pullAll`, as in MongoDB (`PathNotViable`). For these five, a part
-    is an index into an array only when it is decimal digits, with no sign,
-    up to 2^32−1, as MongoDB reads one: `items.+0` and `items.-0` are names,
-    so on `{"items":[[1,2]]}` a `$pull` of `items.+0` is an error and an
-    `$unset` of it changes nothing. An array operator
+    and `$pullAll`, as in MongoDB (`PathNotViable`). Across every modifier, a
+    part is an index into an array only when it is unsigned decimal digits (up
+    to 2^32−1 for the five removers, and bounded by the padding limit for
+    creators): `items.+0` and `items.-0` are names, refused on arrays by
+    `$set`, `$inc`, `$push`, `$addToSet`, `$pull`, `$pullAll`, `$pop` and
+    `$rename`'s source, and skipped by `$unset`. `$rename` additionally refuses any existing
+    array element on its source or destination path, leaving the source field
+    intact when the destination is refused. `$pull` evaluates operator objects
+    as element conditions (`$knn` is rejected) and compares plain value
+    objects key-order-insensitively (`anyencutil.Equal`), matching `$addToSet`
+    and `$pullAll`. `$pop` requires an exact `1` or `-1` (non-integer floats
+    are rejected), and `$inc` of `0` on an existing number reports no change.
+    An array operator
     (`$push`, `$addToSet`, `$pop`, `$pull`, `$pullAll`) on a field that
     holds anything else, `null` included, is an error (`$push: field 'tags'
     must be an array: …`), and `$inc` on a non-number is one too; the update

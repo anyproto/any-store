@@ -259,13 +259,13 @@ func newRenameModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 }
 
 func newPopModifier(key []byte, v *anyenc.Value) (Modifier, error) {
-	value, err := v.Int()
-	if err != nil || (value != 1 && value != -1) {
+	f, err := v.Float64()
+	if err != nil || (f != 1 && f != -1) {
 		return nil, &ParseError{Op: "$pop", Reason: "$pop must be 1 (last) or -1 (first), got " + v.String(), Err: err}
 	}
 	return modifierPop{
 		fieldPath: strings.Split(string(key), "."),
-		val:       value,
+		val:       int(f),
 	}, nil
 }
 
@@ -319,18 +319,26 @@ func newPushModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 }
 
 func newPullModifier(key []byte, v *anyenc.Value) (Modifier, error) {
-	var err error
 	pull := modifierPull{
 		fieldPath: strings.Split(string(key), "."),
 	}
 	if v.Type() == anyenc.TypeObject {
-		// An object operand is a condition, as in Mongo; a malformed one is a
-		// rejection, NOT a literal-equality fallback — a swallowed error here
-		// makes the same bytes mean different pulls across library versions.
-		if pull.filter, err = parseCompObj(v); err != nil {
+		// An object operand with operators is a field condition, as in Mongo;
+		// a malformed one is a rejection, NOT a literal-equality fallback — a
+		// swallowed error here makes the same bytes mean different pulls
+		// across library versions. Plain value objects fall through to
+		// anyencutil.Equal, matching $addToSet and $pullAll.
+		hasCompOp, f, err := parseCompObjOp(v)
+		if err != nil {
 			return nil, err
 		}
-		return pull, nil
+		if hasCompOp {
+			if ContainsSourceFilter(f) {
+				return nil, &ParseError{Op: "$knn", Reason: "$knn is not allowed under $pull"}
+			}
+			pull.filter = f
+			return pull, nil
+		}
 	}
 	pull.val = v
 	return pull, nil
