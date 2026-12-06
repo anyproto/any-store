@@ -39,6 +39,38 @@ const (
 	// full-scan sort path.
 	CostMaterialize = 1.0
 
+	// CostGroupPlan is what a group-wise plan costs before it saves a row:
+	// the index's proof and the probe that locates the scan's end at plan
+	// time, the stop and the two keys per row at run time. Calibrated on
+	// ranges of a few groups the probe counts to their end: about four rows
+	// of a small document fetched through the index (2.5 to 3 µs against
+	// 0.65 µs a row, in memory). The unit is the small document's, where
+	// the work weighs most.
+	CostGroupPlan = 16.0
+
+	// CostGroupLocate is the part of CostGroupPlan the plan pays to price a
+	// group-wise candidate, chosen or not: the proof and the probe, nearly
+	// all of it. A candidate is located only where the most it could save
+	// over the best plan so far repays that too: one that is located and
+	// loses leaves the plan it lost to that much slower.
+	CostGroupLocate = 15.0
+
+	// CostKeyPage is what an index key that spills from its leaf costs the
+	// scan that reads it, for every 4092 bytes of its length: the key is
+	// gathered from its overflow pages into a copy of its own. It is a
+	// calibrated price, not a count of the pages read. Measured where a
+	// group of documents with such keys comes first in a collection of 1024
+	// small ones: a full scan becomes the faster plan at a group size that
+	// puts 4092 bytes of key at 7.8 to 12.2, the most for the keys just
+	// longer than their leaf holds (4.1 KB) and under 10 from 6 KB on. 15
+	// leaves a margin above that for a file and for another machine, and
+	// prices the longer keys at up to 1.9 times what they cost: the plan
+	// then stays a full scan, or takes another index, where a group-wise
+	// scan of this one would be the faster.
+	// Charged to a group-wise plan alone, for the keys its scan reads
+	// (groupKeyCost).
+	CostKeyPage = 15.0
+
 	// Full-text cost weights — calibrated against the 50k-doc fts_restrict
 	// benchmarks (≈0.9 µs per cost unit, anchored by CostDocFetch ≈ 2.7 µs
 	// for a 4 KB fetch+parse).

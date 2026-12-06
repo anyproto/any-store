@@ -71,8 +71,14 @@ type Plan struct {
 	Cost      float64 // computed cost
 	IndexName string  // name of the index used (empty for full scan)
 	Ordered   bool    // the index's ordered-channel candidate was chosen (CBOIndex.Ordered)
+	Grouped   bool    // the candidate was chosen as its group-wise plan ([group])
 
 	Explain ExplainInfo // rich explain data
+
+	// CtxErr is the error of the plan's context, when a read made to price
+	// the plan met it: the plan was priced without that read, and is not to
+	// be run.
+	CtxErr error
 }
 
 // Close releases all cursor resources held by the plan's iterator chain.
@@ -136,6 +142,25 @@ func (p *Plan) ExplainString() string {
 	}
 
 	return sb.String()
+}
+
+// formatGroupDetails returns the cost formula of a [group] plan: reads
+// steps into the index (seeks, or read: sequential steps), the rows fetched
+// and filtered, the entry that ends the scan, the keys it reads that spill
+// from their leaves (keys, groupKeyCost), the sort of the groups, and what a
+// group-wise plan costs before it saves a row (CostGroupPlan).
+func formatGroupDetails(label string, reads, rows, fetched, fetchCost, sortCost, keys float64) string {
+	read := CostIndexSeek
+	if label == "read" {
+		read = CostSeqRead
+	}
+	total := (reads * read) + (fetched * fetchCost) + (rows * CostFilter) + CostSeqRead + keys + sortCost + CostGroupPlan
+	spill := ""
+	if keys > 0 {
+		spill = fmt.Sprintf(" + keys=%.1f", keys)
+	}
+	return fmt.Sprintf("%.0f×%s(%g) + %.0f×fetch(%g) + %.0f×filter(%g) + 1×read(%g)%s + sort=%.1f + group(%g) [limit-optimized] = %.1f",
+		reads, label, read, fetched, fetchCost, rows, CostFilter, CostSeqRead, spill, sortCost, float64(CostGroupPlan), total)
 }
 
 // formatFullScanDetails returns a cost formula string for a full scan plan.
@@ -237,6 +262,18 @@ type PlanParams struct {
 	// source and ignores all other indexes. Filter (the residual, minus the
 	// $text clause) and Sorter still apply as downstream stages.
 	Fts *FtsQuerySpec
+
+	// ScalarProof, when set, reads whether an index holds one entry per
+	// document in the plan's snapshot (the query layer's isScalarProven).
+	// The plan asks it for a candidate of a group-wise sort that carries no
+	// proof of its own, and only once that candidate may be chosen
+	// (groupProven).
+	ScalarProof func(*IndexInfo) bool
+
+	// groupStats memoizes groupStat per candidate. Planner-internal.
+	groupStats []groupStat
+	// ctxErr is Ctx's error, once a probe has met it (Plan.CtxErr).
+	ctxErr error
 }
 
 // sortFields returns Sorter's field list, resolved once per plan.
@@ -304,10 +341,19 @@ type CBOIndex struct {
 	sparseComplete      bool
 	sparseCompleteKnown bool
 
+	// GroupFields is the number of leading sort fields a scan of the
+	// candidate yields in order, for a group-wise sort above it
+	// (SortIter.GroupFields): the run a partial match orders
+	// (IndexSortMatchCount). BuildPlan clears it on every candidate the plan
+	// cannot sort in groups (gateGroupSort), so 0 sorts the rows whole. In
+	// the bool run's padding byte: the struct does not grow.
+	GroupFields uint8
+
 	// SortMatchStart is the index-field position where IndexSortMatch aligned
 	// the sort run (0 for a prefix match, or the equality prefix when the
 	// equality-pinned start wins). shouldReverse reads idx.Reverse[SortMatchStart]
-	// to decide forward vs reverse scan. Only load-bearing when ExactSort is true.
+	// to decide forward vs reverse scan. Load-bearing when the index provides
+	// the order: ExactSort, or GroupFields under a group-wise sort.
 	SortMatchStart int
 
 	// rangeSel is the within-index selectivity of this index's RANGE bounds,
@@ -347,12 +393,18 @@ type CBOIndex struct {
 // candidateName is the Explain name of this candidate: kind(index) for the
 // primary, kind(index)[ordered] for the index's ordered-channel candidate.
 func (idx *CBOIndex) candidateName(kind string) string {
-	return candidateName(kind, idx.Info.Name, idx.Ordered)
+	return candidateName(kind, idx.Info.Name, idx.Ordered, false)
 }
 
-func candidateName(kind, index string, ordered bool) string {
-	if ordered {
+// candidateName names a candidate: kind(index), with [ordered] for the
+// index's ordered-channel candidate, or [group] for the plan that sorts the
+// candidate's rows in groups.
+func candidateName(kind, index string, ordered, grouped bool) string {
+	switch {
+	case ordered:
 		return kind + "(" + index + ")[ordered]"
+	case grouped:
+		return kind + "(" + index + ")[group]"
 	}
 	return kind + "(" + index + ")"
 }
@@ -365,7 +417,7 @@ func (p *Plan) chosenCandidateName() string {
 	case "FullScan":
 		return p.Name
 	case "IndexSeek", "IndexScan":
-		return candidateName(p.Name, p.IndexName, p.Ordered)
+		return candidateName(p.Name, p.IndexName, p.Ordered, p.Grouped)
 	}
 	return ""
 }
@@ -399,9 +451,16 @@ func (idx *CBOIndex) fullKeyPointBound() bool {
 // BuildPlan constructs an iterator chain using the Cost-Based Optimizer.
 // It evaluates full scan, index seek, and index scan plans, then picks the cheapest.
 func BuildPlan(params *PlanParams) *Plan {
+	plan := buildPlan(params)
+	plan.CtxErr = params.ctxErr
+	return plan
+}
+
+func buildPlan(params *PlanParams) *Plan {
 	// Every path prices range candidates from a measurement, not a guess —
 	// the $text and $knn probe/driver decisions included.
 	measureRanges(params)
+	groupWise := gateGroupSort(params)
 
 	// Vector query: the $knn clause is enforced by the ANN driver (VectorIter)
 	// or the exact pre-filter probe (VectorScoreIter); buildKnnPlan costs both
@@ -553,270 +612,424 @@ func BuildPlan(params *PlanParams) *Plan {
 		fieldSelectivity = fieldSelBuf[:nFieldSel]
 	}
 
-	// ---- Plan B: Index Seek (Filtering Priority) ----
-	for i := range params.Indexes {
-		idx := &params.Indexes[i]
-		if len(idx.Bounds) == 0 && !PresenceScan(idx, params.Filter) {
-			continue
-		}
-		// A sparse index omits documents missing any of its fields, so it can
-		// only answer a query that constrains every field to exist — otherwise
-		// seeking it would silently drop matching rows.
-		if !sparseIndexComplete(idx, params.Filter) {
-			continue
-		}
-
-		// Estimate docs matching this index seek
-		e := estimateIndexDocsWithFieldSel(idx, totalDocs, fieldSelectivity)
-		if e < 1 {
-			e = 1
-		}
-
-		// Remaining filter selectivity after index seek. e counts fetched
-		// entries and may exceed the collection on a multikey index; the rows
-		// that reach a sort are deduped documents, so the yield is capped at
-		// the collection too.
-		idxSel := selectivityForIndex(idx, totalDocs)
-		filteredYield := e * (pTotal / idxSel)
-		if filteredYield < 1 {
-			filteredYield = 1
-		}
-		if filteredYield > e {
-			filteredYield = e
-		}
-		if filteredYield > totalDocs {
-			filteredYield = totalDocs
-		}
-
-		// Index seek cost: B-tree seeks (one per bound) + fetch only matching docs + evaluate filter
-		// The key advantage is that e << totalDocs for selective queries
-		fetchCost := indexFetchCost(totalDocs)
-		nSeeks := float64(len(idx.Bounds))
-		if nSeeks < 1 {
-			nSeeks = 1
-		}
-		seekCost := (nSeeks * CostIndexSeek) + (e * fetchCost) + (e * CostFilter)
-		rows := e // the rows the chain visits, for the explain report
-		walkRows, presenceCount := 0.0, false
-		if len(idx.Bounds) == 0 {
-			// A presence scan walks every entry of the index, where a seek
-			// lands inside its bounds.
-			walkRows = e
-			seekCost += walkRows * CostSeqRead
-			// When only counting and the filter is nothing but {$exists:true}
-			// on the index's fields, the index's documents ARE the answer: no
-			// fetch, no filter.
-			presenceCount = params.CountOnly && presenceCoversFilter(idx, params.Filter)
-			if presenceCount {
-				seekCost = (nSeeks * CostIndexSeek) + (walkRows * CostSeqRead)
-			}
-		}
-
-		// Covering count: when only counting and this index covers the filter with
-		// equality bounds, no document fetch or filter evaluation is needed.
-		// Cost is just the index traversal (sequential reads through the index).
-		isCovering := params.CountOnly && idx.PointLookup && indexCoversFilter(idx, params.Filter)
-		if isCovering {
-			seekCost = (nSeeks * CostIndexSeek) + (e * CostSeqRead)
-		}
-
-		// With a LIMIT the chain stops early: an unsorted seek, or one whose
-		// index provides the order, fetches limit/scanSel rows for the
-		// LimitIter to see limit matches (the credit FullScan gets through
-		// fullScanEffective, the logic Plan C applies), after the stretch an
-		// ordered candidate walks before its first possible match
-		// (orderedLeadIn).
-		if params.Limit > 0 && (!needSort || idx.ExactSort) && !isCovering && !presenceCount {
-			scanSel := pTotal / idxSel
-			if scanSel > 1.0 {
-				scanSel = 1.0
-			}
-			if scanSel <= 0 {
-				scanSel = 0.0001
-			}
-			s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel
-			if s > e {
-				s = e
-			}
-			if s < 1 {
-				s = 1
-			}
-			seekCost = (nSeeks * CostIndexSeek) + (s * fetchCost) + (s * CostFilter)
-			rows, walkRows = s, 0
-		}
-
-		seekSortCost := 0.0
-		if needSort && !idx.ExactSort && !presenceCount {
-			seekSortCost = boundedSortCost(filteredYield, topK)
-			seekCost += seekSortCost
-		}
-		// No sort cost if the index also covers the sort
-
-		// Apply index hint boost (negative cost adjustment)
-		if boost, ok := hintBoosts[idx.Info.Name]; ok {
-			seekCost -= float64(boost)
-		}
-
-		if collectExplain {
-			seekNS, seekE, seekFetchCost, seekSC, seekWalk := nSeeks, rows, fetchCost, seekSortCost, walkRows
-			candidates = append(candidates, CandidatePlan{
-				Name:    idx.candidateName("IndexSeek"),
-				Cost:    seekCost,
-				EstRows: rows,
-				details: func() string { return formatSeekDetails(seekNS, seekE, seekFetchCost, seekSC, seekWalk) },
-			})
-		}
-
-		isBetter := seekCost < bestCost
-		if !isBetter && seekCost == bestCost {
-			// Tie-breaking: prefer index seek over full scan, unique over
-			// non-unique, then the lower index name. The name rung is what makes
-			// the choice independent of the order params.Indexes arrives in: a
-			// live collection lists its indexes in creation order while a reopened
-			// one reads them back from the catalog in name order, so without it an
-			// exact cost tie resolves differently before and after a restart.
-			// Names are unique within a collection, so this is a total order —
-			// an exact tie resolves identically in every session.
-			//
-			// This rung covers exact ties ONLY. Index order still reaches the plan
-			// through calculateSelectivity, which prices each filter field by
-			// whichever index claims it first, so two sessions can compute
-			// different costs and never reach a tie at all.
-			switch {
-			case bestPlanName == "FullScan":
-				isBetter = true
-			case bestPlanName == "IndexSeek" && bestIndex != nil:
-				if idx.Info.Unique != bestIndex.Info.Unique {
-					isBetter = idx.Info.Unique
-				} else {
-					isBetter = idx.Info.Name < bestIndex.Info.Name
-				}
-			}
-		}
-		if isBetter {
-			bestCost = seekCost
-			bestPlanName = "IndexSeek"
-			bestIndex = idx
-		}
-	}
-
-	// ---- Plan C: Index Scan (Sorting Priority) ----
-	// Consider when an index covers the sort order, with or without LIMIT.
-	if needSort {
+	// The first round prices every candidate with its rows sorted whole. A
+	// candidate that can feed a group-wise sort is priced again in a second
+	// round, as that plan ([group]), against the best plan so far: only
+	// where the entries its limit needs, with what a group-wise plan costs
+	// before it saves one (CostGroupPlan) and what pricing it costs this
+	// plan either way (CostGroupLocate), cost less is its proof read and its
+	// scan located on the index (groupScan), and it is a candidate only when
+	// that scan is found to end before its range does. A plan that reads the
+	// range whole sorts it no cheaper in groups than at once.
+	//
+	// The second round prices its candidates lowest name first (byName). One
+	// that could not beat the best plan so far by more than its locating
+	// costs is not located, so between candidates that close the order
+	// decides: by name it is one order, whatever order the indexes come in.
+	rounds := 1
+	var byNameBuf [8]int
+	byName := byNameBuf[:0]
+	if groupWise {
+		rounds = 2
 		for i := range params.Indexes {
+			if params.Indexes[i].GroupFields > 0 {
+				byName = append(byName, i)
+			}
+		}
+		slices.SortFunc(byName, func(a, b int) int {
+			return strings.Compare(params.Indexes[a].Info.Name, params.Indexes[b].Info.Name)
+		})
+	}
+	bestGrouped := false
+	// seekWins and scanWins report whether a seek, or a scan, of idx at cost
+	// replaces the best plan: it costs less, or as much and takes the tie.
+	seekWins := func(idx *CBOIndex, cost float64) bool {
+		if cost != bestCost {
+			return cost < bestCost
+		}
+		// Tie-breaking: prefer index seek over full scan, unique over
+		// non-unique, then the lower index name. The name rung is what makes
+		// the choice independent of the order params.Indexes arrives in: a
+		// live collection lists its indexes in creation order while a reopened
+		// one reads them back from the catalog in name order, so without it an
+		// exact cost tie resolves differently before and after a restart.
+		// Names are unique within a collection, so this is a total order —
+		// an exact tie resolves identically in every session.
+		//
+		// This rung covers exact ties ONLY. Index order still reaches the plan
+		// through calculateSelectivity, which prices each filter field by
+		// whichever index claims it first, so two sessions can compute
+		// different costs and never reach a tie at all.
+		switch {
+		case bestPlanName == "FullScan":
+			return true
+		case bestPlanName == "IndexSeek" && bestIndex != nil:
+			if idx.Info.Unique != bestIndex.Info.Unique {
+				return idx.Info.Unique
+			}
+			return idx.Info.Name < bestIndex.Info.Name
+		}
+		return false
+	}
+	scanWins := func(idx *CBOIndex, cost float64) bool {
+		if cost != bestCost {
+			return cost < bestCost
+		}
+		// Same index-order independence as a seek. A tie against a FullScan
+		// or IndexSeek incumbent keeps the existing preference; only
+		// scan-vs-scan was decided by slice position.
+		return bestPlanName == "IndexScan" && bestIndex != nil && idx.Info.Name < bestIndex.Info.Name
+	}
+	for round := range rounds {
+		groupRound := round == 1
+		priced := len(params.Indexes)
+		if groupRound {
+			priced = len(byName)
+		}
+
+		// ---- Plan B: Index Seek (Filtering Priority) ----
+		for i := range priced {
+			if groupRound {
+				i = byName[i]
+			}
 			idx := &params.Indexes[i]
-			if !idx.ExactSort {
+			if groupRound && (idx.GroupFields == 0 || !needSort || params.Limit <= 0) {
 				continue
 			}
-			// Same sparse-completeness gate as Plan B: a sparse index that omits
-			// some matching document must not drive the scan even when it covers
-			// the sort order (e.g. Sort(a) over an unconstrained sparse index on a
-			// would drop every document missing a).
+			if len(idx.Bounds) == 0 && !PresenceScan(idx, params.Filter) {
+				continue
+			}
+			// A sparse index omits documents missing any of its fields, so it can
+			// only answer a query that constrains every field to exist — otherwise
+			// seeking it would silently drop matching rows.
 			if !sparseIndexComplete(idx, params.Filter) {
 				continue
 			}
 
-			fetchCost := indexFetchCost(totalDocs)
+			// Estimate docs matching this index seek
+			e := estimateIndexDocsWithFieldSel(idx, totalDocs, fieldSelectivity)
+			if e < 1 {
+				e = 1
+			}
 
-			// When the index has bounds (e.g. compound index with equality prefix),
-			// the scan only visits entries matching those bounds. The selectivity
-			// of the remaining filter within the bounded range is higher.
+			// Remaining filter selectivity after index seek. e counts fetched
+			// entries and may exceed the collection on a multikey index; the rows
+			// that reach a sort are deduped documents, so the yield is capped at
+			// the collection too.
 			idxSel := selectivityForIndex(idx, totalDocs)
-			// Effective selectivity within the index range
-			scanSel := pTotal / idxSel
-			if scanSel > 1.0 {
-				scanSel = 1.0
+			filteredYield := e * (pTotal / idxSel)
+			if filteredYield < 1 {
+				filteredYield = 1
 			}
-			if scanSel <= 0 {
-				scanSel = 0.0001
+			if filteredYield > e {
+				filteredYield = e
 			}
-			// Population to scan: bounded by index selectivity
-			scanPopulation := totalDocs * idxSel
-			if scanPopulation < 1 {
-				scanPopulation = 1
+			if filteredYield > totalDocs {
+				filteredYield = totalDocs
 			}
-			// idxSel counts documents; the walk is over ENTRIES, each fetched
-			// on a single-field chain (see estimateIndexDocsWithFieldSel), so a
-			// fan-out index scans more rows than documents, and a LIMIT needs
-			// proportionally more of them.
-			entriesPerDoc := 1.0
-			entries := scanPopulation
+
+			// Index seek cost: B-tree seeks (one per bound) + fetch only matching docs + evaluate filter
+			// The key advantage is that e << totalDocs for selective queries
+			fetchCost := indexFetchCost(totalDocs)
+			nSeeks := float64(len(idx.Bounds))
+			if nSeeks < 1 {
+				nSeeks = 1
+			}
+			seekCost := (nSeeks * CostIndexSeek) + (e * fetchCost) + (e * CostFilter)
+			rows := e // the rows the chain visits, for the explain report
+			walkRows, presenceCount := 0.0, false
 			if len(idx.Bounds) == 0 {
-				entries = indexEntries(idx, totalDocs)
-			} else if idx.rangeSel > 0 {
-				entries = idx.rangeSel * indexEntries(idx, totalDocs)
-			}
-			if entries > scanPopulation {
-				entriesPerDoc = entries / scanPopulation
-				scanPopulation = entries
+				// A presence scan walks every entry of the index, where a seek
+				// lands inside its bounds.
+				walkRows = e
+				seekCost += walkRows * CostSeqRead
+				// When only counting and the filter is nothing but {$exists:true}
+				// on the index's fields, the index's documents ARE the answer: no
+				// fetch, no filter.
+				presenceCount = params.CountOnly && presenceCoversFilter(idx, params.Filter)
+				if presenceCount {
+					seekCost = (nSeeks * CostIndexSeek) + (walkRows * CostSeqRead)
+				}
 			}
 
-			// Check if non-bound index fields cover filter conditions.
-			// When they do, IndexFilterIter can check values from the key tuple
-			// and only fetch documents for matching entries.
-			coverFilters := coveringFilterFields(idx, params.FieldBounds)
-			coverSel := coveringFilterSelectivity(coverFilters, idx, fieldSelectivity)
+			// Covering count: when only counting and this index covers the filter with
+			// equality bounds, no document fetch or filter evaluation is needed.
+			// Cost is just the index traversal (sequential reads through the index).
+			isCovering := params.CountOnly && idx.PointLookup && indexCoversFilter(idx, params.Filter)
+			if isCovering {
+				seekCost = (nSeeks * CostIndexSeek) + (e * CostSeqRead)
+			}
 
-			var scanCost float64
-			var scanRows float64
-			if params.Limit > 0 {
-				// With LIMIT: expected rows to scan = LIMIT / scanSel entries per
-				// matching document, after an ordered candidate's lead-in,
-				// capped at scanPopulation
-				s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel*entriesPerDoc
-				if s > scanPopulation {
-					s = scanPopulation
+			// With a LIMIT the chain stops early: an unsorted seek, or one whose
+			// index provides the order, fetches limit/scanSel rows for the
+			// LimitIter to see limit matches (the credit FullScan gets through
+			// fullScanEffective, the logic Plan C applies), after the stretch an
+			// ordered candidate walks before its first possible match
+			// (orderedLeadIn). In the second round an index that orders part of
+			// the sort stops as well, at the end of the group that holds the
+			// last of those rows (groupScan): gateGroupSort leaves such a
+			// candidate only to a plan that reaches this branch.
+			grouped := groupRound
+			group, edge, spill, keyRows := 0.0, 0.0, 0.0, 0.0
+			if params.Limit > 0 && (!needSort || idx.ExactSort || grouped) && !isCovering && !presenceCount {
+				scanSel := pTotal / idxSel
+				if scanSel > 1.0 {
+					scanSel = 1.0
+				}
+				if scanSel <= 0 {
+					scanSel = 0.0001
+				}
+				s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel
+				if grouped {
+					// The scan reads the limit's entries at least, or all of its
+					// range.
+					floor := max(min(s, e), 1)
+					least := (nSeeks * CostIndexSeek) + (floor * fetchCost) + (floor * CostFilter)
+					var early bool
+					if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= bestCost || !params.groupProven(idx) {
+						continue
+					}
+					if s, group, early = groupScan(params, idx, s, e); !early {
+						continue
+					}
+					// The entry that ends the scan is read and not fetched.
+					edge, keyRows = CostSeqRead, s
+					s--
+				} else if s > e {
+					s = e
 				}
 				if s < 1 {
 					s = 1
 				}
-				scanRows = s
-				if len(coverFilters) > 0 {
-					// Covering filter: sequential index reads + fetch only matching docs
-					scanCost = (s * CostSeqRead) + (s * coverSel * fetchCost) + (s * CostFilter)
-				} else {
-					scanCost = (s * CostIndexSeek) + (s * fetchCost) + (s * CostFilter)
-				}
-			} else {
-				// Without LIMIT: scan all docs in the index range (no sort penalty)
-				scanRows = scanPopulation
-				if len(coverFilters) > 0 {
-					// Covering filter: sequential index reads + fetch only matching docs
-					scanCost = (scanPopulation * CostSeqRead) + (scanPopulation * coverSel * fetchCost) + (scanPopulation * CostFilter)
-				} else {
-					scanCost = (scanPopulation * CostIndexSeek) + (scanPopulation * fetchCost) + (scanPopulation * CostFilter)
-				}
+				seekCost = (nSeeks * CostIndexSeek) + (s * fetchCost) + (s * CostFilter) + edge
+				rows, walkRows = s, 0
+			} else if grouped {
+				continue
 			}
-			// No sort penalty since index provides order
 
-			// Apply index hint boost
+			seekSortCost := 0.0
+			if needSort && !idx.ExactSort && !presenceCount {
+				seekSortCost = boundedSortCost(filteredYield, topK)
+				if grouped {
+					// The fetched rows that pass the filter reach the sort, one
+					// group at a time.
+					pass := filteredYield / e
+					seekSortCost = min(seekSortCost, groupSortCost(rows*pass, group*pass, topK))
+					seekCost += CostGroupPlan
+				}
+				seekCost += seekSortCost
+			}
+			// No sort cost if the index also covers the sort
+
+			// Apply index hint boost (negative cost adjustment)
 			if boost, ok := hintBoosts[idx.Info.Name]; ok {
-				scanCost -= float64(boost)
+				seekCost -= float64(boost)
+			}
+			if grouped && seekWins(idx, seekCost) && (bestIndex != idx || bestGrouped) {
+				// The scan reads every key whole, and pays for those that
+				// spill (groupKeyCost): measured where they can decide, for
+				// a candidate that is the best plan without them. One that
+				// ties and loses by its name is not measured. Nor is one
+				// weighed against its own index sorted whole: that plan
+				// reads every key this one reads, and is not charged for
+				// them.
+				spill = params.groupKeyCost(idx, keyRows, seekCost, bestCost)
+				seekCost += spill
 			}
 
 			if collectExplain {
-				scanSR, scanFC, scanHL := scanRows, fetchCost, params.Limit > 0
+				seekNS, seekE, seekFetchCost, seekSC, seekWalk, seekKeys := nSeeks, rows, fetchCost, seekSortCost, walkRows, spill
 				candidates = append(candidates, CandidatePlan{
-					Name:    idx.candidateName("IndexScan"),
-					Cost:    scanCost,
-					EstRows: scanRows,
-					details: func() string { return formatScanDetails(scanSR, scanFC, scanHL) },
+					Name:    candidateName("IndexSeek", idx.Info.Name, idx.Ordered, grouped),
+					Cost:    seekCost,
+					EstRows: rows,
+					details: func() string {
+						if grouped {
+							return formatGroupDetails("seek", seekNS, seekE, seekE, seekFetchCost, seekSC, seekKeys)
+						}
+						return formatSeekDetails(seekNS, seekE, seekFetchCost, seekSC, seekWalk)
+					},
 				})
 			}
 
-			isBetter := scanCost < bestCost
-			if !isBetter && scanCost == bestCost &&
-				bestPlanName == "IndexScan" && bestIndex != nil {
-				// Same index-order independence as Plan B. A tie against a
-				// FullScan or IndexSeek incumbent keeps the existing preference;
-				// only scan-vs-scan was decided by slice position.
-				isBetter = idx.Info.Name < bestIndex.Info.Name
+			if seekWins(idx, seekCost) {
+				bestCost = seekCost
+				bestPlanName = "IndexSeek"
+				bestIndex, bestGrouped = idx, grouped
 			}
-			if isBetter {
-				bestCost = scanCost
-				bestPlanName = "IndexScan"
-				bestIndex = idx
+		}
+
+		// ---- Plan C: Index Scan (Sorting Priority) ----
+		// Consider when an index covers the sort order, with or without LIMIT,
+		// or orders its leading fields under a LIMIT: the scan then feeds a
+		// group-wise sort.
+		if needSort {
+			for i := range priced {
+				if groupRound {
+					i = byName[i]
+				}
+				idx := &params.Indexes[i]
+				grouped := groupRound
+				if (grouped && idx.GroupFields == 0) || (!grouped && !idx.ExactSort) {
+					continue
+				}
+				// Same sparse-completeness gate as Plan B: a sparse index that omits
+				// some matching document must not drive the scan even when it covers
+				// the sort order (e.g. Sort(a) over an unconstrained sparse index on a
+				// would drop every document missing a).
+				if !sparseIndexComplete(idx, params.Filter) {
+					continue
+				}
+
+				fetchCost := indexFetchCost(totalDocs)
+
+				// When the index has bounds (e.g. compound index with equality prefix),
+				// the scan only visits entries matching those bounds. The selectivity
+				// of the remaining filter within the bounded range is higher.
+				idxSel := selectivityForIndex(idx, totalDocs)
+				// Effective selectivity within the index range
+				scanSel := pTotal / idxSel
+				if scanSel > 1.0 {
+					scanSel = 1.0
+				}
+				if scanSel <= 0 {
+					scanSel = 0.0001
+				}
+				// Population to scan: bounded by index selectivity
+				scanPopulation := totalDocs * idxSel
+				if scanPopulation < 1 {
+					scanPopulation = 1
+				}
+				// idxSel counts documents; the walk is over ENTRIES, each fetched
+				// on a single-field chain (see estimateIndexDocsWithFieldSel), so a
+				// fan-out index scans more rows than documents, and a LIMIT needs
+				// proportionally more of them.
+				entriesPerDoc := 1.0
+				entries := scanPopulation
+				if len(idx.Bounds) == 0 {
+					entries = indexEntries(idx, totalDocs)
+				} else if idx.rangeSel > 0 {
+					entries = idx.rangeSel * indexEntries(idx, totalDocs)
+				}
+				if entries > scanPopulation {
+					entriesPerDoc = entries / scanPopulation
+					scanPopulation = entries
+				}
+
+				// Check if non-bound index fields cover filter conditions.
+				// When they do, IndexFilterIter can check values from the key tuple
+				// and only fetch documents for matching entries.
+				coverFilters := coveringFilterFields(idx, params.FieldBounds)
+				coverSel := coveringFilterSelectivity(coverFilters, idx, fieldSelectivity)
+
+				var scanCost float64
+				var scanRows float64
+				group, edge, spill, keyRows := 0.0, 0.0, 0.0, 0.0
+				if params.Limit > 0 {
+					// With LIMIT: expected rows to scan = LIMIT / scanSel entries per
+					// matching document, after an ordered candidate's lead-in,
+					// capped at scanPopulation. A group-wise sort reads on to the
+					// end of the group that holds the last of them (groupScan).
+					s := orderedLeadIn(params, idx) + float64(params.Limit+params.Offset)/scanSel*entriesPerDoc
+					if grouped {
+						// As in Plan B: located only where it can win.
+						floor := max(min(s, scanPopulation), 1)
+						least := (floor * CostIndexSeek) + (floor * fetchCost) + (floor * CostFilter)
+						if len(coverFilters) > 0 {
+							least = (floor * CostSeqRead) + (floor * coverSel * fetchCost) + (floor * CostFilter)
+						}
+						var early bool
+						if least+CostGroupPlan+CostGroupLocate-float64(hintBoosts[idx.Info.Name]) >= bestCost || !params.groupProven(idx) {
+							continue
+						}
+						if s, group, early = groupScan(params, idx, s, scanPopulation); !early {
+							continue
+						}
+						// As in Plan B: the entry that ends the scan is read alone.
+						edge, keyRows = CostSeqRead, s
+						s--
+					} else if s > scanPopulation {
+						s = scanPopulation
+					}
+					if s < 1 {
+						s = 1
+					}
+					scanRows = s
+					if len(coverFilters) > 0 {
+						// Covering filter: sequential index reads + fetch only matching docs
+						scanCost = (s * CostSeqRead) + (s * coverSel * fetchCost) + (s * CostFilter) + edge
+					} else {
+						scanCost = (s * CostIndexSeek) + (s * fetchCost) + (s * CostFilter) + edge
+					}
+				} else if grouped {
+					continue
+				} else {
+					// Without LIMIT: scan all docs in the index range (no sort penalty)
+					scanRows = scanPopulation
+					if len(coverFilters) > 0 {
+						// Covering filter: sequential index reads + fetch only matching docs
+						scanCost = (scanPopulation * CostSeqRead) + (scanPopulation * coverSel * fetchCost) + (scanPopulation * CostFilter)
+					} else {
+						scanCost = (scanPopulation * CostIndexSeek) + (scanPopulation * fetchCost) + (scanPopulation * CostFilter)
+					}
+				}
+				// No sort penalty when the index provides the whole order; the
+				// sort of the groups otherwise, over the scanned entries that
+				// reach it as documents.
+				scanSortCost := 0.0
+				if grouped {
+					pass := scanSel / entriesPerDoc
+					scanSortCost = groupSortCost(scanRows*pass, group*pass, topK)
+					scanCost += scanSortCost + CostGroupPlan
+				}
+
+				// Apply index hint boost
+				if boost, ok := hintBoosts[idx.Info.Name]; ok {
+					scanCost -= float64(boost)
+				}
+				if grouped && scanWins(idx, scanCost) && (bestIndex != idx || bestGrouped) {
+					// As in Plan B: the keys are measured where they can
+					// decide.
+					spill = params.groupKeyCost(idx, keyRows, scanCost, bestCost)
+					scanCost += spill
+				}
+
+				if collectExplain {
+					scanSR, scanFC, scanHL, scanSC, scanKeys := scanRows, fetchCost, params.Limit > 0, scanSortCost, spill
+					covered, scanCS := len(coverFilters) > 0, coverSel
+					candidates = append(candidates, CandidatePlan{
+						Name:    candidateName("IndexScan", idx.Info.Name, idx.Ordered, grouped),
+						Cost:    scanCost,
+						EstRows: scanRows,
+						details: func() string {
+							if grouped {
+								if covered {
+									return formatGroupDetails("read", scanSR, scanSR, scanSR*scanCS, scanFC, scanSC, scanKeys)
+								}
+								return formatGroupDetails("seek", scanSR, scanSR, scanSR, scanFC, scanSC, scanKeys)
+							}
+							return formatScanDetails(scanSR, scanFC, scanHL)
+						},
+					})
+				}
+
+				if scanWins(idx, scanCost) {
+					bestCost = scanCost
+					bestPlanName = "IndexScan"
+					bestIndex, bestGrouped = idx, grouped
+				}
 			}
+		}
+	}
+
+	// The chosen candidate sorts in groups only as the [group] plan: its
+	// index is then proven scalar (groupProven), and otherwise its chain is
+	// the one it has without the group-wise sort.
+	if bestIndex != nil {
+		if bestGrouped {
+			bestIndex.ScalarProven = true
+		} else {
+			bestIndex.GroupFields = 0
 		}
 	}
 
@@ -859,6 +1072,7 @@ func BuildPlan(params *PlanParams) *Plan {
 		Cost:      bestCost,
 		IndexName: indexName,
 		Ordered:   bestIndex != nil && indexName != "" && bestIndex.Ordered,
+		Grouped:   bestIndex != nil && indexName != "" && bestGrouped,
 		Explain: ExplainInfo{
 			TotalDocs:   params.TotalDocs,
 			Selectivity: pTotal,
@@ -1903,6 +2117,13 @@ func buildIndexSeekChain(params *PlanParams, idx *CBOIndex, needFilter, needSort
 		}
 	}
 
+	var stop *GroupStop
+	if needSort {
+		if stop = groupStop(root, idx); stop != nil {
+			root = stop
+		}
+	}
+
 	// Compound multikey dedup, BELOW the fetch and every Sort/Limit stage: a
 	// doc with arrays in the indexed fields fans out into several entries, and
 	// raw entries must not consume TopK/offset/limit slots or duplicate
@@ -1963,18 +2184,33 @@ func buildIndexSeekChain(params *PlanParams, idx *CBOIndex, needFilter, needSort
 				Tx:  params.Tx,
 				Ns:  params.DataNs,
 			},
-			Sorter:          params.Sorter,
-			Buf:             params.Buf,
-			TopK:            sortTopK(params),
-			PartiallySorted: idx.PartialSort,
+			Sorter:      params.Sorter,
+			Buf:         params.Buf,
+			TopK:        sortTopK(params),
+			GroupFields: int(idx.GroupFields),
+			Stop:        stop,
 		}
 	}
 
 	return root
 }
 
-// buildIndexScanChain constructs the iterator chain for an index scan plan
-// (scan index in sort order, filter, stop at limit — no in-memory sort needed).
+// groupStop returns the stop a chain over the candidate's scan puts right
+// above it, where it sees every entry the scan yields: the chain ends in a
+// group-wise sort, which ends the scan with the group that fills the LIMIT.
+// nil when the chain sorts its rows whole, or reads them in order.
+func groupStop(scan Iterator, idx *CBOIndex) *GroupStop {
+	if idx.GroupFields == 0 {
+		return nil
+	}
+	fields := idx.SortMatchStart + int(idx.GroupFields)
+	return &GroupStop{Source: scan, Fields: fields, Whole: fields == len(idx.Info.FieldNames)}
+}
+
+// buildIndexScanChain constructs the iterator chain for an index scan plan:
+// scan the index in sort order, filter, stop at limit. An index that orders
+// the whole sort needs no in-memory sort; one that orders its leading fields
+// feeds a group-wise sort.
 func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Iterator {
 	// Adjust bounds for the docId key suffix (deferred from buildCBOIndexesInto).
 	// Applies to unique indexes too — see buildIndexSeekChain.
@@ -1998,6 +2234,10 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 		PointLookup:  idx.PointLookup,
 		FullKeyBound: idx.fullKeyPointBound(),
 		ScalarProven: idx.ScalarProven,
+	}
+	stop := groupStop(root, idx)
+	if stop != nil {
+		root = stop
 	}
 
 	// Insert IndexFilterIter when compound index fields cover filter conditions.
@@ -2058,7 +2298,19 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 		}
 	}
 
-	// No sort needed — index provides the order
+	// The index provides the whole order, or the order of the groups a
+	// group-wise sort finishes.
+	if !idx.ExactSort && idx.GroupFields > 0 {
+		root = &SortIter{
+			Source:      root,
+			Data:        scanDataSrc,
+			Sorter:      params.Sorter,
+			Buf:         params.Buf,
+			TopK:        sortTopK(params),
+			GroupFields: int(idx.GroupFields),
+			Stop:        stop,
+		}
+	}
 	return root
 }
 
@@ -2076,10 +2328,13 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 // (SortMatchStart == len(FieldNames), every declared field pinned) reads past
 // Reverse and gets the column's declared direction, ascending.
 //
-// Note: this is also called for index-SEEK plans where ExactSort==false; there
-// the output is re-sorted by a SortIter, so the scan direction is immaterial and
-// a stale SortMatchStart (0) is harmless. Direction is only load-bearing when
-// ExactSort==true, and then SortMatchStart is set correctly.
+// Note: this is also called for index-SEEK plans whose index orders no part
+// of the sort; there the output is re-sorted whole by a SortIter, so the scan
+// direction is immaterial and a stale SortMatchStart (0) is harmless.
+// Direction is load-bearing when the index provides the order — ExactSort,
+// or GroupFields under a group-wise sort, whose plan-time measure of the
+// scan's first groups reads it too — and then SortMatchStart is set
+// correctly.
 func shouldReverse(fields []query.SortField, idx *CBOIndex) bool {
 	if len(fields) == 0 {
 		return false
@@ -3501,8 +3756,16 @@ func MergeOverlappingBounds(bounds query.Bounds) query.Bounds {
 // declared fields) and pick the scan direction. It defaults to 0, which is
 // correct when no equality prefix shifts the match.
 func IndexSortMatch(idx *IndexInfo, sortFields []query.SortField, equalityPrefix int) (exactSort, partialSort bool, matchStart int) {
+	exactSort, partialSort, matchStart, _ = IndexSortMatchCount(idx, sortFields, equalityPrefix)
+	return exactSort, partialSort, matchStart
+}
+
+// IndexSortMatchCount is IndexSortMatch with the length of the matched run:
+// the number of leading sort fields a scan of the index yields in order.
+// For a partial match these are the fields a group-wise sort groups by.
+func IndexSortMatchCount(idx *IndexInfo, sortFields []query.SortField, equalityPrefix int) (exactSort, partialSort bool, matchStart, matched int) {
 	if len(sortFields) == 0 || len(idx.FieldNames) == 0 {
-		return false, false, 0
+		return false, false, 0, 0
 	}
 	pk := idx.PrimaryKey
 	if pk == "" {
@@ -3569,12 +3832,12 @@ func IndexSortMatch(idx *IndexInfo, sortFields []query.SortField, equalityPrefix
 	}
 
 	if bestMatch == 0 {
-		return false, false, 0
+		return false, false, 0, 0
 	}
 	if bestMatch == len(sortFields) {
-		return true, false, bestStart
+		return true, false, bestStart, bestMatch
 	}
-	return false, true, bestStart
+	return false, true, bestStart, bestMatch
 }
 
 // coveringFilterFields identifies non-bound index fields that have equality

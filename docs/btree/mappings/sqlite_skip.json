@@ -837,15 +837,6 @@
       },
       {
         "file": "btree.c",
-        "func": "sqlite3BtreePayloadFetch",
-        "reason": "zero-copy payload pointer for local cells; any-store cursors copy into a caller buffer."
-      },
-      {
-        "file": "btree.c",
-        "func": "sqlite3BtreePayloadSize"
-      },
-      {
-        "file": "btree.c",
         "func": "sqlite3BtreeRowCountEst"
       },
       {

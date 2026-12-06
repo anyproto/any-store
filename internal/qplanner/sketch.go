@@ -186,6 +186,85 @@ func (s *IndexSketch) EntryCount(level int) uint64 {
 	return atomic.LoadUint64(&s.levelTotals[level])
 }
 
+// GroupProfile describes how the entries of one level spread over its
+// values, for a scan that reads the index one run of equal values (a group)
+// at a time. Plan-time only, like every sketch read.
+type GroupProfile struct {
+	// Entries is the level's entry count, as the buckets sum to it.
+	Entries float64
+	// Mean is the group of an average entry: the entries that share its
+	// value. A group counts once per entry in it, so one heavy value weighs
+	// in by its share of the entries, not as one value among many.
+	Mean float64
+	// Max is the count of the fullest bucket: an upper bound on the largest
+	// group. RestMean is Mean over the entries outside that bucket, 0 when
+	// there are none.
+	Max      float64
+	RestMean float64
+
+	level     int
+	maxBucket uint64 // the fullest bucket's absolute index
+}
+
+// GroupProfile computes the level's profile in one pass over its buckets.
+// ok is false for a level that holds no entries or a sketch too small to
+// estimate from.
+//
+// The mean comes from the second frequency moment F2 = Σ f(v)² over the
+// values v: a bucket's count is the sum of the frequencies hashed to it, so
+// E[Σ b²] = F2 + (N² − F2)/m over m buckets and N entries, which gives
+// F2 = (Σ b² − N²/m)·m/(m−1), and Mean = F2/N. Unlike a count of the
+// non-empty buckets it does not saturate once the values outnumber the
+// buckets: the estimate of a level of distinct values stays near 1 at any N.
+func (s *IndexSketch) GroupProfile(level int) (p GroupProfile, ok bool) {
+	if !s.profiled(level) {
+		return p, false
+	}
+	base := level * s.Size
+	var sum, sumSq float64
+	var maxB uint64
+	maxAt := 0
+	for i := range s.Size {
+		b := atomic.LoadUint64(&s.Buckets[base+i])
+		if b > maxB {
+			maxB, maxAt = b, i
+		}
+		f := float64(b)
+		sum += f
+		sumSq += f * f
+	}
+	if sum <= 0 {
+		return p, false
+	}
+	m := float64(s.Size)
+	p.level = level
+	p.maxBucket = uint64(base + maxAt)
+	p.Entries = sum
+	p.Max = float64(maxB)
+	p.Mean = min(max(secondMoment(sumSq, sum, m)/sum, 1), p.Max)
+	if rest := sum - p.Max; rest > 0 {
+		p.RestMean = min(max(secondMoment(sumSq-p.Max*p.Max, rest, m-1)/rest, 1), rest)
+	}
+	return p, true
+}
+
+// secondMoment estimates Σ f(v)² from the squared counts of m buckets that
+// hold n entries (see GroupProfile).
+func secondMoment(sumSq, n, m float64) float64 {
+	return (sumSq - n*n/m) * m / (m - 1)
+}
+
+// profiled reports whether the level has what GroupProfile reads: a sketch
+// large enough to estimate from, and entries. It reads no bucket.
+func (s *IndexSketch) profiled(level int) bool {
+	return s != nil && s.Size >= 3 && s.EntryCount(level) != 0
+}
+
+// fullest reports whether slot, the bucket of a value at the profile's level
+// (IndexSketch.bucket), is the level's fullest: the bucket of its heaviest
+// value, when it has one.
+func (p *GroupProfile) fullest(slot uint64) bool { return slot == p.maxBucket }
+
 // IncrementDocCount atomically increments the collection document count.
 func (s *IndexSketch) IncrementDocCount() {
 	s.docCount.Add(1)

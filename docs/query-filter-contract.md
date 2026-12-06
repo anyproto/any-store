@@ -123,7 +123,11 @@ build per query and carry no such guarantee.
     scalar-proven via its sticky multikey flag. A cut that is only a type
     bracket edge (item 13) is opened back up instead of demoting: the scan
     then covers the pre-bracketing range, whose open side cannot hide the
-    extremum element, and the residual filter still applies the bracket).
+    extremum element, and the residual filter still applies the bracket). An
+    index that orders only the leading sort fields provides the order of its
+    groups under a stricter rule: only when it is scalar-proven does its scan
+    feed, under a `Limit`, a sort of one group of equal leading fields at a
+    time; otherwise the whole stream is sorted.
     Documented divergences from Mongo, both deliberate: an EMPTY array sorts
     by its whole-array encoding (after scalars, where the index stores its
     only entry; Mongo sorts `[]` before null — matching that would need a key
@@ -331,12 +335,20 @@ build per query and carry no such guarantee.
     `TestCBO_ElemMatch_RangeOnArrayIndex`.
 
 16. **Rows with equal sort keys have no specified order.** An in-memory sort
-    orders a tie group by document id; an index that provides the order yields
-    it as its own keys run — by the index's remaining fields, then by id, and
-    in a reverse scan backwards — so the same query can order a tie group
+    orders a tie group by document id, whether it sorts the whole stream or
+    the groups of an index that orders the leading sort fields; an index
+    that provides the whole order yields it as its own keys run — by the
+    index's remaining fields, then by id, and in a reverse scan backwards —
+    so the same query can order a tie group
     differently under two plans, and a `Limit` that cuts through the group
-    returns different rows. A total order needs a unique last sort field:
-    `Sort("field", "id")`.
+    returns different rows: an `Update` or a `Delete` with a sort and a
+    limit then writes different documents. Over the documents
+    `{id: 0, g: 0, t: 0, z: 1}`, `{id: 1, g: 0, t: 0, z: 0}` and
+    `{id: 2, g: 1, t: 0, z: 0}`,
+    `Sort("g", "t").Limit(1)` returns id 1 from a forward scan of an index
+    on `(g, t, z)`, which yields the smaller `z` first, and id 0 from an
+    index on `g` whose groups are sorted, as from a full scan. A total order
+    needs a unique last sort field: `Sort("field", "id")`.
 
 17. **Update modifiers treat missing and mistyped fields as MongoDB does.**
     A missing field is created by `$set`, by `$inc` (with the increment as

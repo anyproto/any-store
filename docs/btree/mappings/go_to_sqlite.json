@@ -176,6 +176,13 @@
     ],
     "note": ""
   },
+  "btree.go:*Cursor.KeyLocal": {
+    "sqlite": [
+      "btree.c:sqlite3BtreePayloadFetch",
+      "btree.c:sqlite3BtreePayloadSize"
+    ],
+    "note": "the part of the key its leaf holds, and the key's length; reads no overflow page of the entry it stands on (a saved position is restored first, by a seek that compares whole keys)"
+  },
   "btree.go:*Cursor.Last": {
     "sqlite": [
       "btree.c:btreeLast",
@@ -272,6 +279,10 @@
   "btree.go:*Cursor.gatedKey": {
     "sqlite": [],
     "note": "any-store: Key of a write transaction's cursor, run inside the writer gate (drift-2026-11-21-25)"
+  },
+  "btree.go:*Cursor.gatedKeyLocal": {
+    "sqlite": [],
+    "note": "any-store: KeyLocal of a write transaction's cursor, run inside the writer gate (drift-2026-11-21-25)"
   },
   "btree.go:*Cursor.gatedMove": {
     "sqlite": [],
@@ -647,6 +658,13 @@
       "btree.c:indexCellCompare"
     ],
     "note": "any-store light key peek; errLeafKeySpilled when the key continues in an overflow chain, as indexCellCompare declines the optimization for an overflowing record"
+  },
+  "btree.go:leafLocalKey": {
+    "sqlite": [
+      "btree.c:sqlite3BtreePayloadFetch",
+      "btree.c:sqlite3BtreePayloadSize"
+    ],
+    "note": "key only: the value's length places the local part and is not bounded here, as in leafFullKey"
   },
   "btree.go:parseInteriorCell": {
     "sqlite": [
