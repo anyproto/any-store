@@ -3408,8 +3408,8 @@
   },
   "wal.go:walIndexSzPage": {
     "sqlite": [
-      "wal.c:walIndexRecover",
-      "wal.c:walFrames"
+      "wal.c:walFrames",
+      "wal.c:walIndexRecover"
     ],
     "note": "szPage encoded (wal.c:1513, 4240)"
   },

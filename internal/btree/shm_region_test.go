@@ -5,6 +5,7 @@ package btree
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -46,45 +47,68 @@ func attachAsPeer(t *testing.T, writeBusy bool) {
 // without storage fault. unixShmMap grows the file by its page-end writes
 // alone and stops at the first that fails (os_unix.c:5178-5186).
 func TestShmRegion_FailedExtensionIsNotMappable(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.idx")
-	wi, err := newWalIndex(path, false)
-	require.NoError(t, err)
-	defer func() { _ = wi.close(false) }()
-	_, err = wi.shm.region(0, true)
-	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		fail func() (int, error)
+		want error
+	}{
+		{"the write fails", func() (int, error) { return 0, syscall.ENOSPC }, syscall.ENOSPC},
+		// A write that reports no error and wrote nothing left the file as
+		// it was: `seekAndWriteFd(...)!=1` (os_unix.c:5182).
+		{"the write is short", func() (int, error) { return 0, nil }, io.ErrShortWrite},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.idx")
+			wi, err := newWalIndex(path, false)
+			require.NoError(t, err)
+			defer func() { _ = wi.close(false) }()
+			_, err = wi.shm.region(0, true)
+			require.NoError(t, err)
 
-	writes := 0
-	prev := shmExtendWrite
-	shmExtendWrite = func(f fileHandle, b []byte, off int64) (int, error) {
-		if writes++; writes == 3 {
-			return 0, syscall.ENOSPC
-		}
-		return prev(f, b, off)
+			// One mapping covers a group of segments (several where the OS
+			// page is larger than a segment): the segment to add is the
+			// first of the next group.
+			perMap := shmRegionsPerMap()
+			group := int64(perMap) * shmRegionSize
+			seg := perMap
+			partial := group + 2*shmPageSize
+
+			writes := 0
+			prev := shmExtendWrite
+			shmExtendWrite = func(f fileHandle, b []byte, off int64) (int, error) {
+				if writes++; writes == 3 {
+					return tc.fail()
+				}
+				return prev(f, b, off)
+			}
+			defer func() { shmExtendWrite = prev }()
+
+			_, err = wi.shm.region(seg, true)
+			require.ErrorIs(t, err, tc.want)
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, partial, info.Size(), "the file ends at the last page that was written")
+			_, err = wi.shm.region(seg, false)
+			require.ErrorIs(t, err, errShmSegmentMissing, "a segment the file holds only in part was mapped")
+
+			// A rollback over the segment that could not be had leaves it
+			// alone.
+			_, _, zero := htSegmentInfo(seg)
+			wi.shmCleanupFromFrame(zero, zero+10)
+			info, err = os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, partial, info.Size())
+
+			// With room again the extension goes on from where it stopped.
+			shmExtendWrite = prev
+			region, err := wi.shm.region(seg, true)
+			require.NoError(t, err)
+			require.Len(t, region, shmRegionSize)
+			info, err = os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, 2*group, info.Size())
+		})
 	}
-	defer func() { shmExtendWrite = prev }()
-
-	_, err = wi.shm.region(1, true)
-	require.ErrorIs(t, err, syscall.ENOSPC)
-	info, err := os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, int64(shmRegionSize+2*shmPageSize), info.Size(), "the file ends at the last page that was written")
-	_, err = wi.shm.region(1, false)
-	require.ErrorIs(t, err, errShmSegmentMissing, "a segment the file holds only in part was mapped")
-
-	// A rollback over the segment that could not be had leaves it alone.
-	wi.shmCleanupFromFrame(htNPageOne, htNPageOne+10)
-	info, err = os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, int64(shmRegionSize+2*shmPageSize), info.Size())
-
-	// With room again the extension goes on from where it stopped.
-	shmExtendWrite = prev
-	region, err := wi.shm.region(1, true)
-	require.NoError(t, err)
-	require.Len(t, region, shmRegionSize)
-	info, err = os.Stat(path)
-	require.NoError(t, err)
-	require.Equal(t, int64(2*shmRegionSize), info.Size())
 }
 
 // TestWalOpen_MappingErrorIsReturned: the opener cannot map the wal-index
@@ -188,9 +212,11 @@ func TestWalReset_TouchesNoHashSegment(t *testing.T) {
 	defer func() { _ = peer.close(false) }()
 	peer.reset(true)
 
+	// Mappings, not segments: one mapping covers several segments where
+	// the OS page is larger than a segment.
 	mapped := 0
-	for _, r := range peer.shm.(*mmapShm).regions {
-		if r != nil {
+	for _, m := range peer.shm.(*mmapShm).baseMaps {
+		if m != nil {
 			mapped++
 		}
 	}

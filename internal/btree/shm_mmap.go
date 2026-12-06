@@ -5,6 +5,7 @@ package btree
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"syscall"
@@ -331,7 +332,13 @@ func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 		// covers full pages (C's assert `(nByte % pgsz)==0`, os_unix.c:5179).
 		var oneByte [1]byte
 		for iPg := info.Size() / shmPageSize; iPg < requiredSize/shmPageSize; iPg++ {
-			if _, err := shmExtendWrite(s.file, oneByte[:], iPg*shmPageSize+shmPageSize-1); err != nil {
+			// A write that wrote nothing is a failed one, whatever it
+			// returned: `if( seekAndWriteFd(...)!=1 )` (os_unix.c:5182).
+			n, err := shmExtendWrite(s.file, oneByte[:], iPg*shmPageSize+shmPageSize-1)
+			if err == nil && n != len(oneByte) {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
 				return nil, fmt.Errorf("btree: extend shm file: %w", err)
 			}
 		}

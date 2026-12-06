@@ -1136,7 +1136,12 @@ func (wi *walIndex) readHeaderState() (WalIndexHdr, walHdrState) {
 	if err != nil {
 		return WalIndexHdr{}, walHdrTorn
 	}
+	return wi.readHeaderStateIn(region)
+}
 
+// readHeaderStateIn is readHeaderState on the region 0 the caller mapped
+// (walIndexTryHdr on walIndexReadHdr's page0). A nil region is no header.
+func (wi *walIndex) readHeaderStateIn(region []byte) (WalIndexHdr, walHdrState) {
 	if len(region) < walIndexHdrSize*2 {
 		return WalIndexHdr{}, walHdrTorn
 	}
@@ -2055,10 +2060,16 @@ func (w *wal) indexReadHdrMu(haveWriteLock, haveCkptLock, muHeld bool) (WalIndex
 	// (wal.c:2680). Only a region the file does not hold is no error (a
 	// first attacher's file is the election's 3-byte stump): the header
 	// then reads as torn, as page0==0 makes badHdr 1 (wal.c:2683-2693).
-	if _, err := w.index.shm.region(0, false); err != nil && !errors.Is(err, errShmSegmentMissing) {
-		return WalIndexHdr{}, err
+	// The header is read from that mapping and no other: `badHdr = (page0 ?
+	// walIndexTryHdr(pWal, pChanged) : 1);` (wal.c:2694).
+	page0, err := w.index.shm.region(0, false)
+	if err != nil {
+		if !errors.Is(err, errShmSegmentMissing) {
+			return WalIndexHdr{}, err
+		}
+		page0 = nil
 	}
-	hdr, state := w.index.readHeaderState()
+	hdr, state := w.index.readHeaderStateIn(page0)
 	switch state {
 	case walHdrValid:
 		return hdr, w.checkIndexPageSize(&hdr)
@@ -2075,10 +2086,10 @@ func (w *wal) indexReadHdrMu(haveWriteLock, haveCkptLock, muHeld bool) (WalIndex
 	// Under the write lock region 0 is created if the file does not hold it
 	// (walIndexPage with pWal->writeLock set, wal.c:2710-2716): zeros, which
 	// read as torn and go to recovery.
-	if _, err := w.index.shm.region(0, true); err != nil {
+	if page0, err = w.index.shm.region(0, true); err != nil {
 		return WalIndexHdr{}, err
 	}
-	hdr, state = w.index.readHeaderState()
+	hdr, state = w.index.readHeaderStateIn(page0)
 	switch state {
 	case walHdrValid:
 		return hdr, w.checkIndexPageSize(&hdr)

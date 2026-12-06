@@ -79,6 +79,9 @@ func resetCrashCheckRows(t *testing.T, db *DB, n int) {
 	t.Helper()
 	rtx, err := db.BeginRead()
 	require.NoError(t, err)
+	// Released on a failed assertion too: the Close of a copy waits for
+	// its readers.
+	defer func() { _ = rtx.Rollback() }()
 	ns, err := rtx.GetNamespace("t1")
 	require.NoError(t, err)
 	for i := 0; i < n; i++ {
@@ -87,7 +90,6 @@ func resetCrashCheckRows(t *testing.T, db *DB, n int) {
 		require.Len(t, val, 300, "row %d", i)
 		require.Equal(t, byte(i), val[0], "row %d", i)
 	}
-	require.NoError(t, rtx.Rollback())
 }
 
 func runResetCrashChild(t *testing.T, path, mode, arg string) {

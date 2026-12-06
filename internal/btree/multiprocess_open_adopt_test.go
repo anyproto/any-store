@@ -54,10 +54,21 @@ func TestOpenAdoptChild(t *testing.T) {
 		opts.PageSize = uint32(n)
 	}
 	if signal := os.Getenv(openAdoptEnvRetried); signal != "" {
-		// Tell the parent when the open is in the WAL retry loop.
+		// Tell the parent when the open is in the WAL retry loop, and stay
+		// in that first pause until the parent has answered (the file
+		// signal+".go"): the retries the open has left are not spent while
+		// the parent gets to it.
 		var once sync.Once
 		testWalRetryHook = func(int) {
-			once.Do(func() { require.NoError(t, os.WriteFile(signal, nil, 0o644)) })
+			once.Do(func() {
+				require.NoError(t, os.WriteFile(signal, nil, 0o644))
+				for i := 0; i < 30000; i++ {
+					if _, err := os.Stat(signal + ".go"); err == nil {
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			})
 		}
 	}
 	start := time.Now()
@@ -78,6 +89,12 @@ func openAdoptRun(t *testing.T, path string, env ...string) (rows int, elapsed t
 	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenAdoptChild$", "-test.v", "-test.timeout=60s")
 	cmd.Env = append(append(os.Environ(), openAdoptEnvPath+"="+path), env...)
 	out, err := cmd.CombinedOutput()
+	return openAdoptReport(t, out, err)
+}
+
+// openAdoptReport reads what the opener process reported from its output.
+func openAdoptReport(t *testing.T, out []byte, err error) (rows int, elapsed time.Duration, openErr string) {
+	t.Helper()
 	require.NoError(t, err, "the opener process failed:\n%s", out)
 	for _, line := range strings.Split(string(out), "\n") {
 		var us int64
@@ -320,24 +337,41 @@ func TestOpenAdopt_TornHeaderWaitsForWriter(t *testing.T) {
 	require.NoError(t, idx.lock(lockWrite, lockExclusive))
 	region[16] ^= 0x01
 
-	// The writer finishes once the opener is in its retry loop.
+	// The opener runs beside this goroutine, which is the writer: it
+	// finishes once the opener is in its retry loop, where the opener waits
+	// for the go-ahead. Nothing but this goroutine touches the header.
 	retried := filepath.Join(t.TempDir(), "retried")
-	finished := make(chan bool, 1)
-	go func() {
-		inLoop := false
-		for i := 0; i < 20000 && !inLoop; i++ {
-			if _, err := os.Stat(retried); err == nil {
-				inLoop = true
-			} else {
-				time.Sleep(time.Millisecond)
-			}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenAdoptChild$", "-test.v", "-test.timeout=60s")
+	cmd.Env = append(os.Environ(), openAdoptEnvPath+"="+path, openAdoptEnvRetried+"="+retried)
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	require.NoError(t, cmd.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	inLoop := false
+	var waitErr error
+	done := false
+	for i := 0; i < 30000 && !inLoop && !done; i++ {
+		if _, err := os.Stat(retried); err == nil {
+			inLoop = true
+			break
 		}
-		region[16] ^= 0x01
-		_ = idx.unlock(lockWrite, lockExclusive)
-		finished <- inLoop
-	}()
-	rows, _, openErr := openAdoptRun(t, path, openAdoptEnvRetried+"="+retried)
-	require.True(t, <-finished, "the open never retried")
+		select {
+		case waitErr = <-exited:
+			done = true
+		case <-time.After(time.Millisecond):
+		}
+	}
+	region[16] ^= 0x01
+	require.NoError(t, idx.unlock(lockWrite, lockExclusive))
+	require.NoError(t, os.WriteFile(retried+".go", nil, 0o644))
+	if !done {
+		waitErr = <-exited
+	}
+	require.True(t, inLoop, "the open never retried:\n%s", out.String())
+
+	rows, _, openErr := openAdoptReport(t, out.Bytes(), waitErr)
 	require.Empty(t, openErr)
 	require.Equal(t, 20, rows)
 	require.Equal(t, before, openAdoptSnapshot(t, db), "the open rebuilt the header a writer was publishing")
@@ -384,6 +418,10 @@ func TestOpenAdopt_FirstAttacherRecoversFromStub(t *testing.T) {
 // recovery refused a WAL header of another page size, and before a
 // checkpoint could copy frames at the wrong offsets (wal.c:4383-4385).
 func TestOpenAdopt_OtherPageSizeRefused(t *testing.T) {
+	// A format that writes page 1 in every commit has a page-1 frame in the
+	// log, whose header refuses the open by itself (page1HeaderAtOpen): the
+	// case here is a log without one.
+	useCurrentFormat(t)
 	path := filepath.Join(t.TempDir(), "test.db")
 	opts := openAdoptOpts
 	opts.PageSize = 8192
