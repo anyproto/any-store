@@ -1185,6 +1185,35 @@ func TestSortGroup_LongKeysNotRead(t *testing.T) {
 	assert.LessOrEqual(t, qplannerSnapshot().Planner.FetchYields, uint64(ties))
 }
 
+// A grouping value longer than a leaf: the entry the plan locates shows no
+// group end, so nothing shows the scan ends before its range does, and the
+// range is sorted whole whatever the statistics rate its groups at.
+func TestSortGroup_LongGroupingValue(t *testing.T) {
+	const ties = 4
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "longvalue")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	long := "a" + strings.Repeat("x", 6000)
+	var vals []*anyenc.Value
+	for i := range 24 {
+		a := long
+		if i >= ties {
+			a = fmt.Sprintf("b%03d", i)
+		}
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%02d","a":"%s","z":%d}`, i, a, 24-i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	for _, limit := range []uint{1, ties + 1} {
+		mk := func() anystore.Query { return coll.Find(`{"a":{"$gte":"a","$lt":"b"}}`).Sort("a", "z").Limit(limit) }
+		ex, err := mk().Explain(ctx)
+		require.NoError(t, err)
+		assert.False(t, groupWise(iteratorLine(t, ex)), "limit=%d: %s", limit, ex.Plan)
+		assert.NotContains(t, ex.Plan, "[group]", "limit=%d", limit)
+		assert.Equal(t, sgFullScan(t, mk, []string{"a"}), collectIdsString(t, mk()), "limit=%d", limit)
+	}
+}
+
 // A key inside a key reads on from the value the outer one found: a.a here,
 // which no document holds, so every document passes the $ne. Its bounds are
 // those of a, which would pass over the document whose a is 0: the plan
@@ -1439,8 +1468,8 @@ func sgOpenCost(t testing.TB, q anystore.Query) (allocs, size uint64) {
 }
 
 // A scan that enters its bound at a value longer than a leaf begins with that
-// value's group or behind it, as the bound has it: the plan prices the group
-// it reads, in both directions.
+// value's group or behind it, as the bound has it, in both directions: the
+// plan sorts in groups where the scan begins behind it.
 func TestSortGroup_LongEntryEdge(t *testing.T) {
 	const heavy, side = 800, 800
 	fx := newFixture(t)
@@ -1470,13 +1499,12 @@ func TestSortGroup_LongEntryEdge(t *testing.T) {
 		group  bool // the plan sorts in groups
 		whole  bool // the scan begins with the long value's group, and reads it whole
 	}{
-		// A key read in part does not show where its group ends: the group
-		// is priced from the statistics, within what the range is rated to
-		// hold. The range under the long value is rated at less than that
-		// group, so its scan is priced to read it whole, and sorts whole.
+		// A key whose leaf holds its grouping value in part does not show
+		// where its group ends: a scan that begins with the long value is
+		// rated to read its range, and sorts whole.
 		{"backwards from an inclusive end", fmt.Sprintf(`{"g":{"$lte":"%s"}}`, long), sortArgs("-g", "k"), false, true},
 		{"backwards from an exclusive end", fmt.Sprintf(`{"g":{"$lt":"%s"}}`, long), sortArgs("-g", "k"), true, false},
-		{"forwards from an inclusive start", fmt.Sprintf(`{"g":{"$gte":"%s"}}`, long), sortArgs("g", "k"), true, true},
+		{"forwards from an inclusive start", fmt.Sprintf(`{"g":{"$gte":"%s"}}`, long), sortArgs("g", "k"), false, true},
 		{"forwards from an exclusive start", fmt.Sprintf(`{"g":{"$gt":"%s"}}`, long), sortArgs("g", "k"), true, false},
 	} {
 		mk := func() anystore.Query { return coll.Find(tc.filter).Sort(tc.sort...).Limit(1) }

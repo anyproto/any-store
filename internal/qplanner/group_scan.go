@@ -255,7 +255,10 @@ func boundedValue(f query.Filter, field string) bool {
 // early says the scan ends before its range does, at the first entry of the
 // next group, read and not fetched: the probe met that entry, or rows is
 // less than the range is rated to hold. A scan the probe followed to the end
-// of its range is not early, whatever the range was rated at.
+// of its range is not early, whatever the range was rated at, nor is one
+// whose located entry is longer than a leaf and keeps part of its grouping
+// fields off it: of such a key the probe reads what its leaf holds
+// (groupProbe.key), and nothing then shows where that entry's group ends.
 func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64) (rows, group float64, early bool) {
 	pop = max(pop, 1)
 	groupEnd := idx.SortMatchStart + int(idx.GroupFields)
@@ -296,6 +299,9 @@ func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64) (rows, grou
 		return min(m.entries+1, pop), min(max(m.group, 1), pop), m.beyond || m.entries+1 < pop
 	}
 	if !st.profile(idx, level) {
+		if m.measured && m.open {
+			return pop, min(unknown, pop), false
+		}
 		return whole(unknown)
 	}
 	prof := &st.prof
@@ -652,7 +658,7 @@ type groupRead struct {
 	measured bool    // false without a read tx or the index's tree, and on a read error
 	ended    bool    // the scan's range holds no more than entries
 	beyond   bool    // an entry of the range was met behind the group located
-	open     bool    // the budget was spent before the scan's first entry was read: nothing is located
+	open     bool    // nothing is located: the budget was spent before the scan's first entry was read, or the entry located is longer than a leaf and keeps part of its grouping fields off it
 	sized    bool    // slot is set: the located group's fields at the profile's level were read whole
 	slot     uint64  // the bucket of that group at the profile's level (IndexSketch.bucket)
 	entries  float64 // read through the end of the group of the entry located, at the sketch's upper bound where the group was too long to count
@@ -875,9 +881,12 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 	holds := func(k []byte, off int, err error) bool {
 		return err == nil && off > 0 && (!p.cut || off < len(k))
 	}
+	// unsized is the answer for an entry whose group the probe cannot tell:
+	// nothing shows where the scan ends.
+	unsized := groupRead{measured: true, open: true, seen: float64(walked)}
 	off, err := anyenc.Tuple(key).OffsetAfter(groupEnd)
 	if !holds(key, off, err) {
-		return groupRead{}
+		return unsized
 	}
 	// The group's bucket at the profile's level (level): what sizes a group
 	// too long to count.
@@ -910,7 +919,7 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 		// Nothing more is read: the group's bucket sizes it.
 		est, ok := bucket()
 		if !ok {
-			return groupRead{}
+			return unsized
 		}
 		after := max(est-float64(headLo+priorLo)-1, 0)
 		return groupRead{
@@ -1040,7 +1049,7 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 			// every piece after this one too.
 			est, ok := bucket()
 			if !ok {
-				return groupRead{}
+				return unsized
 			}
 			if err := priorOf(); err != nil {
 				return groupRead{}

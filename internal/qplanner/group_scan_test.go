@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -519,7 +520,10 @@ func TestGroupScan_ProbeBudget(t *testing.T) {
 }
 
 // A key longer than a leaf is read as far as its leaf holds it: the probe
-// reads none of its overflow pages, and no more once it has met one.
+// reads none of its overflow pages, and no more once it has met one. Where
+// the leaf holds the grouping field in part, nothing shows where the group
+// ends: the scan is rated to read its range, whatever the sketch's mean
+// group is.
 func TestGroupScan_SpilledKeys(t *testing.T) {
 	const size = 256 << 10
 	blob := func(i int) string { return fmt.Sprintf("%0*d", size, i) }
@@ -530,13 +534,22 @@ func TestGroupScan_SpilledKeys(t *testing.T) {
 	}
 	rtx, ns, sk := groupTree(t, false, values, counts)
 	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}
+	idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	rows, _ := groupScanOn(rtx, ns, sk, info, "v", "", 5, 12)
+	rows, _, early := groupScan(params, idx, 5, 12)
 	runtime.ReadMemStats(&after)
-	// Located at the first entry: the rest of the need is the sketch's.
-	assert.InDelta(t, 6, rows, 3)
+	assert.Equal(t, 12.0, rows)
+	assert.False(t, early)
 	assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(size/2), "no key is read past its leaf")
+	// Nor does a default group size where the level has no profile.
+	bare := NewIndexSketch(DefaultSketchSize, 1)
+	atomic.StoreUint64(&bare.levelTotals[0], 12)
+	idx = &CBOIndex{Info: info, Sketch: bare, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	rows, _, early = groupScan(&PlanParams{Tx: rtx, Sorter: query.MustParseSort("v", "name")}, idx, 1, 12)
+	assert.Equal(t, 12.0, rows)
+	assert.False(t, early)
 }
 
 // The plan's context ends a probe as it ends a scan, and the candidate is
@@ -996,9 +1009,12 @@ func TestGroupScan_ReverseEntryOnLongKeys(t *testing.T) {
 	var values []any
 	var counts []int
 	for i := range 60 {
-		values, counts = append(values, fmt.Sprintf("%04d%s", i, strings.Repeat("x", size))), append(counts, 1+i%3)
+		values, counts = append(values, fmt.Sprintf("%04d", i)), append(counts, 1+i%3)
 	}
-	rtx, ns, sk := groupTree(t, false, values, counts)
+	// The keys are long by their last field: their leaves hold the grouping
+	// one.
+	long := strings.Repeat("x", size)
+	rtx, ns, sk := groupTreeIDs(t, false, values, counts, func(doc int) string { return fmt.Sprintf("%s%05d", long, doc) })
 	info := &IndexInfo{Name: "v", FieldNames: []string{"v"}}
 	for _, x := range []int{5, 20, 41, 58} {
 		for _, op := range []string{"$lte", "$lt"} {
