@@ -25,11 +25,28 @@ func paddingExceeds(idx, n int) bool {
 	return idx-n > MaxArrayPadding
 }
 
+// isUnsignedDigits reports whether s is a non-empty string of ASCII decimal
+// digits with no sign, matching MongoDB's array-index segment rule.
+func isUnsignedDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // setArrayItem stores value at the index the path segment names, padding arr
 // with nulls up to it. It refuses, before anything is allocated, a segment
-// that is not a non-negative index or that needs more than MaxArrayPadding
+// that is not an unsigned decimal int or that needs more than MaxArrayPadding
 // nulls.
 func setArrayItem(arr *anyenc.Value, path string, value *anyenc.Value) error {
+	if !isUnsignedDigits(path) {
+		return fmt.Errorf("cannot create field '%s' in element %s", path, arr.String())
+	}
 	idx, err := strconv.Atoi(path) // an index that overflows int is an error here
 	if err != nil || idx < 0 {
 		return fmt.Errorf("cannot create field '%s' in element %s", path, arr.String())
@@ -44,13 +61,22 @@ func setArrayItem(arr *anyenc.Value, path string, value *anyenc.Value) error {
 // Walk walks to the given path and calls the "finalize" function that can replace the value.
 // If create == true path will be created.
 //
-// A numeric segment into an array sets that element, padding the array with
-// nulls when the index is past its end; padding by more than MaxArrayPadding
-// elements is an error and leaves the array as it was.
+// An unsigned decimal segment into an array sets that element, padding the
+// array with nulls when the index is past its end; padding by more than
+// MaxArrayPadding elements is an error and leaves the array as it was.
 func Walk(a *anyenc.Arena, v *anyenc.Value, fieldPath []string, create bool, finalize func(prevValue *anyenc.Value, value *anyenc.Value) (res *anyenc.Value, err error)) (err error) {
 	prevField := v
 	for i, path := range fieldPath {
-		field := prevField.Get(path)
+		if prevField == nil || (prevField.Type() != anyenc.TypeObject && prevField.Type() != anyenc.TypeArray) {
+			if !create {
+				return nil
+			}
+			return fmt.Errorf("cannot create field '%s' in element %s", path, prevField.String())
+		}
+		var field *anyenc.Value
+		if prevField.Type() != anyenc.TypeArray || isUnsignedDigits(path) {
+			field = prevField.Get(path)
+		}
 		if i == len(fieldPath)-1 {
 			var newVal *anyenc.Value
 			if newVal, err = finalize(prevField, field); err != nil {

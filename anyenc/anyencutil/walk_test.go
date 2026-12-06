@@ -93,6 +93,17 @@ func TestWalk(t *testing.T) {
 			}
 
 		}
+		// Non-container roots (nil and scalar) are refused on create and skipped otherwise.
+		assert.ErrorContains(t, Walk(a, nil, []string{"a"}, true, func(_, _ *anyenc.Value) (*anyenc.Value, error) {
+			return a.NewTrue(), nil
+		}), "cannot create field")
+		assert.NoError(t, Walk(a, nil, []string{"a"}, false, func(_, _ *anyenc.Value) (*anyenc.Value, error) {
+			t.Fatal("unexpected finalize on nil root")
+			return nil, nil
+		}))
+		assert.ErrorContains(t, Walk(a, a.NewNumberInt(7), []string{"a"}, true, func(_, _ *anyenc.Value) (*anyenc.Value, error) {
+			return a.NewTrue(), nil
+		}), "cannot create field")
 	})
 }
 
@@ -150,12 +161,23 @@ func TestWalk_ArrayPaddingIsBounded(t *testing.T) {
 			assert.Equal(t, cap(before), cap(after), "a refused path does not grow the array")
 		})
 	}
-	t.Run("an index that is not a non-negative int is refused", func(t *testing.T) {
-		// The decimal overflows int on every platform.
-		for _, seg := range []string{"-1", "99999999999999999999999999", "x"} {
+	t.Run("an index that is not an unsigned decimal int is refused", func(t *testing.T) {
+		// Signed segments and decimals overflowing int on every platform are refused.
+		for _, seg := range []string{"-1", "-0", "+0", "+1", "99999999999999999999999999", "x"} {
 			v := anyenc.MustParseJson(`{"arr":[1,2]}`)
 			require.ErrorContains(t, set(v, "arr", seg), "cannot create field", seg)
 			require.ErrorContains(t, set(v, "arr", seg, "x"), "cannot create field", seg)
+			assert.Equal(t, `{"arr":[1,2]}`, v.String())
+
+			// With create == false, traversing or deleting a non-index segment on an array leaves it unchanged.
+			require.NoError(t, Walk(a, v, []string{"arr", seg, "x"}, false, func(_, _ *anyenc.Value) (*anyenc.Value, error) {
+				t.Fatalf("unexpected finalize for %s.x", seg)
+				return nil, nil
+			}))
+			require.NoError(t, Walk(a, v, []string{"arr", seg}, false, func(_, val *anyenc.Value) (*anyenc.Value, error) {
+				assert.Nil(t, val, seg)
+				return nil, nil
+			}))
 			assert.Equal(t, `{"arr":[1,2]}`, v.String())
 		}
 	})
