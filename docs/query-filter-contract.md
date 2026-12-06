@@ -361,7 +361,8 @@ build per query and carry no such guarantee.
     as element conditions (`$knn` is rejected) and compares plain value
     objects key-order-insensitively (`anyencutil.Equal`), matching `$addToSet`
     and `$pullAll`. `$pop` requires an exact `1` or `-1` (non-integer floats
-    are rejected), and `$inc` of `0` on an existing number reports no change.
+    are rejected), and an `$inc` that leaves the number as it was reports no
+    change.
     An array operator
     (`$push`, `$addToSet`, `$pop`, `$pull`, `$pullAll`) on a field that
     holds anything else, `null` included, is an error (`$push: field 'tags'

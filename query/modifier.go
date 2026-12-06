@@ -307,6 +307,7 @@ func (m modifierRename) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc
 // elements on both source and destination.
 func findRenameSource(v *anyenc.Value, path []string) (parent, field *anyenc.Value, err error) {
 	parent = v
+	crossedArray := false
 	for i, part := range path {
 		field = existingChild(parent, part)
 		if field == nil {
@@ -317,11 +318,14 @@ func findRenameSource(v *anyenc.Value, path []string) (parent, field *anyenc.Val
 				part, strings.Join(path, "."), parent.String())
 		}
 		if parent.Type() == anyenc.TypeArray {
-			return nil, nil, fmt.Errorf("$rename: source field '%s' cannot be an array element", strings.Join(path, "."))
+			crossedArray = true
 		}
 		if i < len(path)-1 {
 			parent = field
 		}
+	}
+	if crossedArray {
+		return nil, nil, fmt.Errorf("$rename: source field '%s' cannot be an array element", strings.Join(path, "."))
 	}
 	return parent, field, nil
 }

@@ -309,10 +309,13 @@ func applyMerge(ctx context.Context, tx *btree.WriteTx, tc *collection, ts *coll
 				resObj.Visit(func(key []byte, val *anyenc.Value) {
 					mergedIt.val.Set(string(key), val)
 				})
-				if _, err = tc.update(tx, ts, mergedIt, prevIt); err != nil {
-					return written, err
+				modified, uerr := tc.update(tx, ts, mergedIt, prevIt)
+				if uerr != nil {
+					return written, uerr
 				}
-				written++
+				if modified {
+					written++
+				}
 			}
 		} else { // not matched
 			switch spec.WhenNotMatched {

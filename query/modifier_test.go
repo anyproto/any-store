@@ -309,6 +309,24 @@ func TestModifierRename_Modify(t *testing.T) {
 				`{"old":{},"new":{"new1":"value"}}`,
 				true,
 			},
+			{
+				`{"$rename":{"arr.0.x":"y"}}`,
+				`{"arr":[{"z":1}]}`,
+				`{"arr":[{"z":1}]}`,
+				false,
+			},
+			{
+				`{"$rename":{"arr.0.x":"arr.0.y"}}`,
+				`{"arr":[{"z":1}]}`,
+				`{"arr":[{"z":1}]}`,
+				false,
+			},
+			{
+				`{"$rename":{"arr.0.x.q":"y"}}`,
+				`{"arr":[{"z":1}]}`,
+				`{"arr":[{"z":1}]}`,
+				false,
+			},
 		}...)
 	})
 	t.Run("error leaves document unchanged", func(t *testing.T) {
@@ -319,6 +337,7 @@ func TestModifierRename_Modify(t *testing.T) {
 			{`{"$rename":{"arr.0":"arr.1"}}`, `{"arr":[10,20,30]}`, "source field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"arr.0":"x"}}`, `{"arr":[10,20]}`, "source field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"items.0.x":"y"}}`, `{"items":[{"x":1}]}`, "source field 'items.0.x' cannot be an array element"},
+			{`{"$rename":{"items.0.x.bad":"y"}}`, `{"items":[{"x":1}]}`, "cannot use the part 'bad' of 'items.0.x.bad' to traverse the element 1"},
 			{`{"$rename":{"x":"arr.0"}}`, `{"x":7,"arr":[10,20]}`, "destination field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"x":"arr.0"}}`, `{"x":7,"arr":[]}`, "destination field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"x":"s.y"}}`, `{"x":7,"s":1}`, "cannot create field 'y' in element 1"},
