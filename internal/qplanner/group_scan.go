@@ -700,6 +700,10 @@ func (p *PlanParams) groupStat(idx *CBOIndex) *groupStat {
 	return &p.groupStats[len(p.groupStats)-1]
 }
 
+// keyPrice is what a scan pays for so many bytes of the keys that spill from
+// their leaves.
+func keyPrice(bytes float64) float64 { return bytes / overflowBytes * CostKeyPage }
+
 // groupKeyCost is what the keys that spill from their leaves add to a
 // group-wise scan of the candidate that reads rows entries. A scan reads
 // every key whole, the document's id being its last field, and a spilt key
@@ -721,8 +725,8 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 	if n <= st.short {
 		return 0
 	}
-	spilt, read, cut := scanSpill(p, idx, n, most/CostKeyPage*overflowBytes, keyLeaves)
-	st.keysRead, st.keysFor, st.keys, st.keysCut = true, rows, spilt/overflowBytes*CostKeyPage, cut
+	spilt, read, cut := scanSpill(p, idx, n, most, keyLeaves)
+	st.keysRead, st.keysFor, st.keys, st.keysCut = true, rows, keyPrice(spilt), cut
 	if spilt == 0 && n <= keyWalk {
 		st.short = max(st.short, read)
 	}
@@ -735,8 +739,9 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // entries it accounts for: fewer than n where the range ends first. It
 // reads every key of a scan of keyWalk entries; of a longer one it reads
 // one in every ceil(n / keyWalk), more than half that many, and rates a key
-// for as many entries, the last one read too. It stops once the bytes pass
-// most (cut).
+// for as many entries, the last one read too. It stops once the keys cost
+// more than most (cut): what is compared is their price (keyPrice), the one
+// groupKeyCost returns, so keys that cost just most do not stop it.
 //
 // It reads the leaves the scan itself reads, and of the keys it walks it
 // measures what their leaves hold (KeyLocal). A bound is entered as the
@@ -809,7 +814,7 @@ walk:
 			if read += stride; read >= n {
 				return spilt, n, false
 			}
-			if spilt > most {
+			if keyPrice(spilt) > most {
 				return spilt, read, true
 			}
 			switch {

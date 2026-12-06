@@ -602,11 +602,6 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 5.8*key) }))
 	assert.InDelta(t, 31*key, params.groupKeyCost(idx, 257, 30.5*key), 1e-6)
 	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, all), 1e-6)
-	// Keys that cost just what it can pay do not stop it: the next one does.
-	size := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), id(100))))
-	got, _, cut := scanSpill(params, idx, 257, 5*size, keyLeaves)
-	assert.True(t, cut)
-	assert.Equal(t, 6*size, got)
 	// Backwards the scan meets them from the other side: three single
 	// values, 96 short keys of the group, then the long ones.
 	params, idx = mk("-a")
@@ -709,6 +704,26 @@ func TestGroupScan_KeyCost(t *testing.T) {
 		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 	assert.Zero(t, params.groupKeyCost(idx, 1200, all))
 	assert.InDelta(t, key, params.groupKeyCost(idx, 600, all), 0.1)
+}
+
+// Keys that cost just what the candidate can pay do not stop the measure:
+// the next one does. The price is what is compared: turned to bytes, that of
+// these nine keys comes out under their length.
+func TestGroupScan_KeyCostAtTheBudget(t *testing.T) {
+	long := strings.Repeat("i", 5006)
+	id := func(doc int) string { return fmt.Sprintf("e%s%05d", long, doc) }
+	rtx, ns, sk := groupTreeIDs(t, false, []any{0, 1}, []int{12, 1}, id)
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")}
+	idx := &CBOIndex{Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}},
+		Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	size := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), id(0))))
+	most := keyPrice(9 * size)
+	require.Less(t, most/CostKeyPage*overflowBytes, 9*size)
+	got, read, cut := scanSpill(params, idx, 13, most, keyLeaves)
+	assert.True(t, cut)
+	assert.Equal(t, 10, read)
+	assert.Equal(t, 10*size, got)
+	assert.Equal(t, keyPrice(10*size), params.groupKeyCost(idx, 13, most))
 }
 
 // A bound at a long value: the measure counts the entries the scan reads,
