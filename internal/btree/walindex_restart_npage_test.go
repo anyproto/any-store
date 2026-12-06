@@ -42,7 +42,8 @@ const (
 //	grow:          commit rows [seed, rows), exit without closing
 //	grow-truncate: the same, then a TRUNCATE checkpoint
 //	grow-restart:  the same, then a RESTART checkpoint
-//	attach:        open and exit (a fresh attach rebuilds the wal-index)
+//	attach:        open and exit (an attach rebuilds a wal-index whose header
+//	               is invalid, and adopts a valid one)
 func restartNPageChild(t *testing.T) bool {
 	path := os.Getenv(restartNPageEnvPath)
 	if path == "" {

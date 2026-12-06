@@ -40,8 +40,8 @@ const (
 //
 //	crash:  commit rows [seed, peer), then a TRUNCATE checkpoint that exits
 //	        when the WAL reset reaches step ARG
-//	verify: open (a fresh attach rebuilds the wal-index from the WAL) and
-//	        check rows [0, ARG)
+//	verify: open beside the survivor, which adopts the wal-index the crash
+//	        and the survivor left, and check rows [0, ARG)
 func resetCrashChild(t *testing.T) bool {
 	path := os.Getenv(resetCrashEnvPath)
 	if path == "" {
@@ -63,17 +63,7 @@ func resetCrashChild(t *testing.T) bool {
 	case "verify":
 		n, err := strconv.Atoi(arg)
 		require.NoError(t, err)
-		rtx, err := db.BeginRead()
-		require.NoError(t, err)
-		ns, err := rtx.GetNamespace("t1")
-		require.NoError(t, err)
-		for i := 0; i < n; i++ {
-			val, err := rtx.Get(ns, binary.BigEndian.AppendUint32(nil, uint32(i)))
-			require.NoError(t, err, "row %d", i)
-			require.Len(t, val, 300, "row %d", i)
-			require.Equal(t, byte(i), val[0], "row %d", i)
-		}
-		require.NoError(t, rtx.Rollback())
+		resetCrashCheckRows(t, db, n)
 	default:
 		t.Fatalf("unknown mode %q", mode)
 	}
@@ -82,6 +72,22 @@ func resetCrashChild(t *testing.T) bool {
 	}
 	os.Exit(0) // no Close: no close-time checkpoint under the parent
 	return true
+}
+
+// resetCrashCheckRows reads rows [0, n) of the test's namespace.
+func resetCrashCheckRows(t *testing.T, db *DB, n int) {
+	t.Helper()
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	ns, err := rtx.GetNamespace("t1")
+	require.NoError(t, err)
+	for i := 0; i < n; i++ {
+		val, err := rtx.Get(ns, binary.BigEndian.AppendUint32(nil, uint32(i)))
+		require.NoError(t, err, "row %d", i)
+		require.Len(t, val, 300, "row %d", i)
+		require.Equal(t, byte(i), val[0], "row %d", i)
+	}
+	require.NoError(t, rtx.Rollback())
 }
 
 func runResetCrashChild(t *testing.T, path, mode, arg string) {
@@ -94,7 +100,10 @@ func runResetCrashChild(t *testing.T, path, mode, arg string) {
 
 // TestWalResetCrash_SurvivorCommitsKept: the peer's TRUNCATE checkpoint dies
 // at each step of its WAL reset. The survivor then commits; that commit has
-// been acknowledged and must be in what a fresh attach recovers from the WAL.
+// been acknowledged and must be in what recovery reads from the WAL file:
+// a copy of the database and the log, with no wal-index, is opened for it. A
+// process that attaches beside the survivor adopts the live wal-index
+// instead, and must read the same rows through it.
 func TestWalResetCrash_SurvivorCommitsKept(t *testing.T) {
 	if resetCrashChild(t) {
 		return
@@ -111,6 +120,10 @@ func TestWalResetCrash_SurvivorCommitsKept(t *testing.T) {
 
 			dmsPutRange(t, db, "t1", resetCrashPeerRows, resetCrashTotalRows)
 			runResetCrashChild(t, path, "verify", strconv.Itoa(resetCrashTotalRows))
+			restartRecoverCopy(t, path, "crash", restartMode{name: "multi-process", opts: restartNPageOpts}, func(cdb *DB) {
+				resetCrashCheckRows(t, cdb, resetCrashTotalRows)
+			})
+			resetCrashCheckRows(t, db, resetCrashTotalRows)
 		})
 	}
 }

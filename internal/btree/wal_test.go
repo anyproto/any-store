@@ -429,10 +429,17 @@ func TestWALIndexReset(t *testing.T) {
 	mustWiSet(t, idx, 2, 2)
 	assert.Equal(t, uint32(2), idx.maxFrame.Load())
 
+	// A reset leaves the hash tables to the next log (walRestartHdr,
+	// wal.c:2146-2160): the log has no frame, which bounds every lookup,
+	// and its first frame zeroes the segment (wal.c:1315-1319).
 	idx.reset(false)
 	assert.Equal(t, uint32(0), idx.maxFrame.Load())
-	assert.Equal(t, uint32(0), mustWiGet(t, idx, 1, 100))
-	assert.Equal(t, uint32(0), mustWiGet(t, idx, 2, 100))
+	assert.Equal(t, uint32(0), mustWiGet(t, idx, 1, idx.maxFrame.Load()))
+	assert.Equal(t, uint32(0), mustWiGet(t, idx, 2, idx.maxFrame.Load()))
+	mustWiSet(t, idx, 3, 1)
+	assert.Equal(t, uint32(1), mustWiGet(t, idx, 3, 2))
+	assert.Equal(t, uint32(0), mustWiGet(t, idx, 1, 2))
+	assert.Equal(t, uint32(0), mustWiGet(t, idx, 2, 2))
 }
 
 // shmWriteCkptInfoForTest publishes both counters and every read-mark from the

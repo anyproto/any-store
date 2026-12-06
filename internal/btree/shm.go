@@ -67,7 +67,7 @@ func (s *inProcessShm) region(index int, create bool) ([]byte, error) {
 		return s.regions[index], nil
 	}
 	if !create {
-		return nil, fmt.Errorf("btree: shm region %d not available", index)
+		return nil, fmt.Errorf("%w: segment %d", errShmSegmentMissing, index)
 	}
 	for len(s.regions) <= index {
 		s.regions = append(s.regions, nil)

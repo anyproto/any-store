@@ -2890,6 +2890,12 @@
     "sqlite": [],
     "note": ""
   },
+  "wal.go:*wal.checkIndexPageSize": {
+    "sqlite": [
+      "wal.c:sqlite3WalCheckpoint"
+    ],
+    "note": "a wal-index header of another page size is refused at every header read, where C checks at the checkpoint (wal.c:4383-4385); drift-90"
+  },
   "wal.go:*wal.checkpoint": {
     "sqlite": [
       "wal.c:sqlite3WalCheckpoint"
@@ -3242,10 +3248,6 @@
     ],
     "note": ""
   },
-  "wal.go:*walIndex.shmClearHash": {
-    "sqlite": [],
-    "note": ""
-  },
   "wal.go:*walIndex.shmHashGet": {
     "sqlite": [
       "wal.c:walFindFrame",
@@ -3398,15 +3400,28 @@
     ],
     "note": ""
   },
+  "wal.go:walIndexPageSize": {
+    "sqlite": [
+      "wal.c:walIndexTryHdr"
+    ],
+    "note": "szPage decoded (wal.c:2627)"
+  },
+  "wal.go:walIndexSzPage": {
+    "sqlite": [
+      "wal.c:walIndexRecover",
+      "wal.c:walFrames"
+    ],
+    "note": "szPage encoded (wal.c:1513, 4240)"
+  },
   "wal.go:walPageChecksum": {
     "sqlite": [],
     "note": "CRC32 helper (test-only); not used by WAL protocol"
   },
-  "wal.go:walRetryWait": {
+  "wal.go:walRetryPause": {
     "sqlite": [
       "wal.c:walTryBeginRead"
     ],
-    "note": "the wait before a WAL_RETRY (wal.c:3043-3051)"
+    "note": "the head of an attempt: the count, SQLITE_PROTOCOL past the limit, the sleep (wal.c:3042-3070)"
   },
   "wal.go:walShmBarrier": {
     "sqlite": [

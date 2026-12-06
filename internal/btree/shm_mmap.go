@@ -15,6 +15,9 @@ import (
 var (
 	sysMmap   = syscall.Mmap
 	sysMunmap = syscall.Munmap
+	// shmExtendWrite is the write that grows the shm file by one page
+	// (mmapShm.region). Tests replace it to fail the way a full disk does.
+	shmExtendWrite = func(f fileHandle, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }
 	// sysFcntl, when set, stands in for the fcntl record-lock call (F_SETLK /
 	// F_GETLK). The typed *Flock_t parameter lets tests stub lock conflicts
 	// and probe responses (impossible with real fcntl intra-process, since
@@ -311,23 +314,25 @@ func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 		if !create {
 			return nil, fmt.Errorf("%w: segment %d: the wal-index file has %d bytes, the segment's mapping ends at %d", errShmSegmentMissing, index, info.Size(), requiredSize)
 		}
-		oldSize := info.Size()
-		if err := s.file.Truncate(requiredSize); err != nil {
-			return nil, fmt.Errorf("btree: extend shm file: %w", err)
-		}
-		// Pre-touch each newly allocated page by writing a single byte to its
-		// last byte. Technically only the final page must be written to grow the
+		// The file is extended by writing a single byte to the end of each
+		// page being allocated or extended, lowest page first, and by nothing
+		// else: unixShmMap's bExtend loop (os_unix.c:5166-5187), with its
+		// fixed 4096 page size (shmPageSize, C's `static const int pgsz =
+		// 4096;`). Technically only the last page must be written to grow the
 		// file, but writing to all new pages forces the OS to allocate them
-		// immediately, which reduces the chances of SIGBUS while accessing the
-		// mapped region later on. Mirrors SQLite's unixShmMap bExtend loop
-		// (os_unix.c:5180-5187), using a fixed 4096 page size (shmPageSize) to
-		// match C's `static const int pgsz = 4096;`. requiredSize is a multiple
-		// of shmRegionSize (32768), hence of 4096, so the loop covers full pages
-		// (matches C assert `(nByte % pgsz)==0`, os_unix.c:5179).
+		// immediately, which reduces the chances of SIGBUS while accessing
+		// the mapped region later on. No ftruncate comes first: the file
+		// reaches requiredSize only with the last write, so a write that
+		// fails (a full disk), or a process killed between two of them,
+		// leaves a file that is still too short for the segment, which nobody
+		// maps without create, and every page below its end has storage. The
+		// next create goes on from the file's size. requiredSize is a
+		// multiple of shmRegionSize (32768), hence of 4096, so the loop
+		// covers full pages (C's assert `(nByte % pgsz)==0`, os_unix.c:5179).
 		var oneByte [1]byte
-		for iPg := oldSize / shmPageSize; iPg < requiredSize/shmPageSize; iPg++ {
-			if _, err := s.file.WriteAt(oneByte[:], iPg*shmPageSize+shmPageSize-1); err != nil {
-				return nil, fmt.Errorf("btree: pre-touch shm page: %w", err)
+		for iPg := info.Size() / shmPageSize; iPg < requiredSize/shmPageSize; iPg++ {
+			if _, err := shmExtendWrite(s.file, oneByte[:], iPg*shmPageSize+shmPageSize-1); err != nil {
+				return nil, fmt.Errorf("btree: extend shm file: %w", err)
 			}
 		}
 	}

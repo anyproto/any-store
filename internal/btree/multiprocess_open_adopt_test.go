@@ -15,7 +15,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,8 +25,10 @@ import (
 )
 
 const (
-	openAdoptEnvPath = "TEST_OPEN_ADOPT_DB_PATH"
-	openAdoptNS      = "t1"
+	openAdoptEnvPath     = "TEST_OPEN_ADOPT_DB_PATH"
+	openAdoptEnvPageSize = "TEST_OPEN_ADOPT_PAGE_SIZE"
+	openAdoptEnvRetried  = "TEST_OPEN_ADOPT_RETRIED"
+	openAdoptNS          = "t1"
 )
 
 var openAdoptOpts = Options{
@@ -43,8 +47,21 @@ func TestOpenAdoptChild(t *testing.T) {
 		t.Skip("child of the TestOpenAdopt_* tests")
 	}
 	resetPageBufferPool()
+	opts := openAdoptOpts
+	if ps := os.Getenv(openAdoptEnvPageSize); ps != "" {
+		n, err := strconv.Atoi(ps)
+		require.NoError(t, err)
+		opts.PageSize = uint32(n)
+	}
+	if signal := os.Getenv(openAdoptEnvRetried); signal != "" {
+		// Tell the parent when the open is in the WAL retry loop.
+		var once sync.Once
+		testWalRetryHook = func(int) {
+			once.Do(func() { require.NoError(t, os.WriteFile(signal, nil, 0o644)) })
+		}
+	}
 	start := time.Now()
-	db, err := Open(path, openAdoptOpts)
+	db, err := Open(path, opts)
 	elapsed := time.Since(start)
 	if err != nil {
 		fmt.Printf("\nOPEN-ADOPT err us=%d %v\n", elapsed.Microseconds(), err)
@@ -56,10 +73,10 @@ func TestOpenAdoptChild(t *testing.T) {
 }
 
 // openAdoptRun runs the opener process and returns what it reported.
-func openAdoptRun(t *testing.T, path string) (rows int, elapsed time.Duration, openErr string) {
+func openAdoptRun(t *testing.T, path string, env ...string) (rows int, elapsed time.Duration, openErr string) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenAdoptChild$", "-test.v", "-test.timeout=60s")
-	cmd.Env = append(os.Environ(), openAdoptEnvPath+"="+path)
+	cmd.Env = append(append(os.Environ(), openAdoptEnvPath+"="+path), env...)
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "the opener process failed:\n%s", out)
 	for _, line := range strings.Split(string(out), "\n") {
@@ -134,10 +151,11 @@ func TestOpenAdopt_DuringPeerWriteTransaction(t *testing.T) {
 	require.NoError(t, wtx.Put(ns, []byte("uncommitted"), bytes.Repeat([]byte{7}, 300)))
 	before := openAdoptSnapshot(t, db)
 
-	rows, elapsed, openErr := openAdoptRun(t, path)
+	// The open returns while this process still holds the write lock: it
+	// did not wait for it.
+	rows, _, openErr := openAdoptRun(t, path)
 	require.Empty(t, openErr, "open while a peer holds the write lock")
 	require.Equal(t, 20, rows, "the opener sees the committed rows only")
-	require.Less(t, elapsed, BusyTimeout/2, "the open waited for the peer's write transaction")
 	require.Equal(t, before, openAdoptSnapshot(t, db))
 
 	wtx.MarkDataChanged()
@@ -290,27 +308,39 @@ func TestOpenAdopt_TornHeaderIsRecovered(t *testing.T) {
 
 // TestOpenAdopt_TornHeaderWaitsForWriter: the header is torn and a peer
 // holds the write lock, which is what a writer between its two copies looks
-// like. The open neither adopts nor rebuilds: it retries until the header
-// reads valid.
+// like. The open neither adopts nor rebuilds: it retries (the write lock is
+// busy and nobody is in recovery: WAL_RETRY, wal.c:3103-3105) until the
+// header reads valid, and leaves the writer's header as it is.
 func TestOpenAdopt_TornHeaderWaitsForWriter(t *testing.T) {
 	db, path := openAdoptPeer(t, 20)
 	idx := db.pager.wal.index
 	region, err := idx.shm.region(0, true)
 	require.NoError(t, err)
+	before := openAdoptSnapshot(t, db)
 	require.NoError(t, idx.lock(lockWrite, lockExclusive))
 	region[16] ^= 0x01
-	done := make(chan struct{})
+
+	// The writer finishes once the opener is in its retry loop.
+	retried := filepath.Join(t.TempDir(), "retried")
+	finished := make(chan bool, 1)
 	go func() {
-		defer close(done)
-		time.Sleep(300 * time.Millisecond)
+		inLoop := false
+		for i := 0; i < 20000 && !inLoop; i++ {
+			if _, err := os.Stat(retried); err == nil {
+				inLoop = true
+			} else {
+				time.Sleep(time.Millisecond)
+			}
+		}
 		region[16] ^= 0x01
 		_ = idx.unlock(lockWrite, lockExclusive)
+		finished <- inLoop
 	}()
-	rows, elapsed, openErr := openAdoptRun(t, path)
-	<-done
+	rows, _, openErr := openAdoptRun(t, path, openAdoptEnvRetried+"="+retried)
+	require.True(t, <-finished, "the open never retried")
 	require.Empty(t, openErr)
 	require.Equal(t, 20, rows)
-	t.Logf("open took %v", elapsed)
+	require.Equal(t, before, openAdoptSnapshot(t, db), "the open rebuilt the header a writer was publishing")
 }
 
 // TestOpenAdopt_FirstAttacherRecoversFromStub: with no process attached the
@@ -345,4 +375,36 @@ func TestOpenAdopt_FirstAttacherRecoversFromStub(t *testing.T) {
 	require.Empty(t, openErr)
 	require.Equal(t, 40, rows)
 	require.Equal(t, before, openAdoptSnapshot(t, db2))
+}
+
+// TestOpenAdopt_OtherPageSizeRefused: the database file's header is damaged
+// and names another valid page size, which the opener is configured with. The
+// log beside it was written with the real page size, which the live
+// wal-index header records (szPage): the open is refused, as the base's
+// recovery refused a WAL header of another page size, and before a
+// checkpoint could copy frames at the wrong offsets (wal.c:4383-4385).
+func TestOpenAdopt_OtherPageSizeRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	opts := openAdoptOpts
+	opts.PageSize = 8192
+	db, err := testOpen(t, path, opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	dmsPutRange(t, db, openAdoptNS, 0, 20)
+	require.NoError(t, db.Checkpoint(CheckpointPassive))
+	// A commit that leaves page 1 alone: the rows are rewritten in place.
+	dmsPutRange(t, db, openAdoptNS, 0, 20)
+	frame, err := db.pager.wal.index.getLatest(1)
+	require.NoError(t, err)
+	require.Zero(t, frame, "setup: page 1 is not in the log's unbackfilled part")
+	before := openAdoptSnapshot(t, db)
+
+	// Bytes 16-17 of the header: 8192 becomes 4096. Written by another
+	// process, as cpViaChild copies.
+	out, err := exec.Command("sh", "-c", `printf '\020\000' | dd of="$1" bs=1 seek=16 conv=notrunc`, "sh", path).CombinedOutput()
+	require.NoError(t, err, "dd: %s", out)
+
+	_, _, openErr := openAdoptRun(t, path, openAdoptEnvPageSize+"=4096")
+	require.Contains(t, openErr, ErrCorrupt.Error(), "an open with another page size than the log's")
+	require.Equal(t, before, openAdoptSnapshot(t, db))
 }
