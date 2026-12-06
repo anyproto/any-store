@@ -56,14 +56,19 @@ const (
 	CostGroupLocate = 15.0
 
 	// CostKeyPage is what an index key that spills from its leaf costs the
-	// scan that reads it, per page of its length: the key is gathered from
-	// its overflow pages into a copy of its own. Measured where a group of
-	// documents with such keys comes first in a collection of 1024 small
-	// ones: a full scan becomes the faster plan at a group size that puts a
-	// page of key at 8.4 to 10.4 (keys of 4.5 to 24 KB), and 11 keeps the
-	// group-wise plan to the sizes where it is the faster. Charged to a
-	// group-wise plan alone, for the keys its scan reads (groupKeyCost).
-	CostKeyPage = 11.0
+	// scan that reads it, for every 4092 bytes of its length: the key is
+	// gathered from its overflow pages into a copy of its own. It is a
+	// calibrated price, not a count of the pages read. Measured where a
+	// group of documents with such keys comes first in a collection of 1024
+	// small ones: a full scan becomes the faster plan at a group size that
+	// puts 4092 bytes of key at 7.8 to 12.2, the most for the keys just
+	// longer than their leaf holds (4.1 KB) and under 10 from 6 KB on. 15
+	// leaves a margin above that for a file and for another machine, and
+	// prices the longer keys at up to 1.9 times what they cost: the plan
+	// then stays a full scan where a group-wise one would be the faster.
+	// Charged to a group-wise plan alone, for the keys its scan reads
+	// (groupKeyCost).
+	CostKeyPage = 15.0
 
 	// Full-text cost weights — calibrated against the 50k-doc fts_restrict
 	// benchmarks (≈0.9 µs per cost unit, anchored by CostDocFetch ≈ 2.7 µs

@@ -1215,6 +1215,12 @@ func TestSortGroup_LongTrailingField(t *testing.T) {
 		{"keys that spill", 1024, 6000, 256, all, false, true},
 		{"a few long keys", 1024, 24000, 8, all, true, true},
 		{"more of them", 1024, 24000, 64, all, false, true},
+		// Keys just longer than their leaf holds are the dearest for their
+		// length. The price keeps the full scan for a first group of them
+		// that is no faster group-wise, and the group-wise plan for a
+		// shorter one.
+		{"keys just over a leaf", 1024, 4100, 128, all, false, true},
+		{"fewer of them", 1024, 4100, 96, all, true, true},
 		// The plan measures the keys of its scan, not those alone it reads to
 		// locate it: the group's first, last and a few between are short.
 		{"long keys between short ones", 1024, 6000, 256, func(i int) bool { return i >= 65 && i < 160 }, false, true},

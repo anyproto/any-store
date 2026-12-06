@@ -598,10 +598,15 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	// The measure stops once the keys cost more than the candidate can pay,
 	// and is taken again for one that can pay more.
 	params, idx = mk("a")
-	assert.InDelta(t, 6*key, params.groupKeyCost(idx, 257, 5*key), 1e-6)
-	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 5.5*key) }))
-	assert.InDelta(t, 31*key, params.groupKeyCost(idx, 257, 30*key), 1e-6)
+	assert.InDelta(t, 6*key, params.groupKeyCost(idx, 257, 5.5*key), 1e-6)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 5.8*key) }))
+	assert.InDelta(t, 31*key, params.groupKeyCost(idx, 257, 30.5*key), 1e-6)
 	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, all), 1e-6)
+	// Keys that cost just what it can pay do not stop it: the next one does.
+	size := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), id(100))))
+	got, _, cut := scanSpill(params, idx, 257, 5*size, keyLeaves)
+	assert.True(t, cut)
+	assert.Equal(t, 6*size, got)
 	// Backwards the scan meets them from the other side: three single
 	// values, 96 short keys of the group, then the long ones.
 	params, idx = mk("-a")
@@ -643,9 +648,9 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	}
 	assert.True(t, listed, plan.ExplainString())
 
-	// Of a scan longer than keyWalk the measure reads as many keys, evenly
-	// spaced, each for the entries up to the next: long keys count wherever
-	// they lie in it.
+	// Of a scan longer than keyWalk the measure reads one key in every few,
+	// evenly spaced, each for the entries up to the next: long keys count
+	// wherever they lie in it.
 	spilt := strings.Repeat("s", 4200)
 	longAt := func(doc int) bool { return doc >= 1125 && doc < 2025 }
 	rtx, ns, sk = groupTreeIDs(t, false, []any{0}, []int{2200}, func(doc int) string {
