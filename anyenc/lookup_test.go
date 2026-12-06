@@ -73,6 +73,26 @@ func TestRawByPath(t *testing.T) {
 		_, ok := AppendFloat32s(raw, nil)
 		assert.False(t, ok)
 	})
+
+	t.Run("escaped and 0x1F-prefixed keys", func(t *testing.T) {
+		keys := []string{"", "\x00", "\x1f\x00", "\x1f\x1f\x00", "\xff", "\x1f\xff", "\x1fk", "\x1f\x1f", "a\x00b"}
+		o := a.NewObject()
+		for i, k := range keys {
+			sub := a.NewObject()
+			sub.Set(k, a.NewNumberInt(i+1))
+			o.Set(k, sub)
+		}
+		rawDoc := o.MarshalTo(nil)
+		for i, k := range keys {
+			raw, exact, err := p.RawByPathChecked(rawDoc, k, k)
+			require.NoError(t, err, "key %q", k)
+			require.True(t, exact, "key %q", k)
+			require.NotNil(t, raw, "key %q", k)
+			val, err := Parse(raw)
+			require.NoError(t, err, "key %q", k)
+			assert.Equal(t, i+1, val.GetInt(), "key %q", k)
+		}
+	})
 }
 
 // TestValidateRaw pins the raw-filter reject path's error surface: a scan that

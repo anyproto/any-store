@@ -43,7 +43,17 @@ func TestEscapeKeyRoundTrip(t *testing.T) {
 		"\x00",
 		"a\x00b",
 		"\x1f\x1f", // leading 0x1F keys keep their old-format literal encoding
+		"\x1f\x1f\x1f",
 		"\x1fkey",
+		"\x1f\x1fkey",
+		"\x1f\x00",
+		"\x1f\x00key",
+		"\x1f\x1f\x00",
+		"\x1f\xff",
+		"\x1f\xffkey",
+		"\x1f\x1f\xff",
+		"\x1f" + strings.Repeat("x", 40) + "\x00",
+		"\x1f\x00" + strings.Repeat("x", 40),
 		"\xff", // reserved first byte, emptyKey-prefixed
 		"\xffkey",
 		"\x00key",
@@ -154,6 +164,107 @@ func TestBackCompatOldFormat(t *testing.T) {
 
 	reencoded := v.MarshalTo(nil)
 	assert.Equal(t, old, reencoded)
+}
+
+// Exhaustive round-trip, injectivity, JSON, stream, compression, and inverted-tuple
+// check across all 0..4-byte keys over {0x00, 0x01, 0x1F, 'a', 0xFF} except the
+// documented single-byte "\x1f" wart.
+func TestEscapeKeyBijection(t *testing.T) {
+	alpha := []byte{0x00, 0x01, emptyKey, 'a', 0xff}
+	keys := []string{""}
+	var gen func(prefix []byte)
+	gen = func(prefix []byte) {
+		if len(prefix) == 4 {
+			return
+		}
+		for _, b := range alpha {
+			next := append(append([]byte(nil), prefix...), b)
+			if !(len(next) == 1 && next[0] == emptyKey) {
+				keys = append(keys, string(next))
+			}
+			gen(next)
+		}
+	}
+	gen(nil)
+
+	a := &Arena{}
+	p := &Parser{}
+	seen := make(map[string]string, len(keys))
+	allObj := a.NewObject()
+	for idx, k := range keys {
+		single := a.NewObject()
+		single.Set(k, a.NewNumberInt(idx))
+		enc := single.MarshalTo(nil)
+
+		if prev, dup := seen[string(enc)]; dup {
+			t.Fatalf("wire collision between %q and %q: % x", prev, k, enc)
+		}
+		seen[string(enc)] = k
+
+		parsed, err := p.Parse(enc)
+		require.NoError(t, err, "key %q", k)
+		got := parsed.Get(k)
+		require.NotNil(t, got, "key %q lost on Parse (decoded as %s)", k, parsed.String())
+		assert.Equal(t, idx, got.GetInt(), "key %q", k)
+		assert.Equal(t, enc, parsed.MarshalTo(nil), "key %q remarshal", k)
+
+		allObj.Set(k, a.NewString("v\x00"+k))
+	}
+
+	// Whole-object round-trip: plain, compressed, stream, and inverted tuple skip.
+	plain := allObj.MarshalTo(nil)
+	comp, _ := allObj.MarshalCompressed(nil, nil)
+	require.Equal(t, byte(TypeCompressedObjectS2), comp[0])
+
+	var streamBuf bytes.Buffer
+	w := NewWriter(&streamBuf)
+	require.NoError(t, w.Write(allObj))
+	require.NoError(t, w.Flush())
+	r := NewReader(&streamBuf)
+	streamVal, err := r.Read(&Parser{})
+	require.NoError(t, err)
+
+	for name, b := range map[string][]byte{"plain": plain, "compressed": comp} {
+		v, err := Parse(b)
+		require.NoError(t, err, name)
+		for _, k := range keys {
+			assert.Equal(t, "v\x00"+k, v.GetString(k), "%s key %q", name, k)
+		}
+	}
+	for _, k := range keys {
+		assert.Equal(t, "v\x00"+k, streamVal.GetString(k), "stream key %q", k)
+	}
+
+	// JSON ingestion of valid UTF-8 "\u001f\u0000" must not collide with "\u0000".
+	jv, err := ParseJson(`{"\u001f\u0000": 1, "\u0000": 2}`)
+	require.NoError(t, err)
+	jParsed, err := Parse(jv.MarshalTo(nil))
+	require.NoError(t, err)
+	assert.Equal(t, 1, jParsed.GetInt("\x1f\x00"))
+	assert.Equal(t, 2, jParsed.GetInt("\x00"))
+
+	// Inverted tuple skip over an object containing every key shape.
+	tup := Tuple(nil).AppendInverted(allObj).Append(a.NewString("after"))
+	fb, err := tup.FieldBytes(1)
+	require.NoError(t, err)
+	after, err := Parse(fb)
+	require.NoError(t, err)
+	assert.Equal(t, "after", after.GetString())
+
+	// Pin exact wire bytes for legacy-compatible shapes.
+	wireKey := func(k string) []byte {
+		o := a.NewObject()
+		o.Set(k, a.NewTrue())
+		enc := o.MarshalTo(nil)
+		return enc[1 : len(enc)-2] // strip TypeObject tag and TypeTrue + object EOS
+	}
+	assert.Equal(t, []byte{0x1f, 0x00}, wireKey(""))
+	assert.Equal(t, []byte{0x1f, 0x00, 0xff, 0x00}, wireKey("\x00"))
+	assert.Equal(t, []byte{0x1f, 0x1f, 0x00, 0xff, 0x00}, wireKey("\x1f\x00"))
+	assert.Equal(t, []byte{0x1f, 0xff, 0x00}, wireKey("\xff"))
+	assert.Equal(t, []byte{0x1f, 0x1f, 0xff, 0x00}, wireKey("\x1f\xff"))
+	assert.Equal(t, []byte{0x1f, 'k', 0x00}, wireKey("\x1fk"))
+	assert.Equal(t, []byte{0x1f, 0x1f, 0x00}, wireKey("\x1f\x1f"))
 }
 
 // Known wart kept for back-compatibility: the single-byte key "\x1f" encodes
@@ -316,6 +427,8 @@ func FuzzParse(f *testing.F) {
 	obj := a.NewObject()
 	obj.Set("key", a.NewString("value"))
 	obj.Set("a\x00b", a.NewNumberInt(42))
+	obj.Set("\x1f\x00", a.NewNumberInt(7))
+	obj.Set("\x1f\xff", a.NewNumberInt(8))
 	arr := a.NewArray()
 	arr.SetArrayItem(0, a.NewString("s\x00"))
 	arr.SetArrayItem(1, a.NewBinary([]byte{0, 1, 2}))
