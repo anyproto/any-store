@@ -1180,6 +1180,13 @@ func TestGateGroupSort(t *testing.T) {
 	dotted.Indexes[0].Info = &IndexInfo{Name: "m", FieldNames: []string{"o.m"}, FieldPaths: [][]string{{"o", "m"}}}
 	gateGroupSort(dotted)
 	assert.Equal(t, uint8(1), dotted.Indexes[0].GroupFields)
+	// A filter key on that path is one the bounds carry.
+	dotted = partialSortParams(20000, 5, 50)
+	dotted.Sorter = query.MustParseSort("o.m", "name")
+	dotted.Filter = query.MustParseCondition(`{"o.m":{"$gt":3}}`)
+	dotted.Indexes[0].Info = &IndexInfo{Name: "m", FieldNames: []string{"o.m"}, FieldPaths: [][]string{{"o", "m"}}}
+	dotted.Indexes[0].Bounds, dotted.Indexes[0].BoundFields = mustParseBounds("o.m", `{"o.m":{"$gt":3}}`), 1
+	assert.True(t, gateGroupSort(dotted))
 	// One point that pins the fields before the run leaves it its groups.
 	pinned := partialSortParams(20000, 5, 50)
 	pinned.Indexes[0].Info = &IndexInfo{Name: "km", FieldNames: []string{"k", "m"}, FieldPaths: [][]string{{"k"}, {"m"}}}
@@ -1253,6 +1260,17 @@ func TestGateGroupSort(t *testing.T) {
 		}},
 		{name: "a filter on a field the index does not hold", change: func(p *PlanParams, _ *CBOIndex) {
 			p.Filter = query.MustParseCondition(`{"x":1}`)
+		}},
+		{name: "a filter key named like the index field that reads another path", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Sorter = query.MustParseSort("o.m", "name")
+			p.Filter = query.Key{Path: []string{"o.m"}, Filter: query.NewComp(query.CompOpGt, 3)}
+			idx.Info = &IndexInfo{Name: "m", FieldNames: []string{"o.m"}, FieldPaths: [][]string{{"o", "m"}}}
+			idx.Bounds, idx.BoundFields = mustParseBounds("o.m", `{"o.m":{"$gt":3}}`), 1
+		}},
+		{name: "bounds that reach a field behind the grouping ones", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.MustParseCondition(`{"m":{"$gte":3},"x":{"$gt":1}}`)
+			idx.Info = &IndexInfo{Name: "mx", FieldNames: []string{"m", "x"}, FieldPaths: [][]string{{"m"}, {"x"}}}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gte":3}}`), 2
 		}},
 		{name: "a filter on a field behind the bounds", change: func(p *PlanParams, idx *CBOIndex) {
 			p.Sorter = query.MustParseSort("m", "name")

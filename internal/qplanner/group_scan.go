@@ -85,7 +85,8 @@ func GroupSortable(limit int, sorter query.Sort, filter query.Filter, idBounds q
 //     first of them (selectivityForIndex), and a scan priced by where its
 //     limit's group ends would be priced over a range that small; a cover
 //     lookup yields them in bound order. One point that pins every grouping
-//     field leaves one group: its sort is the whole sort;
+//     field leaves one group, and so do bounds that reach a field behind
+//     them: its sort is the whole sort;
 //   - its bounds are one range or two, the pieces of a $ne: a scan of more
 //     pays a seek for each, which the plan does not charge;
 //   - the index is not a sparse one over a path through objects, whose order
@@ -100,6 +101,7 @@ func GroupSortCandidate(idx *CBOIndex, fields []query.SortField, filter query.Fi
 	n, start := int(idx.GroupFields), idx.SortMatchStart
 	if n == 0 || !idx.PartialSort || idx.ExactSort || idx.Ordered ||
 		(idx.PointLookup && (len(idx.Bounds) > 1 || idx.BoundFields >= start+n)) ||
+		idx.BoundFields > start+n ||
 		len(idx.Bounds) > maxGroupBounds ||
 		(idx.Info.Sparse && idx.Info.HasDottedPath()) ||
 		n >= len(fields) || start+n > len(idx.Info.FieldPaths) {
@@ -114,8 +116,9 @@ func GroupSortCandidate(idx *CBOIndex, fields []query.SortField, filter query.Fi
 }
 
 // boundsCarryFilter reports whether the candidate's bounds are the filter and
-// no more: every field the filter names is one of the bound prefix, under a
-// predicate whose bounds are its exact image (filterFieldsCoveredBy), or the
+// no more: every field the filter names is one of the bound prefix, under
+// predicates whose bounds are their exact image (filterFieldsCoveredBy), and
+// reads the document along that index field's own path (keysOnPaths), or the
 // filter asks for nothing but the presence of the fields of a sparse index
 // the scan reads whole.
 func boundsCarryFilter(idx *CBOIndex, filter query.Filter) bool {
@@ -126,8 +129,35 @@ func boundsCarryFilter(idx *CBOIndex, filter query.Filter) bool {
 		return presenceCoversFilter(idx, filter)
 	}
 	hasFields := false
-	bound := idx.Info.FieldNames[:min(idx.BoundFields, len(idx.Info.FieldNames))]
-	return filterFieldsCoveredBy(filter, bound, idx.Info.Reverse, &hasFields)
+	n := min(idx.BoundFields, len(idx.Info.FieldNames), len(idx.Info.FieldPaths))
+	return filterFieldsCoveredBy(filter, idx.Info.FieldNames[:n], idx.Info.Reverse, &hasFields) &&
+		keysOnPaths(filter, idx.Info.FieldPaths[:n])
+}
+
+// keysOnPaths reports whether every key of the conjunction f reads the
+// document along one of paths, segment by segment. A key is matched to an
+// index field by its joined name, which the literal key "a.b" shares with
+// the path a.b: the bounds of one are no bounds on the other.
+func keysOnPaths(f query.Filter, paths [][]string) bool {
+	switch ft := f.(type) {
+	case query.Key:
+		for _, path := range paths {
+			if slices.Equal(ft.Path, path) {
+				return true
+			}
+		}
+		return false
+	case query.And:
+		for _, sub := range ft {
+			if !keysOnPaths(sub, paths) {
+				return false
+			}
+		}
+		return true
+	case *query.And:
+		return keysOnPaths(*ft, paths)
+	}
+	return false
 }
 
 // groupScan estimates how the scan of a candidate that orders part of the

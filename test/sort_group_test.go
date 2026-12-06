@@ -1037,6 +1037,39 @@ func TestSortGroup_SortPathIsNotTheIndexPath(t *testing.T) {
 	assert.Equal(t, []string{"A"}, collectIdsString(t, nested))
 }
 
+// A filter key reads the document along its path as well. The literal key
+// "a.b" is matched to the index on the b of a by its name, and its bounds
+// are no bounds on that path: a scan that took its entries for the filter's
+// rows would begin behind the rows that sort first.
+func TestSortGroup_FilterKeyIsNotTheIndexPath(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "filterpath")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a.b"}}))
+	var docs []*anyenc.Value
+	for i := range 600 {
+		docs = append(docs, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","a":{"b":%d},"a.b":1,"rank":%d}`, i, i/3, 600-i)))
+	}
+	require.NoError(t, coll.Insert(ctx, docs...))
+
+	// Every document holds the literal key at 1; the b of a begins at 0.
+	literal := coll.Find(query.Key{Path: []string{"a.b"}, Filter: query.NewComp(query.CompOpGte, 1)}).Sort("a.b", "rank").Limit(1)
+	ex, err := literal.Explain(ctx)
+	require.NoError(t, err)
+	assert.False(t, groupWise(iteratorLine(t, ex)), ex.Plan)
+	assert.NotContains(t, ex.Plan, "[group]")
+	assert.Equal(t, []string{"d002"}, collectIdsString(t, literal))
+
+	// The same bound on the nested path is the index's: its scan begins at
+	// the first group the bound holds.
+	nested := coll.Find(`{"a.b":{"$gte":1}}`).Sort("a.b", "rank").Limit(1)
+	ex, err = nested.Explain(ctx)
+	require.NoError(t, err)
+	line := iteratorLine(t, ex)
+	assert.True(t, strings.HasPrefix(line, "IndexScan(a.b)") && groupWise(line), ex.Plan)
+	assert.Equal(t, []string{"d005"}, collectIdsString(t, nested))
+}
+
 // Keys a few to a leaf: the plan reads a bounded part of the index for a
 // limit, and prices the rest of it from the statistics, not as the whole
 // collection.
@@ -1131,10 +1164,10 @@ func TestSortGroup_ValuesInOneBucket(t *testing.T) {
 	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "FullScan"), ex.Plan)
 }
 
-// Bounds on a field behind the grouping one cut one group into pieces. A
-// limit that runs through the first piece into the second sorts both as that
-// one group, and is priced so.
-func TestSortGroup_GroupAcrossBounds(t *testing.T) {
+// Bounds that reach a field behind the grouping ones pin those: each bound
+// lies inside one group. The pieces of a $ne are one group, and a range
+// under each of two points is two: their rows are sorted whole.
+func TestSortGroup_BoundsBehindTheGroup(t *testing.T) {
 	const first = 999
 	fx := newFixture(t)
 	coll, err := fx.CreateCollection(ctx, "pieces")
@@ -1146,21 +1179,57 @@ func TestSortGroup_GroupAcrossBounds(t *testing.T) {
 		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","g":0,"b":1,"k":%d}`, i, first-i)))
 	}
 	vals = append(vals, anyenc.MustParseJson(`{"id":"e0","g":0,"b":2,"k":-1}`), anyenc.MustParseJson(`{"id":"e1","g":1,"b":1,"k":-2}`))
-	require.NoError(t, coll.Insert(ctx, vals...))
-	mk := func() anystore.Query {
-		return coll.Find(`{"g":0,"b":{"$ne":1.5}}`).Sort("g", "k").Limit(first + 1)
+	for i := range first {
+		vals = append(vals,
+			anyenc.MustParseJson(fmt.Sprintf(`{"id":"h%04d","g":%d,"b":%d,"k":%d}`, i, 2+i/3, i%3, i)),
+			anyenc.MustParseJson(fmt.Sprintf(`{"id":"j%04d","g":1,"b":1,"k":%d}`, i, i)))
 	}
-	seek := mk().IndexHint(anystore.IndexHint{IndexName: "g,b", Boost: 1_000_000_000})
-	ex, err := seek.Explain(ctx)
+	require.NoError(t, coll.Insert(ctx, vals...))
+	for _, tc := range []struct {
+		name   string
+		filter string
+		limit  uint
+		first  string
+	}{
+		{"the pieces of one group", `{"g":0,"b":{"$ne":1.5}}`, 10, "e0"},
+		{"the pieces of one group, read through", `{"g":0,"b":{"$ne":1.5}}`, first + 1, "e0"},
+		{"a range under each of two points", `{"g":{"$in":[0,1]},"b":{"$gt":0}}`, 2, "e0"},
+	} {
+		mk := func() anystore.Query { return coll.Find(tc.filter).Sort("g", "k").Limit(tc.limit) }
+		seek := mk().IndexHint(anystore.IndexHint{IndexName: "g,b", Boost: 1_000_000_000})
+		ex, err := seek.Explain(ctx)
+		require.NoError(t, err, tc.name)
+		line := iteratorLine(t, ex)
+		assert.Contains(t, line, "(g,b)", "%s: %s", tc.name, ex.Plan)
+		assert.False(t, groupWise(line), "%s: %s", tc.name, ex.Plan)
+		assert.NotContains(t, ex.Plan, "[group]", tc.name)
+		want := sgFullScan(t, mk, []string{"g,b", "b"})
+		require.Len(t, want, int(tc.limit), tc.name)
+		assert.Equal(t, tc.first, want[0], tc.name)
+		assert.Equal(t, want, collectIdsString(t, seek), tc.name)
+	}
+	// A range of the grouping field itself leaves its groups whole.
+	ranged := coll.Find(`{"g":{"$gte":2}}`).Sort("g", "k").Limit(2)
+	ex, err := ranged.Explain(ctx)
 	require.NoError(t, err)
-	line := iteratorLine(t, ex)
-	require.True(t, strings.HasPrefix(line, "IndexScan(g,b)") && groupWise(line), ex.Plan)
-	// One group of every row the bounds hold: its sort is the whole sort.
-	assert.NotContains(t, ex.Plan, "sort=1.0", ex.Plan)
-	want := sgFullScan(t, mk, []string{"g,b", "b"})
-	require.Len(t, want, first+1)
-	assert.Equal(t, "e0", want[0])
-	assert.Equal(t, want, collectIdsString(t, seek))
+	assert.True(t, groupWise(iteratorLine(t, ex)), ex.Plan)
+	// So does a range under each of two points once the sort shares its
+	// field with the index: two ranges of whole groups, read in order. The
+	// second window ends on the last row of the first.
+	for _, limit := range []uint{2, first + 1} {
+		mk := func() anystore.Query {
+			return coll.Find(`{"g":{"$in":[0,1]},"b":{"$gt":0}}`).Sort("g", "b", "k").Limit(limit)
+		}
+		seek := mk().IndexHint(anystore.IndexHint{IndexName: "g,b", Boost: 1_000_000_000})
+		ex, err = seek.Explain(ctx)
+		require.NoError(t, err)
+		if limit == 2 {
+			assert.True(t, groupWise(iteratorLine(t, ex)), ex.Plan)
+		}
+		want := sgFullScan(t, mk, []string{"g,b", "b"})
+		require.Len(t, want, int(limit))
+		assert.Equal(t, want, collectIdsString(t, seek), "limit %d: %s", limit, ex.Plan)
+	}
 }
 
 // estRows reads the row estimates of the Explain candidates whose line
