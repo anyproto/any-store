@@ -208,13 +208,40 @@ func dropFormatSettled(dst *btree.DB) error {
 	return tx.Commit()
 }
 
-// rebuildDefeatedByData reports whether a rebuild failed on the documents
-// themselves, so that retrying at the next Open cannot succeed: a unique
-// index the current format finds duplicate, or a document this release
-// rejects. Any other failure (a page that fails its integrity check, I/O)
-// is left for the next Open to retry.
-func rebuildDefeatedByData(err error) bool {
-	return errors.Is(err, ErrUniqueConstraint) || errors.Is(err, ErrDocWithoutId) || errors.Is(err, ErrArrayPrimaryKey)
+// contentError marks an error as a verdict on what the file holds: a
+// document that does not parse or that this release rejects, an index
+// definition this release rejects. The step that raised it read no page and
+// took no lock, so the same content gives the same verdict however often the
+// step is repeated. It is raised where the step runs (buildIndex,
+// buildRangeIndex), not recognised by its text or its value: an error such a
+// step returns in a later release is covered without a list to extend. It
+// is transparent to errors.Is and errors.As and keeps the message.
+type contentError struct{ err error }
+
+func (e *contentError) Error() string { return e.err.Error() }
+func (e *contentError) Unwrap() error { return e.err }
+
+// rejectedContent marks a non-nil err as a contentError.
+func rejectedContent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &contentError{err}
+}
+
+// rebuildDefeatedByContent reports whether a rebuild failed on what the file
+// holds, so that no retry can succeed while the content is what it is: a
+// step of the rebuild that only looks at content rejected a document or the
+// definition (contentError), or the index write gave one of its verdicts on
+// the entry it was handed: a unique index the current format finds
+// duplicate, an entry over the record size limit (Put tests the size before
+// it touches a page). Every other failure of a rebuild comes from the
+// storage below it (a read, a write, a lock) and is not the content's: see
+// upgradeIndexFormats.
+func rebuildDefeatedByContent(err error) bool {
+	var content *contentError
+	return errors.As(err, &content) || errors.Is(err, ErrUniqueConstraint) ||
+		errors.Is(err, ErrKeyTooLarge) || errors.Is(err, ErrValueTooLarge)
 }
 
 // outdatedIndexes lists the range indexes of a collection whose stamp an
@@ -252,23 +279,72 @@ func (db *db) outdatedIndexes(tx *btree.ReadTx, collName string) ([]IndexInfo, e
 // Each index rebuilds in its own write transaction, re-reading its record
 // through the writer's view since a peer may have rebuilt, redefined or
 // dropped it in between: progress survives a crash or a cancelled ctx, and
-// peer writers interleave. A rebuild the data defeats — a unique index whose
-// documents the current format finds duplicate (explicit nulls under a
-// sparse index, elements fanned out under a dotted path), a document this
-// release rejects — rolls back and marks the record with the format it
-// failed at ("vq"): the index stays as it was, the planner never plans an
-// outdated index (plannableIndexes), writes that change a document's keys
-// keep maintaining it, Stats and
-// Explain report it, and no Open retries until the index is dropped and
-// recreated or the format changes again (a successful rebuild under any
-// format clears the mark).
+// peer writers interleave.
 //
-// Nothing here fails the Open, which must succeed on a file whose damage
-// only a later operation reports (a corrupt page under a collection): a
-// catalog the read pass cannot read is left alone, and a rebuild that fails
-// for any other reason than its data is left for the next Open. Both are
-// sound because an outdated index is never planned. Only a cancelled ctx
-// stops the upgrade, and then the Open.
+// SQLite has no rebuild at open; its rebuild is a statement, REINDEX
+// (sqlite3RefillIndex, build.c:3771). What a failed one leaves behind is the
+// model here: the statement fails and rolls back, the index keeps its old
+// contents, the database stays usable, and nothing runs the rebuild again on
+// its own. That holds for a duplicate under a unique index (build.c:3835,
+// OE_Abort) and for an indexed expression that fails on a row
+// (build.c:3838-3845). An index SQLite cannot use is not a failed open
+// either: one with an unknown collation is taken out of planning (bNoQuery,
+// build.c:5687-5698, where.c:4125) and refused only by the statements that
+// need it. SQLite never drops an index on its own. The one thing added here
+// is the retry at Open, so a failure has three outcomes, by where it came
+// from:
+//
+//   - The content defeats the rebuild (rebuildDefeatedByContent): a unique
+//     index whose documents the current format finds duplicate (explicit
+//     nulls under a sparse index, elements fanned out under a dotted path),
+//     a document that does not parse or that this release rejects, a
+//     definition this release rejects, an entry over the record size limit.
+//     Retrying cannot succeed, and a file that held such content would fail
+//     every Open if the error were returned, its other collections with it.
+//     The rebuild rolls back and a second transaction marks the record with
+//     the format it failed at ("vq"): the index stays as it was, the planner
+//     never plans an outdated index (plannableIndexes), writes that change a
+//     document's keys keep maintaining it, Stats and Explain report it, and
+//     no Open retries until the index is dropped and recreated or the format
+//     changes again (a successful rebuild under any format clears the mark).
+//     The mark is what "nothing runs the rebuild again" takes in a library
+//     that retries at Open. It is written only if the writer's view still
+//     holds the index outdated: a peer may have dropped, rebuilt or marked
+//     it since the rollback.
+//   - Damage (upgradeLeavesAlone). The Open must succeed on a file whose
+//     damage only a later operation reports (a corrupt page under a
+//     collection): a catalog the read pass cannot read, and a rebuild that
+//     meets a damaged page or a catalog record that does not decode, are
+//     left alone, unmarked.
+//   - Everything else stops the upgrade and fails the Open with its error: a
+//     transaction that could not begin or commit (a busy database,
+//     ErrProtocol, a ctx that ended), a read or a write of the storage that
+//     failed (I/O, the wal-index could not be mapped), a mark that could not
+//     be recorded. None of them says anything about the file, the caller can
+//     open again, and a handle returned over an index that a retry would
+//     have rebuilt would probe that index for uniqueness on every insert,
+//     where the old format may lack the entries the probe needs (a sparse
+//     unique index that omitted explicit nulls). SQLite fails a schema load
+//     on any error and loads again for the next statement (sqlite3InitOne,
+//     prepare.c:262-265, 423), and returns a failed lock to the caller
+//     (wal.c:3715-3717).
+//
+// The first and the last are told apart by the step that failed, not by a
+// list of errors. The steps of a rebuild that only look at content mark
+// their errors (contentError), the index write has three verdicts of its
+// own, and whatever else a rebuild returns came from a storage call. An
+// error nobody classified is then on the right side by where it was raised:
+// a new check on a document quarantines, a new storage error fails the Open.
+//
+// Not chosen: dropping the index. It is derived data, but a unique index is
+// also a constraint, and a dropped one would stop refusing duplicates with
+// nothing left to report it; the application's EnsureIndex would then build
+// it again and fail on the same content at every start.
+//
+// A busy database is first asked whether the work is still there: another
+// process may have done it and gone on to hold the write lock for something
+// else. If a fresh snapshot holds none of the remaining indexes outdated
+// (upgradeDoneNow), there is nothing left to do.
 //
 // The settled record is written only when the pass settled the whole
 // catalog it read: every collection was read, every rebuild committed or was
@@ -276,9 +352,8 @@ func (db *db) outdatedIndexes(tx *btree.ReadTx, collName string) ([]IndexInfo, e
 // — a peer's DDL in between may have added indexes the read pass never saw,
 // and then the next Open walks again.
 func (db *db) upgradeIndexFormats(ctx context.Context) error {
-	type work struct{ coll, index string }
 	var (
-		todo    []work
+		todo    []upgradeWork
 		stamped bool
 		cookie  uint32 // the schema cookie of the catalog read, moved along with each rebuild
 		settled = true
@@ -299,24 +374,33 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 		for _, name := range names {
 			outdated, err := db.outdatedIndexes(tx, name)
 			if err != nil {
+				if !upgradeLeavesAlone(err) {
+					return err
+				}
 				settled = false
 				continue
 			}
 			for _, info := range outdated {
-				todo = append(todo, work{name, info.Name})
+				todo = append(todo, upgradeWork{name, info.Name})
 			}
 		}
 		return nil
 	})
 	if err != nil {
-		return ctx.Err()
+		if upgradeLeavesAlone(err) {
+			return nil
+		}
+		return err
 	}
 	if stamped {
 		return nil
 	}
-	for _, w := range todo {
+	for i, w := range todo {
 		if err = ctx.Err(); err != nil {
 			return err
+		}
+		if testHookUpgradeStep != nil {
+			testHookUpgradeStep(db, "rebuild", w.coll, w.index)
 		}
 		var (
 			rebuildErr error
@@ -330,19 +414,28 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 			rebuilt = rebuildErr == nil && tx.SchemaChanged()
 			return rebuildErr
 		})
+		if err != nil && rebuildDefeatedByContent(rebuildErr) {
+			if testHookUpgradeStep != nil {
+				testHookUpgradeStep(db, "quarantine", w.coll, w.index)
+			}
+			err = db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
+				return db.quarantineOutdatedIndex(tx, w.coll, w.index)
+			})
+		}
 		switch {
 		case err == nil:
 			if rebuilt {
 				cookie++
 			}
-		case rebuildDefeatedByData(rebuildErr):
-			if db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
-				return db.quarantineIndex(tx, w.coll, w.index)
-			}) != nil {
-				settled = false
-			}
-		default:
+		case upgradeLeavesAlone(err):
 			settled = false
+		case isBusyErr(err):
+			if db.upgradeDoneNow(ctx, todo[i:]) {
+				return nil
+			}
+			return err
+		default:
+			return err
 		}
 	}
 	if !settled {
@@ -356,6 +449,81 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 		return db.writeFormatSettled(tx, cookie)
 	})
 	return nil
+}
+
+// upgradeWork names one index the open-time upgrade has to rebuild.
+type upgradeWork struct{ coll, index string }
+
+// testHookUpgradeStep, when set, runs in upgradeIndexFormats before the
+// write transaction of each step: "rebuild" before an index's rebuild,
+// "quarantine" between a rebuild the content defeated and the transaction
+// that marks the index. Tests only.
+var testHookUpgradeStep func(db *db, step, coll, index string)
+
+// quarantineOutdatedIndex marks an index whose rebuild the content defeated,
+// if the writer's view still holds it outdated and unmarked. Between the
+// rebuild's rollback and this transaction a peer may have dropped the index
+// or its collection, rebuilt it after the content changed, or marked it
+// itself: then there is nothing to mark.
+func (db *db) quarantineOutdatedIndex(tx *btree.WriteTx, collName, indexName string) error {
+	outdated, err := db.outdatedIndexes(&tx.ReadTx, collName)
+	if err != nil {
+		return err
+	}
+	for _, info := range outdated {
+		if info.Name == indexName {
+			return db.quarantineIndex(tx, collName, indexName)
+		}
+	}
+	return nil
+}
+
+// upgradeLeavesAlone reports whether a failure of the open-time upgrade is
+// the file's own damage, which the upgrade leaves for the operation that
+// meets it to report: a page or a structure that is corrupt, or a catalog
+// record that was read and does not decode.
+func upgradeLeavesAlone(err error) bool {
+	var undecoded *recordDecodeError
+	return errors.Is(err, ErrCorrupt) || errors.As(err, &undecoded)
+}
+
+// upgradeDoneNow reports whether a fresh snapshot holds none of the given
+// indexes outdated and unmarked: each was rebuilt, marked or dropped by
+// another process, so the upgrade that could not take the write lock has
+// nothing left to do. A current settled record answers for the whole
+// catalog in one point read. Without one (it is never written for a file
+// whose catalog the read pass could not read in full) each remaining index
+// is asked about. A read that fails reports false.
+func (db *db) upgradeDoneNow(ctx context.Context, rest []upgradeWork) (done bool) {
+	_ = db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+		if format, at, ok, err := db.readFormatSettled(tx); err == nil && ok &&
+			format == indexFormatVersion && at == tx.SnapshotSchemaCookie() {
+			done = true
+			return nil
+		}
+		var (
+			coll     string
+			outdated []IndexInfo
+			err      error
+		)
+		for i, w := range rest {
+			// rest is in catalog order: a collection's indexes are adjacent.
+			if i == 0 || w.coll != coll {
+				coll = w.coll
+				if outdated, err = db.outdatedIndexes(tx, coll); err != nil {
+					return nil
+				}
+			}
+			for _, info := range outdated {
+				if info.Name == w.index {
+					return nil
+				}
+			}
+		}
+		done = true
+		return nil
+	})
+	return done
 }
 
 // rebuildOutdatedIndex rebuilds one range index through the write tx if the

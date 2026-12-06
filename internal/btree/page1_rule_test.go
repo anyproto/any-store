@@ -764,18 +764,26 @@ func TestPage1Rule_SpilledOnlyCommitCarriesPage1(t *testing.T) {
 	gets := runP1Child(t, path, Options{}, "get:t:7;check")
 	require.Equal(t, []string{fmt.Sprintf("GET t 7 %d %d", 'n', len("new-value"))}, gets)
 
+	// The other process adopted this one's wal-index. Recovery, which is
+	// what reads the commit mark from the log, runs on a copy of the
+	// database and the log with no wal-index.
+	reopened := func(db *DB) {
+		rtx, err := db.BeginRead()
+		require.NoError(t, err)
+		defer rtx.Rollback()
+		ns, err := rtx.GetNamespace("t")
+		require.NoError(t, err)
+		v, err := rtx.Get(ns, p1Key(7))
+		require.NoError(t, err)
+		require.Equal(t, "new-value", string(v))
+	}
+	restartRecoverCopy(t, path, "crash", restartMode{opts: Options{PageSize: 4096}}, reopened)
+
 	require.NoError(t, db.Close())
 	db, err := testOpen(t, path, Options{PageSize: 4096})
 	require.NoError(t, err)
 	defer db.Close()
-	rtx, err := db.BeginRead()
-	require.NoError(t, err)
-	defer rtx.Rollback()
-	ns, err := rtx.GetNamespace("t")
-	require.NoError(t, err)
-	v, err := rtx.Get(ns, p1Key(7))
-	require.NoError(t, err)
-	require.Equal(t, "new-value", string(v))
+	reopened(db)
 	require.NoError(t, db.IntegrityCheck())
 }
 

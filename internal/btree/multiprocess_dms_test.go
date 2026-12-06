@@ -109,8 +109,9 @@ func TestMultiProcessDMSLiveAttachDoesNotTruncate(t *testing.T) {
 // crash-stale (garbage-scribbled) shm. Exactly the election's job: one child
 // wins the DMS exclusive and resets the shm, the other observes the winner
 // (mid-election F_WRLCK → back off/retry, or post-downgrade F_RDLCK → join);
-// both must recover the same committed data from the WAL and be able to
-// write. The parent then reopens and verifies everything.
+// both must see the committed data the winner recovered from the WAL (the
+// other adopts the winner's index, or recovers itself if it attached before
+// the winner published it) and be able to write. The parent then reopens and verifies everything.
 func TestMultiProcessDMSColdStartRace(t *testing.T) {
 	if dbPath := os.Getenv("TEST_DMS_COLD_DB_PATH"); dbPath != "" {
 		// === CHILD ===

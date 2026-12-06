@@ -428,8 +428,9 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 	// Bring range indexes older releases built up to the current format
 	// before any handle exists (see upgradeIndexFormats); a settled file
 	// skips the catalog walk. Runs with the recovery controller started: its
-	// writes arm the dirty sentinel like any other. Only a cancelled ctx
-	// fails here.
+	// writes arm the dirty sentinel like any other. What fails here is
+	// what says nothing about the file: a ctx that ended, a busy database,
+	// a read or a write that failed.
 	if err = ds.upgradeIndexFormats(ctx); err != nil {
 		if ds.recoveryController != nil {
 			_ = ds.recoveryController.Stop()
@@ -663,9 +664,37 @@ func validateIndexName(name string) error {
 	return nil
 }
 
+// init resolves the system namespace, creating it in a database that has
+// none: a new file, or one whose creator ended before its first commit.
+//
+// The lookup is a read: a database that has the namespace is opened without
+// a write transaction, so an open does not wait behind another process's
+// write transaction (nor fail with ErrBusy when that one outlasts the busy
+// timeout). A connection is opened without the write lock in SQLite too; a
+// handle here needs only the namespace's root, which no commit moves.
+//
+// Only when the read finds none does init take a write transaction, and it
+// looks again inside it: another process that opened the same new file may
+// have created the namespace in between, and the lookup under the write lock
+// sees that commit.
+//
+// The read goes through ctx like every operation on the database: a ctx
+// that has ended, or that carries a transaction of another database
+// (ErrTxOtherInstance), opens nothing.
 func (db *db) init(ctx context.Context) error {
+	var ns *btree.Namespace
+	err := db.doReadTx(ctx, func(tx *btree.ReadTx) (err error) {
+		ns, err = tx.GetNamespace(systemNamespace)
+		return err
+	})
+	if err == nil {
+		db.systemNS = ns
+		return nil
+	}
+	if !errors.Is(err, btree.ErrNamespaceNotFound) {
+		return err
+	}
 	return db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
-		// Ensure system namespace exists
 		ns, err := tx.GetNamespace(systemNamespace)
 		if err != nil {
 			if errors.Is(err, btree.ErrNamespaceNotFound) {

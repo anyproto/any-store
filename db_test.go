@@ -4128,16 +4128,14 @@ func TestIntegrityCheck_BusyMatchesErrBusy(t *testing.T) {
 // A busy error of the initialization Open runs once the btree has opened
 // (here the write begin of init, its snapshot overtaken by another
 // process's commit at every attempt) matches ErrBusy and keeps the btree's
-// error.
+// error. The file is new: init takes a write transaction only to create the
+// system namespace, and opens a database that has one with a read.
 func TestOpen_BusyInitializationMatchesErrBusy(t *testing.T) {
 	if !mmapShm() {
 		t.Skip("the wal-index is this process's memory: no other process commits")
 	}
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "a.db")
-	d, err := Open(ctx, path, nil)
-	require.NoError(t, err)
-	require.NoError(t, d.Close())
 
 	testHookAfterBtreeOpen = func(bdb *btree.DB) {
 		bdb.TestSeam().SetBusyTimeout(100 * time.Millisecond)
@@ -4151,20 +4149,22 @@ func TestOpen_BusyInitializationMatchesErrBusy(t *testing.T) {
 		testHookAfterBtreeOpen = nil
 		btree.SetTestBeforeBeginWriteHook(nil)
 	}()
-	_, err = Open(ctx, path, nil)
+	_, err := Open(ctx, path, nil)
 	require.ErrorIs(t, err, ErrBusy)
 	require.ErrorIs(t, err, btree.ErrBusySnapshot)
 	require.NotErrorIs(t, err, ErrCorrupt)
 
+	// The file the failed open left has no system namespace: the next open
+	// creates it.
 	testHookAfterBtreeOpen = nil
 	btree.SetTestBeforeBeginWriteHook(nil)
-	d, err = Open(ctx, path, nil)
+	d, err := Open(ctx, path, nil)
 	require.NoError(t, err)
 	require.NoError(t, d.Close())
 }
 
 // A wal-index of another version that a peer publishes after btree.Open
-// has returned, before the write begin of Open's initialization, is the
+// has returned, before the read of Open's initialization, is the
 // version refusal it is at btree.Open: ErrIncompatibleVersion, keeping the
 // btree's error, for a newer wal-index and an older one.
 func TestOpen_WalIndexVersionAfterTheBtreeOpenIsIncompatible(t *testing.T) {
@@ -4187,4 +4187,40 @@ func TestOpen_WalIndexVersionAfterTheBtreeOpenIsIncompatible(t *testing.T) {
 			require.NotErrorIs(t, err, ErrCorrupt)
 		})
 	}
+}
+
+// Open reads the database through the ctx it was given, as every operation
+// does: a ctx that carries a transaction of another database is refused,
+// and one that has ended opens nothing. The file is an initialized one,
+// which Open reads without a write transaction.
+func TestOpen_ContextIsChecked(t *testing.T) {
+	bg := context.Background()
+	dir := t.TempDir()
+	pathA, pathB := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
+	b, err := Open(bg, pathB, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Close())
+	a, err := Open(bg, pathA, nil)
+	require.NoError(t, err)
+	defer func() { _ = a.Close() }()
+
+	t.Run("a transaction of another database", func(t *testing.T) {
+		wtx, err := a.WriteTx(bg)
+		require.NoError(t, err)
+		defer func() { _ = wtx.Rollback() }()
+		d, err := Open(wtx.Context(), pathB, nil)
+		if err == nil {
+			_ = d.Close()
+		}
+		require.ErrorIs(t, err, ErrTxOtherInstance)
+	})
+	t.Run("a cancelled ctx", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(bg)
+		cancel()
+		d, err := Open(cctx, pathB, nil)
+		if err == nil {
+			_ = d.Close()
+		}
+		require.ErrorIs(t, err, context.Canceled)
+	})
 }

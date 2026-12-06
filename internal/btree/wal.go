@@ -583,6 +583,12 @@ type walIndex struct {
 	// inProcess indicates heap-backed shm (no multi-process coordination needed).
 	inProcess bool
 
+	// szPage is the page size of the log this index describes, in the
+	// wal-index header's encoding (walIndexSzPage), published in every
+	// header this process writes. Zero when the owner never set it (an index
+	// used without a wal): the header then names no page size.
+	szPage uint16
+
 	// aReadMark tracks each reader's WAL snapshot position.
 	// Slot 0 is special: readers on slot 0 read entirely from the DB (nBackfill == maxFrame).
 	// Slots 1-4 are for readers that need WAL frames.
@@ -982,7 +988,12 @@ func (wi *walIndex) reset(readMarksLocked bool) {
 	for i := range wi.aReadMark {
 		wi.aReadMark[i].Store(readMarkNotUsed)
 	}
-	wi.shmClearHash()
+	// The hash tables are left as they are, as walRestartHdr leaves them
+	// (wal.c:2146-2160): the next log zeroes each segment when it writes
+	// its first entry there (shmHashWrite), and until then no lookup
+	// reaches an entry, every lookup being bounded by its snapshot's frames.
+	// A reset that dies before its header is published therefore leaves
+	// the old header over the index it describes.
 	wi.shmWriteNBackfill()
 	wi.shmWriteNBackfillAttempted()
 	// Best-effort here: with readMarksLocked no locking is performed (no error
@@ -1024,6 +1035,7 @@ func (wi *walIndex) prepareHeader(iChange, maxFrame, maxPage uint32, frameCksum,
 	// DRIFT: pass explicit values vs SQLite copying pWal->hdr (separate structs). See docs/btree/NOTES.md#old-drift-multiprocess-wal-structural-drift
 	wi.hdr.isInit = 1
 	wi.hdr.iVersion = walVersion
+	wi.hdr.szPage = wi.szPage
 	wi.hdr.mxFrame = maxFrame
 	wi.hdr.nPage = maxPage
 	wi.hdr.iChange = iChange
@@ -1076,11 +1088,25 @@ func (wi *walIndex) storeHeader(region []byte) {
 	copy(region[0:walIndexHdrSize], buf[:])
 }
 
+// walIndexSzPage encodes a page size for the wal-index header's szPage:
+// 65536 is stored as 1 (`(u16)((szPage&0xff00) | (szPage>>16))`,
+// wal.c:1513, 4240).
+func walIndexSzPage(pageSize uint32) uint16 {
+	return uint16(pageSize&0xff00 | pageSize>>16)
+}
+
+// walIndexPageSize decodes a wal-index header's szPage
+// (`(pWal->hdr.szPage&0xfe00) + ((pWal->hdr.szPage&0x0001)<<16)`,
+// wal.c:2627). Zero: the header names no page size.
+func walIndexPageSize(szPage uint16) uint32 {
+	return uint32(szPage&0xfe00) + uint32(szPage&0x0001)<<16
+}
+
 // readHeader reads and validates the WAL index header from SHM region 0.
 // It compares both copies of the header to detect torn writes (7.3).
 // Returns the header and true if valid, or a zero header and false if
 // the header is corrupt or the two copies don't match.
-// DRIFT: wal-index szPage neither encoded nor decoded (szPage transform absent) See docs/btree/NOTES.md#drift-90-wal-index-szpage-field-not-encoded-or-decoded
+// DRIFT: the wal-index szPage is published and checked against the pager's page size, never used as the log's page size See docs/btree/NOTES.md#drift-90-wal-index-szpage-field-not-encoded-or-decoded
 func (wi *walIndex) readHeader() (WalIndexHdr, bool) {
 	hdr, state := wi.readHeaderState()
 	return hdr, state == walHdrValid
@@ -1110,7 +1136,12 @@ func (wi *walIndex) readHeaderState() (WalIndexHdr, walHdrState) {
 	if err != nil {
 		return WalIndexHdr{}, walHdrTorn
 	}
+	return wi.readHeaderStateIn(region)
+}
 
+// readHeaderStateIn is readHeaderState on the region 0 the caller mapped
+// (walIndexTryHdr on walIndexReadHdr's page0). A nil region is no header.
+func (wi *walIndex) readHeaderStateIn(region []byte) (WalIndexHdr, walHdrState) {
 	if len(region) < walIndexHdrSize*2 {
 		return WalIndexHdr{}, walHdrTorn
 	}
@@ -1268,7 +1299,7 @@ func htSegmentInfo(seg int) (pgnoBase int, nEntry int, iZero uint32) {
 // ahead of the aHash publish). On the corrupt path Go has therefore already
 // stored aPgno[idx]. That is harmless: the transaction aborts and the frame
 // is never published via mxFrame/mxCommitFrame, so no reader can reach it,
-// and shmCleanupFromFrame/reset scrubs the slot on rollback.
+// and shmCleanupFromFrame scrubs the slot on rollback.
 //
 // mxFrame is the last frame whose entry is this log's: the entries of the
 // frames above it are not, whatever the hash table says about them. For the
@@ -1287,10 +1318,9 @@ func (wi *walIndex) shmHashWrite(pgno, frame, mxFrame uint32) error {
 	// Lazily zero the segment's aPgno+aHash area when writing its FIRST
 	// entry, matching SQLite walIndexAppend (wal.c:1315-1319
 	// `if( idx==1 ){ ... memset((void*)sLoc.aPgno, 0, nByte); }`). A WAL reset
-	// (shmClearHash) only clears the segments the resetting connection has
-	// mapped; a WAL that previously grew further left stale entries from
-	// the prior generation in the higher segments, and those occupied slots
-	// overflow the bounded probe below (observed as ErrCorrupt on commit at
+	// clears no segment (walIndex.reset), so every segment still holds the
+	// entries of the prior generation when this one reaches it, and those
+	// occupied slots would overflow the bounded probe below (observed as ErrCorrupt on commit at
 	// frame 131039, the first frame of segment 32, after a reset of a
 	// ~140k-frame WAL). aHash is the tail of the region, so clearing from
 	// aPgno[0] to the region end covers both arrays in every segment.
@@ -1482,61 +1512,46 @@ func (wi *walIndex) shmHashGet(pgno, maxFrame, minFrame uint32) (uint32, error) 
 	return 0, nil
 }
 
-// lookupSegment returns the existing wal-index segment, mapping peer-written
-// regions on first use (walHashGet -> walIndexPage).
+// lookupSegment returns the wal-index segment for a lookup, mapping it on
+// first use (walHashGet -> walIndexPage). A lookup never extends the
+// wal-index file: the segment of a frame in the caller's window was created
+// by the writer of that frame before it published it, so one that is not in
+// the file is damage, and a freshly allocated segment of zeros would answer
+// "not in the WAL" for every page. A reader's walIndexPage passes
+// pWal->writeLock as the extend flag (wal.c:784-786), unixShmMap leaves a
+// region past the end of the file unmapped for it (os_unix.c:5163-5164
+// `if( !bExtend ){ goto shmpage_out; }`), and walHashGet makes the missing
+// page an error (wal.c:1185-1187): region(seg, false) is that call, and its
+// error for a segment the file does not hold is errShmSegmentMissing.
+//
+// The heap shms have no file and no other process: their segments are this
+// process's own, allocated on first use whoever asks (walIndexPageRealloc in
+// heap-memory mode, wal.c:780-782).
+// DRIFT: a writer's lookup does not extend the wal-index file either, where walIndexPageRealloc passes pWal->writeLock as the extend flag (wal.c:784-786); a segment missing from the file fails a writer's lookup too. See docs/btree/NOTES.md#drift-92-shmhashget-skips-segment-on-map-io-error
 func (wi *walIndex) lookupSegment(seg int) ([]byte, error) {
 	region, err := wi.shm.region(seg, false)
 	if err != nil {
-		if region, err = wi.mapSegmentForLookup(seg); err != nil {
+		if _, hasFile := wi.shm.(shmFile); !hasFile {
+			region, err = wi.shm.region(seg, true)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("btree: wal-index segment %d: %w", seg, err)
 		}
 	}
 	return region, nil
 }
 
-// mapSegmentForLookup maps a wal-index segment this process has not mapped
-// yet, for a lookup. A lookup never extends the wal-index file: the segment
-// of a frame in the caller's window was created by the writer of that frame
-// before it published it, so one that is not in the file is damage, and a
-// freshly allocated segment of zeros would answer "not in the WAL" for every
-// page. A reader's walIndexPage passes pWal->writeLock as the extend flag
-// (wal.c:784-786), unixShmMap leaves a region past the end of the file
-// unmapped for it (os_unix.c:5163-5164 `if( !bExtend ){ goto shmpage_out;
-// }`), and walHashGet makes the missing page an error (wal.c:1185-1187).
-//
-// shm.region(seg, false) cannot serve here: it returns only what this process
-// has mapped already (docs/btree/NOTES.md, region(create=false)). The file's
-// size is checked instead, for a shm that has a file. The size it must reach
-// is the end of the segment's mapping group, which is what region(seg, true)
-// maps and would extend the file to: unixShmMap compares st_size with
-// nReqRegion*szRegion, nReqRegion being rounded up to a whole group
-// (os_unix.c:5140-5165). A group is one segment unless the OS page is larger
-// than a segment (64 KiB pages). The heap shms have no file and no other
-// process: their segments are this process's own.
-// DRIFT: a writer's lookup does not extend the wal-index file either, where walIndexPageRealloc passes pWal->writeLock as the extend flag (wal.c:784-786); a segment missing from the file fails a writer's lookup too. See docs/btree/NOTES.md#drift-92-shmhashget-skips-segment-on-map-io-error
-func (wi *walIndex) mapSegmentForLookup(seg int) ([]byte, error) {
-	if f, ok := wi.shm.(shmFile); ok {
-		info, err := f.fileInfo()
-		if err != nil {
-			return nil, err
-		}
-		if need := shmLookupFileSize(seg, f.regionsPerMap()); info.Size() < need {
-			return nil, fmt.Errorf("%w: the wal-index file has %d bytes, the segment's mapping ends at %d", errShmSegmentMissing, info.Size(), need)
-		}
-	}
-	return wi.shm.region(seg, true)
-}
-
-// shmLookupFileSize is the size a wal-index file must have for a lookup to
-// map segment seg: the end of the group of regionsPerMap segments that holds
+// shmLookupFileSize is the size a wal-index file must have for segment seg to
+// be mapped without extending the file (a lookup's mapping, mmapShm.region
+// without create): the end of the group of regionsPerMap segments that holds
 // it, `nReqRegion = ((iRegion+nShmPerMap) / nShmPerMap) * nShmPerMap`
 // (os_unix.c:5140).
 func shmLookupFileSize(seg, regionsPerMap int) int64 {
 	return int64((seg+regionsPerMap)/regionsPerMap*regionsPerMap) * shmRegionSize
 }
 
-// errShmSegmentMissing is the failure of a lookup whose wal-index segment is
-// not in the wal-index file.
+// errShmSegmentMissing is region(seg, false)'s error for a segment that is
+// not in the wal-index file, and so the failure of a lookup that needs it.
 var errShmSegmentMissing = errors.New("btree: wal-index segment missing")
 
 // htSlotWord returns the 32-bit word that holds hash slot h and the slot's
@@ -1568,28 +1583,6 @@ func htSlotStore(region []byte, h int, v uint16) {
 	p, shift := htSlotWord(region, h)
 	w := atomic.LoadUint32(p)
 	atomic.StoreUint32(p, w&^(0xffff<<shift)|uint32(v)<<shift)
-}
-
-// shmClearHash zeros out all hash table data in shm regions.
-// Called during WAL reset. Preserves the header area in region 0.
-//
-// Best-effort: only segments this connection has mapped are cleared (the
-// loop stops at the first unmapped region, which on mmap SHM may be before
-// the end of the shm file if a peer grew the WAL further). Segments missed
-// here are lazily zeroed by shmHashWrite when their first entry of the new
-// WAL generation is written, matching SQLite walIndexAppend (wal.c:1324-1330).
-func (wi *walIndex) shmClearHash() {
-	for seg := 0; ; seg++ {
-		region, err := wi.shm.region(seg, false)
-		if err != nil {
-			break
-		}
-		if seg == 0 {
-			clear(region[htPgnoOff0:])
-		} else {
-			clear(region[:])
-		}
-	}
 }
 
 // There is deliberately NO bulk WalCkptInfo writer: a bulk store of
@@ -1870,22 +1863,16 @@ func newWal(path string, pageSize uint32) *wal {
 	}
 }
 
-// open opens or creates the WAL file and recovers any committed frames.
+// open opens or creates the WAL file and attaches its index: in
+// multi-process mode the shared one, whose header it reads as a first read
+// transaction does; in the heap modes one it builds from the WAL file.
 // DRIFT: padToSectorBoundary commit-frame sector padding not ported See docs/btree/NOTES.md#drift-104-padtosectorboundary-sector-padding-of-commit-frames-not-port
 // DRIFT: no read-only WAL fallback (readOnly=WAL_RDONLY) when open downgraded See docs/btree/NOTES.md#drift-106-wal-read-only-fallback-not-ported
 // DRIFT: syncHeader device-characteristic tuning not ported (always-on) See docs/btree/NOTES.md#drift-107-syncheader-device-characteristic-tuning-not-ported
+// DRIFT: the wal-index header is first read here, not at the first read transaction (sqlite3WalOpen reads none) See docs/btree/NOTES.md#drift-2026-12-06-1-wal-open-reads-the-wal-index-header
 func (w *wal) open() (err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	defer func() {
-		// The change state starts at the header the open leaves. Whatever
-		// the open itself published (a recovery, a fresh header) is nobody's
-		// news: nothing of this process has seen an earlier state.
-		if err == nil && !w.inProcess && !w.inMemory {
-			hdr, _ := w.index.readHeader()
-			w.chg.Store(&walChange{hdr: hdr})
-		}
-	}()
 
 	if w.inMemory {
 		// InMemory mode: no WAL file, heap-backed everything
@@ -1893,6 +1880,7 @@ func (w *wal) open() (err error) {
 		if err != nil {
 			return err
 		}
+		idx.szPage = walIndexSzPage(w.pageSize)
 		w.index = idx
 		if err := w.initHeaderStateLocked(false); err != nil {
 			return err
@@ -1930,65 +1918,52 @@ func (w *wal) open() (err error) {
 	if err != nil {
 		return err
 	}
+	idx.szPage = walIndexSzPage(w.pageSize)
 	w.index = idx
 
-	// Fast path: optimistic lock-free readHeader. The dual-copy + memcmp +
-	// checksum protocol (walIndexTryHdr wal.c:2570-2620) detects torn reads
-	// without requiring a write lock. If a valid SHM hdr exists we adopt it
-	// and return — no reason to serialize with peer writers in the common
-	// case, and acquiring lockWrite here under RESTART-checkpoint load
-	// starves openers (wait for lockWrite → BUSY → open retries).
-	//
-	// Multi-process mode: pageMap is unused — get()/getLatest() consult
-	// SHM hash exclusively (matches walFindFrame at wal.c:3554-3582).
-	// No per-process rebuild is needed; peer writes land directly in SHM.
-	//
-	// Crash-stale shm safety: this adopt can never validate a stale image
-	// left by power loss. The DMS first-attacher election in newPlatformShm
-	// truncates the shm to a 3-byte stump whenever no other process holds
-	// the DMS, so a fresh cold-start attach always fails readHeader and
-	// funnels into recoverLocked; a non-first attacher joins a shm that a
-	// LIVE process is maintaining, which is exactly when trusting it is
-	// correct. (Independently, region(create=false) never maps existing
-	// file content on a fresh attach — see
-	// docs/btree/NOTES.md#drift-2026-07-10-3-region-create-false-never-maps-existing-content —
-	// but the election is the load-bearing guarantee, not that accident.)
 	if !w.inProcess {
-		if hdr, valid := w.index.readHeader(); valid {
-			info, err := f.Stat()
-			if err != nil {
-				return err
-			}
-			w.adoptSHMState(hdr, info.Size() >= walHeaderSize)
-			return nil
-		}
-	}
-
-	// Slow path: SHM hdr was invalid (torn read OR no peer has initialized
-	// it yet). We must take lockWrite before falling through to recoverLocked
-	// so a peer's in-flight writeHeader cannot produce a stale lastCommitFrame
-	// scan that orphans the peer's just-committed frames (tail-of-one-writer
-	// rowloss regression, fixed at 8138a22).
-	//
-	// Lock order write → checkpoint → recover matches SQLite's
-	// walIndexRecover (wal.c:1395-1401 `assert( pWal->writeLock )`) and
-	// indexReadHdr — the two recovery paths cannot deadlock against each
-	// other.
-	//
-	// In-process mode: no SHM coordination needed; w.mu serializes all
-	// writers in the same process and heap SHM has no cross-process races.
-	if !w.inProcess {
-		// Use walBusyLock (with the configured busy handler) so an opener
-		// that lands here during an in-progress peer checkpoint-restart
-		// waits briefly instead of failing immediately — matches SQLite's
-		// walIndexRecover caller (sqlite3WalBeginReadTransaction) which
-		// retries under the busy handler on WAL_RETRY.
-		if err := walBusyLock(w.index, w.busyHandler, lockWrite, lockExclusive); err != nil {
+		// Multi-process mode: attach to the wal-index as SQLite's first read
+		// transaction does (walTryBeginRead → walIndexReadHdr,
+		// wal.c:3073-3108, 2654-2759). A valid header is a live process's and
+		// is adopted as it is, with no lock taken and nothing in shared
+		// memory changed: a peer inside a write transaction or a checkpoint
+		// is not waited for, and the state it maintains (nBackfill, the
+		// change counter, a restarted log's salts) is not rebuilt under it.
+		// Only a header that is still invalid under the write lock is
+		// rebuilt from the WAL file (indexReadHdr).
+		//
+		// Crash-stale shm safety: this can never adopt an image left by
+		// power loss. The DMS first-attacher election in newPlatformShm
+		// truncates the shm to a 3-byte stump whenever no other process
+		// holds the DMS, so the first attach after a crash finds no region
+		// 0, reads the header as invalid and funnels into recoverLocked; a
+		// non-first attacher joins a shm that a LIVE process is
+		// maintaining, which is exactly when trusting it is correct.
+		//
+		// The reads use the shm hash exclusively (get/getLatest, as
+		// walFindFrame, wal.c:3554-3582): there is no per-process index to
+		// build on attach.
+		hdr, err := w.openReadHdrLocked()
+		if err != nil {
 			return err
 		}
-		defer func() { _ = w.index.unlock(lockWrite, lockExclusive) }()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		w.adoptSHMState(hdr, info.Size() >= walHeaderSize)
+		// The change state starts at the header the open adopted. Whatever
+		// the open itself published (a recovery, a fresh header) is nobody's
+		// news: nothing of this process has seen an earlier state.
+		w.chg.Store(&walChange{hdr: hdr})
+		return nil
 	}
 
+	// In-process mode: the index is heap memory of this process with no
+	// other process attached, and holds nothing yet. It is built from the
+	// WAL file. w.mu serializes the writers of the process and there is no
+	// write lock to take against a peer; the checkpoint and recover locks
+	// are recoverLocked's.
 	if err := w.index.lock(lockCheckpoint, lockExclusive); err != nil {
 		return err
 	}
@@ -2003,43 +1978,40 @@ func (w *wal) open() (err error) {
 	if err != nil {
 		return err
 	}
-
-	// Re-check SHM hdr under locks in case a peer completed writeHeader
-	// while we were contending for lockWrite. Adopting it here is strictly
-	// safer than falling through to recoverLocked.
-	if !w.inProcess {
-		if hdr, valid := w.index.readHeader(); valid {
-			w.adoptSHMState(hdr, info.Size() >= walHeaderSize)
-			return nil
-		}
-	}
-
-	// SQLite's version gate (walIndexReadHdr, wal.c:2740-2741): a consistent
-	// wal-index header of another version is a live peer's index, written by
-	// a build this one cannot share it with. The open is refused and the
-	// index left alone; rebuilding it would overwrite the peer's. readHeader
-	// above cannot tell: on a fresh attach region(create=false) maps none of
-	// the peer's index (drift-2026-07-10-3), so region 0 is mapped here, as
-	// walIndexReadHdr maps it through walIndexPage. A consistent header of
-	// this version still goes to recovery below, as on every fresh attach.
-	// A first attacher's shm is the election's 3-byte stump, which maps as
-	// zeros (torn).
-	if !w.inProcess {
-		if _, err := w.index.shm.region(0, true); err != nil {
-			return err
-		}
-		if _, state := w.index.readHeaderState(); state == walHdrBadVersion {
-			return errWalIndexVersion
-		}
-	}
-
 	if info.Size() >= walHeaderSize {
 		return w.recoverLocked()
 	}
 
-	// No SHM to adopt and no on-disk WAL. Initialize fresh state. The on-disk
-	// header is written lazily on the first writeFrames call (flushHeader).
+	// No on-disk WAL. Initialize fresh state. The on-disk header is written
+	// lazily on the first writeFrames call (flushHeader).
 	return w.initHeaderStateLocked(false)
+}
+
+// openReadHdrLocked reads the wal-index header for wal.open in multi-process
+// mode, under the rules of a read begin: tryReadHdr inside walTryBeginRead's
+// WAL_RETRY loop (beginReadHdrRetry), and a recovery in progress in another
+// process waited out through the busy handler (beginReadHdrBusy). The
+// caller holds w.mu.
+func (w *wal) openReadHdrLocked() (WalIndexHdr, error) {
+	busy := beginBusy{xBusy: w.busyHandler}
+	for {
+		hdr, err := w.openReadHdrRetryLocked()
+		if !errors.Is(err, ErrBusyRecovery) || !busy.retry() {
+			return hdr, err
+		}
+	}
+}
+
+func (w *wal) openReadHdrRetryLocked() (WalIndexHdr, error) {
+	for cnt := 1; ; cnt++ {
+		if !walRetryPause(cnt) {
+			return WalIndexHdr{}, ErrProtocol
+		}
+		hdr, err := w.tryReadHdr(true)
+		if !errors.Is(err, errWALRetry) {
+			return hdr, err
+		}
+	}
 }
 
 // indexReadHdr returns the validated wal-index header. When the header is
@@ -2076,10 +2048,31 @@ func (w *wal) open() (err error) {
 // holds is left alone (recoverLocked).
 // DRIFT: recovery takes w.mu and resets process-shared writer state (one *wal serves all of a process's transactions) See docs/btree/NOTES.md#drift-2026-11-11-1-attached-wal-index-recovery
 func (w *wal) indexReadHdr(haveWriteLock, haveCkptLock bool) (WalIndexHdr, error) {
-	hdr, state := w.index.readHeaderState()
+	return w.indexReadHdrMu(haveWriteLock, haveCkptLock, false)
+}
+
+// indexReadHdrMu is indexReadHdr for a caller that may hold w.mu already
+// (muHeld): wal.open, which holds it for the whole open.
+func (w *wal) indexReadHdrMu(haveWriteLock, haveCkptLock, muHeld bool) (WalIndexHdr, error) {
+	// Region 0 is mapped first, when the wal-index file holds it
+	// (walIndexPage, wal.c:2663). An error of the mapping is the read's
+	// error: `return rc; /* Any other non-OK return is just an error */`
+	// (wal.c:2680). Only a region the file does not hold is no error (a
+	// first attacher's file is the election's 3-byte stump): the header
+	// then reads as torn, as page0==0 makes badHdr 1 (wal.c:2683-2693).
+	// The header is read from that mapping and no other: `badHdr = (page0 ?
+	// walIndexTryHdr(pWal, pChanged) : 1);` (wal.c:2694).
+	page0, err := w.index.shm.region(0, false)
+	if err != nil {
+		if !errors.Is(err, errShmSegmentMissing) {
+			return WalIndexHdr{}, err
+		}
+		page0 = nil
+	}
+	hdr, state := w.index.readHeaderStateIn(page0)
 	switch state {
 	case walHdrValid:
-		return hdr, nil
+		return hdr, w.checkIndexPageSize(&hdr)
 	case walHdrBadVersion:
 		return WalIndexHdr{}, errWalIndexVersion
 	}
@@ -2090,10 +2083,16 @@ func (w *wal) indexReadHdr(haveWriteLock, haveCkptLock bool) (WalIndexHdr, error
 		}
 		defer func() { _ = w.index.unlock(lockWrite, lockExclusive) }()
 	}
-	hdr, state = w.index.readHeaderState()
+	// Under the write lock region 0 is created if the file does not hold it
+	// (walIndexPage with pWal->writeLock set, wal.c:2710-2716): zeros, which
+	// read as torn and go to recovery.
+	if page0, err = w.index.shm.region(0, true); err != nil {
+		return WalIndexHdr{}, err
+	}
+	hdr, state = w.index.readHeaderStateIn(page0)
 	switch state {
 	case walHdrValid:
-		return hdr, nil
+		return hdr, w.checkIndexPageSize(&hdr)
 	case walHdrBadVersion:
 		return WalIndexHdr{}, errWalIndexVersion
 	}
@@ -2111,8 +2110,10 @@ func (w *wal) indexReadHdr(haveWriteLock, haveCkptLock bool) (WalIndexHdr, error
 	}
 	defer func() { _ = w.index.unlock(lockRecover, lockExclusive) }()
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	if !muHeld {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+	}
 	if w.file == nil {
 		return WalIndexHdr{}, errors.New("btree: WAL file closed")
 	}
@@ -2145,6 +2146,26 @@ func (w *wal) indexReadHdr(haveWriteLock, haveCkptLock bool) (WalIndexHdr, error
 	return hdr, nil
 }
 
+// checkIndexPageSize refuses a valid wal-index header that names another
+// page size than this pager's: the log beside it was written with that page
+// size, and this process would read its frames, and a checkpoint copy them
+// into the database file and truncate it, at the wrong offsets. SQLite
+// checks it where a checkpoint starts, `if( pWal->hdr.mxFrame &&
+// walPagesize(pWal)!=nBuf ){ rc = SQLITE_CORRUPT_BKPT; }` (wal.c:4383-4385),
+// and reads frames with the log's own page size (wal.c:3657-3663); here the
+// pager's page size is the only one a process works with, so every read of
+// the header checks it, an open's included, as recovery checks the WAL
+// header's (recoverLocked). A header that names none (szPage 0: written by
+// a release that did not publish it) is accepted.
+// DRIFT: a wal-index header of another page size is refused at every header read, not only at a checkpoint (wal.c:4383) See docs/btree/NOTES.md#drift-90-wal-index-szpage-field-not-encoded-or-decoded
+func (w *wal) checkIndexPageSize(hdr *WalIndexHdr) error {
+	if hdr.szPage == 0 || walIndexPageSize(hdr.szPage) == w.pageSize {
+		return nil
+	}
+	return fmt.Errorf("%w: the wal-index is of a log with %d-byte pages, the database was opened with %d",
+		ErrCorrupt, walIndexPageSize(hdr.szPage), w.pageSize)
+}
+
 // errWalIndexUnpublished is indexReadHdr's error when the wal-index header
 // is still not valid after recovery ran. It matches no exported error.
 var errWalIndexUnpublished = errors.New("btree: wal-index header invalid after recovery")
@@ -2156,8 +2177,11 @@ var errWalIndexUnpublished = errors.New("btree: wal-index header invalid after r
 var errWalIndexVersion = fmt.Errorf("%w: wal-index", ErrWALVersion)
 
 // adoptSHMState synchronizes the process-local WAL state (salts, nFrame,
-// checksums, header-on-disk flag) from an already-initialized SHM header.
-// Called from wal.open when another process has already written SHM.
+// checksums, header-on-disk flag) from the valid SHM header wal.open read in
+// multi-process mode: a live peer's, or the one this open's own recovery
+// just published. The copies may fall behind the live header at once, as
+// after any commit of a peer; beginWriteWithSnapshot re-reads them under the
+// write lock.
 //
 // `walHasHeader` is true when the on-disk WAL file already has a header,
 // meaning flushHeader should not rewrite it — our salts come from SHM and
@@ -3550,42 +3574,62 @@ func (w *wal) beginReadHdrBusy(busy *beginBusy) (hdr WalIndexHdr, maxFrame, minF
 // beginReadHdrRetry is one read begin attempt with walTryBeginRead's
 // WAL_RETRY loop around it.
 func (w *wal) beginReadHdrRetry() (hdr WalIndexHdr, maxFrame, minFrame uint32, slot int, err error) {
-	// Retry loop matching SQLite's WAL_RETRY protocol (wal.c:3022-3056,
-	// 3391-3393). After 5 retries we begin sleeping; from the 10th retry
-	// onward the delay grows quadratically up to ~10s total before
-	// returning ErrProtocol at WAL_RETRY_PROTOCOL_LIMIT iterations.
-	//
-	// Constants match SQLite literally:
-	//   WAL_RETRY_PROTOCOL_LIMIT = 100  (wal.c:2943)
-	//   first 5 retries:           Gosched only
-	//   retries 6..9:              1 µs sleep
-	//   retries 10..100:           (cnt-9)² × 39 µs (≈ 323 ms at cnt=100)
-	//
 	// SQLite uses no *pChanged output signal — pWal->hdr already reflects the
 	// current SHM state after walIndexReadHdr(). Our per-connection caches are
 	// invalidated via dataVersion in DB.beginRead(), not via a signal from
 	// tryBeginRead.
-	const protocolLimit = 100
-	for cnt := 0; cnt <= protocolLimit; cnt++ {
+	for cnt := 1; ; cnt++ {
+		if !walRetryPause(cnt) {
+			return WalIndexHdr{}, 0, 0, 0, ErrProtocol
+		}
 		hdr, maxFrame, minFrame, slot, err = w.tryBeginReadHdr()
 		if !errors.Is(err, errWALRetry) {
 			return hdr, maxFrame, minFrame, slot, err
 		}
-		if testWalRetryHook != nil {
-			testWalRetryHook(cnt)
-		}
-		if cnt < 5 {
-			runtime.Gosched()
-			continue
-		}
-		nDelay := time.Microsecond // 1 µs base (retries 6..9)
-		if cnt >= 10 {
-			d := cnt - 9
-			nDelay = time.Duration(d*d*39) * time.Microsecond
-		}
-		time.Sleep(nDelay)
 	}
-	return WalIndexHdr{}, 0, 0, 0, ErrProtocol
+}
+
+// walRetryProtocolLimit is WAL_RETRY_PROTOCOL_LIMIT (wal.c:2943).
+const walRetryProtocolLimit = 100
+
+// walRetrySleep is the sleep of a WAL_RETRY loop. Tests replace it.
+var walRetrySleep = time.Sleep
+
+// walRetryPause runs before attempt cnt (the first is 1) of a WAL_RETRY
+// loop and reports whether the attempt is to be made: the head of
+// walTryBeginRead (wal.c:3042-3070), which counts the attempt, gives up
+// with SQLITE_PROTOCOL once the count is past WAL_RETRY_PROTOCOL_LIMIT, and
+// otherwise sleeps and then reads the header. So every pause is followed by
+// an attempt, there are at most 100 attempts, and no pause after the last.
+//
+//	attempts 2..5:    no sleep (here: a Gosched, see below)
+//	attempts 6..9:    1 µs
+//	attempts 10..100: (cnt-9)² × 39 µs (323 ms before the 100th)
+//
+// The total is under 10 s. Before attempts 2..5 SQLite retries at once; here
+// the goroutine yields, because the holder of the lock may be a goroutine of
+// this process waiting for the processor.
+func walRetryPause(cnt int) bool {
+	if cnt <= 1 {
+		return true
+	}
+	if cnt > walRetryProtocolLimit {
+		return false
+	}
+	if testWalRetryHook != nil {
+		testWalRetryHook(cnt - 2) // the retries so far, counted from 0
+	}
+	if cnt <= 5 {
+		runtime.Gosched()
+		return true
+	}
+	nDelay := time.Microsecond
+	if cnt >= 10 {
+		d := cnt - 9
+		nDelay = time.Duration(d*d*39) * time.Microsecond
+	}
+	walRetrySleep(nDelay)
+	return true
 }
 
 // tryBeginReadHdr attempts to acquire a reader slot and returns the current
@@ -3834,28 +3878,9 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 	// Step 1: Read SHM header into local copy (SQLite: walIndexReadHdr → walIndexTryHdr)
 	// An invalid header is repaired here, under the write lock, when no one
 	// else can be writing it (indexReadHdr).
-	hdr, err = w.indexReadHdr(false, false)
+	hdr, err = w.tryReadHdr(false)
 	if err != nil {
-		if !errors.Is(err, ErrBusy) {
-			return WalIndexHdr{}, 0, 0, 0, err
-		}
-		// A lock the repair needs is taken: a writer is publishing, or a
-		// sibling is in recovery. SQLite wal.c:3084-3108 probes
-		// WAL_RECOVER_LOCK shared to tell the two apart: if the probe
-		// succeeds no recovery is running, so release it and retry from the
-		// top of the loop (WAL_RETRY); if it is busy a recovery is in
-		// progress and the caller gets SQLITE_BUSY_RECOVERY, which goes to
-		// the busy handler instead of the short retry loop; any other probe
-		// error is returned.
-		probeErr := w.index.lock(lockRecover, lockShared)
-		if probeErr == nil {
-			_ = w.index.unlock(lockRecover, lockShared)
-			return WalIndexHdr{}, 0, 0, 0, errWALRetry
-		}
-		if errors.Is(probeErr, ErrBusy) {
-			return WalIndexHdr{}, 0, 0, 0, ErrBusyRecovery
-		}
-		return WalIndexHdr{}, 0, 0, 0, probeErr
+		return WalIndexHdr{}, 0, 0, 0, err
 	}
 	mxFrame := hdr.mxFrame
 
@@ -3977,6 +4002,33 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 	// like SQLite's pWal->minFrame = nBackfill+1 (wal.c:3239). The read tx
 	// carries this fixed value for all its WAL lookups.
 	return hdr, mxFrame, nBackfill + 1, bestSlot, nil
+}
+
+// tryReadHdr is the header step of walTryBeginRead (wal.c:3073-3108):
+// indexReadHdr, with a busy lock turned into the caller's next move.
+// A lock the repair of an invalid header needs is taken: a writer is
+// publishing, or another connection is in recovery. SQLite probes
+// WAL_RECOVER_LOCK shared to tell the two apart (wal.c:3084-3108): if the
+// probe succeeds no recovery is running, so it is released and the caller
+// retries from the top of its loop (errWALRetry, WAL_RETRY); if it is busy a
+// recovery is in progress and the caller gets ErrBusyRecovery
+// (SQLITE_BUSY_RECOVERY), which goes to the busy handler instead of the
+// short retry loop; any other probe error is returned.
+// muHeld: see indexReadHdrMu.
+func (w *wal) tryReadHdr(muHeld bool) (WalIndexHdr, error) {
+	hdr, err := w.indexReadHdrMu(false, false, muHeld)
+	if err == nil || !errors.Is(err, ErrBusy) {
+		return hdr, err
+	}
+	probeErr := w.index.lock(lockRecover, lockShared)
+	if probeErr == nil {
+		_ = w.index.unlock(lockRecover, lockShared)
+		return WalIndexHdr{}, errWALRetry
+	}
+	if errors.Is(probeErr, ErrBusy) {
+		return WalIndexHdr{}, ErrBusyRecovery
+	}
+	return WalIndexHdr{}, probeErr
 }
 
 // endRead releases the reader lock for the given slot.

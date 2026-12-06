@@ -99,13 +99,13 @@ func TestOpen_PanickingIntegrityCallbackReleasesTheFile(t *testing.T) {
 	require.NotErrorIs(t, err, anystore.ErrDBAlreadyOpen)
 }
 
-// An integrity callback that panics in the write begin of Open's
-// initialization, at the first check of page 1's checksum, unwinds a begin
-// that holds the writer's locks and has not registered its transaction:
-// the begin releases them, and the open's cleanup closes the handle
-// instead of waiting for them forever. A recovered caller opens the file
-// again and gets the damage.
-func TestOpen_PanickingIntegrityCallbackInTheWriteBegin(t *testing.T) {
+// An integrity callback that panics while Open reads the database, at the
+// first check of page 1's checksum, unwinds the open: its cleanup closes
+// the handle instead of waiting forever for what the read held. A recovered
+// caller opens the file again and gets the damage. (The read is the
+// initialization's lookup of the system namespace; a write begin that
+// panics is TestWriteTx_PanickingIntegrityCallbackInTheWriteBegin.)
+func TestOpen_PanickingIntegrityCallback(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "a.db")
 	db, err := anystore.Open(ctx, path, nil)
@@ -132,12 +132,57 @@ func TestOpen_PanickingIntegrityCallbackInTheWriteBegin(t *testing.T) {
 	case r := <-recovered:
 		require.Equal(t, "integrity callback", r)
 	case <-time.After(30 * time.Second):
-		t.Fatal("Open did not return: its cleanup waits for the locks of the write begin the callback unwound")
+		t.Fatal("Open did not return: its cleanup waits for what the read the callback unwound held")
 	}
 
 	_, err = anystore.Open(ctx, path, nil)
 	require.ErrorIs(t, err, anystore.ErrPageIntegrity)
 	require.NotErrorIs(t, err, anystore.ErrDBAlreadyOpen)
+}
+
+// An integrity callback that panics in a write begin, at its check of page
+// 1's checksum, unwinds a begin that holds the writer's locks and has not
+// registered its transaction: the begin releases them, so a later Close
+// does not wait for them forever.
+func TestWriteTx_PanickingIntegrityCallbackInTheWriteBegin(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "a.db")
+	db, err := anystore.Open(ctx, path, &anystore.Config{
+		OnIntegrityError: func(anystore.IntegrityError) { panic("integrity callback") },
+	})
+	require.NoError(t, err)
+	_, err = db.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	// Page 1 is in the database file alone, and its checksum trailer is
+	// damaged under the open handle: the next write begin reads it.
+	require.NoError(t, db.Flush(ctx, 0, anystore.FlushModeCheckpointTruncate))
+	flipByte(t, path, 4096-8)
+
+	recovered := make(chan any, 1)
+	go func() {
+		defer func() { recovered <- recover() }()
+		if wtx, err := db.WriteTx(ctx); err == nil {
+			_ = wtx.Rollback()
+		}
+	}()
+	select {
+	case r := <-recovered:
+		require.Equal(t, "integrity callback", r, "the write begin did not meet the damaged page 1")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the write begin did not return")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		defer func() { _ = recover() }() // the close may meet the damage too
+		_ = db.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not return: it waits for the locks of the write begin the callback unwound")
+	}
 }
 
 // A write-ahead log written by a newer release is ErrIncompatibleVersion,

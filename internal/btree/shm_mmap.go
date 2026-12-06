@@ -5,6 +5,7 @@ package btree
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"syscall"
@@ -15,6 +16,9 @@ import (
 var (
 	sysMmap   = syscall.Mmap
 	sysMunmap = syscall.Munmap
+	// shmExtendWrite is the write that grows the shm file by one page
+	// (mmapShm.region). Tests replace it to fail the way a full disk does.
+	shmExtendWrite = func(f fileHandle, b []byte, off int64) (int, error) { return f.WriteAt(b, off) }
 	// sysFcntl, when set, stands in for the fcntl record-lock call (F_SETLK /
 	// F_GETLK). The typed *Flock_t parameter lets tests stub lock conflicts
 	// and probe responses (impossible with real fcntl intra-process, since
@@ -123,11 +127,13 @@ func shmRegionsPerMap() int {
 //     if the exclusive holder dies just before truncating, the joiner
 //     attaches an untruncated — possibly crash-corrupted — shm.
 //
-// The 3-byte stump is deliberately smaller than walIndexHdrSize (48); the
-// first region() call re-grows the file with zero-fill, so readHeader's
-// dual-copy compare (and the isInit/aCksum checks behind it) can never
-// validate stale content, and recoverLocked rebuilds the wal-index from the
-// authoritative WAL file.
+// The 3-byte stump is deliberately smaller than walIndexHdrSize (48): the
+// first attacher's lock-free header read finds no region 0 (region without
+// create maps only what the file holds), and under the write lock region 0
+// is re-grown with zero-fill (indexReadHdr), so readHeader's dual-copy
+// compare (and the isInit/aCksum checks behind it) can never validate stale
+// content, and recoverLocked rebuilds the wal-index from the authoritative
+// WAL file.
 //
 // Retry policy: bounded 100×10ms in-open loop; exhaustion wraps ErrBusy.
 // (C surfaces SQLITE_BUSY to the caller, walTryBeginRead, which takes it for
@@ -258,6 +264,24 @@ func (s *mmapShm) fcntlGetLock(offset int64) (int16, error) {
 	return flock.Type, nil
 }
 
+// region returns segment index of the wal-index, mapping it on first use, as
+// unixShmMap does (os_unix.c:5106-5240). create is its bExtend:
+//
+//   - A segment this process has mapped is returned as it is.
+//   - A segment the file holds is mapped, with whatever a peer wrote to it.
+//     The file holds it when it reaches the end of the segment's mapping
+//     group (`sStat.st_size<nByte`, nByte = nReqRegion*szRegion,
+//     os_unix.c:5141-5161; shmLookupFileSize).
+//   - A segment the file does not hold is added to it only with create,
+//     which a caller passes under the write lock (walIndexPageRealloc passes
+//     pWal->writeLock, wal.c:784-786). Without create the file is left as it
+//     is and the error is errShmSegmentMissing, where unixShmMap returns OK
+//     and no region (os_unix.c:5163-5164).
+//
+// Mapping what the file holds is safe from SIGBUS: the file is shortened
+// only by the first-attacher election (newPlatformShm), which runs while no
+// other process holds the DMS, and this process holds it for as long as the
+// shm is open.
 func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,9 +290,8 @@ func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 	if index < len(s.regions) && s.regions[index] != nil {
 		return s.regions[index], nil
 	}
-
-	if !create {
-		return nil, fmt.Errorf("btree: shm region %d not available", index)
+	if s.file == nil {
+		return nil, fmt.Errorf("btree: shm file closed")
 	}
 
 	// On systems whose page size is >= shmRegionSize, a single mmap must span
@@ -282,30 +305,41 @@ func (s *mmapShm) region(index int, create bool) ([]byte, error) {
 	nMap := regionsPerMap * shmRegionSize
 	offset := int64(base) * int64(shmRegionSize) // always a multiple of os.Getpagesize()
 
-	// Extend the file to back the whole group before mapping.
-	requiredSize := int64(base+regionsPerMap) * int64(shmRegionSize)
+	// The file must back the whole group before it is mapped.
+	requiredSize := shmLookupFileSize(index, regionsPerMap)
 	info, err := s.file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if info.Size() < requiredSize {
-		oldSize := info.Size()
-		if err := s.file.Truncate(requiredSize); err != nil {
-			return nil, fmt.Errorf("btree: extend shm file: %w", err)
+		if !create {
+			return nil, fmt.Errorf("%w: segment %d: the wal-index file has %d bytes, the segment's mapping ends at %d", errShmSegmentMissing, index, info.Size(), requiredSize)
 		}
-		// Pre-touch each newly allocated page by writing a single byte to its
-		// last byte. Technically only the final page must be written to grow the
+		// The file is extended by writing a single byte to the end of each
+		// page being allocated or extended, lowest page first, and by nothing
+		// else: unixShmMap's bExtend loop (os_unix.c:5166-5187), with its
+		// fixed 4096 page size (shmPageSize, C's `static const int pgsz =
+		// 4096;`). Technically only the last page must be written to grow the
 		// file, but writing to all new pages forces the OS to allocate them
-		// immediately, which reduces the chances of SIGBUS while accessing the
-		// mapped region later on. Mirrors SQLite's unixShmMap bExtend loop
-		// (os_unix.c:5180-5187), using a fixed 4096 page size (shmPageSize) to
-		// match C's `static const int pgsz = 4096;`. requiredSize is a multiple
-		// of shmRegionSize (32768), hence of 4096, so the loop covers full pages
-		// (matches C assert `(nByte % pgsz)==0`, os_unix.c:5179).
+		// immediately, which reduces the chances of SIGBUS while accessing
+		// the mapped region later on. No ftruncate comes first: the file
+		// reaches requiredSize only with the last write, so a write that
+		// fails (a full disk), or a process killed between two of them,
+		// leaves a file that is still too short for the segment, which nobody
+		// maps without create, and every page below its end has storage. The
+		// next create goes on from the file's size. requiredSize is a
+		// multiple of shmRegionSize (32768), hence of 4096, so the loop
+		// covers full pages (C's assert `(nByte % pgsz)==0`, os_unix.c:5179).
 		var oneByte [1]byte
-		for iPg := oldSize / shmPageSize; iPg < requiredSize/shmPageSize; iPg++ {
-			if _, err := s.file.WriteAt(oneByte[:], iPg*shmPageSize+shmPageSize-1); err != nil {
-				return nil, fmt.Errorf("btree: pre-touch shm page: %w", err)
+		for iPg := info.Size() / shmPageSize; iPg < requiredSize/shmPageSize; iPg++ {
+			// A write that wrote nothing is a failed one, whatever it
+			// returned: `if( seekAndWriteFd(...)!=1 )` (os_unix.c:5182).
+			n, err := shmExtendWrite(s.file, oneByte[:], iPg*shmPageSize+shmPageSize-1)
+			if err == nil && n != len(oneByte) {
+				err = io.ErrShortWrite
+			}
+			if err != nil {
+				return nil, fmt.Errorf("btree: extend shm file: %w", err)
 			}
 		}
 	}
@@ -460,9 +494,6 @@ func (s *mmapShm) fcntlLock(lockType int, offset int64) error {
 	}
 	return nil
 }
-
-// regionsPerMap returns the number of segments one mapping covers (shmFile).
-func (s *mmapShm) regionsPerMap() int { return shmRegionsPerMap() }
 
 // fileInfo returns the FileInfo of the shm file (shmFile).
 func (s *mmapShm) fileInfo() (os.FileInfo, error) {

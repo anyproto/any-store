@@ -387,13 +387,13 @@ func TestChangeEpoch_RecoveryAndIChange(t *testing.T) {
 	hdr, _ = w.index.readHeader()
 	require.Equal(t, base+2, hdr.iChange, "iChange counts commits")
 
-	// A peer attaches, which rebuilds the wal-index (iChange 0), and commits
-	// once. This process, which did not write since, resets the log:
-	// iChange is the peer's, kept.
+	// A peer attaches, which leaves the live wal-index as it is, and commits
+	// once: iChange goes on from this process's count. This process, which
+	// did not write since, resets the log: iChange is the peer's, kept.
 	runChangePeer(t, path, "commit", 4)
 	peerHdr, valid := w.index.readHeader()
 	require.True(t, valid)
-	require.Equal(t, uint32(1), peerHdr.iChange)
+	require.Equal(t, base+3, peerHdr.iChange, "an attach does not rebuild the wal-index")
 	require.NoError(t, db.Checkpoint(CheckpointTruncate))
 	hdr, _ = w.index.readHeader()
 	require.Zero(t, hdr.mxFrame)
@@ -462,8 +462,8 @@ func TestChangeEpoch_ZeroSaltsStillDetect(t *testing.T) {
 	require.True(t, valid)
 	require.Equal(t, [2]uint32{0, 0}, live.aSalt, "setup: a log generation with zero salts")
 	// A commit of this process makes the generation durable: its WAL header,
-	// with the zero salts, and frames. The peer's attach rebuilds the
-	// wal-index from that file and stays in the generation.
+	// with the zero salts, and frames. The peer's attach adopts the live
+	// wal-index and stays in the generation.
 	restartPut(t, db, 0, 2, 5)
 	live, _ = w.index.readHeader()
 	require.Equal(t, [2]uint32{0, 0}, live.aSalt)

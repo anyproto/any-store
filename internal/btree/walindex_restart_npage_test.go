@@ -42,7 +42,8 @@ const (
 //	grow:          commit rows [seed, rows), exit without closing
 //	grow-truncate: the same, then a TRUNCATE checkpoint
 //	grow-restart:  the same, then a RESTART checkpoint
-//	attach:        open and exit (a fresh attach rebuilds the wal-index)
+//	attach:        open and exit (an attach rebuilds a wal-index whose header
+//	               is invalid, and adopts a valid one)
 func restartNPageChild(t *testing.T) bool {
 	path := os.Getenv(restartNPageEnvPath)
 	if path == "" {
@@ -157,10 +158,10 @@ func TestWalRestartKeepsNPage_OwnCheckpoint(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
-// TestReaderSizeWithoutWalCommit: the wal-index header carries no size (a
-// later process attached and rebuilt the index from the empty WAL). The
-// reader's bound is then the database file's size, not this process's stale
-// local size.
+// TestReaderSizeWithoutWalCommit: the wal-index header carries no size (its
+// header was damaged, and a later process that attached rebuilt the index
+// from the empty WAL). The reader's bound is then the database file's size,
+// not this process's stale local size.
 func TestReaderSizeWithoutWalCommit(t *testing.T) {
 	if restartNPageChild(t) {
 		return
@@ -168,6 +169,11 @@ func TestReaderSizeWithoutWalCommit(t *testing.T) {
 	db, path := openRestartNPageSurvivor(t)
 	stale := db.pager.dbSize.Load()
 	runRestartNPageChild(t, "TestReaderSizeWithoutWalCommit", path, "grow-truncate")
+	// An attach keeps a valid header, size included; only an invalid one is
+	// rebuilt.
+	region, err := db.pager.wal.index.shm.region(0, true)
+	require.NoError(t, err)
+	region[16] ^= 0x01
 	runRestartNPageChild(t, "TestReaderSizeWithoutWalCommit", path, "attach")
 
 	hdr, valid := db.pager.wal.index.readHeader()

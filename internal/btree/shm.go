@@ -67,7 +67,7 @@ func (s *inProcessShm) region(index int, create bool) ([]byte, error) {
 		return s.regions[index], nil
 	}
 	if !create {
-		return nil, fmt.Errorf("btree: shm region %d not available", index)
+		return nil, fmt.Errorf("%w: segment %d", errShmSegmentMissing, index)
 	}
 	for len(s.regions) <= index {
 		s.regions = append(s.regions, nil)
@@ -131,7 +131,9 @@ func (s *inProcessShm) close(isLastClient bool) error {
 // shm is the interface for shared memory access.
 // Implementations must be safe for concurrent use within one process.
 type shm interface {
-	// region returns a byte slice for the given region index.
+	// region returns a byte slice for the given region index. A region
+	// that exists is returned, whoever made it: for a shm with a file, that
+	// includes one another process added to the file (mmapShm.region).
 	// If the region doesn't exist and create is true, it is allocated.
 	// The returned slice is valid until close is called.
 	region(index int, create bool) ([]byte, error)
@@ -151,11 +153,9 @@ type shm interface {
 }
 
 // shmFile is a shm backed by a file of its own (mmapShm): fileInfo returns
-// the FileInfo, from fstat, of that file while it is open, and regionsPerMap
-// the number of segments one mapping of it covers (unixShmRegionPerMap).
+// the FileInfo, from fstat, of that file while it is open.
 type shmFile interface {
 	fileInfo() (os.FileInfo, error)
-	regionsPerMap() int
 }
 
 // Lock types for shm.lock/unlock.

@@ -90,22 +90,34 @@ func TestShmHashTableMultiSegment(t *testing.T) {
 	assert.Equal(t, uint32(0), mustShmHashGet(t, wi, 4063+100, 4062, 1)) // beyond maxFrame
 }
 
-func TestShmHashTableClear(t *testing.T) {
+// A reset of the index leaves the hash tables alone, as walRestartHdr does
+// (wal.c:2146-2160): the header it publishes has no frames, so no lookup
+// reaches the old entries, and the next log zeroes a segment when it writes
+// its first entry there (walIndexAppend, wal.c:1315-1319).
+func TestShmHashTableSurvivesResetUntilReuse(t *testing.T) {
 	wi, err := newWalIndex("", true)
 	require.NoError(t, err)
 	defer wi.close(false)
 
-	// Populate
-	for f := uint32(1); f <= 100; f++ {
-		mustShmHashWrite(t, wi, f, f)
+	const total = htNPageOne + 100 // two segments
+	for f := uint32(1); f <= total; f++ {
+		mustShmHashWrite(t, wi, f+1000, f)
 	}
-	assert.Equal(t, uint32(50), mustShmHashGet(t, wi, 50, 100, 1))
+	assert.Equal(t, uint32(50), mustShmHashGet(t, wi, 1050, total, 1))
 
-	// Clear
-	wi.shmClearHash()
+	wi.reset(true)
 
-	// Should not find anything
-	assert.Equal(t, uint32(0), mustShmHashGet(t, wi, 50, 100, 1))
+	// The entries are still there for a snapshot of the old header.
+	assert.Equal(t, uint32(50), mustShmHashGet(t, wi, 1050, total, 1))
+	assert.Equal(t, uint32(total), mustShmHashGet(t, wi, 1000+total, total, 1))
+	// A snapshot of the reset header has no frames.
+	assert.Equal(t, uint32(0), mustShmHashGet(t, wi, 1050, 0, 1))
+
+	// The new log's first entry zeroes the first segment and no other.
+	mustShmHashWrite(t, wi, 7, 1)
+	assert.Equal(t, uint32(1), mustShmHashGet(t, wi, 7, 1, 1))
+	assert.Equal(t, uint32(0), mustShmHashGet(t, wi, 1050, htNPageOne, 1), "an entry of the old log in a reused segment")
+	assert.Equal(t, uint32(total), mustShmHashGet(t, wi, 1000+total, total, htNPageOne+1), "the second segment is not reused yet")
 }
 
 func TestShmCkptInfo(t *testing.T) {
