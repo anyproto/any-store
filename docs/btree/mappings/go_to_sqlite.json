@@ -3214,6 +3214,12 @@
     ],
     "note": "walIndexTryHdr plus walIndexReadHdr's version gate: a consistent header of another wal-index version is refused, not torn (wal.c:2740-2741)"
   },
+  "wal.go:*walIndex.readHeaderStateIn": {
+    "sqlite": [
+      "wal.c:walIndexTryHdr"
+    ],
+    "note": "readHeaderState on the region 0 the caller mapped: walIndexTryHdr on walIndexReadHdr's page0 (wal.c:2694), a nil region is no header"
+  },
   "wal.go:*walIndex.reset": {
     "sqlite": [
       "wal.c:walRestartHdr"
