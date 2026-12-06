@@ -663,9 +663,29 @@ func validateIndexName(name string) error {
 	return nil
 }
 
+// init resolves the system namespace, creating it in a database that has
+// none: a new file, or one whose creator ended before its first commit.
+//
+// The lookup is a read: a database that has the namespace is opened without
+// a write transaction, so an open does not wait behind another process's
+// write transaction (nor fail with ErrBusy when that one outlasts the busy
+// timeout). A connection is opened without the write lock in SQLite too; a
+// handle here needs only the namespace's root, which no commit moves.
+//
+// Only when the read finds none does init take a write transaction, and it
+// looks again inside it: another process that opened the same new file may
+// have created the namespace in between, and the lookup under the write lock
+// sees that commit.
 func (db *db) init(ctx context.Context) error {
+	ns, err := db.btreeDB.GetNamespace(systemNamespace)
+	if err == nil {
+		db.systemNS = ns
+		return nil
+	}
+	if !errors.Is(err, btree.ErrNamespaceNotFound) {
+		return err
+	}
 	return db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
-		// Ensure system namespace exists
 		ns, err := tx.GetNamespace(systemNamespace)
 		if err != nil {
 			if errors.Is(err, btree.ErrNamespaceNotFound) {
