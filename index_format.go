@@ -490,11 +490,17 @@ func upgradeLeavesAlone(err error) bool {
 // upgradeDoneNow reports whether a fresh snapshot holds none of the given
 // indexes outdated and unmarked: each was rebuilt, marked or dropped by
 // another process, so the upgrade that could not take the write lock has
-// nothing left to do. It asks about the indexes, not about the settled
-// record: that record is never written for a file whose catalog the read
-// pass could not read in full. A read that fails reports false.
+// nothing left to do. A current settled record answers for the whole
+// catalog in one point read. Without one (it is never written for a file
+// whose catalog the read pass could not read in full) each remaining index
+// is asked about. A read that fails reports false.
 func (db *db) upgradeDoneNow(ctx context.Context, rest []upgradeWork) (done bool) {
 	_ = db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+		if format, at, ok, err := db.readFormatSettled(tx); err == nil && ok &&
+			format == indexFormatVersion && at == tx.SnapshotSchemaCookie() {
+			done = true
+			return nil
+		}
 		var (
 			coll     string
 			outdated []IndexInfo

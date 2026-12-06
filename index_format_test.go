@@ -1314,3 +1314,33 @@ func TestIndexFormat_BusyRebuildDoneByPeerWithoutSettledRecord(t *testing.T) {
 		require.ErrorIs(t, run(t, false), ErrBusy)
 	})
 }
+
+// A current settled record tells a busy upgrade that nothing is left, even
+// when a remaining index's catalog record can no longer be read; without
+// the record that index is asked about, and the failed read reports work.
+func TestIndexFormat_UpgradeDoneNowSettledRecordFirst(t *testing.T) {
+	fx := newFixture(t)
+	_, err := fx.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	d := fx.DB.(*db)
+	rest := []upgradeWork{{coll: "c", index: "junk"}}
+	put := func(do func(tx *btree.WriteTx) error) {
+		tx, err := d.btreeDB.BeginWrite()
+		require.NoError(t, err)
+		if err = do(tx); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		require.NoError(t, tx.Commit())
+	}
+	put(func(tx *btree.WriteTx) error {
+		if err := tx.Put(d.systemNS, indexKey("c", "junk"), []byte{0xff}); err != nil {
+			return err
+		}
+		return d.writeFormatSettled(tx, tx.SnapshotSchemaCookie())
+	})
+	assert.True(t, d.upgradeDoneNow(ctx, rest), "a current settled record answers")
+
+	put(func(tx *btree.WriteTx) error { return tx.Delete(d.systemNS, formatSettledKey) })
+	assert.False(t, d.upgradeDoneNow(ctx, rest), "without it the unreadable record reports work")
+}
