@@ -199,11 +199,12 @@ func keysOnPaths(f query.Filter, paths [][]string) bool {
 
 // boundedValue reports whether f, the filter a key holds on field, is a
 // comparison, an $in, a $type or a $regex that yields bounds, or a
-// conjunction of such. Any other filter is refused. A key inside a key reads
-// on from the value the outer one found, a.a for a in a, and its bounds are
-// taken for the outer path's. A predicate that yields no bounds (an $in of
-// no value) is left to the residual: the scan reads entries that are no
-// rows.
+// conjunction of such; the filter that matches everything (All), which a
+// filter built in Go can hold there, passes too. Any other filter is
+// refused. A key inside a key reads on from the value the outer one found,
+// a.a for a in a, and its bounds are taken for the outer path's. A predicate
+// that yields no bounds (an $in of no value) is left to the residual: the
+// scan reads entries that are no rows.
 func boundedValue(f query.Filter, field string) bool {
 	switch ft := f.(type) {
 	case query.And:
@@ -339,15 +340,17 @@ const (
 	probeLeaves = 64
 	leafBytes   = 4096
 	// overflowBytes is what an overflow page holds of a key that spills
-	// from its leaf, the page less the pointer to the next one: a spilt key
-	// is counted in pages of that many bytes.
+	// from its leaf, the page less the pointer to the next one, where no
+	// byte of the page is reserved: a spilt key is priced by that many
+	// bytes of its length (CostKeyPage), whatever pages it lies on.
 	overflowBytes = leafBytes - 4
 	// keyWalk is the most keys the plan reads to measure a scan (scanSpill):
-	// every key of a scan that long, and as many of a longer one, evenly
-	// spaced.
+	// every key of a scan that long, and of a longer one more than half as
+	// many, evenly spaced.
 	keyWalk = 1024
-	// keyLeaves is the most leaves that measure walks, the scan's own: some
-	// hundred entries of the usual length lie in one.
+	// keyLeaves is the most leaves that measure walks beyond the one it
+	// starts on, the scan's own: some hundred entries of the usual length
+	// lie in one.
 	keyLeaves = 4 * keyWalk
 	// gallop is the first step of a probe's walk, and gallopGrow the factor
 	// the next ones grow by: most bounds and groups end within a few entries.
@@ -700,14 +703,15 @@ func (p *PlanParams) groupStat(idx *CBOIndex) *groupStat {
 // groupKeyCost is what the keys that spill from their leaves add to a
 // group-wise scan of the candidate that reads rows entries. A scan reads
 // every key whole, the document's id being its last field, and a spilt key
-// is gathered from its overflow pages into a copy: CostKeyPage for each page
-// of its length. The keys are those the scan reads, measured on the tree
-// (scanSpill). most is what they may cost before the candidate loses: the
-// measure stops once they cost more, and the answer is then that much at
-// least. Keys their leaves hold whole add nothing. The measure is kept for
-// the scan length it was taken for, and one that read every key of its scan
-// and met no spilt one for every shorter scan: a seek and a scan of one
-// index mostly read the same.
+// is gathered from its overflow pages into a copy: CostKeyPage for every
+// overflowBytes of its length. The keys are those the scan reads, measured
+// on the tree (scanSpill). most is what they may cost before the candidate
+// loses: the measure stops once they cost more, and the answer is then that
+// much at least where every key was read and none lay at a bound's long
+// edge, and an estimate otherwise (scanSpill). Keys their leaves hold whole
+// add nothing. The measure is kept for the scan length it was taken for, and one that read every key of
+// its scan and met no spilt one for every shorter scan: a seek and a scan of
+// one index mostly read the same.
 func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 	st := p.groupStat(idx)
 	n := wholeRows(rows)
@@ -730,8 +734,9 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // bytes of the keys among them that spill from their leaves, with the
 // entries it accounts for: fewer than n where the range ends first. It
 // reads every key of a scan of keyWalk entries; of a longer one it reads
-// that many, evenly spaced, and rates the entries between two of them by the
-// first. It stops once the bytes pass most (cut).
+// one in every ceil(n / keyWalk), more than half that many, and rates a key
+// for as many entries, the last one read too. It stops once the bytes pass
+// most (cut).
 //
 // It reads the leaves the scan itself reads, and of the keys it walks it
 // measures what their leaves hold (KeyLocal). A bound is entered as the
@@ -740,9 +745,11 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // part its leaf holds, as the probe tells it (cutWithin): one that begins as
 // the edge does is taken for held, so where the edge is longer than that
 // part and begins with it the key is counted with the scan's own, whichever
-// side of the edge it lies on. The walk has a budget of so many leaves: out
-// of it, the entries behind are rated by those it read. The plan's context
-// ends it as it ends the probe.
+// side of the edge it lies on: one outside the bound is taken for an entry
+// of the scan, and the measure ends that much short of what the scan reads
+// behind the edge. The walk has a budget of so many leaves beyond the one it
+// starts on: out of it, the entries behind are rated by those it read. The
+// plan's context ends it as it ends the probe.
 func scanSpill(params *PlanParams, idx *CBOIndex, n int, most float64, leaves int) (spilt float64, read int, cut bool) {
 	if params.Tx == nil || idx.Ns == nil || params.ctxErr != nil || n <= 0 {
 		return 0, 0, false
