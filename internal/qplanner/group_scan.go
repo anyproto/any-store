@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/btree"
@@ -170,7 +171,8 @@ func boundsCarryFilter(idx *CBOIndex, filter query.Filter) bool {
 }
 
 // keysOnPaths reports whether every key of the conjunction f reads the
-// document along one of paths, segment by segment. A key is matched to an
+// document along one of paths, segment by segment, and restricts the value
+// it finds there by bounds alone (boundedValue). A key is matched to an
 // index field by its joined name, which the literal key "a.b" shares with
 // the path a.b: the bounds of one are no bounds on the other.
 func keysOnPaths(f query.Filter, paths [][]string) bool {
@@ -178,7 +180,7 @@ func keysOnPaths(f query.Filter, paths [][]string) bool {
 	case query.Key:
 		for _, path := range paths {
 			if slices.Equal(ft.Path, path) {
-				return true
+				return boundedValue(ft.Filter, strings.Join(ft.Path, "."))
 			}
 		}
 		return false
@@ -191,6 +193,32 @@ func keysOnPaths(f query.Filter, paths [][]string) bool {
 		return true
 	case *query.And:
 		return keysOnPaths(*ft, paths)
+	}
+	return false
+}
+
+// boundedValue reports whether f, the filter a key holds on field, is a
+// comparison, an $in, a $type or a $regex that yields bounds, or a
+// conjunction of such. Any other filter is refused. A key inside a key reads
+// on from the value the outer one found, a.a for a in a, and its bounds are
+// taken for the outer path's. A predicate that yields no bounds (an $in of
+// no value) is left to the residual: the scan reads entries that are no
+// rows.
+func boundedValue(f query.Filter, field string) bool {
+	switch ft := f.(type) {
+	case query.And:
+		for _, sub := range ft {
+			if !boundedValue(sub, field) {
+				return false
+			}
+		}
+		return true
+	case *query.And:
+		return boundedValue(*ft, field)
+	case query.All, *query.All:
+		return true
+	case *query.Comp, query.In, *query.In, query.TypeFilter, *query.TypeFilter, query.Regexp, *query.Regexp:
+		return len(f.IndexBounds(field, nil)) > 0
 	}
 	return false
 }

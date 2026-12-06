@@ -1185,6 +1185,65 @@ func TestSortGroup_LongKeysNotRead(t *testing.T) {
 	assert.LessOrEqual(t, qplannerSnapshot().Planner.FetchYields, uint64(ties))
 }
 
+// A key inside a key reads on from the value the outer one found: a.a here,
+// which no document holds, so every document passes the $ne. Its bounds are
+// those of a, which would pass over the document whose a is 0: the plan
+// sorts whole, and a read, an update and a delete take that document.
+func TestSortGroup_KeyInsideAKey(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "keyinkey")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	var vals []*anyenc.Value
+	for i := range 501 {
+		vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%03d","a":%d,"rank":0}`, i, i)))
+	}
+	require.NoError(t, coll.Insert(ctx, vals...))
+	inner := query.Key{Path: []string{"a"}, Filter: query.NewComp(query.CompOpNe, 0)}
+	mk := func() anystore.Query {
+		return coll.Find(query.Key{Path: []string{"a"}, Filter: inner}).Sort("a", "rank").Limit(1)
+	}
+	ex, err := mk().Explain(ctx)
+	require.NoError(t, err)
+	assert.False(t, groupWise(iteratorLine(t, ex)), ex.Plan)
+	assert.NotContains(t, ex.Plan, "[group]")
+	assert.Equal(t, []string{"d000"}, collectIdsString(t, mk()))
+
+	res, err := mk().Update(ctx, `{"$set":{"hit":true}}`)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Modified)
+	assert.Equal(t, []string{"d000"}, collectIdsString(t, coll.Find(`{"hit":true}`)))
+	res, err = mk().Delete(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Modified)
+	assert.Equal(t, []string{"d001"}, collectIdsString(t, coll.Find(nil).Sort("a").Limit(1)))
+
+	// Deeper, behind a pointer, or under another filter than a comparison,
+	// what a key holds is no bounds of the index path either.
+	gt := func() query.Filter { return query.NewComp(query.CompOpGt, 3) }
+	for name, f := range map[string]query.Filter{
+		"three deep":      query.Key{Path: []string{"a"}, Filter: query.Key{Path: []string{"a"}, Filter: query.Key{Path: []string{"a"}, Filter: gt()}}},
+		"a pointer":       &query.Key{Path: []string{"a"}, Filter: gt()},
+		"a pointer in it": query.Key{Path: []string{"a"}, Filter: &query.Key{Path: []string{"a"}, Filter: gt()}},
+		"an or":           query.Key{Path: []string{"a"}, Filter: query.Or{query.NewComp(query.CompOpLt, 3), query.NewComp(query.CompOpGt, 9)}},
+		"a not":           query.Key{Path: []string{"a"}, Filter: query.Not{Filter: gt()}},
+		"an exists":       query.Key{Path: []string{"a"}, Filter: query.Exists{}},
+		"an empty $in":    query.MustParseCondition(`{"a":{"$gt":3,"$in":[]}}`),
+		"a null bound":    query.MustParseCondition(`{"a":{"$gt":3,"$lt":null}}`),
+	} {
+		ex, err := coll.Find(f).Sort("a", "rank").Limit(1).Explain(ctx)
+		require.NoError(t, err, name)
+		assert.NotContains(t, ex.Plan, "[group]", name)
+	}
+
+	// The same $ne on the field itself is the index's bounds.
+	plain := coll.Find(`{"a":{"$ne":1}}`).Sort("a", "rank").Limit(1)
+	ex, err = plain.Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, groupWise(iteratorLine(t, ex)), ex.Plan)
+	assert.Equal(t, []string{"d002"}, collectIdsString(t, plain))
+}
+
 // Two values in one bucket of the sketch, a rare one before the one most
 // documents hold: the statistics show one group, the index tree two, and
 // the limit's row is the rare one's.

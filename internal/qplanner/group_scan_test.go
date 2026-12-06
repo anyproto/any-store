@@ -1286,6 +1286,59 @@ func TestGateGroupSort(t *testing.T) {
 			idx.Info = &IndexInfo{Name: "m", FieldNames: []string{"o.m"}, FieldPaths: [][]string{{"o", "m"}}}
 			idx.Bounds, idx.BoundFields = mustParseBounds("o.m", `{"o.m":{"$gt":3}}`), 1
 		}},
+		{name: "a key inside a key", change: func(p *PlanParams, idx *CBOIndex) {
+			// The inner key reads m.m, and its bounds are taken for m's.
+			p.Filter = query.Key{Path: []string{"m"}, Filter: query.Key{Path: []string{"m"}, Filter: query.NewComp(query.CompOpGt, 3)}}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "a key inside a conjunction of a key", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.Key{Path: []string{"m"}, Filter: query.And{
+				query.NewComp(query.CompOpGt, 3),
+				query.Key{Path: []string{"m"}, Filter: query.NewComp(query.CompOpLt, 900)},
+			}}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "an or inside a key", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.Key{Path: []string{"m"}, Filter: query.Or{query.NewComp(query.CompOpLt, 3), query.NewComp(query.CompOpGt, 9)}}
+			idx.Bounds, idx.BoundFields = append(mustParseBounds("m", `{"m":{"$lt":3}}`), mustParseBounds("m", `{"m":{"$gt":9}}`)...), 1
+		}},
+		{name: "a key three deep", change: func(p *PlanParams, idx *CBOIndex) {
+			inner := query.Key{Path: []string{"m"}, Filter: query.Key{Path: []string{"m"}, Filter: query.NewComp(query.CompOpGt, 3)}}
+			p.Filter = query.Key{Path: []string{"m"}, Filter: inner}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "a pointer to a key", change: func(p *PlanParams, idx *CBOIndex) {
+			// No shape the parser builds: the gate passes the keys it knows.
+			p.Filter = &query.Key{Path: []string{"m"}, Filter: query.NewComp(query.CompOpGt, 3)}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "a pointer to a key inside a key", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.Key{Path: []string{"m"}, Filter: &query.Key{Path: []string{"m"}, Filter: query.NewComp(query.CompOpGt, 3)}}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "a not inside a key", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.And{
+				query.MustParseCondition(`{"m":{"$gt":3}}`),
+				query.Key{Path: []string{"m"}, Filter: query.Not{Filter: query.NewComp(query.CompOpGt, 9)}},
+			}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "an exists inside a key beside a range", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.And{
+				query.MustParseCondition(`{"m":{"$gt":3}}`),
+				query.Key{Path: []string{"m"}, Filter: query.Exists{}},
+			}
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "a predicate without bounds beside one with", change: func(p *PlanParams, idx *CBOIndex) {
+			// An $in of no value matches no row and bounds nothing.
+			p.Filter = query.MustParseCondition(`{"m":{"$gt":3,"$in":[]}}`)
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
+		{name: "a comparison to null beside a range", change: func(p *PlanParams, idx *CBOIndex) {
+			p.Filter = query.MustParseCondition(`{"m":{"$gt":3,"$lt":null}}`)
+			idx.Bounds, idx.BoundFields = mustParseBounds("m", `{"m":{"$gt":3}}`), 1
+		}},
 		{name: "bounds that reach a field behind the grouping ones", change: func(p *PlanParams, idx *CBOIndex) {
 			p.Filter = query.MustParseCondition(`{"m":{"$gte":3},"x":{"$gt":1}}`)
 			idx.Info = &IndexInfo{Name: "mx", FieldNames: []string{"m", "x"}, FieldPaths: [][]string{{"m"}, {"x"}}}
