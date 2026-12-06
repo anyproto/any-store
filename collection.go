@@ -1353,9 +1353,10 @@ func (c *collection) buildRangeIndex(tx *btree.WriteTx, s *collSchema, info Inde
 		return nil, err
 	}
 
+	// newIndex reads nothing: its error is a verdict on the definition.
 	idx, err = newIndex(c, s.name, info, ns)
 	if err != nil {
-		return nil, err
+		return nil, rejectedContent(err)
 	}
 	idx.format = indexFormatVersion
 
@@ -1914,13 +1915,16 @@ func (c *collection) buildIndex(tx *btree.WriteTx, s *collSchema, idx *index) er
 			return err
 		}
 		buf.DocBuf = append(buf.DocBuf[:0], val...)
+		// Parsing the document and taking its id read no page: an error of
+		// either is a verdict on the document (contentError), which the
+		// open-time rebuild tells from a failure of the storage.
 		doc, err := buf.Parser.ParseOwned(buf.DocBuf)
 		if err != nil {
-			return err
+			return rejectedContent(err)
 		}
 		it, err := c.newItem(doc)
 		if err != nil {
-			return err
+			return rejectedContent(err)
 		}
 		if err = idx.insertKeys(tx, it); err != nil {
 			return err

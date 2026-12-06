@@ -977,3 +977,340 @@ func TestIndexFormat_CtxEndingNeverLeavesAnOutdatedIndex(t *testing.T) {
 		t.Run(fmt.Sprintf("ctx ends after question %d of %d", n, total), func(t *testing.T) { run(t, n) })
 	}
 }
+
+// deepDocument returns the stored bytes of {"id": id, "a": id, "b": {"c":
+// id}, "deep": [[...]]} with the array nested deeper than the parser reads:
+// what a release without the write-time depth check stored.
+func deepDocument(id int) []byte {
+	var a anyenc.Arena
+	deep := a.NewArray()
+	for i := 0; i < 600; i++ {
+		outer := a.NewArray()
+		outer.SetArrayItem(0, deep)
+		deep = outer
+	}
+	doc := a.NewObject()
+	doc.Set("id", a.NewNumberInt(id))
+	doc.Set("a", a.NewNumberInt(id))
+	b := a.NewObject()
+	b.Set("c", a.NewNumberInt(id))
+	doc.Set("b", b)
+	doc.Set("deep", deep)
+	return doc.MarshalTo(nil)
+}
+
+// countUpgradeSteps counts the write transactions the open-time upgrade
+// begins until the returned function is called.
+func countUpgradeSteps(t *testing.T) (steps *int, stop func()) {
+	t.Helper()
+	steps = new(int)
+	testHookUpgradeStep = func(*db, string, string, string) { *steps++ }
+	return steps, func() { testHookUpgradeStep = nil }
+}
+
+// A document the rebuild cannot parse (here one nested deeper than the
+// parser reads, which a release without the depth check stored) defeats
+// every rebuild of its collection's indexes, at every Open alike. The Open
+// succeeds, the indexes are quarantined and reported, the other collection
+// is upgraded, the file is settled and the next Open tries nothing.
+func TestIndexFormat_RebuildUnparsableDocumentQuarantines(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	dir := legacyFixture(t)
+	fx := newFixturePath(t, dir)
+	other, err := fx.CreateCollection(ctx, "other")
+	require.NoError(t, err)
+	require.NoError(t, other.EnsureIndex(ctx, IndexInfo{Name: "sparse", Fields: []string{"a"}, Sparse: true}))
+	require.NoError(t, other.Insert(ctx, anyenc.MustParseJson(`{"id":1,"a":1}`)))
+	legacyIndex(t, other.(*collection), "sparse")
+	coll, err := fx.OpenCollection(ctx, "test")
+	require.NoError(t, err)
+	c := coll.(*collection)
+	raw := deepDocument(1000)
+	var p anyenc.Parser
+	_, err = p.Parse(raw)
+	require.ErrorContains(t, err, "max parse depth", "setup: the document parses")
+	require.NoError(t, c.db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
+		return tx.Put(c.cur().ns, anyenc.MustParseJson(`1000`).MarshalTo(nil), raw)
+	}))
+	// The Open above rebuilt them.
+	legacyIndex(t, c, "sparse")
+	legacyIndex(t, c, "dotted")
+	require.NoError(t, fx.Close())
+
+	steps, stop := countUpgradeSteps(t)
+	defer stop()
+	fx = newFixturePath(t, dir)
+	// A rebuild and a mark for each of the two indexes, one rebuild for the
+	// other collection's.
+	assert.Equal(t, 5, *steps)
+	coll, err = fx.OpenCollection(ctx, "test")
+	require.NoError(t, err)
+	for _, name := range []string{"sparse", "dotted"} {
+		assert.True(t, formatIndex(t, coll, name).outdated, name)
+		assertUntouched(t, coll, name)
+	}
+	st, err := coll.Stats(ctx)
+	require.NoError(t, err)
+	for _, is := range st.Indexes {
+		assert.Equal(t, is.Name != "plain", is.Outdated, is.Name)
+	}
+	other, err = fx.OpenCollection(ctx, "other")
+	require.NoError(t, err)
+	assert.False(t, formatIndex(t, other, "sparse").outdated)
+	assert.Equal(t, indexFormatVersion, readIndexFormat(t, other.(*collection), "sparse"))
+	assertSettled(t, fx)
+	require.NoError(t, fx.Close())
+
+	*steps = 0
+	fx = newFixturePath(t, dir)
+	assert.Zero(t, *steps, "the next Open retried a quarantined rebuild")
+	require.NoError(t, fx.Close())
+}
+
+// A definition this release rejects defeats the rebuild as a document does:
+// the Open succeeds and the other indexes are upgraded.
+func TestIndexFormat_RebuildRejectedDefinitionQuarantines(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	dir := legacyFixture(t)
+	fx := newFixturePath(t, dir)
+	other, err := fx.CreateCollection(ctx, "other")
+	require.NoError(t, err)
+	require.NoError(t, other.EnsureIndex(ctx,
+		IndexInfo{Name: "bad", Fields: []string{"a.b"}},
+		IndexInfo{Name: "sparse", Fields: []string{"a"}, Sparse: true},
+	))
+	c := other.(*collection)
+	legacyIndex(t, c, "bad")
+	legacyIndex(t, c, "sparse")
+	setIndexRecord(t, c, "bad", "fields", func(a *anyenc.Arena) *anyenc.Value {
+		fields := a.NewArray()
+		fields.SetArrayItem(0, a.NewString("a."))
+		return fields
+	})
+	require.NoError(t, fx.Close())
+
+	fx = newFixturePath(t, dir)
+	d := fx.DB.(*db)
+	var raw []byte
+	require.NoError(t, d.doReadTx(ctx, func(tx *btree.ReadTx) (err error) {
+		raw, err = tx.AppendValue(d.systemNS, indexKey("other", "bad"), nil)
+		if err != nil {
+			return err
+		}
+		format, err := d.readIndexFormat(tx, "other", "sparse")
+		assert.Equal(t, indexFormatVersion, format)
+		return err
+	}))
+	format, quarantined := indexFormatRecord(raw)
+	assert.Equal(t, 0, format)
+	assert.Equal(t, indexFormatVersion, quarantined)
+	assertSettled(t, fx)
+}
+
+// What the open-time upgrade takes for the content's verdict, which
+// quarantines, and what it takes for the storage's, which fails the Open.
+func TestIndexFormat_RebuildDefeatedByContent(t *testing.T) {
+	for _, err := range []error{
+		ErrUniqueConstraint,
+		fmt.Errorf("index u: %w", ErrUniqueConstraint),
+		fmt.Errorf("put: %w", ErrKeyTooLarge),
+		fmt.Errorf("put: %w", ErrValueTooLarge),
+		rejectedContent(ErrDocWithoutId),
+		rejectedContent(ErrArrayPrimaryKey),
+		fmt.Errorf("rebuild: %w", rejectedContent(fmt.Errorf("max parse depth (512) exceeded"))),
+	} {
+		assert.True(t, rebuildDefeatedByContent(err), "%v", err)
+	}
+	for _, err := range []error{
+		nil,
+		ErrBusy,
+		btree.ErrProtocol,
+		btree.ErrCorrupt,
+		btree.ErrKeyNotFound,
+		context.Canceled,
+		fmt.Errorf("read page 7: input/output error"),
+	} {
+		assert.False(t, rebuildDefeatedByContent(err), "%v", err)
+	}
+	assert.NoError(t, rejectedContent(nil))
+	assert.ErrorIs(t, rejectedContent(ErrDocWithoutId), ErrDocWithoutId)
+	assert.Equal(t, ErrDocWithoutId.Error(), rejectedContent(ErrDocWithoutId).Error())
+}
+
+// uniqueViolationFixture builds a collection with two legacy sparse indexes,
+// "s" and the unique "u", whose rebuild the two explicit nulls defeat, and
+// closes the db. "s" sorts first, so the rebuild of "u" is the last step.
+func uniqueViolationFixture(t *testing.T) (dir string) {
+	dir = t.TempDir()
+	fx := newFixturePath(t, dir)
+	coll, err := fx.CreateCollection(ctx, "test")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		IndexInfo{Name: "u", Fields: []string{"a"}, Sparse: true},
+		IndexInfo{Name: "s", Fields: []string{"b"}, Sparse: true},
+	))
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"a":1,"b":1}`)))
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2,"a":null,"b":2}`)))
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":3,"a":null,"b":3}`)))
+	c := coll.(*collection)
+	legacyIndex(t, c, "u")
+	legacyIndex(t, c, "s")
+	setIndexRecord(t, c, "u", "unique", func(a *anyenc.Arena) *anyenc.Value { return a.NewTrue() })
+	require.NoError(t, fx.Close())
+	return dir
+}
+
+// Another process drops the index between the rebuild its data defeated and
+// the transaction that marks it: there is nothing left to mark, and the Open
+// succeeds.
+func TestIndexFormat_IndexDroppedBeforeQuarantine(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	dir := uniqueViolationFixture(t)
+	dropped := false
+	testHookUpgradeStep = func(d *db, step, coll, index string) {
+		if step != "quarantine" {
+			return
+		}
+		require.Equal(t, "u", index)
+		dropped = true
+		otherBuildTx(t, d, func(tx *btree.WriteTx) error {
+			if err := tx.Delete(d.systemNS, indexKey(coll, index)); err != nil {
+				return err
+			}
+			return tx.DeleteNamespace(indexNsName(coll, index))
+		})
+	}
+	defer func() { testHookUpgradeStep = nil }()
+	fx := newFixturePath(t, dir)
+	testHookUpgradeStep = nil
+	require.True(t, dropped, "setup: no rebuild was defeated")
+	coll, err := fx.OpenCollection(ctx, "test")
+	require.NoError(t, err)
+	indexes := coll.(*collection).loadIndexes()
+	require.Len(t, indexes, 1)
+	assert.Equal(t, "s", indexes[0].info.Name)
+	assert.False(t, indexes[0].outdated)
+}
+
+// The transaction that marks a defeated rebuild finds the database busy. If
+// another process has marked the index in the meantime the Open has nothing
+// left to do and succeeds; if not, the Open fails busy and the next one
+// rebuilds and marks.
+func TestIndexFormat_BusyQuarantine(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process holds its write lock")
+	}
+	run := func(t *testing.T, peerMarks bool) error {
+		dir := uniqueViolationFixture(t)
+		path := filepath.Join(dir, "any-store-test.db")
+		var unlock func()
+		testHookUpgradeStep = func(d *db, step, coll, index string) {
+			if step != "quarantine" {
+				return
+			}
+			if peerMarks {
+				require.NoError(t, d.doWriteTx(ctx, func(tx *btree.WriteTx) error {
+					return d.quarantineIndex(tx, coll, index)
+				}))
+			}
+			seam := d.btreeDB.TestSeam()
+			seam.SetBusyTimeout(100 * time.Millisecond)
+			var err error
+			unlock, err = seam.Lock("write")
+			require.NoError(t, err)
+		}
+		defer func() { testHookUpgradeStep = nil }()
+		d, err := Open(ctx, path, nil)
+		require.NotNil(t, unlock, "setup: no rebuild was defeated")
+		if err != nil {
+			return err
+		}
+		unlock()
+		defer func() { require.NoError(t, d.Close()) }()
+		coll, err := d.OpenCollection(ctx, "test")
+		require.NoError(t, err)
+		assert.True(t, formatIndex(t, coll, "u").outdated)
+		assert.False(t, formatIndex(t, coll, "s").outdated)
+		return nil
+	}
+	t.Run("another process marked it", func(t *testing.T) {
+		require.NoError(t, run(t, true))
+	})
+	t.Run("nobody marked it", func(t *testing.T) {
+		require.ErrorIs(t, run(t, false), ErrBusy)
+	})
+}
+
+// A file whose catalog the read pass cannot read in full never gets the
+// settled record. A rebuild that finds such a file busy still succeeds when
+// another process has rebuilt every index this Open had left: the question
+// is asked of the indexes, not of the record.
+func TestIndexFormat_BusyRebuildDoneByPeerWithoutSettledRecord(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process holds its write lock")
+	}
+	run := func(t *testing.T, peerRebuilds bool) error {
+		dir := legacyFixture(t)
+		fx := newFixturePath(t, dir)
+		bad, err := fx.CreateCollection(ctx, "bad")
+		require.NoError(t, err)
+		require.NoError(t, bad.EnsureIndex(ctx, IndexInfo{Name: "plain", Fields: []string{"a"}}))
+		c := bad.(*collection)
+		otherBuildTx(t, c.db, func(tx *btree.WriteTx) error {
+			return tx.Put(c.db.systemNS, indexKey("bad", "plain"), []byte{0xfe, 0xfe, 0xfe})
+		})
+		coll, err := fx.OpenCollection(ctx, "test")
+		require.NoError(t, err)
+		legacyIndex(t, coll.(*collection), "sparse")
+		legacyIndex(t, coll.(*collection), "dotted")
+		require.NoError(t, fx.Close())
+
+		var unlock func()
+		testHookUpgradeStep = func(d *db, step, coll, index string) {
+			if unlock != nil {
+				return
+			}
+			require.Equal(t, "rebuild", step)
+			if peerRebuilds {
+				for _, name := range []string{"sparse", "dotted"} {
+					require.NoError(t, d.doWriteTx(ctx, func(tx *btree.WriteTx) error {
+						return d.rebuildOutdatedIndex(tx, "test", name)
+					}))
+				}
+			}
+			seam := d.btreeDB.TestSeam()
+			seam.SetBusyTimeout(100 * time.Millisecond)
+			var err error
+			unlock, err = seam.Lock("write")
+			require.NoError(t, err)
+		}
+		defer func() { testHookUpgradeStep = nil }()
+		d, err := Open(ctx, filepath.Join(dir, "any-store-test.db"), nil)
+		require.NotNil(t, unlock, "setup: nothing to rebuild")
+		if err != nil {
+			return err
+		}
+		unlock()
+		defer func() { require.NoError(t, d.Close()) }()
+		_, at, ok := readSettled(t, d.(*db))
+		var cookie uint32
+		require.NoError(t, d.(*db).doReadTx(ctx, func(tx *btree.ReadTx) error {
+			cookie = tx.SnapshotSchemaCookie()
+			return nil
+		}))
+		assert.False(t, ok && at == cookie, "setup: the file is settled")
+		coll, err = d.OpenCollection(ctx, "test")
+		require.NoError(t, err)
+		assertRebuilt(t, coll, "sparse")
+		assertRebuilt(t, coll, "dotted")
+		return nil
+	}
+	t.Run("another process rebuilt the rest", func(t *testing.T) {
+		require.NoError(t, run(t, true))
+	})
+	t.Run("nobody did", func(t *testing.T) {
+		require.ErrorIs(t, run(t, false), ErrBusy)
+	})
+}
