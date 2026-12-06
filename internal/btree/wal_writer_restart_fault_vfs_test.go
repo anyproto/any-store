@@ -55,6 +55,7 @@ func TestWalWriterRestart_HeaderWriteAndSyncFailure(t *testing.T) {
 				size := db.pager.dbSize.Load()
 				ff := &walHeaderFaultFile{File: w.file}
 				w.file = ff
+				syncThroughFile(t)
 
 				wtx, err := db.BeginWrite()
 				require.NoError(t, err)

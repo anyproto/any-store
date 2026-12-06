@@ -47,6 +47,7 @@ func TestBackupChange_SpillThenIOError(t *testing.T) {
 				w := f.src.pager.wal
 				ff := &walIOFaultFile{File: w.file}
 				w.file = ff
+				syncThroughFile(t)
 
 				wtx, err := f.src.BeginWrite()
 				require.NoError(t, err)
