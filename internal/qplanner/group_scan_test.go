@@ -552,6 +552,208 @@ func TestGroupScan_SpilledKeys(t *testing.T) {
 	assert.False(t, early)
 }
 
+// A group-wise scan pays for the keys it reads that spill from their leaves,
+// each by its length, wherever they lie in the scan: every key the scan
+// reads is measured, not those alone that locate it. Keys their leaves hold
+// cost nothing, nor do those behind the scan's last entry.
+func TestGroupScan_KeyCost(t *testing.T) {
+	long := strings.Repeat("i", 24000)
+	// A group of 256 entries with 60 long keys in the middle of it, between
+	// the entries a probe's walk lands on.
+	id := func(doc int) string {
+		switch {
+		case doc < 100:
+			return fmt.Sprintf("d%05d", doc)
+		case doc < 160:
+			return fmt.Sprintf("e%s%05d", long, doc)
+		}
+		return fmt.Sprintf("f%05d", doc)
+	}
+	rtx, ns, sk := groupTreeIDs(t, false, []any{0, 1, 2, 3}, []int{256, 1, 1, 1}, id)
+	info := &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}}
+	mk := func(sort string) (*PlanParams, *CBOIndex) {
+		return &PlanParams{Tx: rtx, Sorter: query.MustParseSort(sort, "name")},
+			&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	}
+	key := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), id(100)))) / overflowBytes * CostKeyPage
+	all := math.Inf(1) // the keys may cost anything: every one is measured
+
+	params, idx := mk("a")
+	rows, _, early := groupScan(params, idx, 1, 259)
+	require.True(t, early)
+	require.Equal(t, 257.0, rows)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, rows, all), 1e-6)
+	// A scan that ends among the long keys pays for those it reads, and one
+	// that ends before them for none.
+	assert.InDelta(t, 20*key, params.groupKeyCost(idx, 120, all), 1e-6)
+	assert.Zero(t, params.groupKeyCost(idx, 100, all))
+	// What was measured answers a shorter scan, and the same one again.
+	assert.Zero(t, testing.AllocsPerRun(10, func() {
+		if params.groupKeyCost(idx, 60, all) != 0 || params.groupKeyCost(idx, 100, all) != 0 {
+			t.Error("the first 100 entries hold no long key")
+		}
+	}))
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, all), 1e-6)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, all) }))
+	// The measure stops once the keys cost more than the candidate can pay,
+	// and is taken again for one that can pay more.
+	params, idx = mk("a")
+	assert.InDelta(t, 6*key, params.groupKeyCost(idx, 257, 5*key), 1e-6)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 5.5*key) }))
+	assert.InDelta(t, 31*key, params.groupKeyCost(idx, 257, 30*key), 1e-6)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, all), 1e-6)
+	// Backwards the scan meets them from the other side: three single
+	// values, 96 short keys of the group, then the long ones.
+	params, idx = mk("-a")
+	assert.Zero(t, params.groupKeyCost(idx, 99, all))
+	assert.InDelta(t, 10*key, params.groupKeyCost(idx, 109, all), 1e-6)
+	// Within bounds the scan reads its range and no more: one bound, and
+	// two that a scan walks one after the other.
+	params, idx = mk("a")
+	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$gte":0,"$lt":1}}`)), 1
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 400, all), 1e-6)
+	params, idx = mk("a")
+	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$ne":1}}`)), 1
+	assert.InDelta(t, 30*key, params.groupKeyCost(idx, 130, all), 1e-6)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 258, all), 1e-6)
+	// Backwards the later bound is walked first, and a bound ends the
+	// measure where it ends the scan.
+	params, idx = mk("-a")
+	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$ne":1}}`)), 1
+	assert.InDelta(t, 10*key, params.groupKeyCost(idx, 108, all), 1e-6)
+	params, idx = mk("-a")
+	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$gt":0}}`)), 1
+	assert.Zero(t, params.groupKeyCost(idx, 110, all))
+	// Without the tree nothing is measured.
+	params, idx = mk("a")
+	params.Tx = nil
+	assert.Zero(t, params.groupKeyCost(idx, 257, all))
+
+	// The plan's report carries the price of the keys.
+	params = &PlanParams{Tx: rtx, Filter: query.All{}, Sorter: query.MustParseSort("a", "name"), Limit: 1, TotalDocs: 20000,
+		Indexes: []CBOIndex{{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}}}
+	plan := BuildPlan(params)
+	listed := false
+	for i := range plan.Explain.Candidates {
+		if c := &plan.Explain.Candidates[i]; c.Name == "IndexScan(a)[group]" {
+			listed = true
+			assert.Contains(t, c.Details(), fmt.Sprintf(" + keys=%.1f + ", 60*key), c.Details())
+			assert.Contains(t, c.Details(), fmt.Sprintf(" = %.1f", c.Cost), c.Details())
+		}
+	}
+	assert.True(t, listed, plan.ExplainString())
+
+	// Of a scan longer than keyWalk the measure reads as many keys, evenly
+	// spaced, each for the entries up to the next: long keys count wherever
+	// they lie in it.
+	spilt := strings.Repeat("s", 4200)
+	longAt := func(doc int) bool { return doc >= 1125 && doc < 2025 }
+	rtx, ns, sk = groupTreeIDs(t, false, []any{0}, []int{2200}, func(doc int) string {
+		if longAt(doc) {
+			return fmt.Sprintf("b%s%05d", spilt, doc)
+		}
+		return fmt.Sprintf("%c%05d", "ac"[doc/2025], doc)
+	})
+	params, idx = &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")},
+		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	key = float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), fmt.Sprintf("b%s%05d", spilt, 0)))) / overflowBytes * CostKeyPage
+	assert.Zero(t, params.groupKeyCost(idx, keyWalk, all))
+	assert.InDelta(t, 100*key, params.groupKeyCost(idx, 1225, all), 1e-6)
+	assert.InDelta(t, 900*key, params.groupKeyCost(idx, 2200, all), 1e-6)
+	// It stops there as well where the keys cost too much: the fourth key
+	// read stands for three.
+	params.groupStats = nil
+	assert.InDelta(t, 12*key, params.groupKeyCost(idx, 2200, 10*key), 1e-6)
+	// Backwards: 175 short keys, the 900 long ones, 25 short ones, every
+	// second key read.
+	back := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("-a", "name")}
+	assert.InDelta(t, 900*key, back.groupKeyCost(idx, 1100, all), 2*key)
+
+	// The measure walks so many leaves and rates the entries behind them by
+	// those it read: here none of the first leaves holds a long key.
+	params.groupStats = nil
+	got, read, cut := scanSpill(params, idx, 2200, all, 4)
+	assert.Zero(t, got)
+	assert.Equal(t, 2200, read)
+	assert.False(t, cut)
+	got, read, _ = scanSpill(params, idx, 2200, all, keyLeaves)
+	assert.InDelta(t, 900*key, got/overflowBytes*CostKeyPage, 1e-6)
+	assert.Equal(t, 2200, read)
+	// And here every one does: some eight of these keys lie in a leaf.
+	rtx, ns, sk = groupTreeIDs(t, false, []any{0}, []int{600}, func(doc int) string {
+		return fmt.Sprintf("b%s%05d", spilt, doc)
+	})
+	params, idx = &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")},
+		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	got, read, _ = scanSpill(params, idx, 600, all, 16)
+	assert.InDelta(t, 600*key, got/overflowBytes*CostKeyPage, 1e-6)
+	assert.Equal(t, 600, read)
+	// A range that ends first is all the measure accounts for.
+	_, read, _ = scanSpill(params, idx, 5000, all, keyLeaves)
+	assert.Equal(t, 600, read)
+
+	// A sample that met no long key says nothing of the keys between those
+	// it read: a shorter scan, read key by key, is measured on its own.
+	rtx, ns, sk = groupTreeIDs(t, false, []any{0}, []int{1200}, func(doc int) string {
+		if doc == 501 {
+			return fmt.Sprintf("a%05d%s", doc, spilt)
+		}
+		return fmt.Sprintf("a%05d", doc)
+	})
+	params, idx = &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")},
+		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	assert.Zero(t, params.groupKeyCost(idx, 1200, all))
+	assert.InDelta(t, key, params.groupKeyCost(idx, 600, all), 0.1)
+}
+
+// A bound at a long value: the measure counts the entries the scan reads,
+// and where the bound ends at that value, the spilt keys behind it that
+// begin as the value does, which what their leaves hold cannot tell from the
+// bound's edge. It never counts fewer than the scan reads.
+func TestGroupScan_KeyCostAtALongEdge(t *testing.T) {
+	big := strings.Repeat("m", 5000)
+	// Five short values below the long one, four entries of it, three of a
+	// value that begins with it, five short values above.
+	rtx, ns, sk := groupTree(t, false, []any{"a", big, big + "x", "z"}, []int{5, 4, 3, 5})
+	info := &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}}
+	at := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, big), "d00000")))
+	behind := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, big+"x"), "d00000")))
+	for _, tc := range []struct {
+		sort, op string
+		scan     int // entries the scan reads
+		entries  int // entries the measure counts
+		spilt    float64
+	}{
+		// The scan enters at the long value: its seek compares whole keys.
+		{"a", "$gt", 8, 8, 3 * behind},
+		{"a", "$gte", 12, 12, 4*at + 3*behind},
+		{"-a", "$lt", 5, 5, 0},
+		{"-a", "$lte", 9, 9, 4 * at},
+		{"-a", "$eq", 4, 4, 4 * at},
+		{"-a", "$gte", 12, 12, 4*at + 3*behind},
+		// It ends there: the keys that begin as the value does are counted.
+		{"a", "$lte", 9, 12, 4*at + 3*behind},
+		{"a", "$lt", 5, 12, 4*at + 3*behind},
+		{"a", "$eq", 4, 7, 4*at + 3*behind},
+		{"-a", "$gt", 8, 12, 4*at + 3*behind},
+		// Each of two bounds on its own.
+		{"a", "$ne", 13, 20, 4*at + 6*behind},
+		{"-a", "$ne", 13, 17, 4*at + 3*behind},
+	} {
+		name := tc.sort + " " + tc.op
+		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(tc.sort, "name")}
+		idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+		idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"`+tc.op+`":"`+big+`"}}`)), 1
+		spilt, read, _ := scanSpill(params, idx, 100, math.Inf(1), keyLeaves)
+		assert.Equal(t, tc.entries, read, name)
+		assert.Equal(t, tc.spilt, spilt, name)
+		assert.GreaterOrEqual(t, read, tc.scan, name)
+		// A scan that ends inside the range reads its first entries alone.
+		_, read, _ = scanSpill(params, idx, 3, math.Inf(1), keyLeaves)
+		assert.Equal(t, 3, read, name)
+	}
+}
+
 // The plan's context ends a probe as it ends a scan, and the candidate is
 // then priced without it.
 func TestGroupScan_ContextEnds(t *testing.T) {
@@ -1636,6 +1838,105 @@ func TestBuildPlan_PartialSort_LocatedAgainstTheBest(t *testing.T) {
 		p, plan, _ = build(myFirst, IndexHintParam{IndexName: "m,y", Boost: int(CostGroupLocate) + 1})
 		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,y)"), plan.ExplainString())
 		assert.ElementsMatch(t, []string{"m,x", "m,y"}, located(p), "myFirst=%v", myFirst)
+	}
+}
+
+// Two candidates that order as much of the sort read the same entries: what
+// tells them apart is the length of their keys, measured for a candidate
+// that is the best plan without them, and a hint's boost, weighed against
+// it. The plan does not depend on the order they come in.
+func TestBuildPlan_PartialSort_KeysDecide(t *testing.T) {
+	mk := func(pairs [][2]any, counts []int) func(myFirst bool, hints ...IndexHintParam) (*PlanParams, *Plan, map[string]float64) {
+		return twoCandidates(t, pairs, counts)
+	}
+	measured := func(p *PlanParams) (names []string) {
+		for i := range p.groupStats {
+			if p.groupStats[i].keysRead {
+				names = append(names, p.groupStats[i].idx.Info.Name)
+			}
+		}
+		return names
+	}
+	const gx, gy = "IndexScan(m,x)[group]", "IndexScan(m,y)[group]"
+
+	// Every key of m,x spills: it loses by its keys alone.
+	var pairs [][2]any
+	var counts []int
+	for m := range 8 {
+		pairs, counts = append(pairs, [2]any{m, fmt.Sprintf("%d%s", m, strings.Repeat("x", 12000))}), append(counts, 5)
+	}
+	build := mk(pairs, counts)
+	long := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), pairs[0][1]), "d00000"))) / overflowBytes * CostKeyPage
+	for _, myFirst := range []bool{false, true} {
+		p, plan, costs := build(myFirst)
+		require.Len(t, costs, 3, plan.ExplainString())
+		assert.Less(t, costs[gy], costs["FullScan"], plan.ExplainString())
+		assert.Less(t, costs[gy], costs[gx], plan.ExplainString())
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,y)"), plan.ExplainString())
+		assert.ElementsMatch(t, []string{"m,x", "m,y"}, measured(p), "myFirst=%v", myFirst)
+		// The measure of m,x stopped where it lost: its scan reads six
+		// such keys.
+		assert.Less(t, costs[gx]-costs[gy], 6*long, plan.ExplainString())
+	}
+
+	// One long key in the scan: m,x costs less than the collection with it,
+	// and m,y less by what that key costs. A boost on m,x is weighed against
+	// the key: one that is worth less does not buy it, one worth more does.
+	pairs, counts = [][2]any{{0, "0" + strings.Repeat("x", 6000)}, {0, "1"}}, []int{1, 4}
+	for m := 1; m < 8; m++ {
+		pairs, counts = append(pairs, [2]any{m, "0"}), append(counts, 5)
+	}
+	build = mk(pairs, counts)
+	key := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), pairs[0][1]), "d00000"))) / overflowBytes * CostKeyPage
+	for _, myFirst := range []bool{false, true} {
+		_, plan, costs := build(myFirst)
+		require.Len(t, costs, 3, plan.ExplainString())
+		assert.Less(t, costs[gx], costs["FullScan"], plan.ExplainString())
+		assert.InDelta(t, key, costs[gx]-costs[gy], 1e-6, plan.ExplainString())
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,y)"), plan.ExplainString())
+
+		_, plan, costs = build(myFirst, IndexHintParam{IndexName: "m,x", Boost: int(key) - 1})
+		assert.InDelta(t, key-float64(int(key)-1), costs[gx]-costs[gy], 1e-6, plan.ExplainString())
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,y)"), plan.ExplainString())
+		_, plan, _ = build(myFirst, IndexHintParam{IndexName: "m,x", Boost: int(key) + 1})
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,x)"), plan.ExplainString())
+		// A penalty on m,y is its own: m,x pays for its key and wins.
+		_, plan, _ = build(myFirst, IndexHintParam{IndexName: "m,y", Boost: -int(key) - 1})
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,x)"), plan.ExplainString())
+	}
+
+	// Short keys in both: they cost the same, and the lower name is the
+	// plan. It is priced first, whatever the order the indexes come in, and
+	// the candidate that ties and loses by its name is not measured.
+	pairs, counts = nil, nil
+	for m := range 8 {
+		pairs, counts = append(pairs, [2]any{m, "0"}), append(counts, 5)
+	}
+	build = mk(pairs, counts)
+	for _, myFirst := range []bool{false, true} {
+		p, plan, costs := build(myFirst)
+		require.Len(t, costs, 3, plan.ExplainString())
+		assert.Equal(t, costs[gx], costs[gy], plan.ExplainString())
+		assert.True(t, plan.Grouped && strings.HasPrefix(plan.String(), "IndexScan(m,x)"), plan.ExplainString())
+		assert.Equal(t, []string{"m,x"}, measured(p))
+	}
+
+	// A first group that is most of the collection: both lose without the
+	// price of their keys, and no key is measured, the long ones of m,x no
+	// more than the others.
+	pairs, counts = [][2]any{{0, strings.Repeat("x", 6000)}}, []int{33}
+	for m := 1; m < 8; m++ {
+		pairs, counts = append(pairs, [2]any{m, "0"}), append(counts, 1)
+	}
+	build = mk(pairs, counts)
+	for _, myFirst := range []bool{false, true} {
+		p, plan, costs := build(myFirst)
+		require.Len(t, costs, 3, plan.ExplainString())
+		assert.Equal(t, costs[gx], costs[gy], plan.ExplainString())
+		assert.Greater(t, costs[gx], costs["FullScan"], plan.ExplainString())
+		assert.False(t, plan.Grouped, plan.ExplainString())
+		assert.Empty(t, measured(p), "myFirst=%v", myFirst)
+		assert.NotContains(t, plan.ExplainString(), "keys=")
 	}
 }
 

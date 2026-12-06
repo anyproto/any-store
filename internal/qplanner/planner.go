@@ -146,16 +146,21 @@ func (p *Plan) ExplainString() string {
 
 // formatGroupDetails returns the cost formula of a [group] plan: reads
 // steps into the index (seeks, or read: sequential steps), the rows fetched
-// and filtered, the entry that ends the scan, the sort of the groups, and
-// what a group-wise plan costs before it saves a row (CostGroupPlan).
-func formatGroupDetails(label string, reads, rows, fetched, fetchCost, sortCost float64) string {
+// and filtered, the entry that ends the scan, the keys it reads that spill
+// from their leaves (keys, groupKeyCost), the sort of the groups, and what a
+// group-wise plan costs before it saves a row (CostGroupPlan).
+func formatGroupDetails(label string, reads, rows, fetched, fetchCost, sortCost, keys float64) string {
 	read := CostIndexSeek
 	if label == "read" {
 		read = CostSeqRead
 	}
-	total := (reads * read) + (fetched * fetchCost) + (rows * CostFilter) + CostSeqRead + sortCost + CostGroupPlan
-	return fmt.Sprintf("%.0f×%s(%g) + %.0f×fetch(%g) + %.0f×filter(%g) + 1×read(%g) + sort=%.1f + group(%g) [limit-optimized] = %.1f",
-		reads, label, read, fetched, fetchCost, rows, CostFilter, CostSeqRead, sortCost, float64(CostGroupPlan), total)
+	total := (reads * read) + (fetched * fetchCost) + (rows * CostFilter) + CostSeqRead + keys + sortCost + CostGroupPlan
+	spill := ""
+	if keys > 0 {
+		spill = fmt.Sprintf(" + keys=%.1f", keys)
+	}
+	return fmt.Sprintf("%.0f×%s(%g) + %.0f×fetch(%g) + %.0f×filter(%g) + 1×read(%g)%s + sort=%.1f + group(%g) [limit-optimized] = %.1f",
+		reads, label, read, fetched, fetchCost, rows, CostFilter, CostSeqRead, spill, sortCost, float64(CostGroupPlan), total)
 }
 
 // formatFullScanDetails returns a cost formula string for a full scan plan.
@@ -636,6 +641,45 @@ func buildPlan(params *PlanParams) *Plan {
 		})
 	}
 	bestGrouped := false
+	// seekWins and scanWins report whether a seek, or a scan, of idx at cost
+	// replaces the best plan: it costs less, or as much and takes the tie.
+	seekWins := func(idx *CBOIndex, cost float64) bool {
+		if cost != bestCost {
+			return cost < bestCost
+		}
+		// Tie-breaking: prefer index seek over full scan, unique over
+		// non-unique, then the lower index name. The name rung is what makes
+		// the choice independent of the order params.Indexes arrives in: a
+		// live collection lists its indexes in creation order while a reopened
+		// one reads them back from the catalog in name order, so without it an
+		// exact cost tie resolves differently before and after a restart.
+		// Names are unique within a collection, so this is a total order —
+		// an exact tie resolves identically in every session.
+		//
+		// This rung covers exact ties ONLY. Index order still reaches the plan
+		// through calculateSelectivity, which prices each filter field by
+		// whichever index claims it first, so two sessions can compute
+		// different costs and never reach a tie at all.
+		switch {
+		case bestPlanName == "FullScan":
+			return true
+		case bestPlanName == "IndexSeek" && bestIndex != nil:
+			if idx.Info.Unique != bestIndex.Info.Unique {
+				return idx.Info.Unique
+			}
+			return idx.Info.Name < bestIndex.Info.Name
+		}
+		return false
+	}
+	scanWins := func(idx *CBOIndex, cost float64) bool {
+		if cost != bestCost {
+			return cost < bestCost
+		}
+		// Same index-order independence as a seek. A tie against a FullScan
+		// or IndexSeek incumbent keeps the existing preference; only
+		// scan-vs-scan was decided by slice position.
+		return bestPlanName == "IndexScan" && bestIndex != nil && idx.Info.Name < bestIndex.Info.Name
+	}
 	for round := range rounds {
 		groupRound := round == 1
 		priced := len(params.Indexes)
@@ -726,7 +770,7 @@ func buildPlan(params *PlanParams) *Plan {
 			// last of those rows (groupScan): gateGroupSort leaves such a
 			// candidate only to a plan that reaches this branch.
 			grouped := groupRound
-			group, edge := 0.0, 0.0
+			group, edge, spill, keyRows := 0.0, 0.0, 0.0, 0.0
 			if params.Limit > 0 && (!needSort || idx.ExactSort || grouped) && !isCovering && !presenceCount {
 				scanSel := pTotal / idxSel
 				if scanSel > 1.0 {
@@ -749,7 +793,8 @@ func buildPlan(params *PlanParams) *Plan {
 						continue
 					}
 					// The entry that ends the scan is read and not fetched.
-					s, edge = s-1, CostSeqRead
+					edge, keyRows = CostSeqRead, s
+					s--
 				} else if s > e {
 					s = e
 				}
@@ -780,49 +825,34 @@ func buildPlan(params *PlanParams) *Plan {
 			if boost, ok := hintBoosts[idx.Info.Name]; ok {
 				seekCost -= float64(boost)
 			}
+			if grouped && seekWins(idx, seekCost) && (bestIndex != idx || bestGrouped) {
+				// The scan reads every key whole, and pays for those that
+				// spill (groupKeyCost): measured where they can decide, for
+				// a candidate that is the best plan without them. One that
+				// ties and loses by its name is not measured. Nor is one
+				// weighed against its own index sorted whole: that plan
+				// reads every key this one reads, and is not charged for
+				// them.
+				spill = params.groupKeyCost(idx, keyRows, bestCost-seekCost)
+				seekCost += spill
+			}
 
 			if collectExplain {
-				seekNS, seekE, seekFetchCost, seekSC, seekWalk := nSeeks, rows, fetchCost, seekSortCost, walkRows
+				seekNS, seekE, seekFetchCost, seekSC, seekWalk, seekKeys := nSeeks, rows, fetchCost, seekSortCost, walkRows, spill
 				candidates = append(candidates, CandidatePlan{
 					Name:    candidateName("IndexSeek", idx.Info.Name, idx.Ordered, grouped),
 					Cost:    seekCost,
 					EstRows: rows,
 					details: func() string {
 						if grouped {
-							return formatGroupDetails("seek", seekNS, seekE, seekE, seekFetchCost, seekSC)
+							return formatGroupDetails("seek", seekNS, seekE, seekE, seekFetchCost, seekSC, seekKeys)
 						}
 						return formatSeekDetails(seekNS, seekE, seekFetchCost, seekSC, seekWalk)
 					},
 				})
 			}
 
-			isBetter := seekCost < bestCost
-			if !isBetter && seekCost == bestCost {
-				// Tie-breaking: prefer index seek over full scan, unique over
-				// non-unique, then the lower index name. The name rung is what makes
-				// the choice independent of the order params.Indexes arrives in: a
-				// live collection lists its indexes in creation order while a reopened
-				// one reads them back from the catalog in name order, so without it an
-				// exact cost tie resolves differently before and after a restart.
-				// Names are unique within a collection, so this is a total order —
-				// an exact tie resolves identically in every session.
-				//
-				// This rung covers exact ties ONLY. Index order still reaches the plan
-				// through calculateSelectivity, which prices each filter field by
-				// whichever index claims it first, so two sessions can compute
-				// different costs and never reach a tie at all.
-				switch {
-				case bestPlanName == "FullScan":
-					isBetter = true
-				case bestPlanName == "IndexSeek" && bestIndex != nil:
-					if idx.Info.Unique != bestIndex.Info.Unique {
-						isBetter = idx.Info.Unique
-					} else {
-						isBetter = idx.Info.Name < bestIndex.Info.Name
-					}
-				}
-			}
-			if isBetter {
+			if seekWins(idx, seekCost) {
 				bestCost = seekCost
 				bestPlanName = "IndexSeek"
 				bestIndex, bestGrouped = idx, grouped
@@ -894,7 +924,7 @@ func buildPlan(params *PlanParams) *Plan {
 
 				var scanCost float64
 				var scanRows float64
-				group, edge := 0.0, 0.0
+				group, edge, spill, keyRows := 0.0, 0.0, 0.0, 0.0
 				if params.Limit > 0 {
 					// With LIMIT: expected rows to scan = LIMIT / scanSel entries per
 					// matching document, after an ordered candidate's lead-in,
@@ -916,7 +946,8 @@ func buildPlan(params *PlanParams) *Plan {
 							continue
 						}
 						// As in Plan B: the entry that ends the scan is read alone.
-						s, edge = s-1, CostSeqRead
+						edge, keyRows = CostSeqRead, s
+						s--
 					} else if s > scanPopulation {
 						s = scanPopulation
 					}
@@ -956,9 +987,15 @@ func buildPlan(params *PlanParams) *Plan {
 				if boost, ok := hintBoosts[idx.Info.Name]; ok {
 					scanCost -= float64(boost)
 				}
+				if grouped && scanWins(idx, scanCost) && (bestIndex != idx || bestGrouped) {
+					// As in Plan B: the keys are measured where they can
+					// decide.
+					spill = params.groupKeyCost(idx, keyRows, bestCost-scanCost)
+					scanCost += spill
+				}
 
 				if collectExplain {
-					scanSR, scanFC, scanHL, scanSC := scanRows, fetchCost, params.Limit > 0, scanSortCost
+					scanSR, scanFC, scanHL, scanSC, scanKeys := scanRows, fetchCost, params.Limit > 0, scanSortCost, spill
 					covered, scanCS := len(coverFilters) > 0, coverSel
 					candidates = append(candidates, CandidatePlan{
 						Name:    candidateName("IndexScan", idx.Info.Name, idx.Ordered, grouped),
@@ -967,24 +1004,16 @@ func buildPlan(params *PlanParams) *Plan {
 						details: func() string {
 							if grouped {
 								if covered {
-									return formatGroupDetails("read", scanSR, scanSR, scanSR*scanCS, scanFC, scanSC)
+									return formatGroupDetails("read", scanSR, scanSR, scanSR*scanCS, scanFC, scanSC, scanKeys)
 								}
-								return formatGroupDetails("seek", scanSR, scanSR, scanSR, scanFC, scanSC)
+								return formatGroupDetails("seek", scanSR, scanSR, scanSR, scanFC, scanSC, scanKeys)
 							}
 							return formatScanDetails(scanSR, scanFC, scanHL)
 						},
 					})
 				}
 
-				isBetter := scanCost < bestCost
-				if !isBetter && scanCost == bestCost &&
-					bestPlanName == "IndexScan" && bestIndex != nil {
-					// Same index-order independence as Plan B. A tie against a
-					// FullScan or IndexSeek incumbent keeps the existing preference;
-					// only scan-vs-scan was decided by slice position.
-					isBetter = idx.Info.Name < bestIndex.Info.Name
-				}
-				if isBetter {
+				if scanWins(idx, scanCost) {
 					bestCost = scanCost
 					bestPlanName = "IndexScan"
 					bestIndex, bestGrouped = idx, grouped

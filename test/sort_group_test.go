@@ -1155,7 +1155,8 @@ func TestSortGroup_LongKeys(t *testing.T) {
 
 // Keys longer than a leaf: the plan reads what their leaves hold of them,
 // none of their overflow pages, and finds the limit's group by the leading
-// field.
+// field. A scan reads each key whole: the candidate is priced with the keys'
+// pages, which here cost more than the collection.
 func TestSortGroup_LongKeysNotRead(t *testing.T) {
 	const size, n, ties = 256 << 10, 24, 4
 	fx := newFixture(t)
@@ -1170,8 +1171,9 @@ func TestSortGroup_LongKeysNotRead(t *testing.T) {
 	mk := func() anystore.Query { return coll.Find(nil).Sort("g", "k").Limit(1) }
 	ex, err := mk().Explain(ctx)
 	require.NoError(t, err)
-	line := iteratorLine(t, ex)
-	require.True(t, strings.HasPrefix(line, "IndexScan(g,blob)") && groupWise(line), ex.Plan)
+	require.True(t, strings.HasPrefix(iteratorLine(t, ex), "FullScan"), ex.Plan)
+	// Located all the same: the first group.
+	require.Equal(t, []float64{ties}, estRows(t, ex, "(g,blob)[group]"), ex.Plan)
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	for range 8 {
@@ -1180,9 +1182,89 @@ func TestSortGroup_LongKeysNotRead(t *testing.T) {
 	}
 	runtime.ReadMemStats(&after)
 	assert.Less(t, (after.TotalAlloc-before.TotalAlloc)/8, uint64(size/4), "an Explain reads no key past its leaf")
-	pipeperf.Reset()
 	assert.Equal(t, []string{fmt.Sprintf("d%02d", ties-1)}, collectIdsString(t, mk()))
+	// Asked for, the group-wise plan fetches the first group alone.
+	hinted := mk().IndexHint(anystore.IndexHint{IndexName: "g,blob", Boost: 1_000_000})
+	ex, err = hinted.Explain(ctx)
+	require.NoError(t, err)
+	line := iteratorLine(t, ex)
+	require.True(t, strings.HasPrefix(line, "IndexScan(g,blob)") && groupWise(line), ex.Plan)
+	pipeperf.Reset()
+	assert.Equal(t, []string{fmt.Sprintf("d%02d", ties-1)}, collectIdsString(t, hinted))
 	assert.LessOrEqual(t, qplannerSnapshot().Planner.FetchYields, uint64(ties))
+}
+
+// A long field behind the grouping one: a group-wise scan reads every key
+// whole, and the plan prices each key of its scan that spills from its leaf,
+// by its length. A first group that holds enough of them costs more than the
+// collection, and the plan is the one it has without the group-wise sort.
+// The same documents with short values in that field show what the keys
+// alone decide.
+func TestSortGroup_LongTrailingField(t *testing.T) {
+	fx := newFixture(t)
+	all := func(int) bool { return true }
+	for _, tc := range []struct {
+		name    string
+		n       int
+		payload int
+		heavy   int            // documents of the first group
+		long    func(int) bool // those of them that hold the payload
+		group   bool
+		short   bool // group-wise with short values in the field
+	}{
+		{"keys that spill", 1024, 6000, 256, all, false, true},
+		{"a few long keys", 1024, 24000, 8, all, true, true},
+		{"more of them", 1024, 24000, 64, all, false, true},
+		// The plan measures the keys of its scan, not those alone it reads to
+		// locate it: the group's first, last and a few between are short.
+		{"long keys between short ones", 1024, 6000, 256, func(i int) bool { return i >= 65 && i < 160 }, false, true},
+		// Of a scan longer than it reads key by key it reads keys all along:
+		// these lie behind its first 1024 entries.
+		{"long keys far into the scan", 4000, 6000, 1500, func(i int) bool { return i >= 1100 }, false, true},
+		// A group that costs more than the collection without its keys.
+		{"a group that loses without its keys", 1024, 8000, 900, all, false, false},
+	} {
+		for _, short := range []bool{false, true} {
+			name, payload, group := tc.name, tc.payload, tc.group
+			if short {
+				name, payload, group = name+", short", 16, tc.short
+			}
+			coll, err := fx.CreateCollection(ctx, "trailing_"+strings.NewReplacer(" ", "_", ",", "").Replace(name))
+			require.NoError(t, err)
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a", "payload"}}))
+			pad := strings.Repeat("p", payload)
+			var vals []*anyenc.Value
+			for i := range tc.n {
+				a, p := i, ""
+				if i < tc.heavy {
+					// In the order of the ids within the group.
+					if a, p = 0, fmt.Sprintf("%04d", i); tc.long(i) {
+						p += pad
+					}
+				}
+				vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","a":%d,"payload":"%s","z":%d}`, i, a, p, tc.n-i)))
+			}
+			for start := 0; start < tc.n; start += 128 {
+				require.NoError(t, coll.Insert(ctx, vals[start:min(start+128, tc.n)]...))
+			}
+			// As a scan of the whole index, and as a seek into a range of it.
+			for _, filter := range []any{nil, `{"a":{"$gte":0}}`} {
+				mk := func() anystore.Query { return coll.Find(filter).Sort("a", "z").Limit(1) }
+				ex, err := mk().Explain(ctx)
+				require.NoError(t, err, name)
+				assert.Equal(t, group, groupWise(iteratorLine(t, ex)), "%s %v: %s", name, filter, ex.Plan)
+				// Located either way: the first group, to the entry that ends
+				// it, or rated by the statistics where it is too long to count.
+				for _, est := range estRows(t, ex, "(a,payload)[group]") {
+					assert.InEpsilon(t, float64(tc.heavy), est, 0.01, "%s %v: %s", name, filter, ex.Plan)
+				}
+				assert.Contains(t, ex.Plan, "(a,payload)[group]", "%s %v", name, filter)
+				// The plan that pays for long keys says so.
+				assert.Equal(t, group && payload > 4096, strings.Contains(ex.Plan, "keys="), "%s %v: %s", name, filter, ex.Plan)
+				assert.Equal(t, []string{fmt.Sprintf("d%04d", tc.heavy-1)}, collectIdsString(t, mk()), "%s %v", name, filter)
+			}
+		}
+	}
 }
 
 // A grouping value longer than a leaf: the entry the plan locates shows no
@@ -1271,6 +1353,106 @@ func TestSortGroup_KeyInsideAKey(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, groupWise(iteratorLine(t, ex)), ex.Plan)
 	assert.Equal(t, []string{"d002"}, collectIdsString(t, plain))
+}
+
+// A group-wise scan weighed against its own index sorted whole is not charged
+// for its long keys: that plan reads each of them, and more. Weighed against
+// another index it is.
+func TestSortGroup_LongKeysOfTheSameIndex(t *testing.T) {
+	fx := newFixture(t)
+	long := strings.Repeat("p", 6000)
+	docs := func() (vals []*anyenc.Value) {
+		for i := range 12 {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%02d","g":%d,"p":"%02d%s","q":%d,"z":%d}`, i, i/2, i, long, i, 12-i)))
+		}
+		return vals
+	}
+	const filter = `{"g":{"$gte":0}}`
+
+	one, err := fx.CreateCollection(ctx, "samekeys")
+	require.NoError(t, err)
+	require.NoError(t, one.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"g", "p"}}))
+	require.NoError(t, one.Insert(ctx, docs()...))
+	mk := func() anystore.Query { return one.Find(filter).Sort("g", "z").Limit(1) }
+	ex, err := mk().Explain(ctx)
+	require.NoError(t, err)
+	// The plan to beat is a seek of the same index.
+	require.Contains(t, ex.Plan, "IndexSeek(g,p) ", ex.Plan)
+	assert.Contains(t, chosenCandidate(t, ex), "IndexSeek(g,p)[group]", ex.Plan)
+	assert.NotContains(t, ex.Plan, "keys=")
+	assert.Equal(t, []string{"d01"}, collectIdsString(t, mk()))
+
+	// A hint makes a seek of (g,q) the plan to beat: (g,p), priced first by
+	// its name, pays for its keys against it and loses.
+	two, err := fx.CreateCollection(ctx, "otherkeys")
+	require.NoError(t, err)
+	require.NoError(t, two.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"g", "p"}}, anystore.IndexInfo{Fields: []string{"g", "q"}}))
+	require.NoError(t, two.Insert(ctx, docs()...))
+	mk = func() anystore.Query {
+		return two.Find(filter).IndexHint(anystore.IndexHint{IndexName: "g,q", Boost: 3}).Sort("g", "z").Limit(1)
+	}
+	ex, err = mk().Explain(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, chosenCandidate(t, ex), "IndexSeek(g,q)[group]", ex.Plan)
+	assert.Contains(t, ex.Plan, "IndexSeek(g,p)[group]", ex.Plan)
+	assert.Equal(t, []string{"d01"}, collectIdsString(t, mk()))
+}
+
+// Several indexes that order the sort's first field are priced lowest name
+// first, each located that could beat the best plan so far by more than
+// locating it costs: the plan is the same in whatever order the indexes were
+// made. Weighed against a full scan each pays for its keys, and the plan is
+// the one whose keys cost the least.
+func TestSortGroup_SeveralIndexes(t *testing.T) {
+	fx := newFixture(t)
+	long := strings.Repeat("p", 24000)
+	for _, tc := range []struct {
+		name    string
+		indexes [][]string
+		per     int // documents of one g
+		filter  any
+		sort    []any
+		want    string // the index of the plan
+		listed  []string
+		first   string
+	}{
+		// The keys of g,p hold the long field.
+		{"long keys", [][]string{{"g", "p"}, {"g", "q"}}, 4, nil, sortArgs("g", "z"), "g,q", []string{"(g,p)[group]", "(g,q)[group]"}, "d03"},
+		// g,p orders both fields, and the long one is part of its groups:
+		// nothing shows where they end.
+		{"a long grouping value", [][]string{{"g", "p"}, {"g"}}, 4, nil, sortArgs("g", "p", "z"), "g", []string{"(g)[group]"}, "d00"},
+		// Five that read the same two entries: the first is located, and
+		// none of the others could beat it by a locating.
+		{"the same scan", [][]string{{"g"}, {"g", "q"}, {"g", "r"}, {"g", "s"}, {"g", "t"}}, 1, nil, sortArgs("g", "z"), "g", []string{"(g)[group]"}, "d00"},
+		// The same under bounds.
+		{"the same seek", [][]string{{"g"}, {"g", "q"}, {"g", "r"}, {"g", "s"}, {"g", "t"}}, 1, `{"g":{"$gte":0}}`, sortArgs("g", "z"), "g", []string{"(g)[group]"}, "d00"},
+	} {
+		for _, flip := range []bool{false, true} {
+			coll, err := fx.CreateCollection(ctx, fmt.Sprintf("several_%s_%v", strings.ReplaceAll(tc.name, " ", "_"), flip))
+			require.NoError(t, err)
+			for i := range tc.indexes {
+				if flip {
+					i = len(tc.indexes) - 1 - i
+				}
+				require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: tc.indexes[i]}))
+			}
+			var vals []*anyenc.Value
+			for i := range 64 {
+				vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%02d","g":%d,"p":"%04d%s","q":%d,"r":%d,"s":%d,"t":%d,"z":%d}`, i, i/tc.per, i, long, i, i, i, i, 64-i)))
+			}
+			require.NoError(t, coll.Insert(ctx, vals...))
+			q := coll.Find(tc.filter).Sort(tc.sort...).Limit(1)
+			ex, err := q.Explain(ctx)
+			require.NoError(t, err)
+			line := iteratorLine(t, ex)
+			assert.True(t, strings.HasPrefix(line, "IndexScan("+tc.want+")") && groupWise(line), "%s flip=%v: %.1500s", tc.name, flip, ex.Plan)
+			assert.Equal(t, len(tc.listed), strings.Count(ex.Plan, "[group]"), "%s flip=%v: %.1500s", tc.name, flip, ex.Plan)
+			for _, name := range tc.listed {
+				assert.Contains(t, ex.Plan, name, "%s flip=%v", tc.name, flip)
+			}
+			assert.Equal(t, []string{tc.first}, collectIdsString(t, q), "%s flip=%v", tc.name, flip)
+		}
+	}
 }
 
 // Two values in one bucket of the sketch, a rare one before the one most

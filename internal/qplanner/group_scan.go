@@ -338,6 +338,17 @@ const (
 	// count by their length, and one longer than a leaf ends the probe.
 	probeLeaves = 64
 	leafBytes   = 4096
+	// overflowBytes is what an overflow page holds of a key that spills
+	// from its leaf, the page less the pointer to the next one: a spilt key
+	// is counted in pages of that many bytes.
+	overflowBytes = leafBytes - 4
+	// keyWalk is the most keys the plan reads to measure a scan (scanSpill):
+	// every key of a scan that long, and as many of a longer one, evenly
+	// spaced.
+	keyWalk = 1024
+	// keyLeaves is the most leaves that measure walks, the scan's own: some
+	// hundred entries of the usual length lie in one.
+	keyLeaves = 4 * keyWalk
 	// gallop is the first step of a probe's walk, and gallopGrow the factor
 	// the next ones grow by: most bounds and groups end within a few entries.
 	gallop     = 4
@@ -650,6 +661,13 @@ type groupStat struct {
 	located   bool // loc answers need
 	need      float64
 	loc       groupRead
+	keysRead  bool // keys answers keysFor
+	keysFor   float64
+	keys      float64 // groupKeyCost of a scan of keysFor entries
+	keysCut   bool    // keys is where the measure stopped: the keys cost that much at least
+	short     int     // the scan's first entries that were measured to hold no key that spills
+	padded    bool    // bounds is set
+	bounds    query.Bounds
 }
 
 // groupRead is where a group-wise scan stops for a LIMIT, as located on the
@@ -677,6 +695,148 @@ func (p *PlanParams) groupStat(idx *CBOIndex) *groupStat {
 	}
 	p.groupStats = append(p.groupStats, groupStat{idx: idx})
 	return &p.groupStats[len(p.groupStats)-1]
+}
+
+// groupKeyCost is what the keys that spill from their leaves add to a
+// group-wise scan of the candidate that reads rows entries. A scan reads
+// every key whole, the document's id being its last field, and a spilt key
+// is gathered from its overflow pages into a copy: CostKeyPage for each page
+// of its length. The keys are those the scan reads, measured on the tree
+// (scanSpill). most is what they may cost before the candidate loses: the
+// measure stops once they cost more, and the answer is then that much at
+// least. Keys their leaves hold whole add nothing. The measure is kept for
+// the scan length it was taken for, and one that read every key of its scan
+// and met no spilt one for every shorter scan: a seek and a scan of one
+// index mostly read the same.
+func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
+	st := p.groupStat(idx)
+	n := wholeRows(rows)
+	if st.keysRead && st.keysFor == rows && (!st.keysCut || st.keys > most) {
+		return st.keys
+	}
+	if n <= st.short {
+		return 0
+	}
+	spilt, read, cut := scanSpill(p, idx, n, most/CostKeyPage*overflowBytes, keyLeaves)
+	st.keysRead, st.keysFor, st.keys, st.keysCut = true, rows, spilt/overflowBytes*CostKeyPage, cut
+	if spilt == 0 && n <= keyWalk {
+		st.short = max(st.short, read)
+	}
+	return st.keys
+}
+
+// scanSpill replays the first n entries of the candidate's scan, in the
+// bounds and the order its chain walks them (scanBoundsOf), and returns the
+// bytes of the keys among them that spill from their leaves, with the
+// entries it accounts for: fewer than n where the range ends first. It
+// reads every key of a scan of keyWalk entries; of a longer one it reads
+// that many, evenly spaced, and rates the entries between two of them by the
+// first. It stops once the bytes pass most (cut).
+//
+// It reads the leaves the scan itself reads, and of the keys it walks it
+// measures what their leaves hold (KeyLocal). A bound is entered as the
+// probe enters it: by a seek where it has an edge, and the entry it lands on
+// read as the probe reads it (groupProbe.key). A spilt key is told from a bound's edge by the
+// part its leaf holds, as the probe tells it (cutWithin): one that begins as
+// the edge does is taken for held, so where the edge is longer than that
+// part and begins with it the key is counted with the scan's own, whichever
+// side of the edge it lies on. The walk has a budget of so many leaves: out
+// of it, the entries behind are rated by those it read. The plan's context
+// ends it as it ends the probe.
+func scanSpill(params *PlanParams, idx *CBOIndex, n int, most float64, leaves int) (spilt float64, read int, cut bool) {
+	if params.Tx == nil || idx.Ns == nil || params.ctxErr != nil || n <= 0 {
+		return 0, 0, false
+	}
+	reverse := shouldReverse(params.sortFields(), idx)
+	bounds := params.groupStat(idx).scanBounds(idx, reverse)
+	ctx := params.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := &groupProbe{budget: probeBudget{Context: ctx, left: leaves * leafBytes}}
+	p.src = CursorSource{Ctx: &p.budget, Tx: params.Tx, Ns: idx.Ns}
+	p.cur = p.src.NewCursor()
+	defer func() {
+		p.cur.Close()
+		if p.budget.ended != nil {
+			params.ctxErr = p.budget.ended
+		}
+	}()
+	stride := (n + keyWalk - 1) / keyWalk
+	var err error
+walk:
+	for i := range max(len(bounds), 1) {
+		var b query.Bounds
+		if len(bounds) > 0 {
+			at := i
+			if reverse {
+				at = len(bounds) - 1 - i
+			}
+			b = bounds[at : at+1]
+		}
+		// The key a bound is entered at is the probe's to pay for, not the
+		// measure's: a long one takes all of a budget.
+		var k []byte
+		left := p.budget.left
+		k, err = p.enter(b, reverse)
+		p.budget.left = left
+		if err != nil {
+			break
+		}
+		if k == nil {
+			continue
+		}
+		for {
+			var local []byte
+			var size int
+			if local, size, err = p.cur.KeyLocal(); err != nil {
+				break walk
+			}
+			whole := size == len(local)
+			if len(b) > 0 && !((whole && b.Contains(local)) || (!whole && cutWithin(b, local))) {
+				break
+			}
+			if !whole {
+				spilt += float64(size) * float64(stride)
+			}
+			if read += stride; read >= n {
+				return spilt, n, false
+			}
+			if spilt > most {
+				return spilt, read, true
+			}
+			switch {
+			case stride > 1 && reverse:
+				err = p.cur.SkipBackward(stride)
+			case stride > 1:
+				err = p.cur.Skip(stride)
+			case reverse:
+				err = p.cur.Previous()
+			default:
+				err = p.cur.Next()
+			}
+			if err != nil {
+				break walk
+			}
+			if !p.cur.Valid() {
+				break
+			}
+		}
+	}
+	if errors.Is(err, errProbeBudget) && read > 0 {
+		spilt, read = spilt*float64(n)/float64(read), n
+	}
+	return spilt, read, false
+}
+
+// scanBounds returns the bounds of the candidate's scan as its chain walks
+// them (scanBoundsOf), padded once for the plan: the probe and the measure
+// of the scan's keys read the same.
+func (st *groupStat) scanBounds(idx *CBOIndex, reverse bool) query.Bounds {
+	if !st.padded {
+		st.padded, st.bounds = true, scanBoundsOf(idx, idx.Bounds, reverse)
+	}
+	return st.bounds
 }
 
 // profile reads the sketch's profile of level, once, and reports whether the
@@ -779,7 +939,7 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 		return groupRead{}
 	}
 	reverse := shouldReverse(params.sortFields(), idx)
-	bounds := scanBoundsOf(idx, idx.Bounds, reverse)
+	bounds := params.groupStat(idx).scanBounds(idx, reverse)
 	n := max(len(bounds), 1)
 	// The i-th bound in scan order; nil when the scan has none.
 	scanBound := func(i int) query.Bounds {
