@@ -52,12 +52,8 @@ import (
 // satisfied prefix out (select.c:789-829, makeSorterRecord).
 //
 // The plan sorts in groups only over an index proven to hold one entry per
-// document. A row whose entry is flagged multikey (the source's flag, or the
-// stop's where a stage between them drops it) is then of a document written
-// since, through the iterator's own transaction, and its sort key need not
-// be the one of the group its entry lies in: it ends no group and opens
-// none, and is sorted with the group the scan met it in, so the rows around
-// it keep their order.
+// document, in a transaction that writes nothing while the rows are read:
+// every row then lies in the index where its leading fields put it, once.
 type SortIter struct {
 	Source Iterator
 	Data   *CursorSource
@@ -499,30 +495,26 @@ func (it *SortIter) collectGroup() error {
 				return err
 			}
 		}
-		// A row of a multikey entry tells nothing of the groups (see
-		// SortIter): its leading fields are not compared.
-		if !mk && !it.Stop.Multi() {
-			it.rowKey = it.prefixSorter.AppendKey(it.rowKey[:0], doc)
-			if open && !bytes.Equal(it.rowKey, it.groupKey) {
-				if keep > 0 && len(it.entries) >= keep {
-					// This group fills TopK: no later row is yielded.
-					it.sourceDone = true
-					break
-				}
-				// Not held to the arena limit here: this group's rows are
-				// yielded first, and the row meets the limit when it opens
-				// its own group (admit).
-				it.pending = it.keySorter.AppendKey(it.pending[:0], doc)
-				it.pending = append(it.pending, docId...)
-				it.pendingDocMK = packDocMK(docId, mk)
-				it.hasPending = true
-				it.groupKey, it.rowKey = it.rowKey, it.groupKey
+		it.rowKey = it.prefixSorter.AppendKey(it.rowKey[:0], doc)
+		if open && !bytes.Equal(it.rowKey, it.groupKey) {
+			if keep > 0 && len(it.entries) >= keep {
+				// This group fills TopK: no later row is yielded.
+				it.sourceDone = true
 				break
 			}
-			if !open {
-				open = true
-				it.groupKey, it.rowKey = it.rowKey, it.groupKey
-			}
+			// Not held to the arena limit here: this group's rows are
+			// yielded first, and the row meets the limit when it opens
+			// its own group (admit).
+			it.pending = it.keySorter.AppendKey(it.pending[:0], doc)
+			it.pending = append(it.pending, docId...)
+			it.pendingDocMK = packDocMK(docId, mk)
+			it.hasPending = true
+			it.groupKey, it.rowKey = it.rowKey, it.groupKey
+			break
+		}
+		if !open {
+			open = true
+			it.groupKey, it.rowKey = it.rowKey, it.groupKey
 		}
 		base := len(it.arena)
 		it.growArena(256)

@@ -26,7 +26,6 @@ type GroupStop struct {
 	buf    [48]byte // backs last
 	armed  bool
 	done   bool
-	multi  bool // the entry yielded last is flagged multikey
 }
 
 // stopKeyWhole is the longest key a stop keeps whole while it is not armed:
@@ -87,11 +86,6 @@ func (s *GroupStop) Arm() {
 	s.last = nil
 }
 
-// Multi reports whether the entry yielded last is flagged multikey: one of
-// a document that holds several. The stop sees the entry's own flag; a dedup
-// stage above it yields unique rows and drops it.
-func (s *GroupStop) Multi() bool { return s != nil && s.multi }
-
 // holds reports whether key belongs to the armed group.
 func (s *GroupStop) holds(key []byte) bool { return continues(s.prefix, key) }
 
@@ -103,7 +97,6 @@ func (s *GroupStop) Next() (key []byte, docId []byte, multiKey bool, err error) 
 	if err != nil || docId == nil {
 		return nil, nil, false, err
 	}
-	s.multi = multiKey
 	switch {
 	case !s.armed && len(key) > stopKeyWhole:
 		s.keepGroup(key, docId)

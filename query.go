@@ -182,7 +182,7 @@ func plannableIndexes(idxs []*index) []*index {
 // the row sink).
 type planOpts struct {
 	countOnly      bool // Count: PlanParams.CountOnly, Sorter forced nil (a count is order-invariant)
-	forWrite       bool // Update/Delete: unbounded-sort elision
+	forWrite       bool // Update/Delete: unbounded-sort elision; the ids are collected before the first write
 	needSidecars   bool // Iter only: keep the BM25/_distance sidecars for Iterator.Score()/Distance()
 	exactTotalDocs bool // Explain only: docCountExact (human-facing TotalDocs)
 	wantCandidates bool // Explain only: return the CBO candidate report even on fts/vector paths
@@ -490,7 +490,13 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 	}
 	sortFields := q.sortFields()
 	br := q.buildBoundsResult(idxs, btx, totalDocs, sorter != nil, sortFields)
-	groupSort := !opts.countOnly && qplanner.GroupSortable(int(q.limit), sorter, q.cond, idBounds)
+	// A group-wise sort reads its index while its rows are yielded, over the
+	// proof that the index holds one entry per document. A write through the
+	// reading transaction can end that proof between two rows, so a plan
+	// read inside a write transaction sorts whole, unless it is a bulk
+	// write's own: that one collects its ids before its first write.
+	groupSort := !opts.countOnly && (opts.forWrite || !btx.IsWriteTx()) &&
+		qplanner.GroupSortable(int(q.limit), sorter, q.cond, idBounds)
 	cboIndexes := q.buildCBOIndexesInto(nil, &br, idxs, btx, opts.countOnly, totalDocs, sortFields, groupSort)
 	// sorter is q.sort or nil (writeSorter), so its fields are these.
 	var planSortFields []query.SortField

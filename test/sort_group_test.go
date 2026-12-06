@@ -908,141 +908,105 @@ func TestSortGroup_NestedSorts(t *testing.T) {
 	}
 }
 
-// A group-wise sort holds one group and the first row of the next, and reads
-// the rest from its cursor: a write through the same transaction is seen
-// from the rows after those on, and a document of the held rows deleted
-// since fails its Doc.
-func TestSortGroup_WriteWhileIterating(t *testing.T) {
-	const n, ties = 400, 5
-	fx := newFixture(t)
-	coll, _ := sgCollectionIn(t, fx, n, ties, nil, anystore.IndexInfo{Fields: []string{"m"}})
-	group := func(m int, sort string) []string {
-		t.Helper()
-		ids := collectIdsString(t, coll.Find(fmt.Sprintf(`{"m":%d}`, m)).Sort(sort))
-		require.Len(t, ids, ties)
-		return ids
-	}
-	// The row of group 0 yielded last. Of group 1, the row the index yields
-	// first, read ahead when group 0 ends, and another one, still unread
-	// then. One row of a group far ahead.
-	held := group(0, "-name")[0]
-	ahead, unread := group(1, "id")[0], group(1, "id")[1]
-	far := group(40, "name")[0]
-
-	tx, err := fx.WriteTx(ctx)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback() }()
-	it, err := coll.Find(nil).Sort("m", "name").Limit(n).
-		IndexHint(anystore.IndexHint{IndexName: "m", Boost: 1_000_000_000}).Iter(tx.Context())
-	require.NoError(t, err)
-	defer it.Close()
-	require.True(t, groupWise(fmt.Sprint(it)), fmt.Sprint(it))
-
-	require.True(t, it.Next())
-	first, err := it.Doc()
-	require.NoError(t, err)
-	require.Equal(t, 0, first.Value().GetInt("m"))
-
-	for _, id := range []string{held, ahead, unread, far} {
-		require.NoError(t, coll.DeleteId(tx.Context(), id))
-	}
-	require.NoError(t, coll.Insert(tx.Context(),
-		anyenc.MustParseJson(`{"id":"new-held","m":0,"name":"zz"}`),
-		anyenc.MustParseJson(`{"id":"new-far","m":41,"name":"zz"}`)))
-
-	var got []string
-	var notFound []int
-	for row := 2; it.Next(); row++ {
-		d, err := it.Doc()
-		if err != nil {
-			require.ErrorIs(t, err, anystore.ErrDocNotFound)
-			notFound = append(notFound, row)
-			continue
-		}
-		got = append(got, d.Value().GetString("id"))
-	}
-	require.NoError(t, it.Err())
-	// The held rows deleted since: the last of group 0, and the row read
-	// ahead, somewhere among the four rows group 1 still yields.
-	require.Len(t, notFound, 2)
-	assert.Equal(t, ties, notFound[0])
-	assert.True(t, notFound[1] > ties && notFound[1] < 2*ties, "row %d", notFound[1])
-	assert.NotContains(t, got, unread, "deleted before the scan reached it")
-	assert.NotContains(t, got, far)
-	assert.NotContains(t, got, "new-held", "inserted into a group already collected")
-	assert.Contains(t, got, "new-far", "inserted ahead of the scan")
-	// Every row but the first, the two not found and the two never reached,
-	// and the one inserted ahead.
-	assert.Len(t, got, n-1-2-2+1)
-}
-
-// A document with an array in the scan's field, inserted through the
-// iterating transaction, ends the index's proof while the sort reads its
-// groups. It is sorted with the group the scan meets it in, which need not
-// be its place; the documents the iterator opened on keep their order.
-func TestSortGroup_ArrayInsertedWhileIterating(t *testing.T) {
+// A group-wise sort reads its index while its rows are yielded, over the
+// proof that the index holds one entry per document, and a write through the
+// reading transaction can end that proof between two rows. A query read
+// inside a write transaction sorts whole: an array written behind the open
+// iterator neither repeats a row nor moves one out of its place.
+func TestSortGroup_WriteTxSortsWhole(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		index  []string
-		filter any
-		limit  uint
-		after  int // the rows read before the insert
-		insert string
+		docs   []string
+		update string
 		want   []string
 	}{
-		// Group a=1 is d1, d3, d4 by the index, and d3, d4, d1 by name. The
-		// new document's entry (1, 1) lies between d1's and d3's.
-		{"compound", []string{"a", "h"}, nil, 4, 1,
-			`{"id":"d2","a":[1,-5],"h":1,"name":"x"}`, []string{"c0", "c1", "c2", "d3"}},
-		{"compound, the limit ends inside the group", []string{"a", "h"}, nil, 6, 1,
-			`{"id":"d2","a":[1,-5],"h":1,"name":"n15"}`, []string{"c0", "c1", "c2", "d3", "d2", "d4"}},
-		// Under a lower bound the document is met at its least element
-		// inside the bound, and its sort key is the least of all.
-		{"single field", []string{"a"}, `{"a":{"$gte":1}}`, 1, 0,
-			`{"id":"d2","a":[-5,1],"h":1,"name":"x"}`, []string{"d3"}},
+		// The index holds d1 twice once its h is an array: a scan that
+		// drops no duplicate would yield it twice within the limit.
+		{"a second entry of a row", []string{"g", "h"},
+			[]string{`{"id":"d1","g":0,"h":1,"t":0}`, `{"id":"d2","g":0,"h":2,"t":1}`},
+			`{"id":"d1","g":0,"h":[0,1],"t":0}`, []string{"d1", "d2"}},
+		// d2 keeps an entry in group 2 and gains one in group 3: read at
+		// the edge of the two it would be sorted into neither.
+		{"a row at a group's edge", []string{"g"},
+			[]string{`{"id":"d1","g":1,"t":10}`, `{"id":"d2","g":2,"t":0}`, `{"id":"d3","g":2,"t":-1}`},
+			`{"id":"d2","g":[2,3],"t":0}`, []string{"d1", "d3"}},
 	} {
 		fx := newFixture(t)
-		coll, err := fx.CreateCollection(ctx, "midinsert")
+		coll, err := fx.CreateCollection(ctx, "writetx")
 		require.NoError(t, err)
 		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: tc.index}))
 		var docs []*anyenc.Value
-		for i := range 3 {
-			docs = append(docs, anyenc.MustParseJson(fmt.Sprintf(`{"id":"c%d","a":0,"h":%d,"name":"m%d"}`, i, i, i)))
+		for _, d := range tc.docs {
+			docs = append(docs, anyenc.MustParseJson(d))
 		}
-		docs = append(docs,
-			anyenc.MustParseJson(`{"id":"d1","a":1,"h":0,"name":"n3"}`),
-			anyenc.MustParseJson(`{"id":"d3","a":1,"h":2,"name":"n1"}`),
-			anyenc.MustParseJson(`{"id":"d4","a":1,"h":3,"name":"n2"}`))
-		for i := 2; i < 60; i++ {
-			for j := range 3 {
-				docs = append(docs, anyenc.MustParseJson(fmt.Sprintf(`{"id":"f%02d%d","a":%d,"h":%d,"name":"q%d"}`, i, j, i, j, 9-j)))
-			}
+		// Groups behind them, for a limit to leave unread.
+		for i := range 600 {
+			docs = append(docs, anyenc.MustParseJson(fmt.Sprintf(`{"id":"f%03d","g":%d,"h":%d,"t":%d}`, i, 10+i/3, i%3, i)))
 		}
 		require.NoError(t, coll.Insert(ctx, docs...))
+		mk := func() anystore.Query { return coll.Find(nil).Sort("g", "t").Limit(2) }
+
+		// Read on its own, the query sorts in groups.
+		ex, err := mk().Explain(ctx)
+		require.NoError(t, err, tc.name)
+		require.True(t, groupWise(iteratorLine(t, ex)), "%s: %s", tc.name, ex.Plan)
 
 		tx, err := fx.WriteTx(ctx)
-		require.NoError(t, err)
-		it, err := coll.Find(tc.filter).Sort("a", "name").Limit(tc.limit).
-			IndexHint(anystore.IndexHint{IndexName: strings.Join(tc.index, ","), Boost: 1_000_000_000}).Iter(tx.Context())
 		require.NoError(t, err, tc.name)
-		require.True(t, groupWise(fmt.Sprint(it)), "%s: %s", tc.name, it)
+		ex, err = mk().Explain(tx.Context())
+		require.NoError(t, err, tc.name)
+		assert.False(t, groupWise(iteratorLine(t, ex)), "%s: %s", tc.name, ex.Plan)
+		assert.NotContains(t, ex.Plan, "[group]", tc.name)
+		it, err := mk().Iter(tx.Context())
+		require.NoError(t, err, tc.name)
+		assert.False(t, groupWise(fmt.Sprint(it)), "%s: %s", tc.name, it)
+		require.NoError(t, coll.UpdateOne(tx.Context(), anyenc.MustParseJson(tc.update)), tc.name)
 		var got []string
-		for row := 0; ; row++ {
-			if row == tc.after {
-				require.NoError(t, coll.Insert(tx.Context(), anyenc.MustParseJson(tc.insert)), tc.name)
-			}
-			if !it.Next() {
-				break
-			}
+		for it.Next() {
 			d, err := it.Doc()
 			require.NoError(t, err, tc.name)
 			got = append(got, d.Value().GetString("id"))
 		}
 		require.NoError(t, it.Err(), tc.name)
 		require.NoError(t, it.Close())
-		require.NoError(t, tx.Rollback())
 		assert.Equal(t, tc.want, got, tc.name)
+		require.NoError(t, tx.Rollback())
 	}
+}
+
+// A bounded write collects the ids of its window before its first write, so
+// its plan sorts in groups inside a write transaction as well: it fetches
+// the window's groups, not the collection.
+func TestSortGroup_BoundedWriteInWriteTx(t *testing.T) {
+	const n, ties = 4000, 5
+	fx := newFixture(t)
+	coll, _ := sgCollectionIn(t, fx, n, ties, nil, anystore.IndexInfo{Fields: []string{"m"}})
+	want := collectIdsString(t, coll.Find(nil).Sort("m", "name").Limit(50))
+	qplannerEnableCounters(t) // process-global: this test must not run in parallel
+
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	pipeperf.Reset()
+	res, err := coll.Find(nil).Sort("m", "name").Limit(50).Update(tx.Context(), `{"$set":{"hit":true}}`)
+	require.NoError(t, err)
+	require.Equal(t, 50, res.Modified)
+	// Fetched through the index, and no further than the window's groups.
+	fetched := qplannerSnapshot().Planner.FetchYields
+	assert.GreaterOrEqual(t, fetched, uint64(50))
+	assert.LessOrEqual(t, fetched, uint64(50+ties), "fetched %d rows", fetched)
+	it, err := coll.Find(`{"hit":true}`).Sort("m", "name").Iter(tx.Context())
+	require.NoError(t, err)
+	var hit []string
+	for it.Next() {
+		d, err := it.Doc()
+		require.NoError(t, err)
+		hit = append(hit, d.Value().GetString("id"))
+	}
+	require.NoError(t, it.Err())
+	require.NoError(t, it.Close())
+	assert.Equal(t, want, hit)
 }
 
 // A sort field reads the document along its path. One named like an indexed
