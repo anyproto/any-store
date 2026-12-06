@@ -217,7 +217,7 @@ type GroupProfile struct {
 // non-empty buckets it does not saturate once the values outnumber the
 // buckets: the estimate of a level of distinct values stays near 1 at any N.
 func (s *IndexSketch) GroupProfile(level int) (p GroupProfile, ok bool) {
-	if s == nil || s.Size < 3 || !s.validLevel(level) || s.EntryCount(level) == 0 {
+	if !s.profiled(level) {
 		return p, false
 	}
 	base := level * s.Size
@@ -254,12 +254,16 @@ func secondMoment(sumSq, n, m float64) float64 {
 	return (sumSq - n*n/m) * m / (m - 1)
 }
 
-// InFullest reports whether the given encoded prefix falls in the fullest
-// bucket of the profile's level: the bucket of its heaviest value, when it
-// has one.
-func (s *IndexSketch) InFullest(p *GroupProfile, prefix []byte) bool {
-	return s.bucket(p.level, prefix) == p.maxBucket
+// profiled reports whether the level has what GroupProfile reads: a sketch
+// large enough to estimate from, and entries. It reads no bucket.
+func (s *IndexSketch) profiled(level int) bool {
+	return s != nil && s.Size >= 3 && s.EntryCount(level) != 0
 }
+
+// fullest reports whether slot, the bucket of a value at the profile's level
+// (IndexSketch.bucket), is the level's fullest: the bucket of its heaviest
+// value, when it has one.
+func (p *GroupProfile) fullest(slot uint64) bool { return slot == p.maxBucket }
 
 // IncrementDocCount atomically increments the collection document count.
 func (s *IndexSketch) IncrementDocCount() {

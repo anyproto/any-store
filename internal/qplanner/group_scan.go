@@ -221,7 +221,8 @@ func keysOnPaths(f query.Filter, paths [][]string) bool {
 // mean size without the fullest bucket, and that bucket whole unless the
 // located group falls in it. The heaviest group may begin where the count
 // ended, and a scan priced without it would read it at random where a full
-// scan reads the collection in sequence.
+// scan reads the collection in sequence. The profile is read for such a need
+// alone: a scan the probe counted to its end is priced as counted.
 //
 // early says the scan ends before its range does, at the first entry of the
 // next group, read and not fetched: the probe met that entry, or rows is
@@ -244,26 +245,37 @@ func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64) (rows, grou
 		return whole(unknown)
 	}
 	st := params.groupStat(idx)
-	if !st.profile(idx, min(groupEnd, idx.Sketch.NumLevels())-1) {
+	level := min(groupEnd, idx.Sketch.NumLevels()) - 1
+	if !idx.Sketch.profiled(level) {
+		return whole(unknown)
+	}
+	if need >= pop && (len(idx.Bounds) == 0 || idx.PointLookup) {
+		if !st.profile(idx, level) {
+			return whole(unknown)
+		}
+		return whole(st.prof.Mean)
+	}
+	m := st.read(params, idx, level, groupEnd, need)
+	// The range holds what the probe met of it, whatever it was rated at.
+	pop = max(pop, m.seen)
+	// What the probe counted to its end is priced as counted, and the
+	// level's profile, a pass over its buckets, is not read for it.
+	switch {
+	case m.measured && m.ended:
+		return min(m.entries, pop), min(max(m.group, 1), pop), false
+	case m.measured && !m.open && m.rest <= 0:
+		// What was counted on the tree holds the need.
+		return min(m.entries+1, pop), min(max(m.group, 1), pop), m.beyond || m.entries+1 < pop
+	}
+	if !st.profile(idx, level) {
 		return whole(unknown)
 	}
 	prof := &st.prof
-	if need >= pop && (len(idx.Bounds) == 0 || idx.PointLookup) {
-		return whole(prof.Mean)
-	}
-	m := st.read(params, idx, groupEnd, need)
-	// The range holds what the probe met of it, whatever it was rated at.
-	pop = max(pop, m.seen)
 	switch {
 	case !m.measured:
 		return whole(prof.Mean)
-	case m.ended:
-		return min(m.entries, pop), min(max(m.group, 1), pop), false
 	case m.open:
 		return pop, min(max(prof.Mean, 1), pop), false
-	case m.rest <= 0:
-		// What was counted on the tree holds the need.
-		return min(m.entries+1, pop), min(max(m.group, 1), pop), m.beyond || m.entries+1 < pop
 	}
 	// The scan may read on behind the located group: the sketch's upper
 	// bound on that group does not show that it ends the scan. Whole mean
@@ -272,7 +284,7 @@ func groupScan(params *PlanParams, idx *CBOIndex, need, pop float64) (rows, grou
 	// it: nothing shows that it does not come next.
 	mean := max(prof.RestMean, 1)
 	rows = m.entries + math.Ceil(m.tail/mean)*mean + 1
-	if !m.fullest {
+	if !(m.sized && prof.fullest(m.slot)) {
 		rows += prof.Max
 	}
 	return min(rows, pop), min(max(m.group, mean), pop), rows < pop
@@ -613,7 +625,8 @@ type groupRead struct {
 	ended    bool    // the scan's range holds no more than entries
 	beyond   bool    // an entry of the range was met behind the group located
 	open     bool    // the budget was spent before the scan's first entry was read: nothing is located
-	fullest  bool    // the last group falls in the level's fullest bucket
+	sized    bool    // slot is set: the located group's fields at the profile's level were read whole
+	slot     uint64  // the bucket of that group at the profile's level (IndexSketch.bucket)
 	entries  float64 // read through the end of the group of the entry located, at the sketch's upper bound where the group was too long to count
 	rest     float64 // of the need, what was not counted on the tree; none when <= 0
 	tail     float64 // of the need, what lies behind that group at its smallest
@@ -643,10 +656,10 @@ func (st *groupStat) profile(idx *CBOIndex, level int) bool {
 }
 
 // read locates where the candidate's scan stops for need, once per need.
-func (st *groupStat) read(params *PlanParams, idx *CBOIndex, groupEnd int, need float64) groupRead {
+func (st *groupStat) read(params *PlanParams, idx *CBOIndex, level, groupEnd int, need float64) groupRead {
 	if !st.located || st.need != need {
 		st.located, st.need = true, need
-		st.loc = locateGroupEnd(params, idx, &st.prof, groupEnd, need)
+		st.loc = locateGroupEnd(params, idx, level, groupEnd, need)
 	}
 	return st.loc
 }
@@ -701,7 +714,7 @@ func scanBoundsOf(idx *CBOIndex, of query.Bounds, reverse bool) query.Bounds {
 // locateGroupEnd finds, on the index tree, the entries a group-wise scan of
 // the candidate reads for need: all of them through the end of the group
 // that holds the need-th. groupEnd is the leading index fields that make a
-// group.
+// group, and level the sketch level they are sized at.
 //
 // The scan is replayed over the bounds its chain walks (scanBoundsOf), a
 // need capped at entryWalk, and within the probe's budget (probeBudget). The
@@ -727,7 +740,7 @@ func scanBoundsOf(idx *CBOIndex, of query.Bounds, reverse bool) query.Bounds {
 // A walk that ends short of the need, at entryWalk or out of budget, is
 // located where it ended, and the rest of the need is left to the sketch
 // (groupScan).
-func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, groupEnd int, need float64) groupRead {
+func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need float64) groupRead {
 	if params.Tx == nil || idx.Ns == nil || params.ctxErr != nil {
 		return groupRead{}
 	}
@@ -818,12 +831,13 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, group
 	case fail != nil:
 		return groupRead{}
 	case key == nil:
-		// The bounds hold fewer entries than the need.
+		// The bounds hold fewer entries than the need: the scan reads them
+		// all, one group at most.
 		return groupRead{
 			measured: true,
 			ended:    true,
 			entries:  float64(walked),
-			group:    min(prof.Mean, float64(walked)),
+			group:    float64(walked),
 			seen:     float64(walked),
 		}
 	}
@@ -837,17 +851,20 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, group
 	if !holds(key, off, err) {
 		return groupRead{}
 	}
-	// The group's bucket at the profile's level: what sizes a group too
-	// long to count.
-	at, err := anyenc.Tuple(key).OffsetAfter(prof.level + 1)
+	// The group's bucket at the profile's level (level): what sizes a group
+	// too long to count.
+	at, err := anyenc.Tuple(key).OffsetAfter(level + 1)
 	inSketch := holds(key, at, err)
 	bucket := func() (float64, bool) {
 		if !inSketch {
 			return 0, false
 		}
-		return float64(idx.Sketch.Estimate(prof.level, key[:at])), true
+		return float64(idx.Sketch.Estimate(level, key[:at])), true
 	}
-	fullest := inSketch && idx.Sketch.InFullest(prof, key[:at])
+	var slot uint64
+	if inSketch {
+		slot = idx.Sketch.bucket(level, key[:at])
+	}
 
 	// The group's entries the scan reads before the one located, in the
 	// bound that holds it (head) and in the bounds before (prior): all it
@@ -870,7 +887,8 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, group
 		after := max(est-float64(headLo+priorLo)-1, 0)
 		return groupRead{
 			measured: true,
-			fullest:  fullest,
+			sized:    inSketch,
+			slot:     slot,
 			entries:  float64(walked) + after,
 			rest:     short,
 			tail:     max(short-max(est-float64(headHi+priorHi)-1, 0), 0),
@@ -1023,7 +1041,8 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, prof *GroupProfile, group
 		// is the last of the range: nothing follows it.
 		ended:   (in == n && !whole) || final,
 		beyond:  beyond,
-		fullest: fullest,
+		sized:   inSketch,
+		slot:    slot,
 		entries: float64(walked) + after,
 		rest:    short - float64(tree),
 		tail:    max(short-least, 0),

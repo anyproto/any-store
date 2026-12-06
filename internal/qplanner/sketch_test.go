@@ -864,10 +864,10 @@ func TestIndexSketch_GroupProfile(t *testing.T) {
 	assert.InEpsilon(t, float64(heavy)*heavy/n, p.Mean, 0.05, "the heavy value weighs in by its share of the entries")
 	assert.InDelta(t, heavy, p.Max, 10)
 	assert.InDelta(t, 1, p.RestMean, 0.5, "the other entries are distinct")
-	assert.True(t, s.InFullest(&p, []byte("heavy")))
+	assert.True(t, p.fullest(s.bucket(0, []byte("heavy"))))
 	var key [8]byte
 	binary.LittleEndian.PutUint64(key[:], 7)
-	assert.False(t, s.InFullest(&p, key[:]))
+	assert.False(t, p.fullest(s.bucket(0, key[:])))
 
 	// One value: nothing outside the fullest bucket.
 	p, ok = groupSketch(0, 1, 500).GroupProfile(0)
