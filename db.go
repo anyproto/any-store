@@ -429,7 +429,7 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 	// before any handle exists (see upgradeIndexFormats); a settled file
 	// skips the catalog walk. Runs with the recovery controller started: its
 	// writes arm the dirty sentinel like any other. Only a cancelled ctx
-	// fails here.
+	// or a busy database fails here.
 	if err = ds.upgradeIndexFormats(ctx); err != nil {
 		if ds.recoveryController != nil {
 			_ = ds.recoveryController.Stop()
@@ -676,8 +676,16 @@ func validateIndexName(name string) error {
 // looks again inside it: another process that opened the same new file may
 // have created the namespace in between, and the lookup under the write lock
 // sees that commit.
+//
+// The read goes through ctx like every operation on the database: a ctx
+// that has ended, or that carries a transaction of another database
+// (ErrTxOtherInstance), opens nothing.
 func (db *db) init(ctx context.Context) error {
-	ns, err := db.btreeDB.GetNamespace(systemNamespace)
+	var ns *btree.Namespace
+	err := db.doReadTx(ctx, func(tx *btree.ReadTx) (err error) {
+		ns, err = tx.GetNamespace(systemNamespace)
+		return err
+	})
 	if err == nil {
 		db.systemNS = ns
 		return nil

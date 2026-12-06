@@ -4188,3 +4188,39 @@ func TestOpen_WalIndexVersionAfterTheBtreeOpenIsIncompatible(t *testing.T) {
 		})
 	}
 }
+
+// Open reads the database through the ctx it was given, as every operation
+// does: a ctx that carries a transaction of another database is refused,
+// and one that has ended opens nothing. The file is an initialized one,
+// which Open reads without a write transaction.
+func TestOpen_ContextIsChecked(t *testing.T) {
+	bg := context.Background()
+	dir := t.TempDir()
+	pathA, pathB := filepath.Join(dir, "a.db"), filepath.Join(dir, "b.db")
+	b, err := Open(bg, pathB, nil)
+	require.NoError(t, err)
+	require.NoError(t, b.Close())
+	a, err := Open(bg, pathA, nil)
+	require.NoError(t, err)
+	defer func() { _ = a.Close() }()
+
+	t.Run("a transaction of another database", func(t *testing.T) {
+		wtx, err := a.WriteTx(bg)
+		require.NoError(t, err)
+		defer func() { _ = wtx.Rollback() }()
+		d, err := Open(wtx.Context(), pathB, nil)
+		if err == nil {
+			_ = d.Close()
+		}
+		require.ErrorIs(t, err, ErrTxOtherInstance)
+	})
+	t.Run("a cancelled ctx", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(bg)
+		cancel()
+		d, err := Open(cctx, pathB, nil)
+		if err == nil {
+			_ = d.Close()
+		}
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}

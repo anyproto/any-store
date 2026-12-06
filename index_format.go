@@ -263,12 +263,20 @@ func (db *db) outdatedIndexes(tx *btree.ReadTx, collName string) ([]IndexInfo, e
 // recreated or the format changes again (a successful rebuild under any
 // format clears the mark).
 //
-// Nothing here fails the Open, which must succeed on a file whose damage
-// only a later operation reports (a corrupt page under a collection): a
-// catalog the read pass cannot read is left alone, and a rebuild that fails
-// for any other reason than its data is left for the next Open. Both are
-// sound because an outdated index is never planned. Only a cancelled ctx
-// stops the upgrade, and then the Open.
+// The file's state does not fail the Open, which must succeed on a file
+// whose damage only a later operation reports (a corrupt page under a
+// collection): a catalog the read pass cannot read is left alone, and a
+// rebuild that fails on what it reads, for another reason than its data, is
+// left for the next Open. An outdated index is never planned.
+//
+// Two things stop the upgrade, and then the Open, with their error: a
+// cancelled ctx, and a busy database (another process holds the write lock
+// past the busy timeout, or is rebuilding the wal-index). A busy rebuild
+// says nothing about the file, and the caller can open again; a handle
+// returned over an index left in an old format would probe that index for
+// uniqueness on every insert, and the old format may lack the entries the
+// probe needs (a sparse unique index that omitted explicit nulls). SQLite
+// returns a failed lock to the caller in the same way (wal.c:3715-3717).
 //
 // The settled record is written only when the pass settled the whole
 // catalog it read: every collection was read, every rebuild committed or was
@@ -309,7 +317,13 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 		return nil
 	})
 	if err != nil {
-		return ctx.Err()
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if isBusyErr(err) {
+			return err
+		}
+		return nil
 	}
 	if stamped {
 		return nil
@@ -341,6 +355,8 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 			}) != nil {
 				settled = false
 			}
+		case isBusyErr(err):
+			return err
 		default:
 			settled = false
 		}

@@ -834,3 +834,40 @@ func TestIndexFormat_QuarantineFromOtherFormatRetried(t *testing.T) {
 	_, quarantined := indexFormatRecord(raw)
 	assert.Equal(t, 0, quarantined)
 }
+
+// A rebuild that cannot begin because another process holds the write lock
+// past the busy timeout fails the Open with the busy error: the caller
+// opens again. The Open must not hand out a handle over an index that is
+// still in the old format, whose entries a uniqueness probe would trust.
+func TestIndexFormat_BusyRebuildFailsOpen(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process holds its write lock")
+	}
+	dir := legacyFixture(t)
+	path := filepath.Join(dir, "any-store-test.db")
+
+	var unlock func()
+	testHookAfterBtreeOpen = func(bdb *btree.DB) {
+		bdb.TestSeam().SetBusyTimeout(100 * time.Millisecond)
+		var err error
+		unlock, err = bdb.TestSeam().Lock("write")
+		require.NoError(t, err)
+	}
+	defer func() { testHookAfterBtreeOpen = nil }()
+	d, err := Open(ctx, path, nil)
+	if err == nil {
+		unlock()
+		_ = d.Close()
+	}
+	require.ErrorIs(t, err, ErrBusy, "an open whose index rebuild was busy")
+
+	// Without the other writer the next Open rebuilds.
+	testHookAfterBtreeOpen = nil
+	fx := newFixturePath(t, dir)
+	coll, err := fx.OpenCollection(ctx, "test")
+	require.NoError(t, err)
+	assertRebuilt(t, coll, "sparse")
+	assertRebuilt(t, coll, "dotted")
+	assertSettled(t, fx)
+}
