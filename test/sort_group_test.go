@@ -1355,6 +1355,43 @@ func TestSortGroup_KeyInsideAKey(t *testing.T) {
 	assert.Equal(t, []string{"d002"}, collectIdsString(t, plain))
 }
 
+// Rows with equal sort keys come in the order of the plan that serves them:
+// by the rest of the index's key from an index that orders the whole sort,
+// by id from one whose groups are sorted, as from a full scan. A bounded
+// write follows its plan.
+func TestSortGroup_TieOrder(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "ties")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"g"}}))
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"g", "t", "z"}}))
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":"d0","g":0,"t":0,"z":1}`),
+		anyenc.MustParseJson(`{"id":"d1","g":0,"t":0,"z":0}`),
+		anyenc.MustParseJson(`{"id":"d2","g":1,"t":0,"z":0}`),
+	))
+	mk := func(index string) anystore.Query {
+		return coll.Find(nil).Sort("g", "t").Limit(1).IndexHint(anystore.IndexHint{IndexName: index, Boost: 100})
+	}
+	ex, err := mk("g,t,z").Explain(ctx)
+	require.NoError(t, err)
+	line := iteratorLine(t, ex)
+	require.True(t, strings.HasPrefix(line, "IndexScan(g,t,z)") && !groupWise(line), ex.Plan)
+	assert.Equal(t, []string{"d1"}, collectIdsString(t, mk("g,t,z")))
+
+	ex, err = mk("g").Explain(ctx)
+	require.NoError(t, err)
+	line = iteratorLine(t, ex)
+	require.True(t, strings.HasPrefix(line, "IndexScan(g)") && groupWise(line), ex.Plan)
+	assert.Equal(t, []string{"d0"}, collectIdsString(t, mk("g")))
+	assert.Equal(t, []string{"d0"}, sgFullScan(t, func() anystore.Query { return coll.Find(nil).Sort("g", "t").Limit(1) }, []string{"g", "g,t,z"}))
+
+	res, err := mk("g").Update(ctx, `{"$set":{"hit":true}}`)
+	require.NoError(t, err)
+	require.Equal(t, 1, res.Modified)
+	assert.Equal(t, []string{"d0"}, collectIdsString(t, coll.Find(`{"hit":true}`)))
+}
+
 // A group-wise scan weighed against its own index sorted whole is not charged
 // for its long keys: that plan reads each of them, and more. Weighed against
 // another index it is.

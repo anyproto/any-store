@@ -341,8 +341,14 @@ build per query and carry no such guarantee.
     index's remaining fields, then by id, and in a reverse scan backwards —
     so the same query can order a tie group
     differently under two plans, and a `Limit` that cuts through the group
-    returns different rows. A total order needs a unique last sort field:
-    `Sort("field", "id")`.
+    returns different rows: an `Update` or a `Delete` with a sort and a
+    limit then writes different documents. Over the documents
+    `{id: 0, g: 0, t: 0, z: 1}`, `{id: 1, g: 0, t: 0, z: 0}` and
+    `{id: 2, g: 1, t: 0, z: 0}`,
+    `Sort("g", "t").Limit(1)` returns id 1 from a forward scan of an index
+    on `(g, t, z)`, which yields the smaller `z` first, and id 0 from an
+    index on `g` whose groups are sorted, as from a full scan. A total order
+    needs a unique last sort field: `Sort("field", "id")`.
 
 17. **Update modifiers treat missing and mistyped fields as MongoDB does.**
     A missing field is created by `$set`, by `$inc` (with the increment as

@@ -142,10 +142,21 @@ sorted whole:
 - the candidate's bounds carry the whole filter (`boundsCarryFilter`): every
   key of the filter reads the document along the path of an index field of
   the bound prefix, segment by segment (the literal key `"a.b"` is not the
-  path `a.b`), under a predicate whose bounds are its exact image. Every
-  entry the scan reads is then a row, and the limit ends the scan where the
-  plan locates it. A residual filter would end it where the plan rates that
-  residual to pass, and a field no index rates is rated by a default.
+  path `a.b`), under a predicate whose bounds are its exact image: a
+  comparison, an `$in`, a `$type` or a `$regex` that yields bounds, or a
+  conjunction of such (`boundedValue`). A key inside a key reads on from
+  the value the outer one found, another path than the one its bounds are
+  taken for, and a predicate that yields no bounds (an `$in` of no value,
+  `$lt: null`) is a residual. Every entry the scan reads is then a
+  row, and the limit ends the scan where the plan locates it. A residual
+  filter would end it where the plan rates that residual to pass, and a
+  field no index rates is rated by a default;
+- or the candidate has no bounds, its index is sparse, and the filter asks
+  for nothing but the presence of the index's fields
+  (`presenceCoversFilter`), one behind the grouping fields included: the
+  index holds the filter's rows and no other. `{g: {$exists: true},
+  b: {$exists: true}}` under `Sort(g, s)` is a group-wise seek of a sparse
+  index on `(g, b)`.
 
 Every candidate is first priced as it is without the feature: its rows
 sorted whole, with the chain and the proof it has there. A candidate inside
@@ -160,19 +171,83 @@ fetched rows. Nearly all of it is the locating (`CostGroupLocate`, 15),
 which the plan pays whether or not the candidate is chosen. So the
 candidate is priced only where the most it could save repays both: where
 the entries the limit needs (or its whole range, when that is less), with
-`CostGroupPlan` and `CostGroupLocate`, cost less than the best of the first
-round. Otherwise neither its proof, its sketch nor its index is read, and
-it is not listed. Its proof is read then, with one more check
-(`groupProven`): predicates on one field that exclude one another leave the
-bounds one predicate's and the others a residual, and such a candidate is
-none. One that is priced is a candidate only when its scan ends before its
-range does (`early` in `groupScan`): a range the probe reads to its end as
-one group, and a range the limit does not fill, are read whole and sorted
-whole. A group too long to count (1024 entries) is sized by the sketch, and
-its range is taken to go on behind it where it is rated to hold more. A
-query that a plan of the first round serves at least as cheaply has the
-plan it has without the feature; its report lists the `[group]` candidates
-that were priced, beside the others.
+`CostGroupPlan` and `CostGroupLocate`, cost less than the best plan so far,
+of the first round or a group-wise one priced before it. Otherwise neither
+its proof, its sketch nor its index is read, and it is not listed. Its
+proof is read then, with one more check (`groupProven`): predicates on one
+field that exclude one another leave the bounds one predicate's and the
+others a residual, and such a candidate is none. The candidates are priced
+lowest name first, so the order is the same whatever order the indexes come
+in. What a candidate is weighed by before it is located is the least it
+could cost, the entries the limit needs. So of several indexes whose scans
+read the same entries the others are left out behind the first only where
+that scan reads no more than a few entries beyond the limit's; where its
+groups are longer, each is located. A candidate that could beat the best
+plan by less than `CostGroupLocate` is left out, a hint's boost counted in
+what it could save. Indexes that are each located cost the plan a locating
+each, whichever is chosen. One that is priced is a candidate only when its scan ends
+before its range does (`early` in `groupScan`): a range the probe reads to
+its end as one group, and a range the limit does not fill, are read whole
+and sorted whole. So is a range whose located entry is longer than a leaf
+(4096 bytes) and keeps part of its grouping fields off it: of such a key
+the probe reads what its leaf holds and no overflow page, and nothing then
+shows where that entry's group ends. The probe is located at the entry of
+the limit's last row, or at the first key longer than a leaf that it reads
+on the way, the scan's first entry among them: such a key ends its budget.
+A key that spills keeps as little as 489 bytes of it on a 4 KB leaf, so
+this depends on the length of the whole key, not of the grouping value
+alone. A shorter key that spills (over 4060 bytes in a format 6 file, over
+1001 in a format 5 one) the probe reads whole. A group too long to count (1024
+entries) is sized by the sketch, and its range is taken to go on behind it
+where it is rated to hold more. A query that a plan of the first round
+serves at least as cheaply has the plan it has without the feature; its
+report lists the `[group]` candidates that were priced, beside the others.
+
+A scan reads every key whole, the document's id being its last field, and
+a key that spills from its leaf is gathered from its overflow pages into a
+copy. The group-wise candidate pays for that (`groupKeyCost`): each key of
+its scan that spills is charged `CostKeyPage` (11) per page of its length,
+and keys their leaves hold whole are charged nothing. The keys are measured
+on the tree (`scanSpill`), for a candidate that is the best plan without
+them: one that loses anyway is not measured, nor one that costs as much as
+the best plan and loses the tie by its name. Nor is one weighed against its
+own index sorted whole: that plan reads every key the group-wise scan
+reads, and more, and is not charged for them. Such a candidate becomes the
+best plan at its cost without its keys, and a candidate of another index
+priced after it is weighed against that cost: where a range makes a seek of
+the lowest-named index the plan to beat, that index is scanned group-wise
+with its long keys, though another holds short ones. The measure
+replays the scan over what the leaves hold of the keys (`KeyLocal`). It
+enters each bound as the probe does: the entry it lands on is read as the
+probe reads it, a spilt key of no more than a leaf whole, and where the
+bound has an edge it gets there by a seek, whose comparisons are the
+btree's and read the long keys they compare whole:
+
+- it reads every key of a scan of up to 1024 entries (`keyWalk`), and of a
+  longer scan as many, evenly spaced, each rated for the entries up to the
+  next;
+- it walks 4096 leaves at most (`keyLeaves`), and rates the entries behind
+  them by those it read;
+- it stops once the keys cost more than the candidate has left against the
+  best plan: the cost `Explain` lists for a candidate that lost by its keys
+  is then the least it costs;
+- a spilt key is told from a bound's edge by the part its leaf holds (489
+  bytes at least), as the probe tells it: where the edge is longer than
+  that part and begins with it, the key is counted with the scan's own,
+  whichever side of the edge it lies on, which can only raise the price.
+
+`CostKeyPage` is measured: with a group of documents that hold such keys
+ahead of small ones (1024 documents, keys of 4.5 to 24 KB), a full scan
+becomes the faster plan at a group size that puts a page of key at 8.4 to
+10.4, and 11 keeps the group-wise plan to the sizes where it is the faster.
+The constant is measured on format 6 files. The first round's candidates
+are priced as they are without the feature, the length of what they read
+unseen: neither the keys of an index scan nor the documents of a full scan.
+So where every document holds the long field, a group-wise plan pays for
+its long keys against a full scan that pays nothing for its long documents,
+and loses where it would be the faster by far (1024 documents of 6 to 24
+KB: about 2.5 to 15 times). The plan is then the one the query has without
+the feature.
 
 ```
 G = entries in a group                 // groupScan
@@ -182,8 +257,11 @@ S = entries read until the finished groups hold (LIMIT + OFFSET) / scanSel
   = Located + ceil(rest / RestG) × RestG + 1 + Max  past the entries the tree is read for
   = Population                                      when the sketch rates the range to hold no more
 SortCost = (rows / g) × boundedSortCost(g, TopK) + min(g, TopK) × CostMaterialize
-           // rows and g: the entries of S and of G that pass the residual
-Cost = seeks + (S − 1) × (CostDocFetch + CostFilter) + CostSeqRead + SortCost + CostGroupPlan
+           // rows and g: the entries of S − 1 and of G that pass the residual
+           // a seek pays the smaller of that and boundedSortCost(range, TopK),
+           // the sort of its whole range
+KeyCost  = Σ pages × CostKeyPage       // over the keys of S that spill: their length in pages of 4092 bytes
+Cost = seeks + (S − 1) × (CostDocFetch + CostFilter) + CostSeqRead + KeyCost + SortCost + CostGroupPlan
            // the entry that ends the scan is read and not fetched
 ```
 `G` is 1 for a unique full key, and otherwise the sketch's size-biased mean group
@@ -217,10 +295,14 @@ leaves its cursor leaves and the keys it reads, a leaf per 4096 bytes of
 them. A key longer than a leaf is read as far as its leaf holds it
 (`Cursor.KeyLocal`), none of its overflow pages, and ends the probe; where
 what was read of it is the beginning of a bound's edge as well, the bound
-holds it, as the seek that compared the whole key found. A shorter key that
-spills is read with its overflow pages. The plan's context ends the probe
-as it ends a scan, and its error ends the plan: the verb returns it
-(`Plan.CtxErr`).
+holds it, as the seek that compared the whole key found. Where the entry
+located is such a key and that part holds its grouping fields, the group is
+sized by the sketch; where it does not hold them, the scan is not located
+and the range is sorted whole. A shorter key that spills is read with its
+overflow pages. What the keys of the scan cost it is measured apart from
+the probe (`scanSpill`). The plan's
+context ends the probe as it ends a scan, and its error ends the plan: the
+verb returns it (`Plan.CtxErr`).
 The probe's own seeks are few: one per bound it enters, one per piece of the
 located group in another bound than its entry's, and a few more where a walk
 runs past the tree's first or last entry and seeks back onto it (one per
