@@ -14,19 +14,17 @@ import "bytes"
 // of input. Order is preserved: "a" < "a\x00" < "a\x01b" ⇔
 // (61 00) < (61 00 FF 00) < (61 01 62 00).
 //
-// BACK-COMPATIBILITY: the historical encoder silently STRIPPED EOS bytes
-// from strings and keys, so existing stored data contains no escape pairs
+// BACK-COMPATIBILITY: the pre-v2.0 encoder silently STRIPPED EOS bytes
+// from strings and keys, so data written by it contains no escape pairs
 // and parses bit-identically under these rules; NUL-free values also
 // encode bit-identically, so old and new encodings interoperate inside
-// the same btree. Two legacy shapes are documented as UNSUPPORTED — both
-// require an object key that is invalid UTF-8 at byte 0, which the JSON
-// ingestion path cannot produce, written by the OLD encoder:
-//   - a key whose first byte is 0xFF following a string value (the value's
-//     terminator plus that byte read as an escape pair); new writes
-//     emptyKey-prefix such keys;
-//   - a key starting with one or more 0x1F bytes followed immediately by
-//     0xFF, which the decode prefix-strip rule below reads as an escaped key
-//     with one fewer leading 0x1F.
+// the same btree. Unsupported legacy key shapes:
+//   - pre-v2.0 keys whose first byte is 0xFF following a string value (the
+//     value's terminator plus that byte read as an escape pair), or starting
+//     with (0x1F, 0xFF);
+//   - v2.0.0–v2.6.2 keys starting with two or more 0x1F bytes followed
+//     immediately by 0x00 or 0xFF, which decode reads with one fewer leading
+//     0x1F (re-marshaling the parsed document yields the same stored bytes).
 // Numbers: -0.0 now encodes as +0.0 (see AppendFloat64); indexes built
 // before this change that contain -0.0 entries should be rebuilt.
 //
@@ -134,8 +132,8 @@ func hasReservedKeyHead(b []byte) bool {
 
 // appendEscapedKey appends an object key with the rules described above,
 // followed by the EOS terminator. marshalObject open-codes the common case
-// (non-empty printable/UTF-8 key up to 32 bytes with no NUL) and calls this
-// for the rest.
+// (key of 1..32 bytes with first byte in 0x20..0xFE and no NUL) and calls
+// this for the rest.
 func appendEscapedKey(dst []byte, key string) []byte {
 	if len(key) == 0 {
 		return append(dst, emptyKey, EOS)

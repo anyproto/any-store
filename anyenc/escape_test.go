@@ -278,6 +278,95 @@ func TestEmptyKeyWart(t *testing.T) {
 	assert.Equal(t, 1, v.GetInt(""))
 }
 
+// Frozen v2.0.0–v2.6.2 key encoder/decoder compatibility check across all
+// 0..5-byte keys over an alphabet including 0xFE and multi-byte UTF-8:
+//   - re-marshaling any v2.6.2-encoded object reproduces the exact stored bytes;
+//   - every key that v2.6.2 round-tripped decodes unchanged except keys with
+//     >= 2 leading 0x1F bytes followed immediately by 0x00 or 0xFF, which
+//     decode with one fewer leading 0x1F.
+func TestEscapeKeyCompatV262(t *testing.T) {
+	encKeyV262 := func(k string) []byte {
+		if len(k) == 0 {
+			return []byte{emptyKey}
+		}
+		var out []byte
+		if k[0] == EOS || k[0] == ^EOS {
+			out = append(out, emptyKey)
+		}
+		return appendEscapedSlow(out, []byte(k))
+	}
+	decKeyV262 := func(raw []byte) string {
+		if len(raw) > 0 && raw[0] == emptyKey {
+			if len(raw) == 1 {
+				return ""
+			}
+			if raw[1] == EOS || raw[1] == ^EOS {
+				raw = raw[1:]
+			}
+		}
+		return string(appendUnescaped(nil, raw))
+	}
+	isShiftedV262 := func(k string) bool {
+		if len(k) < 3 || k[0] != emptyKey || k[1] != emptyKey {
+			return false
+		}
+		i := 2
+		for i < len(k) && k[i] == emptyKey {
+			i++
+		}
+		return i < len(k) && (k[i] == EOS || k[i] == ^EOS)
+	}
+
+	alpha := []byte{0x00, 0x01, emptyKey, 'a', 0xc3, 0xa9, 0xfe, 0xff}
+	var keys []string
+	var gen func(prefix []byte)
+	gen = func(prefix []byte) {
+		keys = append(keys, string(prefix))
+		if len(prefix) == 5 {
+			return
+		}
+		for _, b := range alpha {
+			gen(append(append([]byte(nil), prefix...), b))
+		}
+	}
+	gen(nil)
+
+	p := &Parser{}
+	var shifted int
+	for _, k := range keys {
+		rawKey := encKeyV262(k)
+		v262Doc := make([]byte, 0, len(rawKey)+4)
+		v262Doc = append(v262Doc, byte(TypeObject))
+		v262Doc = append(v262Doc, rawKey...)
+		v262Doc = append(v262Doc, EOS, byte(TypeTrue), EOS)
+
+		parsed, err := p.Parse(v262Doc)
+		require.NoError(t, err, "key %q", k)
+		if !bytes.Equal(v262Doc, parsed.MarshalTo(nil)) {
+			t.Fatalf("v2.6.2 bytes for %q re-marshaled differently: % x -> % x", k, v262Doc, parsed.MarshalTo(nil))
+		}
+
+		if decKeyV262(rawKey) != k {
+			continue // key did not round-trip in v2.6.2 ("\x1f", "\x1f\x00...", "\x1f\xff...")
+		}
+		want := k
+		if isShiftedV262(k) {
+			want = k[1:]
+			shifted++
+		}
+		obj, err := parsed.Object()
+		require.NoError(t, err)
+		var got string
+		obj.Visit(func(kb []byte, _ *Value) {
+			got = string(kb)
+		})
+		if got != want {
+			t.Fatalf("v2.6.2 bytes for %q decoded as %q, want %q", k, got, want)
+		}
+	}
+	require.Greater(t, shifted, 0)
+}
+
 func sign(n int) int {
 	switch {
 	case n > 0:
