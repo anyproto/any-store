@@ -729,7 +729,8 @@ func TestGroupScan_KeyCostAtTheBudget(t *testing.T) {
 // A bound at a long value: the measure counts the entries the scan reads,
 // and where the bound ends at that value, the spilt keys behind it that
 // begin as the value does, which what their leaves hold cannot tell from the
-// bound's edge. It never counts fewer than the scan reads.
+// bound's edge. Of a scan that reads its range to the end it never counts
+// fewer entries than the scan reads.
 func TestGroupScan_KeyCostAtALongEdge(t *testing.T) {
 	big := strings.Repeat("m", 5000)
 	// Five short values below the long one, four entries of it, three of a

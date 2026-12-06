@@ -187,10 +187,10 @@ that scan reads no more than a few entries beyond the limit's; where its
 groups are longer, each is located. A candidate that could beat the best
 plan by less than `CostGroupLocate` is left out, a hint's boost counted in
 what it could save. An index that orders more of the sort is no exception:
-with indexes on `a` and on `(a, b)` and two documents to a value of `a`,
-`Sort(a, b, z).Limit(1)` is planned on the first, priced first by its name,
-at two fetches; the second would read one, and the 4.5 it would save does
-not repay its locating. Indexes that are each located cost the plan a
+with indexes on `a` and on `(a, b)` and two documents to a value of `a`
+that differ in `b`, `Sort(a, b, z).Limit(1)` is planned on the first,
+priced first by its name, at two fetches; the second would read one, and
+the 4.5 it would save does not repay its locating. Indexes that are each located cost the plan a
 locating each, whichever is chosen. One that is priced is a candidate only when its scan ends
 before its range does (`early` in `groupScan`): a range the probe reads to
 its end as one group, and a range the limit does not fill, are read whole
@@ -202,15 +202,17 @@ the limit's last row, or at the first key longer than a leaf that it reads
 on the way, the scan's first entry among them: such a key ends its budget.
 Shorter keys end it too, where the limit's last row lies further than its
 budget of 64 leaves reaches, which the keys it reads draw on as well (with
-a key to a leaf, within 64 entries): the probe is located where it ended,
-and the rest of the need is priced from the sketch.
+a key to a leaf, within about 64 entries), and so does a need of more than 1024
+entries (`entryWalk`), whatever is left of the budget: the probe is located
+where it ended, and the rest of the need is priced from the sketch.
 A key that spills keeps as little as 489 bytes of it on a 4 KB leaf, so
 this depends on the length of the whole key, not of the grouping value
 alone. A shorter key that spills (over 4060 bytes in a format 6 file, over
 1001 in a format 5 one) the probe reads whole. Those lengths are a page's
-with no reserved bytes, an in-memory database's: where the pages carry a
-checksum, a file's default, a key spills over 4044 and over 996 bytes and
-keeps 487 at least, and an encrypted file's pages hold less again. A group
+with no reserved bytes, an unencrypted in-memory database's: where the
+pages carry a checksum, a file's default, a key spills over 4044 and over
+996 bytes and keeps 487 at least, and encrypted pages, in a file or in
+memory, hold less again. A group
 too long to count (1024 entries) is sized by the sketch, and its range is taken to go on behind it
 where it is rated to hold more. A query that a plan of the first round
 serves at least as cheaply has the plan it has without the feature; its
@@ -240,29 +242,33 @@ btree's and read the long keys they compare whole:
 
 - it reads every key of a scan of up to 1024 entries (`keyWalk`), and of a
   longer scan every second key, or third, and so on (a step of the scan's
-  entries over 1024, rounded up): 513 to 1024 keys, evenly spaced, each
-  rated for a step of entries, the last one too. A long key among short
-  ones is then counted for its neighbours as well, or missed between two
-  keys read, and the scan is charged for up to a step less one entries more
-  than it reads;
-- it walks 4096 leaves beyond the one it starts on (`keyLeaves`), and rates
-  the entries behind them by those it read: keys that spill only behind
-  them are not seen;
+  entries over 1024, rounded up): 513 to 1024 keys, each rated for a step
+  of entries, the last one too. The steps are counted within each range of
+  the scan, from the range's first entry. A long key among short ones is
+  then counted for its neighbours as well, or missed between two keys read,
+  and the scan is charged for up to a step less one entries more than it
+  reads, in each of its ranges;
+- it walks 4096 leaves beyond those its ranges are entered on
+  (`keyLeaves`), and rates the entries behind them by those it read: keys
+  that spill only behind them are not seen;
 - a spilt key is told from a bound's edge by the part its leaf holds (489
-  bytes at least), as the probe tells it: where the edge is longer than
-  that part and begins with it, the key is counted with the scan's own,
-  whichever side of the edge it lies on. The key behind a bound's end,
-  which the scan reads whole to find that the bound has ended, is not among
-  the entries the plan counts for the scan. So under `g != v`, with `v`
-  longer than a leaf, the measure takes the key that holds `v` for one of
-  the scan's entries and ends one key short of what the scan reads behind
-  `v`: the price comes out above or below what the scan reads;
+  bytes at least, 487 where the pages carry a checksum), as the probe tells
+  it: where the edge is longer than that part and begins with it, the key
+  is counted with the scan's own, whichever side of the edge it lies on.
+  The key behind a bound's end, which the scan reads whole to find that the
+  bound has ended, is not among the entries the plan counts for the scan.
+  So under `g != v`, with `v` longer than a leaf, the measure takes every
+  key that holds `v` for an entry of the scan, which reads the first of
+  them, and of a forward scan it counts a key that goes on behind `v` in
+  both ranges. It ends as many keys short of what the scan reads behind
+  them: the price comes out above or below what the scan reads;
 - it stops once the keys cost more than the candidate has left against the
   best plan. The cost `Explain` lists for a candidate that lost by its keys
-  is then the least it costs where every key was read and none lay at such
-  an edge. Of a sampled scan, or at such an edge, it is an estimate that
-  can exceed what the scan costs, and a candidate can lose by it where the
-  keys counted one by one would let it win.
+  is an estimate, above or below what its scan would cost: the measure
+  reads as many entries as the scan is rated to read, more than it runs
+  where a long key ended the probe before the limit's last row, it samples
+  a long scan, and it miscounts at such an edge. A candidate can lose by it
+  where the keys counted one by one would let it win.
 
 `CostKeyPage` is measured: with a group of documents that hold such keys
 ahead of small ones (1024 documents, keys of 4.1 to 24 KB), a full scan
@@ -276,8 +282,8 @@ group a seventh shorter than the one at which the two plans meet in memory
 they cost: with them the plan stays a full scan for a group up to 1.8 times
 shorter than that one, where the group-wise plan would take three quarters
 of the time. Measured on format 6 files with the default page cache, the
-long values one repeated byte: the documents compress them and the keys do
-not, so text that compresses less makes the full scan the slower. The first
+long values one repeated byte, which the documents compress and the keys do
+not. The first
 round's candidates are priced as they are without the feature, the length of what they read
 unseen: neither the keys of an index scan nor the documents of a full scan.
 So where every document holds the long field, a group-wise plan pays for
@@ -290,8 +296,9 @@ What the plan does not price can make the group-wise plan the slower one:
 
 - the length of the keys their leaves hold whole. A group-wise plan is
   priced below a full scan up to a first group of nearly half the
-  collection, and long keys make its scan read more pages than the
-  documents it saves. With a first group of 4900 documents in 12600, keys
+  collection (46% of more than 500 documents; seven eighths of a smaller
+  one, whose full scan is priced at a fetch a document), and long keys make
+  its scan read more pages than the documents it saves. With a first group of 4900 documents in 12600, keys
   of 0.3 to 2 KB run at 1.0 to 1.2 times the full scan's time; keys of 3
   KB, one to a leaf, at 1.8 times in memory (7.7 against 13.6 ms) and at
   2.5 times in a file (7.6 against 19.2 ms), where their leaves fill the
@@ -307,7 +314,22 @@ What the plan does not price can make the group-wise plan the slower one:
   full scan's 0.39 ms with the default cache of 5000 pages, 0.66 ms with
   one of 128 pages and 0.78 ms with one of 64. 99 keys of 4.1 KB, as fast
   as the full scan with the default cache, take 1.13 and 1.53 times its
-  time with those two.
+  time with those two;
+- what a fetch costs against a scanned document. That is the model's as it
+  is without the feature (`CostScanDoc`, which errs toward the index), and
+  it prices a group-wise plan just below a full scan at a first group of
+  46% of the collection. With 8200 documents, 3800 of them in the first
+  group with a body of 3 KB, that plan ran as fast as the full scan here
+  (5.5 against 5.6 ms in memory, 5.7 against 5.7 in a file; with bodies of
+  8 KB at 1.07 to 1.08 times its time) and took 1.15 to 1.40 times its
+  time on another machine. The price of a spilt key, set above what the
+  keys measured cost, can turn the plan to such a one from an index that
+  orders more of the sort but holds long keys: with a `tag` of 4.1 KB in
+  the 900 documents of that group's first `sub`, `Sort(g, sub, t).Limit(1)`
+  is planned on `(g, display)` at 16184.1, where `(g, sub, tag)`, at
+  17490.6 with its keys measured whole (`Explain` lists 16189.3, where the
+  measure stopped), fetches 900 documents for its 3800 and takes 3.7 ms
+  (3.8 in a file). With 800 such documents the plan is that index.
 
 ```
 G = entries in a group                 // groupScan

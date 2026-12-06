@@ -65,7 +65,8 @@ const (
 	// longer than their leaf holds (4.1 KB) and under 10 from 6 KB on. 15
 	// leaves a margin above that for a file and for another machine, and
 	// prices the longer keys at up to 1.9 times what they cost: the plan
-	// then stays a full scan where a group-wise one would be the faster.
+	// then stays a full scan, or takes another index, where a group-wise
+	// scan of this one would be the faster.
 	// Charged to a group-wise plan alone, for the keys its scan reads
 	// (groupKeyCost).
 	CostKeyPage = 15.0

@@ -346,11 +346,11 @@ const (
 	overflowBytes = leafBytes - 4
 	// keyWalk is the most keys the plan reads to measure a scan (scanSpill):
 	// every key of a scan that long, and of a longer one more than half as
-	// many, evenly spaced.
+	// many, evenly spaced within each of its bounds.
 	keyWalk = 1024
-	// keyLeaves is the most leaves that measure walks beyond the one it
-	// starts on, the scan's own: some hundred entries of the usual length
-	// lie in one.
+	// keyLeaves is the most leaves that measure walks beyond those it enters
+	// the scan's bounds on, the scan's own: some hundred entries of the
+	// usual length lie in one.
 	keyLeaves = 4 * keyWalk
 	// gallop is the first step of a probe's walk, and gallopGrow the factor
 	// the next ones grow by: most bounds and groups end within a few entries.
@@ -667,7 +667,7 @@ type groupStat struct {
 	keysRead  bool // keys answers keysFor
 	keysFor   float64
 	keys      float64 // groupKeyCost of a scan of keysFor entries
-	keysCut   bool    // keys is where the measure stopped: the keys cost that much at least
+	keysCut   bool    // keys is where the measure stopped, short of the scan's last entry
 	short     int     // the scan's first entries that were measured to hold no key that spills
 	padded    bool    // bounds is set
 	bounds    query.Bounds
@@ -710,10 +710,10 @@ func keyPrice(bytes float64) float64 { return bytes / overflowBytes * CostKeyPag
 // is gathered from its overflow pages into a copy: CostKeyPage for every
 // overflowBytes of its length. The keys are those the scan reads, measured
 // on the tree (scanSpill). most is what they may cost before the candidate
-// loses: the measure stops once they cost more, and the answer is then that
-// much at least where every key was read and none lay at a bound's long
-// edge, and an estimate otherwise (scanSpill). Keys their leaves hold whole
-// add nothing. The measure is kept for the scan length it was taken for, and one that read every key of
+// loses: the measure stops once they cost more, and the answer is then what
+// the keys it read cost, an estimate of the scan's: it reads rows entries,
+// which the scan may end short of, and it samples and miscounts as
+// scanSpill tells. Keys their leaves hold whole add nothing. The measure is kept for the scan length it was taken for, and one that read every key of
 // its scan and met no spilt one for every shorter scan: a seek and a scan of
 // one index mostly read the same.
 func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
@@ -738,10 +738,11 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // bytes of the keys among them that spill from their leaves, with the
 // entries it accounts for: fewer than n where the range ends first. It
 // reads every key of a scan of keyWalk entries; of a longer one it reads
-// one in every ceil(n / keyWalk), more than half that many, and rates a key
-// for as many entries, the last one read too. It stops once the keys cost
-// more than most (cut): what is compared is their price (keyPrice), the one
-// groupKeyCost returns, so keys that cost just most do not stop it.
+// one in every ceil(n / keyWalk), counted from each bound's first entry,
+// more than half that many, and rates a key for as many entries, the last
+// one read too. It stops once the keys cost more than most (cut): what is
+// compared is their price (keyPrice), the one groupKeyCost returns, so keys
+// that cost just most do not stop it.
 //
 // It reads the leaves the scan itself reads, and of the keys it walks it
 // measures what their leaves hold (KeyLocal). A bound is entered as the
@@ -752,9 +753,9 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // part and begins with it the key is counted with the scan's own, whichever
 // side of the edge it lies on: one outside the bound is taken for an entry
 // of the scan, and the measure ends that much short of what the scan reads
-// behind the edge. The walk has a budget of so many leaves beyond the one it
-// starts on: out of it, the entries behind are rated by those it read. The
-// plan's context ends it as it ends the probe.
+// behind the edge. The walk has a budget of so many leaves beyond those it
+// enters the bounds on: out of it, the entries behind are rated by those it
+// read. The plan's context ends it as it ends the probe.
 func scanSpill(params *PlanParams, idx *CBOIndex, n int, most float64, leaves int) (spilt float64, read int, cut bool) {
 	if params.Tx == nil || idx.Ns == nil || params.ctxErr != nil || n <= 0 {
 		return 0, 0, false
