@@ -242,8 +242,9 @@ btree's and read the long keys they compare whole:
 
 - it reads every key of a scan of up to 1024 entries (`keyWalk`), and of a
   longer scan every second key, or third, and so on (a step of the scan's
-  entries over 1024, rounded up): 513 to 1024 keys, each rated for a step
-  of entries, the last one too. The steps are counted within each range of
+  entries over 1024, rounded up): up to 1024 keys, more than 512 where the
+  scan's ranges hold the entries it is rated to read and the measure reads
+  them all, each rated for a step of entries, the last one too. The steps are counted within each range of
   the scan, from the range's first entry. A long key among short ones is
   then counted for its neighbours as well, or missed between two keys read,
   and the scan is charged for up to a step less one entries more than it
@@ -252,22 +253,27 @@ btree's and read the long keys they compare whole:
   (`keyLeaves`), and rates the entries behind them by those it read: keys
   that spill only behind them are not seen;
 - a spilt key is told from a bound's edge by the part its leaf holds (489
-  bytes at least, 487 where the pages carry a checksum), as the probe tells
-  it: where the edge is longer than that part and begins with it, the key
+  bytes at least on a page with no reserved bytes, 487 with a checksum,
+  fewer on an encrypted page), as the probe tells a key longer than a leaf.
+  One of a leaf or less the probe reads whole wherever it meets it; the
+  measure reads whole only the key a bound is entered at. Where the edge is longer than that part and begins with it, the key
   is counted with the scan's own, whichever side of the edge it lies on.
   The key behind a bound's end, which the scan reads whole to find that the
   bound has ended, is not among the entries the plan counts for the scan.
-  So under `g != v`, with `v` longer than a leaf, the measure takes every
-  key that holds `v` for an entry of the scan, which reads the first of
-  them, and of a forward scan it counts a key that goes on behind `v` in
-  both ranges. It ends as many keys short of what the scan reads behind
-  them: the price comes out above or below what the scan reads;
-- it stops once the keys cost more than the candidate has left against the
-  best plan. The cost `Explain` lists for a candidate that lost by its keys
-  is an estimate, above or below what its scan would cost: the measure
-  reads as many entries as the scan is rated to read, more than it runs
-  where a long key ended the probe before the limit's last row, it samples
-  a long scan, and it miscounts at such an edge. A candidate can lose by it
+  So under `g != v`, with `v` longer than a leaf, a measure that reads
+  every key takes each key that holds `v` for an entry of the scan, which
+  reads the first of them, and by the scan's direction it counts a key that
+  goes on behind `v` in one of the two ranges or in both. It ends that many
+  keys short of what the scan reads behind them: the price comes out above
+  or below what the scan reads;
+- it stops once the candidate, with the keys read so far, costs more than
+  the best plan: the sum the plan itself compares, so a candidate whose
+  measure stopped has lost, and one that ties is measured on. The cost
+  `Explain` lists for a candidate that lost by its keys is an estimate,
+  above or below what its scan would cost: the measure reads as many
+  entries as the plan rates the scan to read, which the scan may end short
+  of or run past, it samples a long scan, and it miscounts at such an
+  edge. A candidate can lose by it
   where the keys counted one by one would let it win.
 
 `CostKeyPage` is measured: with a group of documents that hold such keys
@@ -296,8 +302,10 @@ What the plan does not price can make the group-wise plan the slower one:
 
 - the length of the keys their leaves hold whole. A group-wise plan is
   priced below a full scan up to a first group of nearly half the
-  collection (46% of more than 500 documents; seven eighths of a smaller
-  one, whose full scan is priced at a fetch a document), and long keys make
+  collection or more (at `Limit(1)` with no filter, 46 to 47% of more than
+  500 documents and up to seven eighths of 500 or fewer, whose full scan is
+  priced at a fetch a document; a larger limit or a range on the index
+  raises the share), and long keys make
   its scan read more pages than the documents it saves. With a first group of 4900 documents in 12600, keys
   of 0.3 to 2 KB run at 1.0 to 1.2 times the full scan's time; keys of 3
   KB, one to a leaf, at 1.8 times in memory (7.7 against 13.6 ms) and at
@@ -318,7 +326,7 @@ What the plan does not price can make the group-wise plan the slower one:
 - what a fetch costs against a scanned document. That is the model's as it
   is without the feature (`CostScanDoc`, which errs toward the index), and
   it prices a group-wise plan just below a full scan at a first group of
-  46% of the collection. With 8200 documents, 3800 of them in the first
+  46% of the collection (`Limit(1)`, no filter). With 8200 documents, 3800 of them in the first
   group with a body of 3 KB, that plan ran as fast as the full scan here
   (5.5 against 5.6 ms in memory, 5.7 against 5.7 in a file; with bodies of
   8 KB at 1.07 to 1.08 times its time) and took 1.15 to 1.40 times its

@@ -345,7 +345,7 @@ const (
 	// bytes of its length (CostKeyPage), whatever pages it lies on.
 	overflowBytes = leafBytes - 4
 	// keyWalk is the most keys the plan reads to measure a scan (scanSpill):
-	// every key of a scan that long, and of a longer one more than half as
+	// every key of a scan that long, and of a longer one no more than that
 	// many, evenly spaced within each of its bounds.
 	keyWalk = 1024
 	// keyLeaves is the most leaves that measure walks beyond those it enters
@@ -667,7 +667,7 @@ type groupStat struct {
 	keysRead  bool // keys answers keysFor
 	keysFor   float64
 	keys      float64 // groupKeyCost of a scan of keysFor entries
-	keysCut   bool    // keys is where the measure stopped, short of the scan's last entry
+	keysCut   bool    // keys is where the measure stopped, short of keysFor entries
 	short     int     // the scan's first entries that were measured to hold no key that spills
 	padded    bool    // bounds is set
 	bounds    query.Bounds
@@ -715,11 +715,11 @@ func keyPrice(bytes float64) float64 { return float64(bytes / overflowBytes * Co
 // plan's it has to beat: the measure stops once the candidate costs more
 // with the keys read so far, and the answer is then what those keys cost, an
 // estimate of the scan's: it reads rows entries, which the scan may end
-// short of, and it samples and miscounts as scanSpill tells. Keys their
-// leaves hold whole add nothing. The measure is kept for the scan length it
-// was taken for, and one that read every key of its scan and met no spilt
-// one for every shorter scan: a seek and a scan of one index mostly read the
-// same.
+// short of or pass, and it samples and miscounts as scanSpill tells. Keys
+// their leaves hold whole add nothing. The measure is kept for the scan
+// length it was taken for, and one that read every key of its scan and met
+// no spilt one for every shorter scan: a seek and a scan of one index mostly
+// read the same.
 func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, cost, best float64) float64 {
 	st := p.groupStat(idx)
 	n := wholeRows(rows)
@@ -742,9 +742,10 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, cost, best float64) float
 // bytes of the keys among them that spill from their leaves, with the
 // entries it accounts for: fewer than n where the range ends first. It
 // reads every key of a scan of keyWalk entries; of a longer one it reads
-// one in every ceil(n / keyWalk), counted from each bound's first entry,
-// more than half that many, and rates a key for as many entries, the last
-// one read too. It stops once cost and the price of those keys (keyPrice)
+// one in every ceil(n / keyWalk), counted from each bound's first entry
+// (more than half of keyWalk keys where the bounds hold n entries and
+// nothing stops it), and rates a key for as many entries, the last one read
+// too. It stops once cost and the price of those keys (keyPrice)
 // come to more than best (cut): that is the sum the plan compares with best,
 // so a candidate whose measure stopped has lost, and one that ties with best
 // is measured on.
@@ -752,10 +753,11 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, cost, best float64) float
 // It reads the leaves the scan itself reads, and of the keys it walks it
 // measures what their leaves hold (KeyLocal). A bound is entered as the
 // probe enters it: by a seek where it has an edge, and the entry it lands on
-// read as the probe reads it (groupProbe.key). A spilt key is told from a bound's edge by the
-// part its leaf holds, as the probe tells it (cutWithin): one that begins as
-// the edge does is taken for held, so where the edge is longer than that
-// part and begins with it the key is counted with the scan's own, whichever
+// read as the probe reads it (groupProbe.key). A spilt key is told from a
+// bound's edge by the part its leaf holds, as the probe tells one longer
+// than a leaf (cutWithin): one that begins as the edge does is taken for
+// held, so where the edge is longer than that part and begins with it the
+// key is counted with the scan's own, whichever
 // side of the edge it lies on: one outside the bound is taken for an entry
 // of the scan, and the measure ends that much short of what the scan reads
 // behind the edge. The walk has a budget of so many leaves beyond those it

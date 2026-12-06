@@ -888,10 +888,10 @@ func TestGroupScan_KeyCostNotFused(t *testing.T) {
 	assert.Equal(t, 2, read)
 }
 
-// A bound at a long value: the measure counts the entries the scan reads,
-// and where the bound ends at that value, the spilt keys behind it that
-// begin as the value does, which what their leaves hold cannot tell from the
-// bound's edge. Of a scan that reads its range to the end it never counts
+// A bound at a long value: the measure counts the entries of the scan's
+// range, and where the bound ends at that value, the spilt keys behind it
+// that begin as the value does, which what their leaves hold cannot tell
+// from the bound's edge. Of a scan that reads its range to the end it never counts
 // fewer entries than the scan reads.
 func TestGroupScan_KeyCostAtALongEdge(t *testing.T) {
 	big := strings.Repeat("m", 5000)
