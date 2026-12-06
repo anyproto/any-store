@@ -180,7 +180,7 @@
       "btree.c:sqlite3BtreePayloadFetch",
       "btree.c:sqlite3BtreePayloadSize"
     ],
-    "note": "the part of the key its leaf holds, and the key's length; reads no overflow page"
+    "note": "the part of the key its leaf holds, and the key's length; reads no overflow page of the entry it stands on (a saved position is restored first, by a seek that compares whole keys)"
   },
   "btree.go:*Cursor.Last": {
     "sqlite": [

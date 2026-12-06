@@ -4560,8 +4560,10 @@ func (c *Cursor) Key() ([]byte, error) {
 
 // KeyLocal returns the part of the current key that its leaf holds, and the
 // key's length: the whole key unless it spills to an overflow chain, which
-// KeyLocal does not read. The slice points into the pinned page buffer and
-// is valid as long as Key's is.
+// KeyLocal does not read. A cursor whose position was saved is restored
+// first, by a seek that compares whole keys, a spilled one's overflow pages
+// included. The slice points into the pinned page buffer and is valid as
+// long as Key's is.
 // Matches sqlite3BtreePayloadFetch (btree.c:5428) with
 // sqlite3BtreePayloadSize (btree.c:4958).
 func (c *Cursor) KeyLocal() (local []byte, size int, err error) {

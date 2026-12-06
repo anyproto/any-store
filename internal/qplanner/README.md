@@ -119,34 +119,60 @@ the candidate is priced and run as it is without the feature, its rows
 sorted whole:
 
 - the query returns rows under a `Limit`: not a count, not an offset alone;
+- the plan is read outside a write transaction, or is a bulk write's own
+  (the query layer's part of the gate): a write through the reading
+  transaction can end the index's proof between two rows of an open
+  iterator, and a bulk write collects its ids before its first write;
 - the sort is made of standard fields (`StandardSort`), and each field of
   the matched run reads the document along the index field's own path;
 - the filter holds no filter of the caller's own and no `$text` or `$knn`
   clause, and the query has no primary-key bounds;
-- the index is proven to hold one entry per document (`ScalarProven`: the
-  query layer reads the proof for a partial match only when every other
-  condition holds), it is not sparse over a path through objects, a sparse
-  index holds every document the filter can match, and the
+- the index is proven to hold one entry per document
+  (`PlanParams.ScalarProof`: the plan reads the proof last, and only for a
+  candidate that may win), it is not sparse over a path through objects, a
+  sparse index holds every document the filter can match, and the
   candidate is neither a lookup of points nor the `[ordered]` second
   candidate of its index. Several points (a cover lookup among them) are
-  rated by the first of them, and one point that pins every grouping field
-  leaves one group, whose sort is the whole sort;
-- the candidate's bounds are one range or two, the pieces of a `$ne`: a scan
-  of more pays a seek for each, which the plan does not charge;
+  rated by the first of them. One point that pins every grouping field
+  leaves one group, and bounds that reach a field behind the grouping ones
+  lie inside one group each: their sort is the whole sort;
+- the candidate's bounds are one range or two (the pieces of a `$ne`, a range
+  under each of two `$in` values): a scan of more pays a seek for each, which
+  the plan does not charge;
 - the candidate's bounds carry the whole filter (`boundsCarryFilter`): every
-  field the filter names lies in the bound prefix, under a predicate whose
-  bounds are its exact image. Every entry the scan reads is then a row, and
-  the limit ends the scan where the plan locates it. A residual filter would
-  end it where the plan rates that residual to pass, and a field no index
-  rates is rated by a default.
+  key of the filter reads the document along the path of an index field of
+  the bound prefix, segment by segment (the literal key `"a.b"` is not the
+  path `a.b`), under a predicate whose bounds are its exact image. Every
+  entry the scan reads is then a row, and the limit ends the scan where the
+  plan locates it. A residual filter would end it where the plan rates that
+  residual to pass, and a field no index rates is rated by a default.
 
-Group-wise candidates are priced in a second round, after every other
-candidate. One whose scan could not cost less than the best of those even if
-it read only the entries the limit needs (or its whole range, when that is
-less) is not located: it reads neither its index nor its sketch, is listed
-at the default group size, and is never chosen. A query that another plan
-serves at least as cheaply pays the proof read and nothing else, and its
-plan is the one it has without the feature.
+Every candidate is first priced as it is without the feature: its rows
+sorted whole, with the chain and the proof it has there. A candidate inside
+the gate is then priced a second time, as a group-wise sort, against the
+best cost of that first round: the same index sorted whole is among them
+where its bounds make it a seek. `Explain` lists it as `IndexSeek(m)[group]`
+or `IndexScan(m)[group]`.
+
+A group-wise plan pays `CostGroupPlan` (16): what locating its scan costs
+the plan and sorting in groups costs the run, measured at about four
+fetched rows. Nearly all of it is the locating (`CostGroupLocate`, 15),
+which the plan pays whether or not the candidate is chosen. So the
+candidate is priced only where the most it could save repays both: where
+the entries the limit needs (or its whole range, when that is less), with
+`CostGroupPlan` and `CostGroupLocate`, cost less than the best of the first
+round. Otherwise neither its proof, its sketch nor its index is read, and
+it is not listed. Its proof is read then, with one more check
+(`groupProven`): predicates on one field that exclude one another leave the
+bounds one predicate's and the others a residual, and such a candidate is
+none. One that is priced is a candidate only when its scan ends before its
+range does (`early` in `groupScan`): a range the probe reads to its end as
+one group, and a range the limit does not fill, are read whole and sorted
+whole. A group too long to count (1024 entries) is sized by the sketch, and
+its range is taken to go on behind it where it is rated to hold more. A
+query that a plan of the first round serves at least as cheaply has the
+plan it has without the feature; its report lists the `[group]` candidates
+that were priced, beside the others.
 
 ```
 G = entries in a group                 // groupScan
@@ -157,12 +183,16 @@ S = entries read until the finished groups hold (LIMIT + OFFSET) / scanSel
   = Population                                      when the sketch rates the range to hold no more
 SortCost = (rows / g) × boundedSortCost(g, TopK) + min(g, TopK) × CostMaterialize
            // rows and g: the entries of S and of G that pass the residual
+Cost = seeks + (S − 1) × (CostDocFetch + CostFilter) + CostSeqRead + SortCost + CostGroupPlan
+           // the entry that ends the scan is read and not fetched
 ```
 `G` is 1 for a unique full key, and otherwise the sketch's size-biased mean group
 (`IndexSketch.GroupProfile`: the second frequency moment over the entry
 count, which stays accurate once values outnumber buckets). Without a sketch
 it is SQLite's default for an index with no statistics (10 rows for the
-first column, one fewer per column down to 5).
+first column, one fewer per column down to 5). The profile is a pass over
+the level's buckets, read only for a need the probe does not count to its
+end: what the probe counted is priced as counted.
 
 A LIMIT reads the groups at the scan's entry side, not average ones, so
 the entry that holds the limit's last row is located on the index tree
@@ -173,7 +203,7 @@ steps that grow from 4, and the group it lands in is read to its end. The
 index holds one entry per document, so the entry that far in is the row
 that far in. A whole index, or the range of one point, that the sketch
 rates to hold no more entries than the limit needs is read whole wherever
-its groups end: nothing is located for it. The scan
+its groups end: nothing is located for it, and it is sorted whole. The scan
 ends there too: the row that fills the limit arms the
 `GroupStop` above the scan, and the first entry of another group is read
 and not fetched. A field most documents lack is then priced right in both
@@ -218,8 +248,9 @@ rest priced from the sketch: whole groups of `RestG`, the mean group without
 the fullest bucket, plus that bucket whole unless the located group falls in
 it; `G` is then the located group or `RestG`. The heaviest group may begin
 right where the count ended, and a scan priced without it would fetch it at
-random where a full scan reads the collection in sequence. One group that
-holds every row never beats the full scan.
+random where a full scan reads the collection in sequence. A group the
+probe read to its end with no entry of the range behind it is the last one:
+the scan reads its range whole, and the candidate is not one.
 
 ---
 
