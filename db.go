@@ -428,8 +428,9 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 	// Bring range indexes older releases built up to the current format
 	// before any handle exists (see upgradeIndexFormats); a settled file
 	// skips the catalog walk. Runs with the recovery controller started: its
-	// writes arm the dirty sentinel like any other. Only a cancelled ctx
-	// or a busy database fails here.
+	// writes arm the dirty sentinel like any other. What fails here is
+	// what says nothing about the file: a ctx that ended, a busy database,
+	// a read or a write that failed.
 	if err = ds.upgradeIndexFormats(ctx); err != nil {
 		if ds.recoveryController != nil {
 			_ = ds.recoveryController.Stop()

@@ -871,3 +871,109 @@ func TestIndexFormat_BusyRebuildFailsOpen(t *testing.T) {
 	assertRebuilt(t, coll, "dotted")
 	assertSettled(t, fx)
 }
+
+// legacyRebuiltByNextOpen opens the legacy fixture again, with nothing in
+// the way, and checks that this Open brought the named indexes to the
+// current format.
+func legacyRebuiltByNextOpen(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	fx := newFixturePath(t, dir)
+	coll, err := fx.OpenCollection(ctx, "test")
+	require.NoError(t, err)
+	for _, name := range names {
+		assertRebuilt(t, coll, name)
+	}
+	require.NoError(t, fx.Close())
+}
+
+// A rebuild whose write transaction cannot begin because the WAL protocol
+// gave up (a writer stalled between its two header copies for the whole
+// retry budget) fails the Open with ErrProtocol: it says nothing about the
+// file, and the index it left outdated must not be written through.
+func TestIndexFormat_ProtocolErrorFailsOpen(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process tears its header")
+	}
+	dir := legacyFixture(t)
+	path := filepath.Join(dir, "any-store-test.db")
+	defer btree.SetTestWalRetrySleep(func(time.Duration) {})()
+
+	stalled := false
+	btree.SetTestBeforeBeginWriteHook(func(s btree.TestSeam) {
+		if s.Path() != path || stalled {
+			return
+		}
+		// From the first rebuild's write begin on: the header is torn and
+		// the write lock taken, as while a writer is between its copies.
+		stalled = true
+		s.SetBusyTimeout(50 * time.Millisecond)
+		_, err := s.Lock("write")
+		require.NoError(t, err)
+		s.TearHeader()
+	})
+	defer btree.SetTestBeforeBeginWriteHook(nil)
+	d, err := Open(ctx, path, nil)
+	if err == nil {
+		_ = d.Close()
+	}
+	require.True(t, stalled, "setup: no rebuild began a write")
+	require.ErrorIs(t, err, btree.ErrProtocol, "an open whose index rebuild could not begin")
+
+	btree.SetTestBeforeBeginWriteHook(nil)
+	legacyRebuiltByNextOpen(t, dir, "sparse", "dotted")
+}
+
+// endingCtx ends right after its Err has been asked endAt times and
+// answered "not yet": the caller that asked goes on, and whatever it does
+// next with the ctx finds it ended.
+type endingCtx struct {
+	context.Context
+	cancel context.CancelFunc
+	asked  int
+	endAt  int // -1: never
+}
+
+func (c *endingCtx) Err() error {
+	err := c.Context.Err()
+	if c.asked++; c.asked-1 == c.endAt {
+		c.cancel()
+	}
+	return err
+}
+
+// A ctx that ends at any point of the Open of a file with outdated indexes
+// either fails the Open with the ctx's error or ended too late to matter:
+// the Open never returns a handle over an index it left outdated. The point
+// between the upgrade's own check of the ctx and the last rebuild's write
+// begin used to: that begin's failure was dropped.
+func TestIndexFormat_CtxEndingNeverLeavesAnOutdatedIndex(t *testing.T) {
+	skipIfInMemory(t, "the index format stamp is written and the database reopened")
+	run := func(t *testing.T, endAt int) (asked int) {
+		dir := legacyFixture(t)
+		path := filepath.Join(dir, "any-store-test.db")
+		inner, cancel := context.WithCancel(ctx)
+		defer cancel()
+		ectx := &endingCtx{Context: inner, cancel: cancel, endAt: endAt}
+		d, err := Open(ectx, path, nil)
+		if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+			return ectx.asked
+		}
+		defer func() { require.NoError(t, d.Close()) }()
+		// Read through the handle the Open returned: another Open would
+		// rebuild what this one left.
+		coll, err := d.OpenCollection(ctx, "test")
+		require.NoError(t, err)
+		for _, name := range []string{"sparse", "dotted"} {
+			require.Equal(t, indexFormatVersion, readIndexFormat(t, coll.(*collection), name),
+				"the Open returned a handle and left index %q outdated", name)
+		}
+		return ectx.asked
+	}
+	total := run(t, -1)
+	require.NotZero(t, total, "the Open never asked its ctx")
+	for n := 0; n < total; n++ {
+		t.Run(fmt.Sprintf("ctx ends after question %d of %d", n, total), func(t *testing.T) { run(t, n) })
+	}
+}

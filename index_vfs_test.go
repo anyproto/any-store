@@ -276,3 +276,48 @@ func TestReadFault_MultiKeyFlag(t *testing.T) {
 	})
 	require.NotZero(t, flagReads, "no run failed the read of the multikey flag")
 }
+
+// A read of the database file that fails during the Open of a file with
+// outdated indexes (the catalog walk, a rebuild) fails the Open with the
+// read's error, or was none of the upgrade's business: the Open never
+// returns a handle over an index it left outdated because a read failed.
+// A failed read says nothing about the file; only its damage is left alone.
+func TestReadFault_OpenWithOutdatedIndexes(t *testing.T) {
+	dir := legacyFixture(t)
+	image, err := os.ReadFile(filepath.Join(dir, "any-store-test.db"))
+	require.NoError(t, err)
+	run := func(t *testing.T, failAt int64) int64 {
+		rf := &readFaults{path: filepath.Join(t.TempDir(), "copy.db"), failAt: failAt, err: errInjectedRead}
+		require.NoError(t, os.WriteFile(rf.path, image, 0o600))
+		SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil || name != rf.path {
+				return f, err
+			}
+			return &readFaultFile{File: f, rf: rf}, nil
+		}})
+		defer ResetVFS()
+		var d DB
+		err := rf.during(func() (err error) {
+			d, err = Open(ctx, rf.path, nil)
+			return err
+		})
+		if err != nil {
+			require.ErrorIs(t, err, errInjectedRead)
+			return rf.reads.Load()
+		}
+		defer func() { require.NoError(t, d.Close()) }()
+		coll, err := d.OpenCollection(ctx, "test")
+		require.NoError(t, err)
+		for _, name := range []string{"sparse", "dotted"} {
+			require.Equal(t, indexFormatVersion, readIndexFormat(t, coll.(*collection), name),
+				"the Open returned a handle and left index %q outdated", name)
+		}
+		return rf.reads.Load()
+	}
+	total := run(t, -1)
+	require.NotZero(t, total, "the Open read no page")
+	for n := int64(0); n < total; n++ {
+		t.Run(fmt.Sprintf("read %d of %d", n, total), func(t *testing.T) { run(t, n) })
+	}
+}

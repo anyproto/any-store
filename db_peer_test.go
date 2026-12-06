@@ -7,6 +7,7 @@ package anystore
 // process (re-exec, see changePeer).
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -14,10 +15,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/internal/btree"
 )
 
 // A sketch left dirty by a rolled-back transaction is not this
@@ -113,4 +116,59 @@ func TestOpen_BesidePeerWriteTransaction(t *testing.T) {
 	n, err := coll.Count(ctx)
 	require.NoError(t, err)
 	require.Equal(t, 3, n)
+}
+
+// Another process finishes the index-format upgrade after this open has
+// read the catalog, and then holds the write lock for something else. This
+// open's rebuild cannot begin, but there is nothing left to rebuild: it
+// reads the settled record again and succeeds, where the busy error would
+// have reported work that is done.
+func TestOpen_UpgradeFinishedByBusyPeer(t *testing.T) {
+	if changePeer(t) {
+		return
+	}
+	dir := legacyFixture(t)
+	path := filepath.Join(dir, "any-store-test.db")
+	stop := filepath.Join(t.TempDir(), "stop")
+
+	testHookAfterBtreeOpen = func(bdb *btree.DB) {
+		bdb.TestSeam().SetBusyTimeout(100 * time.Millisecond)
+	}
+	defer func() { testHookAfterBtreeOpen = nil }()
+	var peer *exec.Cmd
+	var peerOut bytes.Buffer
+	btree.SetTestBeforeBeginWriteHook(func(s btree.TestSeam) {
+		if s.Path() != path || peer != nil {
+			return
+		}
+		// This open has listed the outdated indexes and is about to
+		// rebuild the first. The peer opens (and upgrades), then holds a
+		// write transaction.
+		peer = exec.Command(os.Args[0], "-test.run=^TestOpen_UpgradeFinishedByBusyPeer$", "-test.timeout=60s")
+		peer.Env = append(os.Environ(), changePeerEnv+"="+path, changePeerHoldEnv+"="+stop)
+		peer.Stdout, peer.Stderr = &peerOut, &peerOut
+		require.NoError(t, peer.Start())
+		for i := 0; i < 3000; i++ {
+			if _, err := os.Stat(stop + ".held"); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Error("the peer never held its write transaction")
+	})
+	defer btree.SetTestBeforeBeginWriteHook(nil)
+
+	d, err := Open(ctx, path, nil)
+	btree.SetTestBeforeBeginWriteHook(nil)
+	require.NotNil(t, peer, "setup: no rebuild began a write")
+	defer func() {
+		_ = os.WriteFile(stop, nil, 0o644)
+		require.NoError(t, peer.Wait(), "peer:\n%s", peerOut.String())
+	}()
+	require.NoError(t, err, "an open beside a peer that finished the upgrade and holds the write lock")
+	defer func() { _ = d.Close() }()
+	coll, err := d.OpenCollection(ctx, "test")
+	require.NoError(t, err)
+	assertRebuilt(t, coll, "sparse")
+	assertRebuilt(t, coll, "dotted")
 }

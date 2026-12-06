@@ -211,8 +211,7 @@ func dropFormatSettled(dst *btree.DB) error {
 // rebuildDefeatedByData reports whether a rebuild failed on the documents
 // themselves, so that retrying at the next Open cannot succeed: a unique
 // index the current format finds duplicate, or a document this release
-// rejects. Any other failure (a page that fails its integrity check, I/O)
-// is left for the next Open to retry.
+// rejects. Any other failure is not the data's: see upgradeIndexFormats.
 func rebuildDefeatedByData(err error) bool {
 	return errors.Is(err, ErrUniqueConstraint) || errors.Is(err, ErrDocWithoutId) || errors.Is(err, ErrArrayPrimaryKey)
 }
@@ -263,20 +262,31 @@ func (db *db) outdatedIndexes(tx *btree.ReadTx, collName string) ([]IndexInfo, e
 // recreated or the format changes again (a successful rebuild under any
 // format clears the mark).
 //
-// The file's state does not fail the Open, which must succeed on a file
-// whose damage only a later operation reports (a corrupt page under a
-// collection): a catalog the read pass cannot read is left alone, and a
-// rebuild that fails on what it reads, for another reason than its data, is
-// left for the next Open. An outdated index is never planned.
+// Two outcomes of the upgrade leave an index outdated and let the Open
+// succeed, and both are the file's own state:
 //
-// Two things stop the upgrade, and then the Open, with their error: a
-// cancelled ctx, and a busy database (another process holds the write lock
-// past the busy timeout, or is rebuilding the wal-index). A busy rebuild
-// says nothing about the file, and the caller can open again; a handle
-// returned over an index left in an old format would probe that index for
-// uniqueness on every insert, and the old format may lack the entries the
-// probe needs (a sparse unique index that omitted explicit nulls). SQLite
-// returns a failed lock to the caller in the same way (wal.c:3715-3717).
+//   - Damage. The Open must succeed on a file whose damage only a later
+//     operation reports (a corrupt page under a collection): a catalog the
+//     read pass cannot read, and a rebuild that meets a damaged page or a
+//     record that does not decode, are left alone (upgradeLeavesAlone).
+//   - Data that defeats the rebuild: the quarantine above.
+//
+// Every other failure stops the upgrade and fails the Open with its error:
+// a transaction that could not begin (a busy database, ErrProtocol, a ctx
+// that ended), a read or a write that failed (I/O, the wal-index could not
+// be mapped), a quarantine that could not be recorded. None of them says
+// anything about the file, the caller can open again, and a handle returned
+// over an index left in an old format would probe that index for uniqueness
+// on every insert, where the old format may lack the entries the probe needs
+// (a sparse unique index that omitted explicit nulls). SQLite fails a schema
+// load on any error and loads again for the next statement
+// (sqlite3InitOne, prepare.c:262-265, 423), and returns a failed lock to the
+// caller (wal.c:3715-3717).
+//
+// A busy database is first asked whether the work is still there: another
+// process may have finished the whole upgrade and gone on to hold the write
+// lock for something else. If the settled record is current in a fresh
+// snapshot (formatSettledNow), there is nothing left to do.
 //
 // The settled record is written only when the pass settled the whole
 // catalog it read: every collection was read, every rebuild committed or was
@@ -307,6 +317,9 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 		for _, name := range names {
 			outdated, err := db.outdatedIndexes(tx, name)
 			if err != nil {
+				if !upgradeLeavesAlone(err) {
+					return err
+				}
 				settled = false
 				continue
 			}
@@ -317,13 +330,10 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 		return nil
 	})
 	if err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return cerr
+		if upgradeLeavesAlone(err) {
+			return nil
 		}
-		if isBusyErr(err) {
-			return err
-		}
-		return nil
+		return err
 	}
 	if stamped {
 		return nil
@@ -350,15 +360,24 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 				cookie++
 			}
 		case rebuildDefeatedByData(rebuildErr):
-			if db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
+			err = db.doWriteTx(ctx, func(tx *btree.WriteTx) error {
 				return db.quarantineIndex(tx, w.coll, w.index)
-			}) != nil {
+			})
+			if err != nil {
+				if !upgradeLeavesAlone(err) {
+					return err
+				}
 				settled = false
 			}
+		case upgradeLeavesAlone(err):
+			settled = false
 		case isBusyErr(err):
+			if db.formatSettledNow(ctx) {
+				return nil
+			}
 			return err
 		default:
-			settled = false
+			return err
 		}
 	}
 	if !settled {
@@ -372,6 +391,27 @@ func (db *db) upgradeIndexFormats(ctx context.Context) error {
 		return db.writeFormatSettled(tx, cookie)
 	})
 	return nil
+}
+
+// upgradeLeavesAlone reports whether a failure of the open-time upgrade is
+// the file's own damage, which the upgrade leaves for the operation that
+// meets it to report: a page or a structure that is corrupt, or a catalog
+// record that was read and does not decode.
+func upgradeLeavesAlone(err error) bool {
+	var undecoded *recordDecodeError
+	return errors.Is(err, ErrCorrupt) || errors.As(err, &undecoded)
+}
+
+// formatSettledNow reports whether the settled record is current at a fresh
+// snapshot: the catalog as it is now holds no range index left to rebuild.
+// A read that fails reports false.
+func (db *db) formatSettledNow(ctx context.Context) (settled bool) {
+	_ = db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+		format, at, ok, err := db.readFormatSettled(tx)
+		settled = err == nil && ok && format == indexFormatVersion && at == tx.SnapshotSchemaCookie()
+		return nil
+	})
+	return settled
 }
 
 // rebuildOutdatedIndex rebuilds one range index through the write tx if the
