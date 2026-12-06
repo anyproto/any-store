@@ -701,31 +701,35 @@ func (p *PlanParams) groupStat(idx *CBOIndex) *groupStat {
 }
 
 // keyPrice is what a scan pays for so many bytes of the keys that spill from
-// their leaves.
-func keyPrice(bytes float64) float64 { return bytes / overflowBytes * CostKeyPage }
+// their leaves. The conversion rounds it before it is added to a cost, which
+// keeps the product out of a fused multiply-add: the measure and the plan
+// add the same price.
+func keyPrice(bytes float64) float64 { return float64(bytes / overflowBytes * CostKeyPage) }
 
 // groupKeyCost is what the keys that spill from their leaves add to a
 // group-wise scan of the candidate that reads rows entries. A scan reads
 // every key whole, the document's id being its last field, and a spilt key
 // is gathered from its overflow pages into a copy: CostKeyPage for every
 // overflowBytes of its length. The keys are those the scan reads, measured
-// on the tree (scanSpill). most is what they may cost before the candidate
-// loses: the measure stops once they cost more, and the answer is then what
-// the keys it read cost, an estimate of the scan's: it reads rows entries,
-// which the scan may end short of, and it samples and miscounts as
-// scanSpill tells. Keys their leaves hold whole add nothing. The measure is kept for the scan length it was taken for, and one that read every key of
-// its scan and met no spilt one for every shorter scan: a seek and a scan of
-// one index mostly read the same.
-func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
+// on the tree (scanSpill). cost is the candidate's without them and best the
+// plan's it has to beat: the measure stops once the candidate costs more
+// with the keys read so far, and the answer is then what those keys cost, an
+// estimate of the scan's: it reads rows entries, which the scan may end
+// short of, and it samples and miscounts as scanSpill tells. Keys their
+// leaves hold whole add nothing. The measure is kept for the scan length it
+// was taken for, and one that read every key of its scan and met no spilt
+// one for every shorter scan: a seek and a scan of one index mostly read the
+// same.
+func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, cost, best float64) float64 {
 	st := p.groupStat(idx)
 	n := wholeRows(rows)
-	if st.keysRead && st.keysFor == rows && (!st.keysCut || st.keys > most) {
+	if st.keysRead && st.keysFor == rows && (!st.keysCut || cost+st.keys > best) {
 		return st.keys
 	}
 	if n <= st.short {
 		return 0
 	}
-	spilt, read, cut := scanSpill(p, idx, n, most, keyLeaves)
+	spilt, read, cut := scanSpill(p, idx, n, cost, best, keyLeaves)
 	st.keysRead, st.keysFor, st.keys, st.keysCut = true, rows, keyPrice(spilt), cut
 	if spilt == 0 && n <= keyWalk {
 		st.short = max(st.short, read)
@@ -740,9 +744,10 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // reads every key of a scan of keyWalk entries; of a longer one it reads
 // one in every ceil(n / keyWalk), counted from each bound's first entry,
 // more than half that many, and rates a key for as many entries, the last
-// one read too. It stops once the keys cost more than most (cut): what is
-// compared is their price (keyPrice), the one groupKeyCost returns, so keys
-// that cost just most do not stop it.
+// one read too. It stops once cost and the price of those keys (keyPrice)
+// come to more than best (cut): that is the sum the plan compares with best,
+// so a candidate whose measure stopped has lost, and one that ties with best
+// is measured on.
 //
 // It reads the leaves the scan itself reads, and of the keys it walks it
 // measures what their leaves hold (KeyLocal). A bound is entered as the
@@ -756,7 +761,7 @@ func (p *PlanParams) groupKeyCost(idx *CBOIndex, rows, most float64) float64 {
 // behind the edge. The walk has a budget of so many leaves beyond those it
 // enters the bounds on: out of it, the entries behind are rated by those it
 // read. The plan's context ends it as it ends the probe.
-func scanSpill(params *PlanParams, idx *CBOIndex, n int, most float64, leaves int) (spilt float64, read int, cut bool) {
+func scanSpill(params *PlanParams, idx *CBOIndex, n int, cost, best float64, leaves int) (spilt float64, read int, cut bool) {
 	if params.Tx == nil || idx.Ns == nil || params.ctxErr != nil || n <= 0 {
 		return 0, 0, false
 	}
@@ -815,7 +820,7 @@ walk:
 			if read += stride; read >= n {
 				return spilt, n, false
 			}
-			if keyPrice(spilt) > most {
+			if cost+keyPrice(spilt) > best {
 				return spilt, read, true
 			}
 			switch {

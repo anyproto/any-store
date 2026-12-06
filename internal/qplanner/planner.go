@@ -833,7 +833,7 @@ func buildPlan(params *PlanParams) *Plan {
 				// weighed against its own index sorted whole: that plan
 				// reads every key this one reads, and is not charged for
 				// them.
-				spill = params.groupKeyCost(idx, keyRows, bestCost-seekCost)
+				spill = params.groupKeyCost(idx, keyRows, seekCost, bestCost)
 				seekCost += spill
 			}
 
@@ -990,7 +990,7 @@ func buildPlan(params *PlanParams) *Plan {
 				if grouped && scanWins(idx, scanCost) && (bestIndex != idx || bestGrouped) {
 					// As in Plan B: the keys are measured where they can
 					// decide.
-					spill = params.groupKeyCost(idx, keyRows, bestCost-scanCost)
+					spill = params.groupKeyCost(idx, keyRows, scanCost, bestCost)
 					scanCost += spill
 				}
 

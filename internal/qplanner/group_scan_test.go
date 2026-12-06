@@ -582,52 +582,52 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	rows, _, early := groupScan(params, idx, 1, 259)
 	require.True(t, early)
 	require.Equal(t, 257.0, rows)
-	assert.InDelta(t, 60*key, params.groupKeyCost(idx, rows, all), 1e-6)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, rows, 0, all), 1e-6)
 	// A scan that ends among the long keys pays for those it reads, and one
 	// that ends before them for none.
-	assert.InDelta(t, 20*key, params.groupKeyCost(idx, 120, all), 1e-6)
-	assert.Zero(t, params.groupKeyCost(idx, 100, all))
+	assert.InDelta(t, 20*key, params.groupKeyCost(idx, 120, 0, all), 1e-6)
+	assert.Zero(t, params.groupKeyCost(idx, 100, 0, all))
 	// What was measured answers a shorter scan, and the same one again.
 	assert.Zero(t, testing.AllocsPerRun(10, func() {
-		if params.groupKeyCost(idx, 60, all) != 0 || params.groupKeyCost(idx, 100, all) != 0 {
+		if params.groupKeyCost(idx, 60, 0, all) != 0 || params.groupKeyCost(idx, 100, 0, all) != 0 {
 			t.Error("the first 100 entries hold no long key")
 		}
 	}))
-	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, all), 1e-6)
-	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, all) }))
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, 0, all), 1e-6)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 0, all) }))
 	// The measure stops once the keys cost more than the candidate can pay,
 	// and is taken again for one that can pay more.
 	params, idx = mk("a")
-	assert.InDelta(t, 6*key, params.groupKeyCost(idx, 257, 5.5*key), 1e-6)
-	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 5.8*key) }))
-	assert.InDelta(t, 31*key, params.groupKeyCost(idx, 257, 30.5*key), 1e-6)
-	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, all), 1e-6)
+	assert.InDelta(t, 6*key, params.groupKeyCost(idx, 257, 0, 5.5*key), 1e-6)
+	assert.Zero(t, testing.AllocsPerRun(10, func() { params.groupKeyCost(idx, 257, 0, 5.8*key) }))
+	assert.InDelta(t, 31*key, params.groupKeyCost(idx, 257, 0, 30.5*key), 1e-6)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 257, 0, all), 1e-6)
 	// Backwards the scan meets them from the other side: three single
 	// values, 96 short keys of the group, then the long ones.
 	params, idx = mk("-a")
-	assert.Zero(t, params.groupKeyCost(idx, 99, all))
-	assert.InDelta(t, 10*key, params.groupKeyCost(idx, 109, all), 1e-6)
+	assert.Zero(t, params.groupKeyCost(idx, 99, 0, all))
+	assert.InDelta(t, 10*key, params.groupKeyCost(idx, 109, 0, all), 1e-6)
 	// Within bounds the scan reads its range and no more: one bound, and
 	// two that a scan walks one after the other.
 	params, idx = mk("a")
 	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$gte":0,"$lt":1}}`)), 1
-	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 400, all), 1e-6)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 400, 0, all), 1e-6)
 	params, idx = mk("a")
 	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$ne":1}}`)), 1
-	assert.InDelta(t, 30*key, params.groupKeyCost(idx, 130, all), 1e-6)
-	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 258, all), 1e-6)
+	assert.InDelta(t, 30*key, params.groupKeyCost(idx, 130, 0, all), 1e-6)
+	assert.InDelta(t, 60*key, params.groupKeyCost(idx, 258, 0, all), 1e-6)
 	// Backwards the later bound is walked first, and a bound ends the
 	// measure where it ends the scan.
 	params, idx = mk("-a")
 	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$ne":1}}`)), 1
-	assert.InDelta(t, 10*key, params.groupKeyCost(idx, 108, all), 1e-6)
+	assert.InDelta(t, 10*key, params.groupKeyCost(idx, 108, 0, all), 1e-6)
 	params, idx = mk("-a")
 	idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$gt":0}}`)), 1
-	assert.Zero(t, params.groupKeyCost(idx, 110, all))
+	assert.Zero(t, params.groupKeyCost(idx, 110, 0, all))
 	// Without the tree nothing is measured.
 	params, idx = mk("a")
 	params.Tx = nil
-	assert.Zero(t, params.groupKeyCost(idx, 257, all))
+	assert.Zero(t, params.groupKeyCost(idx, 257, 0, all))
 
 	// The plan's report carries the price of the keys.
 	params = &PlanParams{Tx: rtx, Filter: query.All{}, Sorter: query.MustParseSort("a", "name"), Limit: 1, TotalDocs: 20000,
@@ -657,26 +657,26 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	params, idx = &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")},
 		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 	key = float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), fmt.Sprintf("b%s%05d", spilt, 0)))) / overflowBytes * CostKeyPage
-	assert.Zero(t, params.groupKeyCost(idx, keyWalk, all))
-	assert.InDelta(t, 100*key, params.groupKeyCost(idx, 1225, all), 1e-6)
-	assert.InDelta(t, 900*key, params.groupKeyCost(idx, 2200, all), 1e-6)
+	assert.Zero(t, params.groupKeyCost(idx, keyWalk, 0, all))
+	assert.InDelta(t, 100*key, params.groupKeyCost(idx, 1225, 0, all), 1e-6)
+	assert.InDelta(t, 900*key, params.groupKeyCost(idx, 2200, 0, all), 1e-6)
 	// It stops there as well where the keys cost too much: the fourth key
 	// read stands for three.
 	params.groupStats = nil
-	assert.InDelta(t, 12*key, params.groupKeyCost(idx, 2200, 10*key), 1e-6)
+	assert.InDelta(t, 12*key, params.groupKeyCost(idx, 2200, 0, 10*key), 1e-6)
 	// Backwards: 175 short keys, the 900 long ones, 25 short ones, every
 	// second key read.
 	back := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("-a", "name")}
-	assert.InDelta(t, 900*key, back.groupKeyCost(idx, 1100, all), 2*key)
+	assert.InDelta(t, 900*key, back.groupKeyCost(idx, 1100, 0, all), 2*key)
 
 	// The measure walks so many leaves and rates the entries behind them by
 	// those it read: here none of the first leaves holds a long key.
 	params.groupStats = nil
-	got, read, cut := scanSpill(params, idx, 2200, all, 4)
+	got, read, cut := scanSpill(params, idx, 2200, 0, all, 4)
 	assert.Zero(t, got)
 	assert.Equal(t, 2200, read)
 	assert.False(t, cut)
-	got, read, _ = scanSpill(params, idx, 2200, all, keyLeaves)
+	got, read, _ = scanSpill(params, idx, 2200, 0, all, keyLeaves)
 	assert.InDelta(t, 900*key, got/overflowBytes*CostKeyPage, 1e-6)
 	assert.Equal(t, 2200, read)
 	// And here every one does: some eight of these keys lie in a leaf.
@@ -685,11 +685,11 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	})
 	params, idx = &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")},
 		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
-	got, read, _ = scanSpill(params, idx, 600, all, 16)
+	got, read, _ = scanSpill(params, idx, 600, 0, all, 16)
 	assert.InDelta(t, 600*key, got/overflowBytes*CostKeyPage, 1e-6)
 	assert.Equal(t, 600, read)
 	// A range that ends first is all the measure accounts for.
-	_, read, _ = scanSpill(params, idx, 5000, all, keyLeaves)
+	_, read, _ = scanSpill(params, idx, 5000, 0, all, keyLeaves)
 	assert.Equal(t, 600, read)
 
 	// A sample that met no long key says nothing of the keys between those
@@ -702,8 +702,8 @@ func TestGroupScan_KeyCost(t *testing.T) {
 	})
 	params, idx = &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")},
 		&CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
-	assert.Zero(t, params.groupKeyCost(idx, 1200, all))
-	assert.InDelta(t, key, params.groupKeyCost(idx, 600, all), 0.1)
+	assert.Zero(t, params.groupKeyCost(idx, 1200, 0, all))
+	assert.InDelta(t, key, params.groupKeyCost(idx, 600, 0, all), 0.1)
 }
 
 // Keys that cost just what the candidate can pay do not stop the measure:
@@ -719,11 +719,173 @@ func TestGroupScan_KeyCostAtTheBudget(t *testing.T) {
 	size := float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), id(0))))
 	most := keyPrice(9 * size)
 	require.Less(t, most/CostKeyPage*overflowBytes, 9*size)
-	got, read, cut := scanSpill(params, idx, 13, most, keyLeaves)
+	got, read, cut := scanSpill(params, idx, 13, 0, most, keyLeaves)
 	assert.True(t, cut)
 	assert.Equal(t, 10, read)
 	assert.Equal(t, 10*size, got)
-	assert.Equal(t, keyPrice(10*size), params.groupKeyCost(idx, 13, most))
+	assert.Equal(t, keyPrice(10*size), params.groupKeyCost(idx, 13, 0, most))
+
+	// The candidate's cost and its keys are compared with the best plan's as
+	// the plan adds them. A first key that rounds the sum to a tie is over
+	// what the subtraction leaves the candidate, and the plan may award the
+	// tie: the measure goes on to the key that loses it. The price is the
+	// one the plan is handed, which no sum fuses with.
+	one := (&PlanParams{Tx: rtx, Sorter: params.Sorter}).groupKeyCost(idx, 13, 0, 0)
+	require.Equal(t, keyPrice(size), one)
+	cost, best := 0.0, 0.0
+	for c := 47.0; c < 48; c += 1.0 / 512 {
+		sum := c + one
+		if sum-c >= one {
+			continue
+		}
+		cost, best = c, sum
+		got, read, cut = scanSpill(params, idx, 13, cost, best, keyLeaves)
+		require.True(t, cut && read == 2 && got == 2*size, "cost %v: read %d", cost, read)
+	}
+	require.NotZero(t, cost)
+	fresh := &PlanParams{Tx: rtx, Sorter: params.Sorter}
+	keys := fresh.groupKeyCost(idx, 13, cost, best)
+	assert.Equal(t, keyPrice(2*size), keys)
+	assert.Greater(t, cost+keys, best)
+	// The measure is kept while the candidate still loses by it, and taken
+	// again where it stopped at a price the candidate now ties with.
+	assert.Equal(t, keys, fresh.groupKeyCost(idx, 13, cost, best))
+	assert.Equal(t, keyPrice(13*size), fresh.groupKeyCost(idx, 13, 0, math.Inf(1)))
+	fresh = &PlanParams{Tx: rtx, Sorter: params.Sorter}
+	assert.Equal(t, one, fresh.groupKeyCost(idx, 13, 0, one/2))
+	assert.Equal(t, keys, fresh.groupKeyCost(idx, 13, cost, best))
+}
+
+// A candidate whose first spilt key brings it level with the best plan, a
+// tie the plan awards it, while what the subtraction of its cost leaves it is
+// under that key's price: its measure goes on to the longer key behind the
+// first group, and the plan keeps the other.
+func TestBuildPlan_PartialSort_KeysAtATie(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "tie.db"), btree.Options{PageSize: 4096, CacheSize: 128, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	// Eight documents to a value of a. first is the length of the first
+	// key, behind that of the first key of the second group; a second
+	// field tells the documents apart.
+	const first, behind = 4071, 20000
+	tree := func(name string, fields, first, behind int) CBOIndex {
+		ns, err := wtx.CreateNamespace(name)
+		require.NoError(t, err)
+		sk := NewIndexSketch(DefaultSketchSize, fields)
+		for doc := range 240 {
+			lead := anyenc.AppendAnyValue(nil, doc/8)
+			key := bytes.Clone(lead)
+			sk.Increment(0, lead)
+			if fields == 2 {
+				key = anyenc.AppendAnyValue(key, doc)
+				sk.Increment(1, key)
+			}
+			id := fmt.Sprintf("d%05d", doc)
+			size := map[int]int{0: first, 8: behind}[doc]
+			if short := size - len(anyenc.AppendAnyValue(bytes.Clone(key), id)); short > 0 {
+				id += strings.Repeat("x", short)
+			}
+			require.NoError(t, wtx.Put(ns, anyenc.AppendAnyValue(key, id), IndexValueScalar))
+		}
+		info := &IndexInfo{Name: name, FieldNames: []string{"a", "b"}[:fields], FieldPaths: [][]string{{"a"}, {"b"}}[:fields], Unique: fields == 2}
+		return CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true,
+			Bounds: ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"$gte":0}}`)), BoundFields: 1}
+	}
+	plain, a, b := tree("plain", 1, 0, 0), tree("a", 1, first, 0), tree("b", 2, first, behind)
+	late := tree("late", 1, leafBytes, behind)
+	zns, err := wtx.CreateNamespace("z")
+	require.NoError(t, err)
+	z := CBOIndex{Info: &IndexInfo{Name: "z", FieldNames: []string{"a", "name"}, FieldPaths: [][]string{{"a"}, {"name"}}}, Ns: zns, ExactSort: true}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rtx.Rollback() })
+	var hints []IndexHintParam
+	plan := func(indexes ...CBOIndex) *Plan {
+		return BuildPlan(&PlanParams{Tx: rtx, Filter: query.MustParseCondition(`{"a":{"$gte":0}}`),
+			Sorter: query.MustParseSort("a", "name"), Limit: 1, TotalDocs: 240, Indexes: indexes, IndexHints: hints})
+	}
+	cost := func(p *Plan, name string) float64 {
+		for i := range p.Explain.Candidates {
+			if c := &p.Explain.Candidates[i]; c.Name == name {
+				return c.Cost
+			}
+		}
+		require.Fail(t, "no candidate "+name, p.ExplainString())
+		return 0
+	}
+	// Two seeks that cost the same meet the same first key: with it the
+	// second is level with the first, and the tie goes to the unique index.
+	base := cost(plan(plain), "IndexSeek(plain)[group]")
+	one := keyPrice(first)
+	require.Less(t, base+one-base, one)
+	p := plan(a, b)
+	assert.Contains(t, p.String(), "IndexScan(a)[bounds=", p.ExplainString())
+	assert.Equal(t, base+one, cost(p, "IndexSeek(a)[group]"), p.ExplainString())
+	assert.Equal(t, base+keyPrice(first+behind), cost(p, "IndexSeek(b)[group]"), p.ExplainString())
+
+	// A scan in groups against a scan of an index that orders the whole
+	// sort and has the later name, which loses a tie. Hints bring both to
+	// costs a whole number apart at the least: the first key, a leaf long,
+	// rounds the candidate's cost to the other's. An int of 32 bits holds
+	// no such hint.
+	scanned := func(idx CBOIndex) CBOIndex {
+		idx.Bounds, idx.BoundFields = nil, 0
+		return idx
+	}
+	plan = func(indexes ...CBOIndex) *Plan {
+		return BuildPlan(&PlanParams{Tx: rtx, Filter: query.All{}, Sorter: query.MustParseSort("a", "name"),
+			Limit: 1, TotalDocs: 240, Indexes: indexes, IndexHints: hints})
+	}
+	const boost = math.MaxInt>>10 + 1
+	if boost < 1<<53 {
+		return
+	}
+	base = cost(plan(scanned(plain)), "IndexScan(plain)[group]") - boost
+	whole := cost(plan(z), "IndexScan(z)")
+	one = keyPrice(leafBytes)
+	tied := base + one
+	require.Less(t, tied-base, one)
+	hints = []IndexHintParam{{IndexName: "late", Boost: boost}, {IndexName: "z", Boost: int(whole - tied)}}
+	p = plan(scanned(late), z)
+	require.Equal(t, tied, cost(p, "IndexScan(z)"), p.ExplainString())
+	assert.Contains(t, p.String(), "IndexScan(z)", p.ExplainString())
+	assert.Equal(t, base+keyPrice(leafBytes+behind), cost(p, "IndexScan(late)[group]"), p.ExplainString())
+}
+
+// The price of a key is rounded before it is added to a cost, as the plan
+// adds it. Where a multiply-add is fused (arm64, GOAMD64=v3), a sum taken
+// from the product itself can come out a step over the plan's and stop the
+// measure at a key the plan ties with.
+func TestGroupScan_KeyCostNotFused(t *testing.T) {
+	// A key whose price rounds down, and a cost the fused sum rounds up
+	// from.
+	size := func(pad int) float64 {
+		return float64(len(anyenc.AppendAnyValue(anyenc.AppendAnyValue(nil, 0), "e"+strings.Repeat("i", pad)+"00000")))
+	}
+	pad := 5006
+	for math.FMA(size(pad)/overflowBytes, CostKeyPage, -keyPrice(size(pad))) <= 0 {
+		pad++
+	}
+	long := strings.Repeat("i", pad)
+	rtx, ns, sk := groupTreeIDs(t, false, []any{0, 1}, []int{12, 1}, func(doc int) string { return fmt.Sprintf("e%s%05d", long, doc) })
+	params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort("a", "name")}
+	idx := &CBOIndex{Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}},
+		Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
+	// The price as the plan is handed it.
+	one := (&PlanParams{Tx: rtx, Sorter: params.Sorter}).groupKeyCost(idx, 13, 0, 0)
+	require.Equal(t, keyPrice(size(pad)), one)
+	cost, steps := 1.0, 0
+	for math.FMA(size(pad)/overflowBytes, CostKeyPage, cost) <= cost+one {
+		cost = math.Nextafter(cost, 2)
+		steps++
+		require.Less(t, steps, 1<<16)
+	}
+	_, read, cut := scanSpill(params, idx, 13, cost, cost+one, keyLeaves)
+	assert.True(t, cut)
+	assert.Equal(t, 2, read)
 }
 
 // A bound at a long value: the measure counts the entries the scan reads,
@@ -765,12 +927,12 @@ func TestGroupScan_KeyCostAtALongEdge(t *testing.T) {
 		params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(tc.sort, "name")}
 		idx := &CBOIndex{Info: info, Sketch: sk, Ns: ns, PartialSort: true, GroupFields: 1, ScalarProven: true}
 		idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(info, mustParseBounds("a", `{"a":{"`+tc.op+`":"`+big+`"}}`)), 1
-		spilt, read, _ := scanSpill(params, idx, 100, math.Inf(1), keyLeaves)
+		spilt, read, _ := scanSpill(params, idx, 100, 0, math.Inf(1), keyLeaves)
 		assert.Equal(t, tc.entries, read, name)
 		assert.Equal(t, tc.spilt, spilt, name)
 		assert.GreaterOrEqual(t, read, tc.scan, name)
 		// A scan that ends inside the range reads its first entries alone.
-		_, read, _ = scanSpill(params, idx, 3, math.Inf(1), keyLeaves)
+		_, read, _ = scanSpill(params, idx, 3, 0, math.Inf(1), keyLeaves)
 		assert.Equal(t, 3, read, name)
 	}
 }
