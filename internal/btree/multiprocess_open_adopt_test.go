@@ -56,13 +56,15 @@ func TestOpenAdoptChild(t *testing.T) {
 	if signal := os.Getenv(openAdoptEnvRetried); signal != "" {
 		// Tell the parent when the open is in the WAL retry loop, and stay
 		// in that first pause until the parent has answered (the file
-		// signal+".go"): the retries the open has left are not spent while
-		// the parent gets to it.
+		// signal+".go"), however long that takes: the retries the open has
+		// left are not spent while the parent gets to it. The parent
+		// answers on every way out, and this process's test timeout ends a
+		// wait nobody answers.
 		var once sync.Once
 		testWalRetryHook = func(int) {
 			once.Do(func() {
 				require.NoError(t, os.WriteFile(signal, nil, 0o644))
-				for i := 0; i < 30000; i++ {
+				for {
 					if _, err := os.Stat(signal + ".go"); err == nil {
 						return
 					}
@@ -348,6 +350,10 @@ func TestOpenAdopt_TornHeaderWaitsForWriter(t *testing.T) {
 	require.NoError(t, cmd.Start())
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
+	// The go-ahead is given on every way out of the test, so the opener
+	// never waits for a parent that has given up.
+	goAhead := sync.OnceFunc(func() { _ = os.WriteFile(retried+".go", nil, 0o644) })
+	defer goAhead()
 
 	inLoop := false
 	var waitErr error
@@ -365,7 +371,7 @@ func TestOpenAdopt_TornHeaderWaitsForWriter(t *testing.T) {
 	}
 	region[16] ^= 0x01
 	require.NoError(t, idx.unlock(lockWrite, lockExclusive))
-	require.NoError(t, os.WriteFile(retried+".go", nil, 0o644))
+	goAhead()
 	if !done {
 		waitErr = <-exited
 	}

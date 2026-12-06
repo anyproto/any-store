@@ -2152,7 +2152,7 @@ func (w *wal) indexReadHdrMu(haveWriteLock, haveCkptLock, muHeld bool) (WalIndex
 // into the database file and truncate it, at the wrong offsets. SQLite
 // checks it where a checkpoint starts, `if( pWal->hdr.mxFrame &&
 // walPagesize(pWal)!=nBuf ){ rc = SQLITE_CORRUPT_BKPT; }` (wal.c:4383-4385),
-// and reads frames with the log's own page size (wal.c:3277); here the
+// and reads frames with the log's own page size (wal.c:3657-3663); here the
 // pager's page size is the only one a process works with, so every read of
 // the header checks it, an open's included, as recovery checks the WAL
 // header's (recoverLocked). A header that names none (szPage 0: written by

@@ -114,6 +114,15 @@ func SetTestPublishHeaderHook(f func(step string)) { testPublishHeaderHook = f }
 // snapshot and has not moved the change epoch yet. Nil removes it.
 func SetTestChangeSwapHook(f func()) { testChangeSwapHook = f }
 
+// SetTestWalRetrySleep replaces the sleep of the WAL protocol's retry loops
+// (walRetryPause) and returns the function that puts it back: a test that
+// runs a begin into ErrProtocol does not wait out the ten seconds.
+func SetTestWalRetrySleep(f func(time.Duration)) (restore func()) {
+	prev := walRetrySleep
+	walRetrySleep = f
+	return func() { walRetrySleep = prev }
+}
+
 // SetTestBeforeBeginWriteHook installs the hook that runs in every write
 // begin of this process once it has its read snapshot and before it takes
 // the WAL's write lock. Nil removes it.
