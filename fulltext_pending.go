@@ -19,6 +19,34 @@ import (
 // The buffer is WRITER-OWNED: it is mutated only by the single writer (the
 // btree write lock is held for the whole tx), reset at tx start, and flushed at
 // commit — mirroring the range-index sketch lifecycle. See docs/fts/DESIGN.md.
+//
+// Savepoints. Every write on an open transaction runs in a savepoint of its
+// own (db.enterWriteTx), and what it wrote straight into the B-tree — the
+// docmap, the docinfo, the counters, the IntDocID sequence — goes with the
+// savepoint's rollback. The postings it buffered have to go with them, and
+// the ones buffered before it have to stay: otherwise a later document that
+// reuses the IntDocID inherits postings of a document that was never
+// stored. The buffer is therefore journaled, as the pager journals pages
+// for a statement: a savepoint takes a mark (ftsMark), every op buffered
+// under a mark logs the state it replaces (postUndo, vocabUndo), a rollback
+// plays the log back to the mark, a release drops the mark. A flush inside
+// a savepoint that opened over a non-empty buffer writes that buffer into
+// the savepoint's scope, where its rollback un-writes it: such a flush
+// parks the buffer it wrote (ftsParked) instead of dropping it, and the
+// rollback puts it back. See savepointOpened, savepointReleased,
+// savepointRolledBack and flushed.
+//
+// FTS5 flushes its pending hash at xSavepoint and discards it at
+// xRollbackTo (fts5_main.c fts5SavepointMethod, fts5RollbackToMethod); the
+// savepoints handed out by db.WriteTx do the same here. It can afford to,
+// because SQLite opens no savepoint for a single-row INSERT: the statement
+// journal that calls xSavepoint is opened for a multi-row statement that
+// may abort (vdbe.c OP_Transaction, p->usesStmtJournal; vdbeaux.c
+// usesStmtJournal = isMultiWrite && mayAbort). Here every write has one,
+// and a flush per write — re-decoding and rewriting every chunk the
+// document touches — was most of the cost of a transaction that writes
+// many documents. The journal gives the same outcome as FTS5's: single
+// writes accumulate in one buffer, flushed once at commit or at the cap.
 
 // posSpan references a run inside one of ftsPending's arenas (offset/length
 // instead of a slice, so arena growth never invalidates buffered entries).
@@ -52,13 +80,93 @@ type ftsPending struct {
 	posArena []uint32                 // all buffered positions, addressed by posSpan
 	tfArena  []uint32                 // all buffered per-field TFs, addressed by posSpan
 	free     []*pendingChunk          // recycled pendingChunks (maps cleared, capacity kept)
+
+	// gen numbers the buffer's generations: it moves on with every flush,
+	// and back to a savepoint's with the rollback that undoes the flush.
+	gen uint64
+	// marks are the open savepoints the buffer was listed for as they
+	// opened, outermost first (savepointOpened).
+	marks []ftsMark
+	// postLog and vocabLog are the undo journal of this generation: the
+	// pre-images of the ops buffered while journaled() held.
+	postLog  []postUndo
+	vocabLog []vocabUndo
+	// parked are the flushed generations an open savepoint's rollback
+	// would un-write from the B-tree (flushed), oldest first.
+	parked []ftsParked
+	keyBuf []byte // undo scratch
+}
+
+// ftsMark is the buffer as a savepoint opened: the savepoint
+// (savepointTx.mark, which grows with every savepoint a transaction opens,
+// so the savepoints nested in one have larger marks), the generation, and
+// how far that generation had been filled — pos is its op count, 0 for an
+// empty buffer; the rest is where its journal and arenas ended.
+type ftsMark struct {
+	sp       uint64
+	gen      uint64
+	pos      int
+	postLog  int
+	vocabLog int
+	posArena int
+	tfArena  int
+}
+
+// The state a posting op found for its (chunk, document): no buffered op, a
+// buffered removal, or a buffered posting. adds and dels of a chunk never
+// hold the same document, so these are all the states there are.
+const (
+	prevNone uint8 = iota
+	prevDel
+	prevAdd
+)
+
+// postUndo is the pre-image of one buffered posting op. created: the op
+// put pc into chunks, and its undo takes it out again — empty() goes by
+// the maps' lengths.
+type postUndo struct {
+	pc      *pendingChunk
+	docID   uint64
+	prev    pendingAdd // for prevAdd
+	state   uint8
+	created bool
+}
+
+// vocabUndo is the pre-image of one buffered df delta; had is false for a
+// term the op put into vocab.
+type vocabUndo struct {
+	term string
+	prev int64
+	had  bool
+}
+
+// ftsParked is a flushed generation, kept whole with its journal.
+type ftsParked struct {
+	gen      uint64
+	chunks   map[string]*pendingChunk
+	vocab    map[string]int64
+	count    int
+	posArena []uint32
+	tfArena  []uint32
+	postLog  []postUndo
+	vocabLog []vocabUndo
 }
 
 // ftsSpillPostings bounds the buffer's RAM: once this many posting ops are
 // buffered, the accumulator is flushed to the B-tree mid-tx (safe — same tx,
 // just written earlier) so a single huge batch can't grow the buffer without
 // bound. ~200k postings ≈ a few MB of buffered positions.
+//
+// The buffer lives across the writes of a transaction, so this is what
+// bounds a transaction's full-text memory, as nHashSize (1 MiB by default)
+// bounds FTS5's (fts5_index.c sqlite3Fts5IndexBeginWrite). One generation
+// can be parked on top of it while a write is in progress (flushed), so
+// the peak is about twice the cap.
 const ftsSpillPostings = 200_000
+
+// ftsSpillCap is the cap maybeSpill goes by: ftsSpillPostings, lowered by
+// tests.
+var ftsSpillCap = ftsSpillPostings
 
 // ftsPendingShrink: if the chunks map grew past this after a big batch, drop it
 // on reset so a one-off bulk load doesn't pin large map capacity for the life of
@@ -99,6 +207,247 @@ func (p *ftsPending) reset() {
 		p.tfArena = p.tfArena[:0]
 	}
 	p.count = 0
+	p.dropJournal()
+}
+
+// dropJournal empties the journal of the live generation.
+func (p *ftsPending) dropJournal() {
+	if cap(p.postLog) > ftsPendingShrink {
+		p.postLog = nil
+	} else {
+		clear(p.postLog) // the chunks are recycled
+		p.postLog = p.postLog[:0]
+	}
+	if cap(p.vocabLog) > ftsPendingShrink {
+		p.vocabLog = nil
+	} else {
+		clear(p.vocabLog)
+		p.vocabLog = p.vocabLog[:0]
+	}
+}
+
+// resetAll is reset for the end of a transaction: the savepoints are gone
+// with it, and so are their marks and the generations parked for them.
+func (p *ftsPending) resetAll() {
+	p.reset()
+	p.marks = p.marks[:0]
+	clear(p.parked)
+	p.parked = p.parked[:0]
+	p.gen = 0
+}
+
+// journaled reports that the ops buffered now are logged: a savepoint is
+// open that found this generation non-empty. Marks of one generation are
+// the last ones, and their pos only grows, so the last mark decides. Under
+// a mark that found the buffer empty nothing is logged — its rollback
+// resets the buffer whole — and neither is anything for a mark of an
+// earlier generation: this one was begun inside that savepoint.
+func (p *ftsPending) journaled() bool {
+	n := len(p.marks)
+	return n > 0 && p.marks[n-1].gen == p.gen && p.marks[n-1].pos > 0
+}
+
+// savepointOpened takes the mark of the savepoint sp.
+func (p *ftsPending) savepointOpened(sp uint64) {
+	p.cutMarks(sp)
+	p.marks = append(p.marks, ftsMark{
+		sp:       sp,
+		gen:      p.gen,
+		pos:      p.count,
+		postLog:  len(p.postLog),
+		vocabLog: len(p.vocabLog),
+		posArena: len(p.posArena),
+		tfArena:  len(p.tfArena),
+	})
+}
+
+// cutMarks drops the mark of sp and the marks of the savepoints opened
+// after it — a savepoint that ends takes the ones nested in it along
+// (commonTx.savepointEnded) — and returns sp's, if the buffer has one.
+func (p *ftsPending) cutMarks(sp uint64) (m ftsMark, ok bool) {
+	i := len(p.marks)
+	for i > 0 && p.marks[i-1].sp >= sp {
+		i--
+	}
+	if i < len(p.marks) && p.marks[i].sp == sp {
+		m, ok = p.marks[i], true
+	}
+	p.marks = p.marks[:i]
+	return m, ok
+}
+
+// savepointReleased drops the mark of sp: what was buffered in its scope
+// stays, under the marks of the savepoints enclosing it — the journal is
+// theirs now, and dropped when there is none. A parked generation is
+// dropped once no savepoint is left whose rollback would un-write it, as a
+// sketch image is handed to the enclosing savepoint or dropped
+// (savepointTx.releaseImages).
+func (p *ftsPending) savepointReleased(sp uint64) {
+	p.cutMarks(sp)
+	p.dropUnheldParked()
+	if !p.journaled() {
+		p.dropJournal()
+	}
+}
+
+// held reports an open savepoint that found generation gen non-empty: a
+// rollback of it has to bring back what the generation held then.
+func (p *ftsPending) held(gen uint64) bool {
+	for i := len(p.marks) - 1; i >= 0 && p.marks[i].gen >= gen; i-- {
+		if p.marks[i].gen == gen && p.marks[i].pos > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *ftsPending) dropUnheldParked() {
+	if len(p.parked) == 0 {
+		return
+	}
+	kept := p.parked[:0]
+	for i := range p.parked {
+		if p.held(p.parked[i].gen) {
+			kept = append(kept, p.parked[i])
+		}
+	}
+	clear(p.parked[len(kept):])
+	p.parked = kept
+}
+
+// savepointRolledBack puts the buffer back as the savepoint sp found it;
+// the B-tree has been rolled back to the same point. With no mark of sp the
+// index joined the transaction inside the scope, with an empty buffer.
+// Otherwise:
+//
+//   - no flush since: the journal is played back to the mark (or the
+//     buffer reset, when the mark found it empty);
+//   - a flush since: everything of the later generations was buffered
+//     inside the scope and goes, live and parked; the generation the mark
+//     found non-empty was written into the scope, the B-tree rollback has
+//     un-written it, and it comes back from parked to be undone to the
+//     mark.
+//
+// false: the generation to bring back is not parked, which flushed rules
+// out — postings are lost, and the transaction must not commit.
+func (p *ftsPending) savepointRolledBack(sp uint64) bool {
+	m, ok := p.cutMarks(sp)
+	if !ok {
+		p.reset()
+		p.dropUnheldParked()
+		return true
+	}
+	if m.gen == p.gen {
+		if m.pos == 0 {
+			p.reset()
+		} else {
+			p.undoTo(m)
+		}
+	} else {
+		p.reset()
+		restored := false
+		kept := p.parked[:0]
+		for i := range p.parked {
+			g := &p.parked[i]
+			switch {
+			case g.gen < m.gen:
+				kept = append(kept, *g)
+			case g.gen == m.gen && m.pos > 0:
+				p.chunks, p.vocab, p.count = g.chunks, g.vocab, g.count
+				p.posArena, p.tfArena = g.posArena, g.tfArena
+				p.postLog, p.vocabLog = g.postLog, g.vocabLog
+				restored = true
+			}
+		}
+		clear(p.parked[len(kept):])
+		p.parked = kept
+		p.gen = m.gen
+		if m.pos > 0 {
+			if !restored {
+				return false
+			}
+			p.undoTo(m)
+		}
+	}
+	if !p.journaled() {
+		p.dropJournal()
+	}
+	return true
+}
+
+// undoTo plays the journal back to the mark m of this generation, newest
+// entry first, and cuts the arenas and the op count back to it.
+func (p *ftsPending) undoTo(m ftsMark) {
+	for i := len(p.postLog) - 1; i >= m.postLog; i-- {
+		u := &p.postLog[i]
+		pc := u.pc
+		switch u.state {
+		case prevAdd:
+			delete(pc.dels, u.docID)
+			pc.adds[u.docID] = u.prev
+		case prevDel:
+			delete(pc.adds, u.docID)
+			pc.dels[u.docID] = struct{}{}
+		default:
+			delete(pc.adds, u.docID)
+			delete(pc.dels, u.docID)
+		}
+		if u.created {
+			p.keyBuf = postingsKey(p.keyBuf, pc.term, pc.chunkID)
+			delete(p.chunks, string(p.keyBuf))
+			clear(pc.adds)
+			clear(pc.dels)
+			p.free = append(p.free, pc)
+		}
+		u.pc = nil
+	}
+	p.postLog = p.postLog[:m.postLog]
+	for i := len(p.vocabLog) - 1; i >= m.vocabLog; i-- {
+		u := &p.vocabLog[i]
+		if u.had {
+			p.vocab[u.term] = u.prev
+		} else {
+			delete(p.vocab, u.term)
+		}
+		u.term = ""
+	}
+	p.vocabLog = p.vocabLog[:m.vocabLog]
+	p.posArena = p.posArena[:m.posArena]
+	p.tfArena = p.tfArena[:m.tfArena]
+	p.count = m.pos
+}
+
+// flushed ends the generation a flush has written into the B-tree, once
+// every write of the flush has succeeded: the buffer is cleared and the
+// next generation begins.
+//
+// Unless a savepoint is open that found this generation non-empty: the
+// flush wrote it inside that savepoint's scope, and a rollback of the
+// savepoint un-writes from the B-tree what was buffered before it. The
+// generation is parked then, with its journal, for savepointRolledBack to
+// bring back, until the savepoint is released. Only this generation: the
+// ones a write goes on to fill and spill were begun inside the scope and
+// go with it, so however often one write spills, one generation is kept —
+// the peak is about twice the cap.
+func (p *ftsPending) flushed() {
+	if p.journaled() {
+		p.parked = append(p.parked, ftsParked{
+			gen:      p.gen,
+			chunks:   p.chunks,
+			vocab:    p.vocab,
+			count:    p.count,
+			posArena: p.posArena,
+			tfArena:  p.tfArena,
+			postLog:  p.postLog,
+			vocabLog: p.vocabLog,
+		})
+		p.chunks, p.vocab, p.count = nil, nil, 0
+		p.posArena, p.tfArena = nil, nil
+		p.postLog, p.vocabLog = nil, nil
+	} else {
+		p.reset()
+	}
+	p.gen++
 }
 
 // getChunk pops a recycled pendingChunk or makes a fresh one.
@@ -123,7 +472,7 @@ func (p *ftsPending) fieldTFs(s posSpan) []uint32 {
 
 // maybeSpill flushes the buffer mid-transaction if it has grown past the RAM cap.
 func (fx *ftsIndex) maybeSpill(tx *btree.WriteTx) error {
-	if fx.pending.count >= ftsSpillPostings {
+	if fx.pending.count >= ftsSpillCap {
 		return fx.flushPending(tx)
 	}
 	return nil
@@ -134,7 +483,10 @@ func (fx *ftsIndex) maybeSpill(tx *btree.WriteTx) error {
 // per-occupied-field TFs (derived from denseTF, length nFields) into tfArena. One
 // shared buffer each, no per-term clone.
 func (fx *ftsIndex) addPostingPending(term string, docID uint64, positions, denseTF []uint32) {
-	pc := fx.pendingChunkFor(term, docID)
+	pc, created := fx.pendingChunkFor(term, docID)
+	if fx.pending.journaled() {
+		fx.pending.journalPosting(pc, docID, created)
+	}
 	if pc.adds == nil {
 		pc.adds = make(map[uint64]pendingAdd, 4)
 	}
@@ -162,7 +514,10 @@ func (fx *ftsIndex) addPostingPending(term string, docID uint64, positions, dens
 
 // removePosting buffers a removal of docID from the term's chunk.
 func (fx *ftsIndex) removePostingPending(term string, docID uint64) {
-	pc := fx.pendingChunkFor(term, docID)
+	pc, created := fx.pendingChunkFor(term, docID)
+	if fx.pending.journaled() {
+		fx.pending.journalPosting(pc, docID, created)
+	}
 	if _, ok := pc.adds[docID]; ok {
 		delete(pc.adds, docID) // cancel a same-tx add
 	}
@@ -173,8 +528,35 @@ func (fx *ftsIndex) removePostingPending(term string, docID uint64) {
 	fx.pending.count++
 }
 
-func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) *pendingChunk {
-	fx.c.markFtsDirty()
+// journalPosting logs what a posting op on (pc, docID) is about to replace.
+func (p *ftsPending) journalPosting(pc *pendingChunk, docID uint64, created bool) {
+	u := postUndo{pc: pc, docID: docID, created: created}
+	if a, ok := pc.adds[docID]; ok {
+		u.prev, u.state = a, prevAdd
+	} else if _, ok = pc.dels[docID]; ok {
+		u.state = prevDel
+	}
+	p.postLog = append(p.postLog, u)
+}
+
+// markDirty lists the index among the ones this transaction has buffered
+// into (collection.ftsTouched), and its collection in db.ftsDirty. The
+// index stays listed to the end of the transaction, whatever becomes of
+// the schema version it was reached through: an index a later DDL drops
+// may still hold a mark or a parked generation that the rollback of that
+// DDL needs.
+func (fx *ftsIndex) markDirty() {
+	if !fx.touched {
+		fx.touched = true
+		fx.c.ftsTouched = append(fx.c.ftsTouched, fx)
+		fx.c.markFtsDirty()
+	}
+}
+
+// pendingChunkFor returns the buffered chunk of (term, docID's chunk);
+// created reports that the call put it there.
+func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) (pc *pendingChunk, created bool) {
+	fx.markDirty()
 	if fx.pending.chunks == nil {
 		fx.pending.chunks = make(map[string]*pendingChunk, 16)
 	}
@@ -182,21 +564,27 @@ func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) *pendingChunk {
 	fx.keyBuf = postingsKey(fx.keyBuf, term, chunkID)
 	// Alloc-free lookup (the compiler elides the string conversion); the key
 	// string is materialized only when a new chunk entry is inserted.
-	pc := fx.pending.chunks[string(fx.keyBuf)]
+	pc = fx.pending.chunks[string(fx.keyBuf)]
 	if pc == nil {
 		pc = fx.pending.getChunk()
 		pc.term, pc.chunkID = term, chunkID
 		fx.pending.chunks[string(fx.keyBuf)] = pc
+		created = true
 	}
-	return pc
+	return pc, created
 }
 
 func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
-	fx.c.markFtsDirty()
-	if fx.pending.vocab == nil {
-		fx.pending.vocab = make(map[string]int64, 16)
+	fx.markDirty()
+	p := &fx.pending
+	if p.vocab == nil {
+		p.vocab = make(map[string]int64, 16)
 	}
-	fx.pending.vocab[term] += delta
+	if p.journaled() {
+		prev, had := p.vocab[term]
+		p.vocabLog = append(p.vocabLog, vocabUndo{term: term, prev: prev, had: had})
+	}
+	p.vocab[term] += delta
 }
 
 // testHookFtsFlush, when set, runs as an index's non-empty buffer is about
@@ -211,9 +599,11 @@ var (
 	testHookFtsFlushUndo  func() error
 )
 
-// flushPending writes the buffer into the B-tree and clears it: the spill
-// of one index (maybeSpill), inside the scope of the operation that filled
-// the buffer, which is what undoes a write that fails part way.
+// flushPending writes the buffer into the B-tree and ends its generation
+// (ftsPending.flushed): the spill of one index (maybeSpill), inside the
+// scope of the operation that filled the buffer, which is what undoes a
+// write that fails part way — the B-tree savepoint what was written, the
+// journal what the operation had buffered.
 func (fx *ftsIndex) flushPending(tx *btree.WriteTx) error {
 	if err := fx.c.db.ftsFlushErr; err != nil {
 		return err
@@ -221,7 +611,7 @@ func (fx *ftsIndex) flushPending(tx *btree.WriteTx) error {
 	if err := fx.writePending(tx); err != nil {
 		return err
 	}
-	fx.pending.reset()
+	fx.pending.flushed()
 	return nil
 }
 

@@ -753,7 +753,7 @@ func (q *collQuery) bulkWrite(ctx context.Context, mutate func(wtx WriteTx, btWt
 	if err = q.c.db.ctxTxUsable(ctx); err != nil {
 		return
 	}
-	tx, entered, err := q.c.db.enterWriteTx(ctx)
+	tx, entered, err := q.c.db.enterWriteTx(ctx, false)
 	if err != nil {
 		return
 	}

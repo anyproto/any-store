@@ -1405,7 +1405,7 @@ const vectorEfCap = 4096
 // with that name exists, ErrIterOpen while an iterator of the transaction is
 // open on the collection (droppable).
 func (c *collection) CompactVectorIndex(ctx context.Context, indexName string) error {
-	return c.doWriteTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) error {
+	return c.doDDLTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) error {
 		s, err := c.beginDDL(wtx)
 		if err != nil {
 			return err

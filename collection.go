@@ -364,6 +364,10 @@ type collection struct {
 	// db.ftsDirty; writer-owned like the lists.
 	sketchDirty bool
 	ftsDirty    bool
+	// ftsTouched are the full-text indexes the open write transaction has
+	// buffered postings into (ftsIndex.markDirty), each once; emptied with
+	// the transaction (db.resetAllFtsPending). Writer-owned.
+	ftsTouched []*ftsIndex
 
 	// modifiers is the modifiers of this collection running right now
 	// (runModifier). Read inside a write scope (writable), where the one
@@ -917,6 +921,23 @@ func (c *collection) doWriteTxModifiedW(ctx context.Context, do func(wtx WriteTx
 	})
 }
 
+// doDDLTxW and doDDLTxModifiedW are the db's, for a schema change of this
+// collection, refused the same way.
+func (c *collection) doDDLTxW(ctx context.Context, do func(wtx WriteTx, tx *btree.WriteTx) error) error {
+	return c.doDDLTxModifiedW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (bool, error) {
+		return true, do(wtx, tx)
+	})
+}
+
+func (c *collection) doDDLTxModifiedW(ctx context.Context, do func(wtx WriteTx, tx *btree.WriteTx) (bool, error)) error {
+	return c.db.doDDLTxModifiedW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (bool, error) {
+		if err := c.writable(); err != nil {
+			return false, err
+		}
+		return do(wtx, tx)
+	})
+}
+
 func (c *collection) UpdateId(ctx context.Context, id any, mod query.Modifier) (res ModifyResult, err error) {
 	if err = checkIdDepth(id); err != nil {
 		return
@@ -1338,7 +1359,7 @@ func (c *collection) createIndexes(ctx context.Context, ensure, copied bool, inf
 	if len(info) == 0 {
 		return nil
 	}
-	return c.doWriteTxModifiedW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (modified bool, txErr error) {
+	return c.doDDLTxModifiedW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (modified bool, txErr error) {
 		s, txErr := c.beginDDL(wtx)
 		if txErr != nil {
 			return false, txErr
@@ -1588,7 +1609,7 @@ func (c *collection) buildFtsIndex(tx *btree.WriteTx, s *collSchema, fx *ftsInde
 }
 
 func (c *collection) DropIndex(ctx context.Context, indexName string) (err error) {
-	return c.doWriteTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (txErr error) {
+	return c.doDDLTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (txErr error) {
 		// The version resolved for this write transaction reflects on-disk
 		// truth: an index a peer created is present (drop must succeed),
 		// and one a peer dropped is absent (return ErrIndexNotFound, not a
@@ -1794,7 +1815,7 @@ func (c *collection) GetIndexes() (indexes []Index) {
 }
 
 func (c *collection) Rename(ctx context.Context, newName string) error {
-	return c.doWriteTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (err error) {
+	return c.doDDLTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (err error) {
 		s, err := c.beginDDL(wtx)
 		if err != nil {
 			return err
@@ -1837,9 +1858,9 @@ func (c *collection) Rename(ctx context.Context, newName string) error {
 		// The data namespace handle is rebound with the rest: a version is
 		// what one view has under one name. Deliberately untouched: the
 		// fts/vector-internal namespace handles — root pages are unchanged
-		// and nothing derives keys from their stale internal names; fts
-		// pending buffers flush at commit through those handles into the
-		// renamed namespaces.
+		// and nothing derives keys from their stale internal names; what
+		// is buffered in the fts pending buffers after the rename flushes
+		// at commit through those handles into the renamed namespaces.
 		if next.ns, err = tx.GetNamespace(newName); err != nil {
 			return err
 		}
@@ -1862,19 +1883,13 @@ func (c *collection) Rename(ctx context.Context, newName string) error {
 // Refused while an iterator of the transaction is open on the collection
 // (droppable).
 func (c *collection) Drop(ctx context.Context) error {
-	return c.doWriteTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (err error) {
+	return c.doDDLTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (err error) {
 		s, err := c.beginDDL(wtx)
 		if err != nil {
 			return err
 		}
 		if err = c.droppable(wtx, s); err != nil {
 			return err
-		}
-		// Discard buffered fts writes: Drop deletes the fts namespaces in this
-		// same tx — flushing a surviving buffer at commit would write into
-		// dropped namespaces and fail the whole transaction.
-		for _, fx := range s.ftsIndexes {
-			fx.pending.reset()
 		}
 		// Delete all index namespaces. Enumerate indexes from the SAME on-disk
 		// source (idx:<coll>: metadata keys) that removeCollection deletes,

@@ -72,6 +72,9 @@ type ftsIndex struct {
 	// pending is the per-tx write-back buffer (postings + vocab deltas), flushed
 	// at commit. See fulltext_pending.go.
 	pending ftsPending
+	// touched: the open write transaction has buffered into pending, and
+	// the index is in its collection's ftsTouched (markDirty). Writer-owned.
+	touched bool
 
 	// leadingTokenless is set by appendFieldTokens (reset by analyzeInto)
 	// when the document's first token comes from an array element preceded,

@@ -5,6 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -12,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-store/v2/internal/btree"
+	"github.com/anyproto/any-store/v2/query"
 )
 
 // ftsPendingColl creates a collection with a full-text index on "body".
@@ -175,4 +180,967 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		require.NoError(t, coll.Insert(ctx, ftsDoc(3, "alpha")), "the next transaction starts clean")
 		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
 	})
+}
+
+// ftsIDs returns the ids of the documents a $text search finds, ascending.
+func ftsIDs(t *testing.T, c context.Context, coll Collection, search string) []int {
+	t.Helper()
+	it, err := coll.Find(fmt.Sprintf(`{"$text":{"$search":%q}}`, search)).Iter(c)
+	require.NoError(t, err)
+	defer func() { _ = it.Close() }()
+	ids := []int{}
+	for it.Next() {
+		d, err := it.Doc()
+		require.NoError(t, err)
+		ids = append(ids, d.Value().GetInt("id"))
+	}
+	require.NoError(t, it.Err())
+	slices.Sort(ids)
+	return ids
+}
+
+// countFtsFlushes counts the non-empty buffers written into the B-tree
+// until the test ends.
+func countFtsFlushes(t *testing.T) *int {
+	n := new(int)
+	testHookFtsFlush = func(*ftsIndex) { *n++ }
+	t.Cleanup(func() { testHookFtsFlush = nil })
+	return n
+}
+
+// lowerFtsSpillCap makes a buffer spill at n posting ops until the test ends.
+func lowerFtsSpillCap(t *testing.T, n int) {
+	ftsSpillCap = n
+	t.Cleanup(func() { ftsSpillCap = ftsSpillPostings })
+}
+
+// A transaction that writes N documents one call at a time flushed the
+// postings before the savepoint of every call. It flushes them once, at the
+// commit.
+func TestFtsPending_OneFlushPerTransaction(t *testing.T) {
+	for _, n := range []int{1, 25, 250} {
+		t.Run(fmt.Sprintf("%d upserts", n), func(t *testing.T) {
+			fx := newFixture(t)
+			coll := ftsPendingColl(t, fx, "docs")
+			flushes := countFtsFlushes(t)
+
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			for i := 0; i < n; i++ {
+				require.NoError(t, coll.UpsertOne(tx.Context(), ftsDoc(i, fmt.Sprintf("shared word%d", i))))
+			}
+			assert.Equal(t, 0, *flushes, "nothing is flushed before the commit")
+			require.NoError(t, tx.Commit())
+			assert.Equal(t, 1, *flushes, "one flush, at the commit")
+			t.Logf("%d upserts in one transaction: %d flushes", n, *flushes)
+
+			assert.Equal(t, n, ftsCount(t, ctx, coll, "shared"))
+			assert.Equal(t, n, ftsDF(t, ctx, coll, "shared"))
+			assert.Equal(t, []int{n - 1}, ftsIDs(t, ctx, coll, fmt.Sprintf("word%d", n-1)))
+		})
+	}
+}
+
+// The postings a write buffered go with the rollback of its savepoint, and
+// the ones buffered before it stay: the B-tree reverts the docmap and the
+// IntDocID sequence the write advanced, and a later document that gets the
+// same IntDocID must not inherit postings.
+func TestFtsPending_SavepointRollback(t *testing.T) {
+	pendingOf := func(coll *collection) *ftsPending { return &coll.loadFtsIndexes()[0].pending }
+
+	t.Run("a failed write, then a document reusing its IntDocID", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		flushes := countFtsFlushes(t)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		c := tx.Context()
+		require.NoError(t, coll.Insert(c, ftsDoc(1, "alpha one")))
+		// Document 2 is indexed, then the duplicate fails the call.
+		err = coll.Insert(c, ftsDoc(2, "beta two alpha"), ftsDoc(1, "dup"))
+		require.ErrorIs(t, err, ErrDocExists)
+		assert.False(t, pendingOf(coll).empty(), "document 1 is still buffered")
+		require.NoError(t, coll.Insert(c, ftsDoc(3, "gamma three")))
+		assert.Equal(t, 0, *flushes)
+
+		check := func(c context.Context) {
+			assert.Equal(t, []int{1}, ftsIDs(t, c, coll, "alpha"))
+			assert.Equal(t, []int{1}, ftsIDs(t, c, coll, "one"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "beta"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "two"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "dup"))
+			assert.Equal(t, []int{3}, ftsIDs(t, c, coll, "gamma three"))
+			assert.Equal(t, 1, ftsDF(t, c, coll, "alpha"))
+			assert.Equal(t, 0, ftsDF(t, c, coll, "beta"))
+		}
+		check(c)
+		require.NoError(t, tx.Commit())
+		check(ctx)
+	})
+
+	// The op's savepoint opens over a non-empty buffer, and the $text
+	// source of the write flushes it into the op's scope: the rollback
+	// un-writes it from the B-tree, and it has to come back.
+	t.Run("a $text-driven update fails after its flush", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		c := tx.Context()
+		require.NoError(t, coll.Insert(c, ftsDoc(1, "alpha one"), ftsDoc(2, "alpha two")))
+		p := pendingOf(coll)
+		count := p.count
+
+		boom := errors.New("modifier failed")
+		calls := 0
+		_, err = coll.Find(`{"$text":{"$search":"alpha"}}`).Update(c, query.ModifyFunc(
+			func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				if calls++; calls == 2 {
+					return nil, false, boom
+				}
+				v.Set("body", a.NewString("omega"))
+				return v, true, nil
+			}))
+		require.ErrorIs(t, err, boom)
+		assert.Equal(t, 2, calls)
+		assert.Equal(t, count, p.count, "the flushed generation is back")
+		assert.Empty(t, p.parked)
+		assert.Empty(t, p.marks)
+
+		check := func(c context.Context) {
+			assert.Equal(t, []int{1, 2}, ftsIDs(t, c, coll, "alpha"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "omega"))
+			assert.Equal(t, 2, ftsDF(t, c, coll, "alpha"))
+			assert.Equal(t, 0, ftsDF(t, c, coll, "omega"))
+		}
+		require.NoError(t, tx.Commit())
+		check(ctx)
+	})
+
+	t.Run("$text-driven update and delete over a non-empty buffer", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		c := tx.Context()
+		require.NoError(t, coll.Insert(c, ftsDoc(1, "alpha one"), ftsDoc(2, "alpha two"), ftsDoc(3, "beta three")))
+		res, err := coll.Find(`{"$text":{"$search":"one"}}`).Update(c, `{"$set":{"body":"omega one"}}`)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.Modified)
+		p := pendingOf(coll)
+		assert.Empty(t, p.parked, "the op's release drops the generation parked for it")
+		assert.Empty(t, p.marks)
+		res, err = coll.Find(`{"$text":{"$search":"two"}}`).Delete(c)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.Modified)
+		assert.Empty(t, p.parked)
+
+		check := func(c context.Context) {
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "alpha"))
+			assert.Equal(t, []int{1}, ftsIDs(t, c, coll, "omega"))
+			assert.Equal(t, []int{1}, ftsIDs(t, c, coll, "one"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "two"))
+			assert.Equal(t, []int{3}, ftsIDs(t, c, coll, "beta"))
+			assert.Equal(t, 0, ftsDF(t, c, coll, "alpha"))
+			assert.Equal(t, 1, ftsDF(t, c, coll, "omega"))
+		}
+		check(c)
+		require.NoError(t, tx.Commit())
+		check(ctx)
+	})
+
+	// Savepoints handed out: the buffer is flushed before each, and writes
+	// inside them are journaled under the marks of the writes' own scopes.
+	for _, tc := range []struct {
+		name string
+		// end ends the inner and the outer savepoint.
+		end  func(t *testing.T, outer, inner WriteTx)
+		want map[string][]int
+	}{
+		{"the inner one rolled back", func(t *testing.T, outer, inner WriteTx) {
+			require.NoError(t, inner.Rollback())
+			require.NoError(t, outer.Commit())
+		}, map[string][]int{"before": {1}, "outer": {2}, "inner": {}, "after": {4}, "all": {1, 2, 4}}},
+		{"the outer one rolled back", func(t *testing.T, outer, inner WriteTx) {
+			require.NoError(t, outer.Rollback())
+		}, map[string][]int{"before": {1}, "outer": {}, "inner": {}, "after": {4}, "all": {1, 4}}},
+		{"the inner one released, the outer one rolled back", func(t *testing.T, outer, inner WriteTx) {
+			require.NoError(t, inner.Commit())
+			require.NoError(t, outer.Rollback())
+		}, map[string][]int{"before": {1}, "outer": {}, "inner": {}, "after": {4}, "all": {1, 4}}},
+		{"both released", func(t *testing.T, outer, inner WriteTx) {
+			require.NoError(t, inner.Commit())
+			require.NoError(t, outer.Commit())
+		}, map[string][]int{"before": {1}, "outer": {2}, "inner": {3}, "after": {4}, "all": {1, 2, 3, 4}}},
+	} {
+		t.Run("nested savepoints: "+tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			coll := ftsPendingColl(t, fx, "docs")
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(1, "all before")))
+			outer, err := fx.WriteTx(tx.Context())
+			require.NoError(t, err)
+			require.NoError(t, coll.Insert(outer.Context(), ftsDoc(2, "all outer")))
+			inner, err := fx.WriteTx(outer.Context())
+			require.NoError(t, err)
+			require.NoError(t, coll.Insert(inner.Context(), ftsDoc(3, "all inner")))
+			// A failed write inside the inner savepoint, over its buffer.
+			require.ErrorIs(t, coll.Insert(inner.Context(), ftsDoc(9, "all ghost"), ftsDoc(3, "dup")), ErrDocExists)
+			tc.end(t, outer, inner)
+			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(4, "all after")))
+
+			check := func(c context.Context) {
+				for search, ids := range tc.want {
+					assert.Equal(t, ids, ftsIDs(t, c, coll, search), search)
+					assert.Equal(t, len(ids), ftsDF(t, c, coll, search), search)
+				}
+				assert.Equal(t, []int{}, ftsIDs(t, c, coll, "ghost"))
+			}
+			check(tx.Context())
+			require.NoError(t, tx.Commit())
+			check(ctx)
+		})
+	}
+}
+
+// When a flush parks the generation it wrote, and for how long (the rule
+// is at ftsPending.flushed and savepointReleased).
+func TestFtsPending_ParkedGenerations(t *testing.T) {
+	type env struct {
+		fx   *fixture
+		a, b *collection
+		tx   WriteTx
+		pb   *ftsPending
+	}
+	// collection "a" holds two documents; "b" has one buffered in the
+	// transaction, in the generation the savepoint of a's update opens over.
+	setup := func(t *testing.T) *env {
+		e := &env{fx: newFixture(t)}
+		e.a, e.b = ftsPendingColl(t, e.fx, "a"), ftsPendingColl(t, e.fx, "b")
+		require.NoError(t, e.a.Insert(ctx, ftsDoc(1, "one"), ftsDoc(2, "two")))
+		var err error
+		e.tx, err = e.fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, e.b.Insert(e.tx.Context(), ftsDoc(1, "kept before")))
+		e.pb = &e.b.loadFtsIndexes()[0].pending
+		return e
+	}
+	boom := errors.New("modifier failed")
+	// update runs a's update over both documents: the modifier calls first
+	// for the first, then fails (fail) or goes on for the second.
+	update := func(e *env, fail bool, first func(c context.Context)) error {
+		calls := 0
+		_, err := e.a.Find(nil).Update(e.tx.Context(), query.ModifyFunc(
+			func(ar *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				if calls++; calls == 1 {
+					first(e.tx.Context())
+				} else if fail {
+					return nil, false, boom
+				}
+				v.Set("body", ar.NewString("changed"))
+				return v, true, nil
+			}))
+		return err
+	}
+	checkKept := func(t *testing.T, e *env) {
+		t.Helper()
+		assert.Contains(t, e.fx.DB.(*db).ftsDirty, e.b, "b stays listed for the commit's flush")
+		require.NoError(t, e.tx.Commit())
+		assert.Equal(t, []int{1}, ftsIDs(t, ctx, e.b, "kept"))
+		assert.Equal(t, []int{1}, ftsIDs(t, ctx, e.b, "before"))
+		assert.Equal(t, 1, ftsDF(t, ctx, e.b, "kept"))
+		assert.Equal(t, []int{}, ftsIDs(t, ctx, e.b, "inside"))
+		assert.Equal(t, 0, ftsDF(t, ctx, e.b, "inside"))
+		assert.Equal(t, []int{}, ftsIDs(t, ctx, e.a, "changed"))
+	}
+
+	// The modifier's read flushes b's generation inside the scope of a's
+	// update, whose savepoint found it non-empty; nothing touches b again.
+	t.Run("a modifier's $text read, then the update fails", func(t *testing.T) {
+		e := setup(t)
+		count := e.pb.count
+		err := update(e, true, func(c context.Context) {
+			assert.Equal(t, []int{1}, ftsIDs(t, c, e.b, "kept"))
+			require.Len(t, e.pb.parked, 1, "parked for the update's savepoint")
+			assert.True(t, e.pb.empty())
+		})
+		require.ErrorIs(t, err, boom)
+		assert.Empty(t, e.pb.parked)
+		assert.Equal(t, count, e.pb.count, "the generation is live again")
+		checkKept(t, e)
+	})
+
+	// The modifier's write to b runs in a savepoint nested in the update's
+	// and releases: the generation parked by its spill must outlive that
+	// release, for the update's rollback.
+	t.Run("a modifier's spilling write, then the update fails", func(t *testing.T) {
+		e := setup(t)
+		lowerFtsSpillCap(t, 4)
+		err := update(e, true, func(c context.Context) {
+			require.NoError(t, e.b.Insert(c, ftsDoc(2, "inside w1 w2 w3 w4 w5 w6")))
+			require.Len(t, e.pb.parked, 1, "the nested savepoint's release keeps it")
+		})
+		require.ErrorIs(t, err, boom)
+		assert.Empty(t, e.pb.parked)
+		checkKept(t, e)
+	})
+
+	t.Run("a modifier's flush, then the update succeeds", func(t *testing.T) {
+		e := setup(t)
+		err := update(e, false, func(c context.Context) {
+			require.NoError(t, e.b.Insert(c, ftsDoc(2, "inside")))
+			assert.Equal(t, []int{2}, ftsIDs(t, c, e.b, "inside"))
+			require.Len(t, e.pb.parked, 1)
+		})
+		require.NoError(t, err)
+		assert.Empty(t, e.pb.parked, "dropped with the last savepoint that held it")
+		assert.Empty(t, e.pb.marks)
+		require.NoError(t, e.tx.Commit())
+		assert.Equal(t, []int{1}, ftsIDs(t, ctx, e.b, "kept"))
+		assert.Equal(t, []int{2}, ftsIDs(t, ctx, e.b, "inside"))
+		assert.Equal(t, []int{1, 2}, ftsIDs(t, ctx, e.a, "changed"))
+	})
+
+	// One write that spills many times over a non-empty buffer parks the
+	// generation it found, and none of the ones it fills itself.
+	t.Run("several spills inside one failing insert", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		p := &coll.loadFtsIndexes()[0].pending
+		const spillCap = 16
+		lowerFtsSpillCap(t, spillCap)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		c := tx.Context()
+		require.NoError(t, coll.Insert(c, ftsDoc(1, "kept before")))
+		count := p.count
+
+		flushes, maxParked, maxOps := 0, 0, 0
+		testHookFtsFlush = func(fx *ftsIndex) {
+			flushes++
+			ops := fx.pending.count
+			for _, g := range fx.pending.parked {
+				ops += g.count
+			}
+			maxParked, maxOps = max(maxParked, len(fx.pending.parked)), max(maxOps, ops)
+		}
+		t.Cleanup(func() { testHookFtsFlush = nil })
+		// 10 documents of 8 distinct terms: 80 posting ops, 5 times the cap.
+		docs := make([]*anyenc.Value, 0, 11)
+		for i := 0; i < 10; i++ {
+			body := "ghost"
+			for j := 0; j < 7; j++ {
+				body += fmt.Sprintf(" g%dx%d", i, j)
+			}
+			docs = append(docs, ftsDoc(10+i, body))
+		}
+		docs = append(docs, ftsDoc(1, "dup"))
+		require.ErrorIs(t, coll.Insert(c, docs...), ErrDocExists)
+		assert.GreaterOrEqual(t, flushes, 4, "setup: the insert spilled several times")
+		assert.Equal(t, 1, maxParked, "one generation parked")
+		assert.Less(t, maxOps, 2*spillCap+8, "the peak is two caps and a document")
+		assert.Empty(t, p.parked)
+		assert.Equal(t, count, p.count)
+
+		require.NoError(t, coll.Insert(c, ftsDoc(2, "after")))
+		check := func(c context.Context) {
+			assert.Equal(t, []int{1}, ftsIDs(t, c, coll, "kept"))
+			assert.Equal(t, []int{2}, ftsIDs(t, c, coll, "after"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "ghost"))
+			assert.Equal(t, []int{}, ftsIDs(t, c, coll, "g0x0"))
+			assert.Equal(t, 0, ftsDF(t, c, coll, "ghost"))
+			assert.Equal(t, 1, ftsDF(t, c, coll, "kept"))
+		}
+		check(c)
+		require.NoError(t, tx.Commit())
+		check(ctx)
+	})
+
+	// A savepoint that opened over an empty buffer parks nothing: all a
+	// spill inside it writes was buffered inside it.
+	t.Run("spills over an empty buffer park nothing", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		lowerFtsSpillCap(t, 4)
+		parked := 0
+		testHookFtsFlush = func(fx *ftsIndex) { parked += len(fx.pending.parked) }
+		t.Cleanup(func() { testHookFtsFlush = nil })
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(sp.Context(), ftsDoc(1, "a b c d e f g h i j")))
+		// A write over an empty buffer that spills twice.
+		require.ErrorIs(t, coll.Insert(sp.Context(),
+			ftsDoc(2, "k l m n o p q r s t"), ftsDoc(3, "k l m n o p q r s t"), ftsDoc(1, "dup")), ErrDocExists)
+		assert.Equal(t, 0, parked)
+		// A write over a non-empty buffer of a generation begun inside the
+		// savepoint handed out, which a flush before it did not empty: the
+		// write's own savepoint parks it, for its own rollback.
+		require.NoError(t, coll.Insert(sp.Context(), ftsDoc(4, "u")))
+		require.ErrorIs(t, coll.Insert(sp.Context(),
+			ftsDoc(5, "k l m n o p q r s t"), ftsDoc(6, "k l m n o p q r s t"), ftsDoc(1, "dup")), ErrDocExists)
+		assert.Equal(t, 1, parked, "seen by the second spill")
+		assert.Equal(t, []int{4}, ftsIDs(t, sp.Context(), coll, "u"))
+		assert.Empty(t, coll.loadFtsIndexes()[0].pending.parked)
+		require.NoError(t, sp.Rollback())
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(3, "z")))
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "a"))
+		assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "k"))
+		assert.Equal(t, []int{3}, ftsIDs(t, ctx, coll, "z"))
+	})
+}
+
+// A schema change flushes the buffers before its savepoint opens, as a
+// savepoint handed out does, in a flush that is undone whole if it fails.
+func TestFtsPending_SchemaChangeFlushesFirst(t *testing.T) {
+	ftsInfo := IndexInfo{Kind: IndexKindFulltext, Fields: []string{"body"}}
+	setup := func(t *testing.T) (*fixture, *collection, WriteTx, *ftsPending) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		other := ftsPendingColl(t, fx, "other")
+		require.NoError(t, other.Insert(ctx, ftsDoc(1, "one")))
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(1, "kept before")))
+		return fx, coll, tx, &coll.loadFtsIndexes()[0].pending
+	}
+
+	// The change fails and its savepoint is rolled back: the flush stays,
+	// because it was written before the savepoint.
+	t.Run("a failed rename leaves the flush in place", func(t *testing.T) {
+		fx, coll, tx, p := setup(t)
+		_, err := fx.CreateCollection(ctx2(tx), "taken")
+		require.NoError(t, err)
+		flushes := countFtsFlushes(t)
+		require.ErrorIs(t, coll.Rename(tx.Context(), "taken"), ErrCollectionExists)
+		assert.Equal(t, 0, *flushes, "the buffer was flushed for CreateCollection")
+		assert.True(t, p.empty())
+		assert.Empty(t, p.parked, "flushed outside the change's savepoint")
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, []int{1}, ftsIDs(t, ctx, coll, "kept"))
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "kept"))
+	})
+
+	for _, tc := range []struct {
+		name string
+		ddl  func(t *testing.T, fx *fixture, coll *collection, c context.Context)
+	}{
+		{"DropIndex", func(t *testing.T, fx *fixture, coll *collection, c context.Context) {
+			require.NoError(t, coll.DropIndex(c, coll.loadFtsIndexes()[0].info.Name))
+		}},
+		{"Rename", func(t *testing.T, fx *fixture, coll *collection, c context.Context) {
+			require.NoError(t, coll.Rename(c, "renamed"))
+			require.NoError(t, coll.Insert(c, ftsDoc(7, "ghost")))
+		}},
+		{"Drop", func(t *testing.T, fx *fixture, coll *collection, c context.Context) {
+			require.NoError(t, coll.Drop(c))
+		}},
+		{"CreateIndex", func(t *testing.T, fx *fixture, coll *collection, c context.Context) {
+			require.NoError(t, coll.EnsureIndex(c, IndexInfo{Fields: []string{"n"}}))
+			require.NoError(t, coll.Insert(c, ftsDoc(7, "ghost")))
+		}},
+	} {
+		t.Run(tc.name+" in a savepoint that is rolled back", func(t *testing.T) {
+			fx, coll, tx, p := setup(t)
+			sp, err := fx.WriteTx(tx.Context())
+			require.NoError(t, err)
+			require.NoError(t, coll.Insert(sp.Context(), ftsDoc(2, "ghost inside")))
+			tc.ddl(t, fx, coll, sp.Context())
+			require.NoError(t, sp.Rollback())
+			assert.True(t, p.empty())
+			assert.Empty(t, p.parked)
+			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(3, "kept after")))
+			require.NoError(t, tx.Commit())
+			assert.Equal(t, []int{1, 3}, ftsIDs(t, ctx, coll, "kept"))
+			assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "ghost"))
+			assert.Equal(t, 2, ftsDF(t, ctx, coll, "kept"))
+			assert.Equal(t, 0, ftsDF(t, ctx, coll, "ghost"))
+		})
+
+		// The change runs from a modifier, inside the scope of an update
+		// whose savepoint found the buffer non-empty: its flush is parked,
+		// on an index the change may then take out of the schema, and the
+		// update's rollback brings both back.
+		t.Run(tc.name+" from a modifier whose update fails", func(t *testing.T) {
+			fx, coll, tx, p := setup(t)
+			o, err := fx.OpenCollection(tx.Context(), "other")
+			require.NoError(t, err)
+			other := o.(*collection)
+			boom := errors.New("modifier failed")
+			_, err = other.UpdateId(tx.Context(), 1, query.ModifyFunc(
+				func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+					tc.ddl(t, fx, coll, tx.Context())
+					return nil, false, boom
+				}))
+			require.ErrorIs(t, err, boom)
+			assert.False(t, p.empty(), "the flushed generation is back")
+			assert.Empty(t, p.parked)
+			assert.Empty(t, p.marks)
+			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(3, "kept after")))
+			require.NoError(t, tx.Commit())
+			assert.Equal(t, []int{1, 3}, ftsIDs(t, ctx, coll, "kept"))
+			assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "ghost"))
+			assert.Equal(t, 2, ftsDF(t, ctx, coll, "kept"))
+		})
+	}
+
+	// The shape of an index rewrite: drop and recreate inside one
+	// transaction that also writes documents.
+	t.Run("DropIndex and EnsureIndex between writes", func(t *testing.T) {
+		_, coll, tx, _ := setup(t)
+		c := tx.Context()
+		require.NoError(t, coll.DropIndex(c, coll.loadFtsIndexes()[0].info.Name))
+		require.NoError(t, coll.Insert(c, ftsDoc(2, "kept unindexed")))
+		require.NoError(t, coll.EnsureIndex(c, ftsInfo))
+		require.NoError(t, coll.Insert(c, ftsDoc(3, "kept after")))
+		assert.Equal(t, []int{1, 2, 3}, ftsIDs(t, c, coll, "kept"))
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, []int{1, 2, 3}, ftsIDs(t, ctx, coll, "kept"))
+		assert.Equal(t, 3, ftsDF(t, ctx, coll, "kept"))
+	})
+
+	t.Run("a dropped collection's buffer is not flushed into its dropped trees", func(t *testing.T) {
+		fx, coll, tx, p := setup(t)
+		require.NoError(t, coll.Drop(tx.Context()))
+		assert.True(t, p.empty())
+		require.NoError(t, tx.Commit())
+		assert.Empty(t, fx.DB.(*db).ftsDirty)
+		assert.Empty(t, coll.ftsTouched)
+		_, err := fx.OpenCollection(ctx, "docs")
+		require.ErrorIs(t, err, ErrCollectionNotFound)
+	})
+}
+
+// ctx2 is the context of tx (for a call that reads better with it inline).
+func ctx2(tx WriteTx) context.Context { return tx.Context() }
+
+// The journal's pre-images: a posting op finds, for its chunk and document,
+// no buffered op, a buffered removal, or a buffered posting, and its undo
+// puts exactly that back; the undo of an op that created a chunk or a vocab
+// entry removes the key.
+func TestFtsPending_UndoPreImages(t *testing.T) {
+	type posting struct {
+		pos, tf []uint32
+		mask    uint64
+	}
+	type snapshot struct {
+		adds  map[string]posting
+		dels  map[string]bool
+		vocab map[string]int64
+		count int
+	}
+	snap := func(p *ftsPending) snapshot {
+		s := snapshot{adds: map[string]posting{}, dels: map[string]bool{}, vocab: map[string]int64{}, count: p.count}
+		for key, pc := range p.chunks {
+			for id, a := range pc.adds {
+				s.adds[fmt.Sprintf("%q/%d", key, id)] = posting{
+					pos: slices.Clone(p.positions(a.pos)), tf: slices.Clone(p.fieldTFs(a.tf)), mask: a.mask}
+			}
+			for id := range pc.dels {
+				s.dels[fmt.Sprintf("%q/%d", key, id)] = true
+			}
+			// A chunk with neither is still a key of the map.
+			s.dels[fmt.Sprintf("%q", key)] = true
+		}
+		for term, d := range p.vocab {
+			s.vocab[term] = d
+		}
+		return s
+	}
+	newIndex := func() *ftsIndex { return &ftsIndex{c: &collection{db: &db{}}} }
+	add := func(fx *ftsIndex, term string, id uint64, pos ...uint32) {
+		fx.addPostingPending(term, id, pos, []uint32{uint32(len(pos))})
+		fx.vocabDeltaPending(term, +1)
+	}
+	remove := func(fx *ftsIndex, term string, id uint64) {
+		fx.removePostingPending(term, id)
+		fx.vocabDeltaPending(term, -1)
+	}
+
+	// before puts (t, 1) into each of the three states; under the mark, op
+	// then replaces it.
+	befores := map[string]func(fx *ftsIndex){
+		"none": func(fx *ftsIndex) {},
+		"del":  func(fx *ftsIndex) { remove(fx, "t", 1) },
+		"add":  func(fx *ftsIndex) { add(fx, "t", 1, 3, 5) },
+	}
+	ops := map[string]func(fx *ftsIndex){
+		"add":            func(fx *ftsIndex) { add(fx, "t", 1, 7, 8, 9) },
+		"remove":         func(fx *ftsIndex) { remove(fx, "t", 1) },
+		"remove and add": func(fx *ftsIndex) { remove(fx, "t", 1); add(fx, "t", 1, 2) },
+		"add and remove": func(fx *ftsIndex) { add(fx, "t", 1, 2); remove(fx, "t", 1) },
+		"add twice":      func(fx *ftsIndex) { add(fx, "t", 1, 2); add(fx, "t", 1, 4, 6) },
+	}
+	for bn, before := range befores {
+		for on, op := range ops {
+			t.Run(fmt.Sprintf("%s, then %s", bn, on), func(t *testing.T) {
+				fx := newIndex()
+				// Another posting, so the mark finds the buffer non-empty
+				// and the ops under it are journaled.
+				add(fx, "other", 2, 1)
+				before(fx)
+				want := snap(&fx.pending)
+				fx.pending.savepointOpened(1)
+				require.True(t, fx.pending.journaled())
+				op(fx)
+				// A chunk and a term the scope creates.
+				add(fx, "fresh", 1<<40, 1)
+				require.NotEqual(t, want, snap(&fx.pending))
+				require.True(t, fx.pending.savepointRolledBack(1))
+				assert.Equal(t, want, snap(&fx.pending))
+				assert.Empty(t, fx.pending.postLog)
+				assert.Empty(t, fx.pending.vocabLog)
+			})
+		}
+	}
+
+	t.Run("a rollback to the first op leaves the buffer empty", func(t *testing.T) {
+		fx := newIndex()
+		add(fx, "a", 1, 1)
+		fx.pending.savepointOpened(1)
+		add(fx, "b", 1, 2)
+		remove(fx, "c", 2)
+		fx.pending.savepointOpened(2)
+		add(fx, "d", 1, 3)
+		require.True(t, fx.pending.savepointRolledBack(2))
+		assert.Len(t, fx.pending.chunks, 3)
+		require.True(t, fx.pending.savepointRolledBack(1))
+		assert.Len(t, fx.pending.chunks, 1)
+		assert.Len(t, fx.pending.vocab, 1)
+		// What the first op buffered goes with a reset; the maps must be
+		// empty then, for empty() to say so.
+		fx.pending.reset()
+		assert.True(t, fx.pending.empty())
+	})
+
+	t.Run("a mark over an empty buffer journals nothing and resets", func(t *testing.T) {
+		fx := newIndex()
+		fx.pending.savepointOpened(1)
+		add(fx, "a", 1, 1)
+		assert.False(t, fx.pending.journaled())
+		assert.Empty(t, fx.pending.postLog)
+		require.True(t, fx.pending.savepointRolledBack(1))
+		assert.True(t, fx.pending.empty())
+		assert.Equal(t, 0, fx.pending.count)
+	})
+
+	t.Run("a release hands the journal to the enclosing savepoint", func(t *testing.T) {
+		fx := newIndex()
+		add(fx, "a", 1, 1)
+		want := snap(&fx.pending)
+		fx.pending.savepointOpened(1)
+		add(fx, "b", 1, 2)
+		fx.pending.savepointOpened(2)
+		add(fx, "c", 1, 3)
+		remove(fx, "a", 1)
+		fx.pending.savepointReleased(2)
+		assert.NotEmpty(t, fx.pending.postLog)
+		require.True(t, fx.pending.savepointRolledBack(1))
+		assert.Equal(t, want, snap(&fx.pending))
+
+		fx.pending.savepointOpened(3)
+		add(fx, "d", 1, 4)
+		fx.pending.savepointReleased(3)
+		assert.Empty(t, fx.pending.postLog, "no savepoint left: the journal is dropped")
+		assert.Empty(t, fx.pending.marks)
+	})
+}
+
+// ftsDiffWords is the vocabulary of the differential test: few words, so
+// the documents share chunks and vocab entries.
+var ftsDiffWords = []string{"apple", "birch", "cedar", "delta", "ember", "fjord", "grove", "heron", "ivory", "jetty"}
+
+func ftsDiffBody(r *rand.Rand) string {
+	n := 1 + r.Intn(6)
+	words := make([]string, n)
+	for i := range words {
+		words[i] = ftsDiffWords[r.Intn(len(ftsDiffWords))]
+	}
+	return strings.Join(words, " ")
+}
+
+// ftsDiffMatch are the ids of the model's documents holding the phrase.
+func ftsDiffMatch(model map[int]string, phrase ...string) []int {
+	ids := []int{}
+	for id, body := range model {
+		words := strings.Fields(body)
+		for i := 0; i+len(phrase) <= len(words); i++ {
+			if slices.Equal(words[i:i+len(phrase)], phrase) {
+				ids = append(ids, id)
+				break
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// ftsDiffScores are the scores of a search by document id.
+func ftsDiffScores(t *testing.T, coll Collection, search string) map[int]float64 {
+	it, err := coll.Find(fmt.Sprintf(`{"$text":{"$search":%q}}`, search)).Iter(ctx)
+	require.NoError(t, err)
+	defer func() { _ = it.Close() }()
+	scores := map[int]float64{}
+	for it.Next() {
+		d, err := it.Doc()
+		require.NoError(t, err)
+		scores[d.Value().GetInt("id")] = it.Score()
+	}
+	require.NoError(t, it.Err())
+	return scores
+}
+
+// Random transactions — inserts, upserts, updates, deletes, writes that
+// fail part way, $text-driven writes, updates whose modifier writes to and
+// reads a second collection, savepoints released and rolled back, index
+// rebuilds, reads inside the transaction, with and without a low spill
+// cap — against a model of the documents that survive. After every
+// transaction the indexes must find exactly the model's documents for
+// every word, with the model's document frequencies; at the end their
+// scores must equal those of a database that was given the surviving
+// documents one per transaction.
+func TestFtsPending_Differential(t *testing.T) {
+	seeds := 24
+	if testing.Short() {
+		seeds = 6
+	}
+	// The model: the bodies by id, of the collection "docs" and of "side".
+	type state [2]map[int]string
+	clone := func(m state) state { return state{maps.Clone(m[0]), maps.Clone(m[1])} }
+	search := func(w string) string { return fmt.Sprintf(`{"$text":{"$search":%q}}`, w) }
+	for seed := 1; seed <= seeds; seed++ {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			r := rand.New(rand.NewSource(int64(seed)))
+			if seed%3 != 0 {
+				lowerFtsSpillCap(t, 3+r.Intn(12))
+			}
+			word := func() string { return ftsDiffWords[r.Intn(len(ftsDiffWords))] }
+			fx := newFixture(t)
+			colls := [2]*collection{ftsPendingColl(t, fx, "docs"), ftsPendingColl(t, fx, "side")}
+			coll := colls[0]
+			model := state{{}, {}}
+			nextID := 0
+			var trace []string
+			logf := func(format string, args ...any) { trace = append(trace, fmt.Sprintf(format, args...)) }
+			defer func() {
+				if t.Failed() {
+					t.Logf("trace:\n%s", strings.Join(trace, "\n"))
+				}
+			}()
+
+			verify := func(c context.Context, full bool) {
+				t.Helper()
+				for i, coll := range colls {
+					for _, w := range ftsDiffWords {
+						if !full && r.Intn(3) != 0 {
+							continue
+						}
+						want := ftsDiffMatch(model[i], w)
+						require.Equal(t, want, ftsIDs(t, c, coll, w), "search %q in %d", w, i)
+						require.Equal(t, len(want), ftsDF(t, c, coll, w), "df of %q in %d", w, i)
+					}
+					a, b := word(), word()
+					require.Equal(t, ftsDiffMatch(model[i], a, b), ftsIDs(t, c, coll, `"`+a+` `+b+`"`), "phrase %q %q in %d", a, b, i)
+					stats, err := coll.Stats(c)
+					require.NoError(t, err)
+					require.Len(t, stats.FtsIndexes, 1)
+					require.Equal(t, len(model[i]), stats.FtsIndexes[0].DocCount)
+					tokens := 0
+					for _, body := range model[i] {
+						tokens += len(strings.Fields(body))
+					}
+					require.Equal(t, tokens, stats.FtsIndexes[0].TotalTokens)
+				}
+			}
+			sortedIDs := func(m map[int]string) []int {
+				ids := make([]int, 0, len(m))
+				for id := range m {
+					ids = append(ids, id)
+				}
+				slices.Sort(ids)
+				return ids
+			}
+			existing := func() (int, bool) {
+				if len(model[0]) == 0 {
+					return 0, false
+				}
+				ids := sortedIDs(model[0])
+				return ids[r.Intn(len(ids))], true
+			}
+			// update runs a write over the documents filter selects, in
+			// ascending id order — match is their ids: each gets body,
+			// after the modifier ran each for its document; the write
+			// fails at a random document, or not. A failed write changes
+			// nothing, in either collection.
+			update := func(c context.Context, filter any, match []int, body string, each func(c context.Context)) {
+				failAt := -1
+				if len(match) > 0 && r.Intn(2) == 0 {
+					failAt = r.Intn(len(match))
+				}
+				logf("  %d documents to %q, failing at %d", len(match), body, failAt)
+				before := clone(model)
+				boom, calls := errors.New("modifier failed"), 0
+				_, err := coll.Find(filter).Update(c, query.ModifyFunc(
+					func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+						if each != nil {
+							each(c)
+						}
+						if calls++; calls-1 == failAt {
+							return nil, false, boom
+						}
+						v.Set("body", a.NewString(body))
+						return v, true, nil
+					}))
+				if failAt >= 0 {
+					require.ErrorIs(t, err, boom)
+					model = before
+					return
+				}
+				require.NoError(t, err)
+				for _, id := range match {
+					model[0][id] = body
+				}
+			}
+
+			type scope struct {
+				tx   WriteTx
+				snap state
+			}
+			for txN := 0; txN < 30; txN++ {
+				tx, err := fx.WriteTx(ctx)
+				require.NoError(t, err)
+				logf("begin")
+				scopes := []scope{{tx, clone(model)}}
+				for op, ops := 0, 1+r.Intn(14); op < ops; op++ {
+					c := scopes[len(scopes)-1].tx.Context()
+					switch k := r.Intn(100); {
+					case k < 18: // insert
+						body := ftsDiffBody(r)
+						logf("insert %d %q", nextID, body)
+						require.NoError(t, coll.Insert(c, ftsDoc(nextID, body)))
+						model[0][nextID] = body
+						nextID++
+					case k < 30: // upsert, new or existing
+						id, body := r.Intn(nextID+1), ftsDiffBody(r)
+						logf("upsert %d %q", id, body)
+						require.NoError(t, coll.UpsertOne(c, ftsDoc(id, body)))
+						model[0][id] = body
+						nextID = max(nextID, id+1)
+					case k < 38: // update
+						if id, ok := existing(); ok {
+							body := ftsDiffBody(r)
+							logf("update %d %q", id, body)
+							require.NoError(t, coll.UpdateOne(c, ftsDoc(id, body)))
+							model[0][id] = body
+						}
+					case k < 46: // delete
+						if id, ok := existing(); ok {
+							logf("delete %d", id)
+							require.NoError(t, coll.DeleteId(c, id))
+							delete(model[0], id)
+						}
+					case k < 54: // an insert of several documents that fails on the last
+						if id, ok := existing(); ok {
+							n := 1 + r.Intn(4)
+							docs := make([]*anyenc.Value, 0, n+1)
+							for i := 0; i < n; i++ {
+								docs = append(docs, ftsDoc(nextID+i, ftsDiffBody(r)))
+							}
+							docs = append(docs, ftsDoc(id, "dup"))
+							logf("failing insert of %d", n)
+							require.ErrorIs(t, coll.Insert(c, docs...), ErrDocExists)
+						}
+					case k < 60: // $text-driven update
+						w := word()
+						logf("update where %q", w)
+						update(c, search(w), ftsDiffMatch(model[0], w), ftsDiffBody(r), nil)
+					case k < 67: // update of every document: journaled, no flush
+						logf("update all")
+						update(c, nil, sortedIDs(model[0]), ftsDiffBody(r), nil)
+					case k < 75: // update whose modifier writes to and reads "side"
+						logf("update all, writing side")
+						update(c, nil, sortedIDs(model[0]), ftsDiffBody(r), func(c context.Context) {
+							switch r.Intn(4) {
+							case 0:
+								w := word()
+								require.Equal(t, ftsDiffMatch(model[1], w), ftsIDs(t, c, colls[1], w))
+							case 1:
+								if ids := sortedIDs(model[1]); len(ids) > 0 {
+									id := ids[r.Intn(len(ids))]
+									require.NoError(t, colls[1].DeleteId(c, id))
+									delete(model[1], id)
+								}
+							default:
+								id, body := r.Intn(8), ftsDiffBody(r)
+								require.NoError(t, colls[1].UpsertOne(c, ftsDoc(id, body)))
+								model[1][id] = body
+							}
+						})
+					case k < 79: // $text-driven delete
+						w := word()
+						logf("delete where %q", w)
+						_, err := coll.Find(search(w)).Delete(c)
+						require.NoError(t, err)
+						for _, id := range ftsDiffMatch(model[0], w) {
+							delete(model[0], id)
+						}
+					case k < 87: // savepoint
+						if len(scopes) < 4 {
+							logf("savepoint")
+							sp, err := fx.WriteTx(c)
+							require.NoError(t, err)
+							scopes = append(scopes, scope{sp, clone(model)})
+						}
+					case k < 93: // end the innermost savepoint
+						if n := len(scopes); n > 1 {
+							sp := scopes[n-1]
+							scopes = scopes[:n-1]
+							if r.Intn(2) == 0 {
+								logf("release")
+								require.NoError(t, sp.tx.Commit())
+							} else {
+								logf("rollback to")
+								require.NoError(t, sp.tx.Rollback())
+								model = sp.snap
+							}
+						}
+					case k < 96: // rebuild the index
+						logf("rebuild")
+						require.NoError(t, coll.DropIndex(c, "body"))
+						require.NoError(t, coll.EnsureIndex(c, IndexInfo{Kind: IndexKindFulltext, Fields: []string{"body"}}))
+					default: // read inside the transaction
+						logf("verify")
+						verify(c, false)
+					}
+				}
+				if r.Intn(5) == 0 {
+					logf("rollback")
+					require.NoError(t, tx.Rollback())
+					model = scopes[0].snap
+				} else {
+					logf("commit")
+					require.NoError(t, tx.Commit())
+				}
+				verify(ctx, true)
+			}
+
+			ref := newFixture(t)
+			for i, name := range []string{"docs", "side"} {
+				refColl := ftsPendingColl(t, ref, name)
+				for _, id := range sortedIDs(model[i]) {
+					require.NoError(t, refColl.Insert(ctx, ftsDoc(id, model[i][id])))
+				}
+				for _, w := range ftsDiffWords {
+					want, got := ftsDiffScores(t, refColl, w), ftsDiffScores(t, colls[i], w)
+					require.Equal(t, len(want), len(got), "scores of %q in %s", w, name)
+					for id, score := range want {
+						require.InDelta(t, score, got[id], 1e-9, "score of %d for %q in %s", id, w, name)
+					}
+				}
+			}
+		})
+	}
 }

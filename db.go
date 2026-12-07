@@ -503,9 +503,11 @@ type db struct {
 	// written — the analog of SQLite's db->aVTrans, the virtual tables that
 	// joined the transaction (vtab.c).
 	//
-	// ftsDirty is emptied whenever the whole list is flushed or discarded,
-	// not at transaction end as aVTrans is: a verb in a long tx visits the
-	// non-empty buffers only.
+	// ftsDirty is emptied at transaction end, as aVTrans is: a flush inside
+	// the transaction leaves a collection listed, because a savepoint open
+	// over the flush may still bring its buffer back (ftsPending.flushed),
+	// and the savepoints of the transaction go on marking the buffers of
+	// the listed collections (ftsSavepointOpened).
 	//
 	// sketchDirty is a superset: a commit persists the listed collections
 	// and removes none; a collection leaves at the next write-tx begin,
@@ -524,7 +526,8 @@ type db struct {
 	// ftsFlushErr is the error of a full-text flush whose undo failed
 	// (flushFtsPendingAtomic): the B-tree may hold part of the buffers, so
 	// every later flush of the write transaction, its commit included,
-	// fails with it. Writer state, cleared as a write transaction begins.
+	// fails with it. Also errFtsPendingLost. Writer state, cleared as a
+	// write transaction begins.
 	ftsFlushErr error
 
 	closed atomic.Bool
@@ -742,7 +745,7 @@ func (db *db) newWriteTx(ctx context.Context) (WriteTx, error) {
 
 	db.checkStale(&btWtx.ReadTx)
 	db.resetUncommittedSketches(&btWtx.ReadTx)
-	db.resetAllFtsPending(&btWtx.ReadTx)
+	db.resetAllFtsPending()
 	db.ftsFlushErr = nil
 
 	tx.version.Store(version)
@@ -920,7 +923,7 @@ func (db *db) CreateCollection(ctx context.Context, collectionName string, opts 
 		return nil, err
 	}
 	var coll Collection
-	err := db.doWriteTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) error {
+	err := db.doDDLTxW(ctx, func(wtx WriteTx, tx *btree.WriteTx) error {
 		tx.MarkSchemaChanged()
 
 		// Check if collection already exists in system namespace
@@ -1747,7 +1750,7 @@ func (db *db) WriteTx(ctx context.Context) (tx WriteTx, err error) {
 	if err = db.usable(wtx); err != nil {
 		return nil, err
 	}
-	return newSavepointTx(ctx, wtx, held)
+	return newSavepointTx(ctx, wtx, held, true)
 }
 
 // ctxWriteTx returns the write transaction ctx carries — nil when it
@@ -1852,7 +1855,14 @@ func heldCtx(ctx context.Context, tx ReadTx) context.Context {
 // is fresh or an enclosing call holds it. The savepoint is a held one
 // (newSavepointTx): its methods, and the calls made through its Context,
 // nest in this call.
-func (db *db) enterWriteTx(ctx context.Context) (tx WriteTx, entered ReadTx, err error) {
+//
+// ddl: the scope is a schema change's. The full-text buffers are flushed
+// before its savepoint opens, as before one handed out (db.WriteTx), so
+// the change finds them empty: it may drop the trees a buffer would be
+// flushed into, or build an index from the documents alone. The scope of a
+// document write is not flushed for: the buffers are journaled across it
+// (fulltext_pending.go).
+func (db *db) enterWriteTx(ctx context.Context, ddl bool) (tx WriteTx, entered ReadTx, err error) {
 	wtx, held, err := db.ctxWriteTx(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -1886,7 +1896,7 @@ func (db *db) enterWriteTx(ctx context.Context) (tx WriteTx, entered ReadTx, err
 	if err = db.usable(wtx); err != nil {
 		return nil, nil, err
 	}
-	if tx, err = newSavepointTx(ctx, wtx, true); err != nil {
+	if tx, err = newSavepointTx(ctx, wtx, true, ddl); err != nil {
 		return nil, nil, err
 	}
 	return tx, call, nil
@@ -1910,7 +1920,24 @@ func (db *db) doWriteTxW(ctx context.Context, do func(wtx WriteTx, tx *btree.Wri
 // doWriteTxModifiedW is doWriteTxW whose callback also reports whether it
 // modified data (SetModified is skipped otherwise).
 func (db *db) doWriteTxModifiedW(ctx context.Context, do func(wtx WriteTx, tx *btree.WriteTx) (bool, error)) error {
-	tx, entered, err := db.enterWriteTx(ctx)
+	return db.doWriteScope(ctx, false, do)
+}
+
+// doDDLTxW and doDDLTxModifiedW are doWriteTxW and doWriteTxModifiedW for
+// a schema change: its scope begins with the full-text buffers flushed
+// (enterWriteTx).
+func (db *db) doDDLTxW(ctx context.Context, do func(wtx WriteTx, tx *btree.WriteTx) error) error {
+	return db.doDDLTxModifiedW(ctx, func(wtx WriteTx, tx *btree.WriteTx) (bool, error) {
+		return true, do(wtx, tx)
+	})
+}
+
+func (db *db) doDDLTxModifiedW(ctx context.Context, do func(wtx WriteTx, tx *btree.WriteTx) (bool, error)) error {
+	return db.doWriteScope(ctx, true, do)
+}
+
+func (db *db) doWriteScope(ctx context.Context, ddl bool, do func(wtx WriteTx, tx *btree.WriteTx) (bool, error)) error {
+	tx, entered, err := db.enterWriteTx(ctx, ddl)
 	if err != nil {
 		return err
 	}
@@ -2205,18 +2232,24 @@ func (db *db) ambientWriteTx(ctx context.Context) (WriteTx, bool) {
 }
 
 // flushAllFtsPending flushes the full-text write-back buffers of the
-// collections in db.ftsDirty into the B-tree. Called once per write-tx commit,
-// BEFORE the btree commit, so the buffered postings land in the SAME atomic
+// collections in db.ftsDirty into the B-tree: at the commit, BEFORE the
+// btree commit, so the buffered postings land in the SAME atomic
 // transaction as the document writes — preserving strong cross-process
 // consistency (another process opening a read tx after commit sees a
 // complete, consistent index; a crash leaves no doc without its postings).
-// The buffer never survives the commit boundary.
+// The buffer never survives the commit boundary (commitFtsPending).
 //
-// Two phases: every buffer is written, then every buffer is cleared. A
-// flush that fails has cleared nothing and leaves the list as it was; what
-// it wrote is the caller's to undo — the commit unwinds the transaction, a
-// flush inside an open transaction runs in a B-tree savepoint
-// (flushFtsPendingAtomic).
+// Two phases: every buffer is written, then every written buffer ends its
+// generation (ftsPending.flushed). A flush that fails has changed no
+// buffer; what it wrote is the caller's to undo — the commit unwinds the
+// transaction, a flush inside an open transaction runs in a B-tree
+// savepoint (flushFtsPendingAtomic).
+//
+// The indexes are the ones the transaction buffered into
+// (collection.ftsTouched), not the ones of a schema version: an index or a
+// collection the transaction dropped since is among them with an empty
+// buffer — the DDL flushed it before it began (enterWriteTx) and nothing
+// writes through a dropped handle.
 func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 	if len(db.ftsDirty) == 0 {
 		return nil
@@ -2225,29 +2258,42 @@ func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 		return db.ftsFlushErr
 	}
 	for _, c := range db.ftsDirty {
-		// The version the tx has for the collection: an index it created
-		// holds postings too, one it dropped holds none (Drop resets them).
-		s, dropped := c.inTx(&tx.ReadTx)
-		if dropped || s == nil {
-			continue
-		}
-		for _, fx := range s.ftsIndexes {
+		for _, fx := range c.ftsTouched {
 			if err := fx.writePending(tx); err != nil {
 				return err
 			}
 		}
 	}
 	for _, c := range db.ftsDirty {
-		s, dropped := c.inTx(&tx.ReadTx)
-		if dropped || s == nil {
-			continue
-		}
-		for _, fx := range s.ftsIndexes {
-			fx.pending.reset()
+		for _, fx := range c.ftsTouched {
+			if !fx.pending.empty() {
+				fx.pending.flushed()
+			}
 		}
 	}
-	db.clearFtsDirty()
 	return nil
+}
+
+// commitFtsPending is the commit's flush: the buffers are written and the
+// transaction's full-text state is dropped, the lists with it.
+func (db *db) commitFtsPending(tx *btree.WriteTx) error {
+	if err := db.flushAllFtsPending(tx); err != nil {
+		return err
+	}
+	db.resetAllFtsPending()
+	return nil
+}
+
+// ftsPendingBuffered reports a non-empty full-text buffer.
+func (db *db) ftsPendingBuffered() bool {
+	for _, c := range db.ftsDirty {
+		for _, fx := range c.ftsTouched {
+			if !fx.pending.empty() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // flushFtsPendingAtomic is flushAllFtsPending for a flush the transaction
@@ -2276,6 +2322,9 @@ func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
 	if db.ftsFlushErr != nil {
 		return db.ftsFlushErr
 	}
+	if !db.ftsPendingBuffered() {
+		return nil
+	}
 	sp, err := tx.Savepoint()
 	if err != nil {
 		return err
@@ -2296,34 +2345,65 @@ func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
 	return err
 }
 
-// resetAllFtsPending discards the buffered full-text writes of the
-// collections in db.ftsDirty: when the tx or one of its savepoints rolls
-// back, and at the start of every write tx, which finds the list empty unless
-// a tx ended without either. tx is the write transaction, for the versions
-// it has (flushAllFtsPending).
-func (db *db) resetAllFtsPending(tx *btree.ReadTx) {
-	if len(db.ftsDirty) == 0 {
-		return
-	}
-	for _, c := range db.ftsDirty {
-		s, _ := c.inTx(tx)
-		if s == nil {
-			continue
-		}
-		for _, fx := range s.ftsIndexes {
-			fx.pending.reset()
-		}
-	}
-	db.clearFtsDirty()
-}
-
-// clearFtsDirty empties db.ftsDirty once its buffers are flushed or reset.
-func (db *db) clearFtsDirty() {
+// resetAllFtsPending drops the full-text state of the write transaction —
+// the buffers of the indexes it buffered into, their savepoint marks and
+// parked generations — and empties the lists: at its commit, once flushed,
+// at its rollback, and at the start of every write tx, which finds the
+// list empty unless a tx ended without either.
+func (db *db) resetAllFtsPending() {
 	for i, c := range db.ftsDirty {
+		for j, fx := range c.ftsTouched {
+			fx.pending.resetAll()
+			fx.touched = false
+			c.ftsTouched[j] = nil
+		}
+		c.ftsTouched = c.ftsTouched[:0]
 		c.ftsDirty = false
 		db.ftsDirty[i] = nil
 	}
 	db.ftsDirty = db.ftsDirty[:0]
+}
+
+// errFtsPendingLost fails the commit of a transaction whose savepoint
+// rollback could not bring back a flushed generation of a full-text buffer
+// (ftsPending.savepointRolledBack): an invariant of the buffer is broken,
+// and postings buffered before the savepoint are in neither the B-tree nor
+// the buffer.
+var errFtsPendingLost = errors.New("any-store: full-text pending buffer lost a flushed generation")
+
+// ftsSavepointOpened, ftsSavepointReleased and ftsSavepointRolledBack tell
+// the full-text buffers of the transaction that the savepoint with mark sp
+// (savepointTx.mark) opened, was released, was rolled back — the B-tree
+// rollback done, and the schema log of the scope discarded. They visit the
+// indexes the transaction has buffered into; one it first buffers into
+// later has no mark of the savepoints open by then, and is reset whole by
+// their rollback. These stand where FTS5's xSavepoint, xRelease and
+// xRollbackTo do (fts5_main.c); what they do instead of flushing and
+// discarding is in fulltext_pending.go.
+func (db *db) ftsSavepointOpened(sp uint64) {
+	for _, c := range db.ftsDirty {
+		for _, fx := range c.ftsTouched {
+			fx.pending.savepointOpened(sp)
+		}
+	}
+}
+
+func (db *db) ftsSavepointReleased(sp uint64) {
+	for _, c := range db.ftsDirty {
+		for _, fx := range c.ftsTouched {
+			fx.pending.savepointReleased(sp)
+		}
+	}
+}
+
+func (db *db) ftsSavepointRolledBack(sp uint64) {
+	for _, c := range db.ftsDirty {
+		for _, fx := range c.ftsTouched {
+			if !fx.pending.savepointRolledBack(sp) && db.ftsFlushErr == nil {
+				db.ftsFlushErr = errFtsPendingLost
+			}
+		}
+	}
 }
 
 // getIndexInfos reads all index metadata for a collection from the system
