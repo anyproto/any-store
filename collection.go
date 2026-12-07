@@ -53,6 +53,15 @@ import (
 // document of at most 511 levels, so the id of a document written today
 // nests at most 510, and an UpdateId of a document an earlier release stored
 // deeper is refused.
+//
+// A document built in Go can hold a field or an array element as a nil
+// *anyenc.Value (Set("x", nil)). Insert, UpdateOne and UpsertOne store it as
+// null, as it marshals, and so do UpdateId, UpsertId and Query.Update with
+// what a query.ModifyFunc returns: indexes and unique constraints hold it as
+// that null, so a sparse index holds the field as present, and a ModifyFunc
+// that sets a null field to nil changes nothing (Modified 0). The document
+// passed in, or returned by the ModifyFunc, keeps its nil. A primary key
+// held as a nil is a missing one: the write fails with ErrDocWithoutId.
 type Collection interface {
 	// Name returns the committed name of the collection: a rename made in an
 	// open write transaction shows once it commits.
@@ -636,16 +645,36 @@ func (c *collection) Insert(ctx context.Context, docs ...*anyenc.Value) (err err
 // levels on write; here the bound is what the reader reads.
 const maxDocDepth = 511
 
-// checkDocDepth refuses a document nested deeper than maxDocDepth, which
-// every write checks before it stores one (insertItem and update, or their
-// caller once before insertDepthChecked and updateDepthChecked): an insert
-// of a value built in an Arena, or a modifier's path, can nest deeper than
-// the parser reads, and the document stored would fail every later read.
-func checkDocDepth(v *anyenc.Value) error {
-	if nestsDeeper(v, maxDocDepth) {
-		return fmt.Errorf("any-store: document is nested deeper than %d levels", maxDocDepth)
+// storedDoc returns the document a write stores for v, which every write
+// takes before it stores one (insertItem and update, or their caller once
+// before insertDepthChecked and updateDepthChecked).
+//
+// It refuses a document nested deeper than maxDocDepth: an insert of a value
+// built in an Arena, or a modifier's path, can nest deeper than the parser
+// reads, and the document stored would fail every later read.
+//
+// A field or array element that v holds as a Go nil (Set("x", nil)) marshals
+// as null, and the document returned holds an explicit null there: the
+// indexes, the full-text and vector extraction and the change check of an
+// update read the document in memory, and a nil reads there as a missing
+// field (a sparse index would leave the document out, IndexInfo.Sparse).
+// The nulls are filled in a copy, since v may be the caller's document or a
+// value a ModifyFunc keeps. A document without a nil, as every one parsed
+// from bytes is, is returned as it is; the depth walk finds the nil, so it
+// pays no second walk.
+//
+// The primary key is checked before (newItem): a Go nil id is a missing one.
+func storedDoc(v *anyenc.Value) (*anyenc.Value, error) {
+	deeper, hasNil := nesting(v, maxDocDepth)
+	if deeper {
+		return nil, fmt.Errorf("any-store: document is nested deeper than %d levels", maxDocDepth)
 	}
-	return nil
+	if hasNil {
+		a := &anyenc.Arena{}
+		v = a.Copy(v)
+		anyencutil.FillNulls(a, v)
+	}
+	return v, nil
 }
 
 // maxIdLookupDepth is the deepest an id given to FindId, FindIdWithParser,
@@ -661,42 +690,58 @@ const maxIdLookupDepth = 511
 // DeleteId check it before they encode the id: built in Go, the value has no
 // parser's bound, and encoding one that contains itself would recurse until
 // the stack ran out. A document an UpdateId or UpsertId writes is held to
-// maxDocDepth on its own (checkDocDepth).
+// maxDocDepth on its own (storedDoc).
 func checkIdDepth(id any) error {
-	if v, ok := id.(*anyenc.Value); ok && nestsDeeper(v, maxIdLookupDepth) {
-		return fmt.Errorf("any-store: id is nested deeper than %d levels", maxIdLookupDepth)
+	if v, ok := id.(*anyenc.Value); ok {
+		if deeper, _ := nesting(v, maxIdLookupDepth); deeper {
+			return fmt.Errorf("any-store: id is nested deeper than %d levels", maxIdLookupDepth)
+		}
 	}
 	return nil
 }
 
-// nestsDeeper reports whether v nests objects and arrays more than levels
-// deep, v included. Only a container is walked into: a scalar adds no level,
-// and the call it would take costs more than the check on a document of
-// many scalars.
-func nestsDeeper(v *anyenc.Value, levels int) bool {
+// nesting reports whether v nests objects and arrays more than levels deep,
+// v included, and whether a field or element of v holds a Go nil. It stops
+// at the first container past the bound, so a value that contains itself is
+// reported deeper rather than walked forever. Only a container is walked
+// into: a scalar adds no level, and the call it would take costs more than
+// the check on a document of many scalars.
+func nesting(v *anyenc.Value, levels int) (deeper, hasNil bool) {
 	switch v.Type() {
 	case anyenc.TypeObject:
 		if levels == 0 {
-			return true
+			return true, false
 		}
 		obj, _ := v.Object()
-		deeper := false
 		obj.Visit(func(_ []byte, f *anyenc.Value) {
-			deeper = deeper || isContainer(f) && nestsDeeper(f, levels-1)
+			switch {
+			case deeper:
+			case f == nil:
+				hasNil = true
+			case isContainer(f):
+				d, n := nesting(f, levels-1)
+				deeper, hasNil = d, hasNil || n
+			}
 		})
-		return deeper
 	case anyenc.TypeArray:
 		if levels == 0 {
-			return true
+			return true, false
 		}
 		arr, _ := v.Array()
 		for _, e := range arr {
-			if isContainer(e) && nestsDeeper(e, levels-1) {
-				return true
+			switch {
+			case e == nil:
+				hasNil = true
+			case isContainer(e):
+				d, n := nesting(e, levels-1)
+				if d {
+					return true, hasNil
+				}
+				hasNil = hasNil || n
 			}
 		}
 	}
-	return false
+	return deeper, hasNil
 }
 
 // isContainer reports whether v is an object or an array.
@@ -706,17 +751,17 @@ func isContainer(v *anyenc.Value) bool {
 }
 
 func (c *collection) insertItem(tx *btree.WriteTx, s *collSchema, buf *syncpool.DocBuffer, it item) (err error) {
-	if err = checkDocDepth(it.Value()); err != nil {
+	if it.val, err = storedDoc(it.Value()); err != nil {
 		return err
 	}
 	return c.insertDepthChecked(tx, s, buf, it)
 }
 
-// insertDepthChecked is insertItem for a document the caller has held to
-// the depth bound (checkDocDepth) already: the walk visits every value of
-// the document, and a caller that may store it twice over (UpsertOne, which
-// updates when the insert finds the id) or has checked it before encoding
-// its id (UpsertId) need not pay it again.
+// insertDepthChecked is insertItem for a document the caller has taken
+// from storedDoc already, held to the depth bound and with its nils filled:
+// the walk visits every value of the document, and a caller that may store
+// it twice over (UpsertOne, which updates when the insert finds the id) or
+// has checked it before encoding its id (UpsertId) need not pay it again.
 func (c *collection) insertDepthChecked(tx *btree.WriteTx, s *collSchema, buf *syncpool.DocBuffer, it item) (err error) {
 	buf.SmallBuf = c.appendId(buf.SmallBuf[:0], it.Value())
 	if c.compressionDisabled() {
@@ -1017,9 +1062,10 @@ func (c *collection) UpsertId(ctx context.Context, id any, mod query.Modifier) (
 		// The depth bound comes before the id is encoded: a modifier's result
 		// can nest without bound, or contain itself, and encoding it would
 		// recurse until the stack ran out.
-		if txErr = checkDocDepth(newVal); txErr != nil {
+		if newVal, txErr = storedDoc(newVal); txErr != nil {
 			return false, txErr
 		}
+		newIt.val = newVal
 		// The id is immutable on this branch too, as update checks for an
 		// existing document: a modifier that changed it ($push into a field
 		// of an object id) would store the document under a key the lookup
@@ -1065,14 +1111,14 @@ func (c *collection) idDoc(buf *syncpool.DocBuffer, key []byte) (*anyenc.Value, 
 }
 
 func (c *collection) update(tx *btree.WriteTx, s *collSchema, it, prevIt item) (modified bool, err error) {
-	if err = checkDocDepth(it.Value()); err != nil {
+	if it.val, err = storedDoc(it.Value()); err != nil {
 		return false, err
 	}
 	return c.updateDepthChecked(tx, s, it, prevIt)
 }
 
-// updateDepthChecked is update for a document the caller has held to the
-// depth bound already (insertDepthChecked).
+// updateDepthChecked is update for a document the caller has taken from
+// storedDoc already (insertDepthChecked).
 func (c *collection) updateDepthChecked(tx *btree.WriteTx, s *collSchema, it, prevIt item) (modified bool, err error) {
 	buf := c.db.syncPool.GetDocBuf()
 	defer c.db.syncPool.ReleaseDocBuf(buf)
@@ -1175,9 +1221,9 @@ func (c *collection) UpsertOne(ctx context.Context, doc *anyenc.Value) (err erro
 	if it, err = c.newItem(doc); err != nil {
 		return
 	}
-	// One depth walk for the document, whether it is inserted or replaces
-	// the one stored under its id.
-	if err = checkDocDepth(doc); err != nil {
+	// One walk for the document, whether it is inserted or replaces the one
+	// stored under its id.
+	if it.val, err = storedDoc(doc); err != nil {
 		return
 	}
 

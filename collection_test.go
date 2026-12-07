@@ -1870,6 +1870,69 @@ func TestCollection_LegacyDeepIdIsLookedUp(t *testing.T) {
 	assert.Empty(t, scanAll(t, coll))
 }
 
+// storedDoc returns a document without a Go nil as it is, and one with a
+// nil, at any level, as a copy with an explicit null there, leaving the
+// value it was given with its nils. The walk that finds the nil is the depth
+// walk: a value past the bound, or one that contains itself, is refused.
+func TestStoredDoc(t *testing.T) {
+	t.Run("no nil", func(t *testing.T) {
+		v := anyenc.MustParseJson(`{"id":1,"a":null,"b":[1,{"c":null}],"d":{"e":[]}}`)
+		got, err := storedDoc(v)
+		require.NoError(t, err)
+		assert.Same(t, v, got)
+		assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = storedDoc(v) }))
+	})
+	t.Run("nils", func(t *testing.T) {
+		a := &anyenc.Arena{}
+		o := a.NewObject()
+		o.Set("x", nil)
+		arr := a.NewArray()
+		arr.SetArrayItem(0, nil)
+		arr.SetArrayItem(1, o)
+		v := a.NewObject()
+		v.Set("id", a.NewNumberInt(1))
+		v.Set("tag", nil)
+		v.Set("a", arr)
+		got, err := storedDoc(v)
+		require.NoError(t, err)
+		assert.NotSame(t, v, got)
+		assert.Equal(t, `{"id":1,"tag":null,"a":[null,{"x":null}]}`, got.String())
+		require.NotNil(t, got.Get("tag"))
+		require.NotNil(t, got.GetArray("a")[0])
+		require.NotNil(t, got.Get("a", "1", "x"))
+		assert.Nil(t, v.GetObject().Get("tag"), "the value given keeps its nils")
+		assert.Nil(t, arr.GetArray()[0])
+		assert.Nil(t, o.GetObject().Get("x"))
+	})
+	t.Run("depth", func(t *testing.T) {
+		deep := func(levels int) *anyenc.Value {
+			a := &anyenc.Arena{}
+			v := a.NewObject()
+			v.Set("n", nil)
+			for cur, i := v, 1; i < levels; i++ {
+				next := a.NewArray()
+				next.SetArrayItem(0, nil)
+				cur.Set("d", next)
+				cur = a.NewObject()
+				next.SetArrayItem(1, cur)
+				i++
+			}
+			return v
+		}
+		_, err := storedDoc(deep(maxDocDepth))
+		require.NoError(t, err)
+		_, err = storedDoc(deep(maxDocDepth + 2))
+		require.ErrorContains(t, err, "document is nested deeper than 511 levels")
+
+		a := &anyenc.Arena{}
+		self := a.NewObject()
+		self.Set("n", nil)
+		self.Set("self", self)
+		_, err = storedDoc(self)
+		require.ErrorContains(t, err, "document is nested deeper than 511 levels")
+	})
+}
+
 // scanAll returns the documents of coll in a full scan, as JSON. The
 // iterator is closed whatever an assertion does: left open, it would hold
 // its read transaction, and the fixture's Close would wait for it.

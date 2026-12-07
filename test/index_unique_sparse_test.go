@@ -2,11 +2,13 @@ package test
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
 
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1156,3 +1158,523 @@ These tests verify our custom index and query planner implementation.
 While inspired by SQLite test patterns, our system has a different
 architecture (document-oriented with weight-based planner vs SQL VDBE).
 */
+
+// A document built in Go can hold a field or an array element as a nil
+// *anyenc.Value (Set("tag", nil)). It marshals as null, and every write
+// stores and indexes it as that null: a sparse index holds the document
+// (IndexInfo.Sparse: the index holds exactly the documents matching
+// {$exists: true}), a unique one holds the null unique, and a plan over the
+// index finds what a full scan of the stored documents finds.
+
+// goNilDoc builds {"id": id, field: nil} in an arena of its own.
+func goNilDoc(id int, field string) *anyenc.Value {
+	a := &anyenc.Arena{}
+	d := a.NewObject()
+	d.Set("id", a.NewNumberInt(id))
+	d.Set(field, nil)
+	return d
+}
+
+// holdsGoNil reports whether the object v has field key holding a Go nil.
+func holdsGoNil(v *anyenc.Value, key string) bool {
+	obj, err := v.Object()
+	if err != nil {
+		return false
+	}
+	found := false
+	obj.Visit(func(k []byte, f *anyenc.Value) {
+		if string(k) == key && f == nil {
+			found = true
+		}
+	})
+	return found
+}
+
+// sortedIds returns the integer ids q finds, sorted.
+func sortedIds(t *testing.T, q anystore.Query) []int {
+	t.Helper()
+	ids := collectIds(t, q)
+	slices.Sort(ids)
+	return ids
+}
+
+// nilTwin is a collection with one index and its twin without indexes: a
+// query on the twin is a full scan of the documents both hold.
+type nilTwin struct {
+	idx, scan anystore.Collection
+	index     string
+}
+
+func newNilTwin(t *testing.T, info anystore.IndexInfo) *nilTwin {
+	t.Helper()
+	fx := newFixture(t)
+	idx, err := fx.CreateCollection(ctx, "indexed")
+	require.NoError(t, err)
+	require.NoError(t, idx.EnsureIndex(ctx, info))
+	scan, err := fx.CreateCollection(ctx, "scan")
+	require.NoError(t, err)
+	return &nilTwin{idx: idx, scan: scan, index: idx.GetIndexes()[0].Info().Name}
+}
+
+func (tw *nilTwin) insert(t *testing.T, docs ...*anyenc.Value) {
+	t.Helper()
+	for _, d := range docs {
+		require.NoError(t, tw.idx.Insert(ctx, d))
+		require.NoError(t, tw.scan.Insert(ctx, d))
+	}
+}
+
+// agree asserts that filter finds the same documents, and counts as many,
+// on the indexed collection as the full scan of the twin does. With
+// viaIndex, the indexed collection's plan uses the index.
+func (tw *nilTwin) agree(t *testing.T, filter string, viaIndex bool) {
+	t.Helper()
+	q := tw.idx.Find(filter).IndexHint(anystore.IndexHint{IndexName: tw.index, Boost: 1_000_000})
+	if viaIndex {
+		ex, err := q.Explain(ctx)
+		require.NoError(t, err)
+		used := false
+		for _, ie := range ex.Indexes {
+			used = used || ie.Name == tw.index && ie.Used
+		}
+		require.True(t, used, "%s: plan does not use %s:\n%s", filter, tw.index, ex.Plan)
+	}
+	want := sortedIds(t, tw.scan.Find(filter))
+	assert.Equal(t, want, sortedIds(t, q), filter)
+	n, err := q.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, len(want), n, filter)
+}
+
+func TestIndex_UniqueSparse_GoNilField(t *testing.T) {
+	for _, unique := range []bool{true, false} {
+		t.Run(fmt.Sprintf("unique=%v", unique), func(t *testing.T) {
+			tw := newNilTwin(t, anystore.IndexInfo{Name: "tag", Fields: []string{"tag"}, Unique: unique, Sparse: true})
+			d := goNilDoc(1, "tag")
+			tw.insert(t, d, anyenc.MustParseJson(`{"id":2}`), anyenc.MustParseJson(`{"id":3,"tag":"x"}`))
+			assert.True(t, holdsGoNil(d, "tag"), "the caller's document keeps its nil")
+
+			doc, err := tw.idx.FindId(ctx, 1)
+			require.NoError(t, err)
+			assert.Equal(t, `{"id":1,"tag":null}`, doc.Value().String())
+			assertIndexLen(t, tw.idx.GetIndexes()[0], 2)
+
+			if unique {
+				require.ErrorIs(t, tw.idx.Insert(ctx, anyenc.MustParseJson(`{"id":4,"tag":null}`)), anystore.ErrUniqueConstraint)
+				require.ErrorIs(t, tw.idx.Insert(ctx, goNilDoc(4, "tag")), anystore.ErrUniqueConstraint)
+			} else {
+				tw.insert(t, anyenc.MustParseJson(`{"id":4,"tag":null}`), goNilDoc(5, "tag"))
+				assertIndexLen(t, tw.idx.GetIndexes()[0], 4)
+			}
+
+			tw.agree(t, `{"tag":{"$exists":true}}`, true)
+			tw.agree(t, `{"tag":{"$type":"null"}}`, true)
+			tw.agree(t, `{"tag":null}`, false)
+			tw.agree(t, `{"tag":{"$exists":false}}`, false)
+		})
+	}
+}
+
+// A Go nil below the top level: a field of a nested object, an element of an
+// array, a field of an object in an array.
+func TestIndex_UniqueSparse_GoNilNested(t *testing.T) {
+	t.Run("object field", func(t *testing.T) {
+		tw := newNilTwin(t, anystore.IndexInfo{Name: "ox", Fields: []string{"o.x"}, Unique: true, Sparse: true})
+		a := &anyenc.Arena{}
+		o := a.NewObject()
+		o.Set("x", nil)
+		d := a.NewObject()
+		d.Set("id", a.NewNumberInt(1))
+		d.Set("o", o)
+		tw.insert(t, d, anyenc.MustParseJson(`{"id":2,"o":{}}`))
+		assert.True(t, holdsGoNil(o, "x"), "the caller's document keeps its nil")
+		assertIndexLen(t, tw.idx.GetIndexes()[0], 1)
+		require.ErrorIs(t, tw.idx.Insert(ctx, anyenc.MustParseJson(`{"id":3,"o":{"x":null}}`)), anystore.ErrUniqueConstraint)
+		tw.agree(t, `{"o.x":{"$exists":true}}`, true)
+		tw.agree(t, `{"o.x":null}`, false)
+	})
+
+	// {"a":[nil,1]}: the element is null in the index on a, and the leaf of
+	// the positional path a.0.
+	arrayDoc := func(id int) *anyenc.Value {
+		a := &anyenc.Arena{}
+		arr := a.NewArray()
+		arr.SetArrayItem(0, nil)
+		arr.SetArrayItem(1, a.NewNumberInt(id))
+		d := a.NewObject()
+		d.Set("id", a.NewNumberInt(id))
+		d.Set("a", arr)
+		return d
+	}
+	t.Run("array element", func(t *testing.T) {
+		tw := newNilTwin(t, anystore.IndexInfo{Name: "a", Fields: []string{"a"}, Unique: true, Sparse: true})
+		d := arrayDoc(1)
+		tw.insert(t, d)
+		assert.Nil(t, d.GetArray("a")[0], "the caller's document keeps its nil")
+		doc, err := tw.idx.FindId(ctx, 1)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":1,"a":[null,1]}`, doc.Value().String())
+		require.ErrorIs(t, tw.idx.Insert(ctx, anyenc.MustParseJson(`{"id":2,"a":[null,2]}`)), anystore.ErrUniqueConstraint)
+		tw.agree(t, `{"a":{"$type":"null"}}`, true)
+		tw.agree(t, `{"a":{"$exists":true}}`, true)
+		tw.agree(t, `{"a":null}`, false)
+	})
+	t.Run("positional array element", func(t *testing.T) {
+		tw := newNilTwin(t, anystore.IndexInfo{Name: "a0", Fields: []string{"a.0"}, Unique: true, Sparse: true})
+		tw.insert(t, arrayDoc(1), anyenc.MustParseJson(`{"id":2,"a":[]}`))
+		assertIndexLen(t, tw.idx.GetIndexes()[0], 1)
+		require.ErrorIs(t, tw.idx.Insert(ctx, anyenc.MustParseJson(`{"id":3,"a":[null]}`)), anystore.ErrUniqueConstraint)
+		tw.agree(t, `{"a.0":{"$exists":true}}`, true)
+	})
+	t.Run("object in an array", func(t *testing.T) {
+		tw := newNilTwin(t, anystore.IndexInfo{Name: "ax", Fields: []string{"a.x"}, Unique: true, Sparse: true})
+		a := &anyenc.Arena{}
+		el := a.NewObject()
+		el.Set("x", nil)
+		arr := a.NewArray()
+		arr.SetArrayItem(0, el)
+		d := a.NewObject()
+		d.Set("id", a.NewNumberInt(1))
+		d.Set("a", arr)
+		tw.insert(t, d, anyenc.MustParseJson(`{"id":2,"a":[{"y":1}]}`))
+		assertIndexLen(t, tw.idx.GetIndexes()[0], 1)
+		require.ErrorIs(t, tw.idx.Insert(ctx, anyenc.MustParseJson(`{"id":3,"a":[{"x":null}]}`)), anystore.ErrUniqueConstraint)
+		tw.agree(t, `{"a.x":{"$exists":true}}`, true)
+	})
+}
+
+// setTagNil is a ModifyFunc that sets tag to a Go nil in the document it is
+// handed.
+var setTagNil = query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+	v.Set("tag", nil)
+	return v, true, nil
+})
+
+// newTagColl creates a collection with a unique sparse index on tag.
+func newTagColl(t *testing.T) anystore.Collection {
+	t.Helper()
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "tag", Fields: []string{"tag"}, Unique: true, Sparse: true}))
+	return coll
+}
+
+// assertTagNullHeld asserts that the document id holds tag null, that it is
+// the one entry of the unique sparse index on tag, and that a second null is
+// refused.
+func assertTagNullHeld(t *testing.T, coll anystore.Collection, id int) {
+	t.Helper()
+	doc, err := coll.FindId(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, fmt.Sprintf(`{"id":%d,"tag":null}`, id), doc.Value().String())
+	assertIndexLen(t, coll.GetIndexes()[0], 1)
+	require.ErrorIs(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":100,"tag":null}`)), anystore.ErrUniqueConstraint)
+	assertQueryCount(t, coll.Find(`{"tag":{"$exists":true}}`), 1)
+}
+
+// A ModifyFunc that sets a field to a Go nil sets it to null: over a value it
+// is a change, and the unique sparse index holds the null; over a null it is
+// no change and reports Modified 0, as an update that leaves the document as
+// it was does.
+func TestIndex_UniqueSparse_GoNilModifyFunc(t *testing.T) {
+	t.Run("UpdateId over a null", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":null}`)))
+		res, err := coll.UpdateId(ctx, 1, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+		assertTagNullHeld(t, coll, 1)
+	})
+	t.Run("UpdateId over a value", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":"x"}`)))
+		res, err := coll.UpdateId(ctx, 1, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		assertTagNullHeld(t, coll, 1)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2,"tag":"x"}`)))
+	})
+	t.Run("UpsertId of a new id", func(t *testing.T) {
+		coll := newTagColl(t)
+		res, err := coll.UpsertId(ctx, 1, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 0, Modified: 1}, res)
+		assertTagNullHeld(t, coll, 1)
+	})
+	t.Run("UpsertId over a null", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":null}`)))
+		res, err := coll.UpsertId(ctx, 1, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+		assertTagNullHeld(t, coll, 1)
+	})
+	t.Run("UpsertId over a value", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":"x"}`)))
+		res, err := coll.UpsertId(ctx, 1, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		assertTagNullHeld(t, coll, 1)
+	})
+	t.Run("Find Update", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":1,"tag":"x"}`),
+			anyenc.MustParseJson(`{"id":2}`),
+		))
+		res, err := coll.Find(`{"id":1}`).Update(ctx, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		assertTagNullHeld(t, coll, 1)
+		res, err = coll.Find(`{"id":1}`).Update(ctx, setTagNil)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+		assertTagNullHeld(t, coll, 1)
+	})
+	// A ModifyFunc may return a value it keeps: the write leaves its nil.
+	t.Run("returned value it keeps", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":"x"}`)))
+		kept := goNilDoc(1, "tag")
+		res, err := coll.UpdateId(ctx, 1, query.ModifyFunc(func(_ *anyenc.Arena, _ *anyenc.Value) (*anyenc.Value, bool, error) {
+			return kept, true, nil
+		}))
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		assert.True(t, holdsGoNil(kept, "tag"), "the modifier's value keeps its nil")
+		assertTagNullHeld(t, coll, 1)
+	})
+}
+
+// Insert, UpdateOne and UpsertOne of a document with a Go nil store the null
+// and hold it in the unique sparse index, and leave the caller's document
+// with its nil.
+func TestIndex_UniqueSparse_GoNilDocumentWrites(t *testing.T) {
+	t.Run("batch Insert", func(t *testing.T) {
+		coll := newTagColl(t)
+		d1, d2 := goNilDoc(1, "tag"), goNilDoc(2, "tag")
+		require.ErrorIs(t, coll.Insert(ctx, d1, d2), anystore.ErrUniqueConstraint)
+		assertCollCount(t, coll, 0)
+		assertIndexLen(t, coll.GetIndexes()[0], 0)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2}`), d1))
+		assert.True(t, holdsGoNil(d1, "tag") && holdsGoNil(d2, "tag"), "the caller's documents keep their nil")
+		assertTagNullHeld(t, coll, 1)
+	})
+	t.Run("UpdateOne", func(t *testing.T) {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":"x"}`)))
+		d := goNilDoc(1, "tag")
+		require.NoError(t, coll.UpdateOne(ctx, d))
+		assert.True(t, holdsGoNil(d, "tag"), "the caller's document keeps its nil")
+		assertTagNullHeld(t, coll, 1)
+		require.NoError(t, coll.UpdateOne(ctx, d))
+		assertTagNullHeld(t, coll, 1)
+	})
+	t.Run("UpsertOne", func(t *testing.T) {
+		coll := newTagColl(t)
+		d := goNilDoc(1, "tag")
+		require.NoError(t, coll.UpsertOne(ctx, d)) // inserts
+		assert.True(t, holdsGoNil(d, "tag"), "the caller's document keeps its nil")
+		assertTagNullHeld(t, coll, 1)
+		require.NoError(t, coll.UpsertOne(ctx, d)) // replaces with itself
+		assertTagNullHeld(t, coll, 1)
+		require.NoError(t, coll.UpdateOne(ctx, anyenc.MustParseJson(`{"id":1,"tag":"x"}`)))
+		require.NoError(t, coll.UpsertOne(ctx, d)) // replaces a value
+		assert.True(t, holdsGoNil(d, "tag"), "the caller's document keeps its nil")
+		assertTagNullHeld(t, coll, 1)
+	})
+}
+
+// A primary key held as a Go nil is refused as a missing one, with
+// ErrDocWithoutId, and nothing is written: the id is checked before the nils
+// of the document are read as null.
+func TestCollection_GoNilIdRefused(t *testing.T) {
+	coll := newTagColl(t)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"tag":"x"}`)))
+	nilId := func() *anyenc.Value {
+		d := goNilDoc(1, "id")
+		d.Set("tag", nil)
+		return d
+	}
+	setIdNil := query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Set("id", nil)
+		v.Set("tag", nil)
+		return v, true, nil
+	})
+	require.ErrorIs(t, coll.Insert(ctx, nilId()), anystore.ErrDocWithoutId)
+	require.ErrorIs(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2}`), nilId()), anystore.ErrDocWithoutId)
+	require.ErrorIs(t, coll.UpsertOne(ctx, nilId()), anystore.ErrDocWithoutId)
+	require.ErrorIs(t, coll.UpdateOne(ctx, nilId()), anystore.ErrDocWithoutId)
+	_, err := coll.UpdateId(ctx, 1, setIdNil)
+	require.ErrorIs(t, err, anystore.ErrDocWithoutId)
+	_, err = coll.UpsertId(ctx, 1, setIdNil)
+	require.ErrorIs(t, err, anystore.ErrDocWithoutId)
+	_, err = coll.UpsertId(ctx, 3, setIdNil)
+	require.ErrorIs(t, err, anystore.ErrDocWithoutId)
+	_, err = coll.Find(`{"id":1}`).Update(ctx, setIdNil)
+	require.ErrorIs(t, err, anystore.ErrDocWithoutId)
+
+	assertCollCount(t, coll, 1)
+	assertIndexLen(t, coll.GetIndexes()[0], 1)
+	doc, err := coll.FindId(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":1,"tag":"x"}`, doc.Value().String())
+	assertQueryCount(t, coll.Find(`{"tag":null}`), 0)
+}
+
+// An update that sets a field to a Go nil where another document holds the
+// null is refused with the unique violation, and leaves the document as it
+// was: the nil is the null the other document holds.
+func TestIndex_UniqueSparse_GoNilUpdateConflict(t *testing.T) {
+	newConflict := func(t *testing.T) anystore.Collection {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":1,"tag":null}`),
+			anyenc.MustParseJson(`{"id":2,"tag":"x"}`),
+		))
+		return coll
+	}
+	assertUnchanged := func(t *testing.T, coll anystore.Collection) {
+		t.Helper()
+		doc, err := coll.FindId(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":2,"tag":"x"}`, doc.Value().String())
+		assertIndexLen(t, coll.GetIndexes()[0], 2)
+		assertQueryCount(t, coll.Find(`{"tag":"x"}`), 1)
+		assertQueryCount(t, coll.Find(`{"tag":{"$type":"null"}}`), 1)
+	}
+	t.Run("UpdateId", func(t *testing.T) {
+		coll := newConflict(t)
+		_, err := coll.UpdateId(ctx, 2, setTagNil)
+		require.ErrorIs(t, err, anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+	t.Run("UpsertId", func(t *testing.T) {
+		coll := newConflict(t)
+		_, err := coll.UpsertId(ctx, 2, setTagNil)
+		require.ErrorIs(t, err, anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+	t.Run("Find Update", func(t *testing.T) {
+		coll := newConflict(t)
+		_, err := coll.Find(`{"id":2}`).Update(ctx, setTagNil)
+		require.ErrorIs(t, err, anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+	t.Run("UpdateOne", func(t *testing.T) {
+		coll := newConflict(t)
+		d := goNilDoc(2, "tag")
+		require.ErrorIs(t, coll.UpdateOne(ctx, d), anystore.ErrUniqueConstraint)
+		assert.True(t, holdsGoNil(d, "tag"), "the caller's document keeps its nil")
+		assertUnchanged(t, coll)
+	})
+	t.Run("UpsertOne", func(t *testing.T) {
+		coll := newConflict(t)
+		require.ErrorIs(t, coll.UpsertOne(ctx, goNilDoc(2, "tag")), anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+}
+
+// A Go nil written in a write transaction that rolls back leaves nothing
+// behind: inside the transaction the unique sparse index holds its null, and
+// after the rollback the null is free.
+func TestIndex_UniqueSparse_GoNilRollback(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "tag", Fields: []string{"tag"}, Unique: true, Sparse: true}))
+
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(tx.Context(), goNilDoc(1, "tag")))
+	require.ErrorIs(t, coll.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"tag":null}`)), anystore.ErrUniqueConstraint)
+	assertQueryCount(t, coll.Find(`{"tag":{"$exists":true}}`), 0)
+	n, err := coll.Find(`{"tag":{"$exists":true}}`).Count(tx.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	require.NoError(t, tx.Rollback())
+
+	assertCollCount(t, coll, 0)
+	assertIndexLen(t, coll.GetIndexes()[0], 0)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2,"tag":null}`)))
+	assertIndexLen(t, coll.GetIndexes()[0], 1)
+	assertQueryCount(t, coll.Find(`{"tag":{"$exists":true}}`), 1)
+}
+
+// A Go nil array element on the path of a full-text index (a.0.text) and of
+// a vector index (a.0.vec) is null there: the write stores [null], neither
+// index finds text or a vector under it, and a ModifyFunc that puts the nil
+// over a stored null changes nothing.
+func TestIndex_GoNilOnFulltextAndVectorPath(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "text", Kind: anystore.IndexKindFulltext, Fields: []string{"a.0.text"}}))
+	require.NoError(t, coll.CreateIndex(ctx, anystore.IndexInfo{
+		Name: "emb", Kind: anystore.IndexKindVector,
+		Vector: &anystore.VectorParams{Field: "a.0.vec", Dim: 2, Metric: anystore.VectorL2},
+	}))
+	nilElem := func(id int) *anyenc.Value {
+		a := &anyenc.Arena{}
+		arr := a.NewArray()
+		arr.SetArrayItem(0, nil)
+		d := a.NewObject()
+		d.Set("id", a.NewNumberInt(id))
+		d.Set("a", arr)
+		return d
+	}
+	setElemNil := query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Get("a").SetArrayItem(0, nil)
+		return v, true, nil
+	})
+	textIds := func() []int { return sortedIds(t, coll.Find(`{"$text":{"$search":"hello"}}`)) }
+	knnIds := func() []int {
+		return sortedIds(t, coll.Find(`{"a.0.vec":{"$knn":{"$query":[1,0],"$k":10}}}`))
+	}
+
+	d := nilElem(1)
+	require.NoError(t, coll.Insert(ctx, d))
+	assert.Nil(t, d.GetArray("a")[0], "the caller's document keeps its nil")
+	doc, err := coll.FindId(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":1,"a":[null]}`, doc.Value().String())
+
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":2,"a":[{"text":"hello","vec":[1,0]}]}`),
+		anyenc.MustParseJson(`{"id":3,"a":[null]}`),
+	))
+	assert.Equal(t, []int{2}, textIds())
+	assert.Equal(t, []int{2}, knnIds())
+
+	res, err := coll.UpdateId(ctx, 3, setElemNil)
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+	res, err = coll.Find(`{"id":1}`).Update(ctx, setElemNil)
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+
+	res, err = coll.UpdateId(ctx, 2, setElemNil)
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+	doc, err = coll.FindId(ctx, 2)
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":2,"a":[null]}`, doc.Value().String())
+	assert.Empty(t, textIds())
+	assert.Empty(t, knnIds())
+
+	res, err = coll.UpsertId(ctx, 4, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		arr := a.NewArray()
+		arr.SetArrayItem(0, nil)
+		v.Set("a", arr)
+		return v, true, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 0, Modified: 1}, res)
+	require.NoError(t, coll.UpsertOne(ctx, nilElem(5)))
+	require.NoError(t, coll.UpdateOne(ctx, nilElem(5)))
+	assert.Empty(t, textIds())
+	assert.Empty(t, knnIds())
+	assertCollCount(t, coll, 5)
+}
