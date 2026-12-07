@@ -629,7 +629,9 @@ func indexKeyPrefix(collName string) string {
 // prefix "idx:A:" also meets the records of "A:b"; getIndexInfos takes a
 // record only under the key its own name derives, and it is the one reader
 // of that prefix: Drop and Rename delete and move the records of the indexes
-// it lists, by their derived keys. Rejecting ":" would also strand pre-validation
+// it lists, by their derived keys. A rename is the other way to arrive at
+// such a pair, and renameCollection refuses the new name the same way
+// registerIndex does. Rejecting ":" would also strand pre-validation
 // files whose collection names legally contain it.
 // maxNameLen caps collection and index names. Derived namespace names embed
 // both plus a family prefix/suffix (widest: fts "ftx:"+coll+":"+index+":vocab",
@@ -2686,6 +2688,58 @@ func (db *db) renameCollection(tx *btree.WriteTx, oldName, newName string) error
 	infos, err := db.getIndexInfos(&tx.ReadTx, oldName)
 	if err != nil {
 		return err
+	}
+	// Refuse, before anything is renamed, a new name under which the catalog
+	// key of one of the indexes is taken: idx:<newName>:<index> is also the
+	// key of an index of a collection whose name continues newName past a
+	// ":", or begins it up to one (see validateCollectionName). registerIndex
+	// refuses to create such a pair; a rename must not build one by writing
+	// over the other collection's record. The namespace renames below do not
+	// catch it when the two indexes are of different kinds ("ix:", "ftx:",
+	// "vix:"). The key can also hold another index of this same collection,
+	// when one name continues the other past a ":" ("A" with indexes "c" and
+	// "b:c" renamed to "A:b": "c" would move to the key "b:c" leaves). That
+	// is refused too: the moves below are not ordered to free a key before
+	// it is written, and in the wrong order an index's record would be lost.
+	// The index's stat_data: and idx_mk: targets are read too. They derive
+	// from the same "<coll>:<index>" string as its idx: key, and a healthy
+	// file holds them only beside their idx: record, so one found where the
+	// idx: key is free is left from damage: it is refused, not written over
+	// or adopted (a stale "scalar" multikey flag would make tight seeks drop
+	// documents). For the same reason a side target is a record of one of the
+	// collection's own indexes only when its idx: target is, which the first
+	// check refuses.
+	for _, info := range infos {
+		key := indexKey(newName, info.Name)
+		for _, own := range infos {
+			if string(key) == string(indexKey(oldName, own.Name)) {
+				return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q holds the collection's own index %q, which the rename would move to %q: %w",
+					oldName, newName, info.Name, key, own.Name, indexKey(newName, own.Name), btree.ErrNamespaceExists)
+			}
+		}
+		existing, gerr := tx.AppendValue(db.systemNS, key, nil)
+		if gerr == nil {
+			var p anyenc.Parser
+			if v, perr := p.Parse(existing); perr == nil {
+				return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q holds index %q of another collection: %w",
+					oldName, newName, info.Name, key, v.GetString("name"), btree.ErrNamespaceExists)
+			}
+			return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q is taken: %w",
+				oldName, newName, info.Name, key, btree.ErrNamespaceExists)
+		}
+		if !errors.Is(gerr, btree.ErrKeyNotFound) {
+			return gerr
+		}
+		for _, side := range [][]byte{sketchKey(newName, info.Name), multikeyKey(indexNsName(newName, info.Name))} {
+			taken, herr := tx.Has(db.systemNS, side)
+			if herr != nil {
+				return herr
+			}
+			if taken {
+				return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q is taken: %w",
+					oldName, newName, info.Name, side, btree.ErrNamespaceExists)
+			}
+		}
 	}
 	tx.MarkSchemaChanged()
 
