@@ -294,10 +294,18 @@ func startColonPeer(t *testing.T, path, mode string) (release func()) {
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
 	r, w, err := os.Pipe()
-	require.NoError(t, err)
+	if err != nil {
+		_ = stdin.Close()
+		require.NoError(t, err)
+	}
 	cmd.Stdout, cmd.Stderr = w, w
-	require.NoError(t, cmd.Start())
-	require.NoError(t, w.Close())
+	if err = cmd.Start(); err != nil {
+		// No process, no reader: the three ends are this function's to close.
+		_ = stdin.Close()
+		_ = r.Close()
+		_ = w.Close()
+		require.NoError(t, err)
+	}
 
 	var (
 		mu  sync.Mutex
@@ -321,14 +329,22 @@ func startColonPeer(t *testing.T, path, mode string) (release func()) {
 			}
 		}
 	}()
+	// Whatever path the test leaves by: the peer is gone (killed when
+	// release did not see it exit), the reader has read its output to the
+	// end, and the pipe ends are closed. The reader ends once this
+	// process's write end and the peer's are both closed.
 	waited := false
 	t.Cleanup(func() {
+		_ = w.Close()
+		_ = stdin.Close()
 		if !waited {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 		}
+		<-eof
 		_ = r.Close()
 	})
+	require.NoError(t, w.Close())
 
 	select {
 	case <-ready:

@@ -252,6 +252,27 @@ func assertIndexedFind(t *testing.T, coll Collection, index, filter string, want
 	require.Equal(t, want, n, "%s on %q", filter, coll.Name())
 }
 
+// closeIfOpen closes the database *d holds when the test ends. It holds
+// none while reopenDB is between its Close and its Open, or after either
+// failed: the database is not closed twice, and a nil one not at all.
+func closeIfOpen(t *testing.T, d *DB) {
+	t.Helper()
+	if *d != nil {
+		require.NoError(t, (*d).Close())
+	}
+}
+
+// reopenDB closes the database and opens the file again into *d.
+func reopenDB(t *testing.T, d *DB, path string) {
+	t.Helper()
+	old := *d
+	*d = nil
+	require.NoError(t, old.Close())
+	opened, err := Open(ctx, path, nil)
+	require.NoError(t, err)
+	*d = opened
+}
+
 // openColonPair creates collection "A" with index "a" and collection "A:b"
 // with index "c", three documents in each. With withArray the third holds
 // an array, and the multikey records of both indexes say "multikey";
@@ -285,7 +306,7 @@ func openColonPair(t *testing.T, path string, withArray bool) (d DB, a, ab Colle
 func TestDrop_NameBeginsAnotherCollection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	d, a, ab := openColonPair(t, path, true)
-	defer func() { require.NoError(t, d.Close()) }()
+	defer closeIfOpen(t, &d)
 
 	require.NoError(t, a.Drop(ctx))
 
@@ -308,9 +329,7 @@ func TestDrop_NameBeginsAnotherCollection(t *testing.T) {
 	require.Equal(t, []string{"A:b"}, names)
 
 	// The same from the file.
-	require.NoError(t, d.Close())
-	d, err = Open(ctx, path, nil)
-	require.NoError(t, err)
+	reopenDB(t, &d, path)
 	ab, err = d.OpenCollection(ctx, "A:b")
 	require.NoError(t, err)
 	check(t, ab)
@@ -331,7 +350,7 @@ func TestDrop_NameBeginsAnotherCollection(t *testing.T) {
 func TestRename_NameBeginsAnotherCollection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	d, a, ab := openColonPair(t, path, true)
-	defer func() { require.NoError(t, d.Close()) }()
+	defer closeIfOpen(t, &d)
 
 	require.NoError(t, a.Rename(ctx, "Z"))
 
@@ -355,9 +374,7 @@ func TestRename_NameBeginsAnotherCollection(t *testing.T) {
 	check(t, a, ab)
 
 	// The same from the file.
-	require.NoError(t, d.Close())
-	d, err := Open(ctx, path, nil)
-	require.NoError(t, err)
+	reopenDB(t, &d, path)
 	names, err := d.GetCollectionNames(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []string{"A:b", "Z"}, names)
@@ -382,6 +399,10 @@ func TestRename_OntoCatalogKeyOfAnotherCollectionsIndex(t *testing.T) {
 	rng := func(name string) IndexInfo {
 		return IndexInfo{Name: name, Fields: []string{"x"}}
 	}
+	vec := func(name string) IndexInfo {
+		return IndexInfo{Name: name, Kind: IndexKindVector,
+			Vector: &VectorParams{Field: "v", Dim: 4, Metric: VectorL2, Mode: VectorModeBruteForce}}
+	}
 	for _, tc := range []struct {
 		name string
 		// The collection renamed, and its index.
@@ -398,12 +419,17 @@ func TestRename_OntoCatalogKeyOfAnotherCollectionsIndex(t *testing.T) {
 		{"owner continues the new name/range onto range", "X", rng("b:c"), "A", "A:b", rng("c"), "idx:A:b:c"},
 		{"owner begins the new name/range onto fulltext", "X", rng("c"), "A:b", "A", fts("b:c"), "idx:A:b:c"},
 		{"owner begins the new name/fulltext onto range", "X", fts("c"), "A:b", "A", rng("b:c"), "idx:A:b:c"},
+		{"owner begins the new name/range onto range", "X", rng("c"), "A:b", "A", rng("b:c"), "idx:A:b:c"},
+		{"owner continues the new name/vector onto range", "X", vec("b:c"), "A", "A:b", rng("c"), "idx:A:b:c"},
+		{"owner continues the new name/range onto vector", "X", rng("b:c"), "A", "A:b", vec("c"), "idx:A:b:c"},
+		{"owner begins the new name/vector onto fulltext", "X", vec("c"), "A:b", "A", fts("b:c"), "idx:A:b:c"},
+		{"owner begins the new name/fulltext onto vector", "X", fts("c"), "A:b", "A", vec("b:c"), "idx:A:b:c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.db")
 			d, err := Open(ctx, path, nil)
 			require.NoError(t, err)
-			defer func() { require.NoError(t, d.Close()) }()
+			defer closeIfOpen(t, &d)
 			from, err := d.CreateCollection(ctx, tc.from)
 			require.NoError(t, err)
 			owner, err := d.CreateCollection(ctx, tc.owner)
@@ -411,9 +437,9 @@ func TestRename_OntoCatalogKeyOfAnotherCollectionsIndex(t *testing.T) {
 			require.NoError(t, from.EnsureIndex(ctx, tc.fromIndex))
 			require.NoError(t, owner.EnsureIndex(ctx, tc.ownerIndex))
 			require.NoError(t, from.Insert(ctx,
-				anyenc.MustParseJson(`{"id":1,"x":1,"body":"hello world"}`),
-				anyenc.MustParseJson(`{"id":2,"x":2,"body":"other"}`)))
-			require.NoError(t, owner.Insert(ctx, anyenc.MustParseJson(`{"id":1,"x":1,"body":"hello there"}`)))
+				anyenc.MustParseJson(`{"id":1,"x":1,"body":"hello world","v":[1,0,0,0]}`),
+				anyenc.MustParseJson(`{"id":2,"x":2,"body":"other","v":[0,1,0,0]}`)))
+			require.NoError(t, owner.Insert(ctx, anyenc.MustParseJson(`{"id":1,"x":1,"body":"hello there","v":[1,0,0,0]}`)))
 			before, _ := catalogIndexRecords(t, d)
 
 			check := func(t *testing.T, from, owner Collection) {
@@ -430,9 +456,18 @@ func TestRename_OntoCatalogKeyOfAnotherCollectionsIndex(t *testing.T) {
 					index IndexInfo
 					docs  int
 				}{{from, tc.fromIndex, 2}, {owner, tc.ownerIndex, 1}} {
-					require.Equal(t, c.docs, len(c.coll.GetIndexes())*c.docs, "one index on %q", c.coll.Name())
-					assert.Equal(t, c.index.Name, c.coll.GetIndexes()[0].Info().Name)
 					assertCollCount(t, c.coll, c.docs)
+					if c.index.Kind == IndexKindVector {
+						// GetIndexes does not list a vector index; a $knn
+						// query fails without one (ErrNoVectorIndex).
+						require.Empty(t, c.coll.GetIndexes(), "no other index on %q", c.coll.Name())
+						n, err := c.coll.Find(`{"v":{"$knn":{"$query":[1,0,0,0],"$k":1}}}`).Count(ctx)
+						require.NoError(t, err)
+						require.Equal(t, 1, n)
+						continue
+					}
+					require.Len(t, c.coll.GetIndexes(), 1, "one index on %q", c.coll.Name())
+					assert.Equal(t, c.index.Name, c.coll.GetIndexes()[0].Info().Name)
 					if c.index.Kind == IndexKindFulltext {
 						n, err := c.coll.Find(`{"$text":{"$search":"hello"}}`).Count(ctx)
 						require.NoError(t, err)
@@ -450,9 +485,7 @@ func TestRename_OntoCatalogKeyOfAnotherCollectionsIndex(t *testing.T) {
 			check(t, from, owner)
 
 			// The same from the file.
-			require.NoError(t, d.Close())
-			d, err = Open(ctx, path, nil)
-			require.NoError(t, err)
+			reopenDB(t, &d, path)
 			from, err = d.OpenCollection(ctx, tc.from)
 			require.NoError(t, err)
 			owner, err = d.OpenCollection(ctx, tc.owner)
@@ -492,12 +525,13 @@ func TestRename_OntoCatalogKeyOfItsOwnIndex(t *testing.T) {
 		{"old name continues the new/holder first", "A:b", "A", []IndexInfo{rng("a"), rng("b:a")}, "b:a", "a"},
 		{"old name continues the new/mover first/range and fulltext", "A:b", "A", []IndexInfo{rng("c"), fts("b:c")}, "b:c", "c"},
 		{"old name continues the new/mover first/fulltext and range", "A:b", "A", []IndexInfo{fts("c"), rng("b:c")}, "b:c", "c"},
+		{"old name continues the new/mover first/range and range", "A:b", "A", []IndexInfo{rng("c"), rng("b:c")}, "b:c", "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.db")
 			d, err := Open(ctx, path, nil)
 			require.NoError(t, err)
-			defer func() { require.NoError(t, d.Close()) }()
+			defer closeIfOpen(t, &d)
 			c, err := d.CreateCollection(ctx, tc.from)
 			require.NoError(t, err)
 			for _, info := range tc.indexes {
@@ -542,9 +576,7 @@ func TestRename_OntoCatalogKeyOfItsOwnIndex(t *testing.T) {
 			check(t, c)
 
 			// The same from the file.
-			require.NoError(t, d.Close())
-			d, err = Open(ctx, path, nil)
-			require.NoError(t, err)
+			reopenDB(t, &d, path)
 			c, err = d.OpenCollection(ctx, tc.from)
 			require.NoError(t, err)
 			check(t, c)
@@ -566,7 +598,7 @@ func TestRename_RefusedInsideWriteTx(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.db")
 			d, err := Open(ctx, path, nil)
 			require.NoError(t, err)
-			defer func() { require.NoError(t, d.Close()) }()
+			defer closeIfOpen(t, &d)
 			x, err := d.CreateCollection(ctx, "X")
 			require.NoError(t, err)
 			ab, err := d.CreateCollection(ctx, "A:b")
@@ -632,9 +664,7 @@ func TestRename_RefusedInsideWriteTx(t *testing.T) {
 			check(t, x, ab)
 
 			// The same from the file.
-			require.NoError(t, d.Close())
-			d, err = Open(ctx, path, nil)
-			require.NoError(t, err)
+			reopenDB(t, &d, path)
 			x, err = d.OpenCollection(ctx, "X")
 			require.NoError(t, err)
 			ab, err = d.OpenCollection(ctx, "A:b")
@@ -649,9 +679,12 @@ func TestRename_RefusedInsideWriteTx(t *testing.T) {
 // move to, with no index record beside it, is no index's: a healthy file
 // holds one only beside its idx: record, so it is left from damage. The
 // rename is refused, as one onto a taken idx: key is, and changes nothing:
-// the record is neither written over nor adopted by the index (a "scalar"
-// multikey record on an index that holds an array would let a seek miss
-// the document).
+// the record is neither written over nor adopted by the index. The index
+// here has no multikey record of its own, like one made before the record
+// existed: that reads as "assume multikey", and it holds an array. A move
+// leaves a target alone when its source is absent, so without the refusal
+// the index would come out under the orphan "scalar" record, and a seek
+// that trusts it misses the document.
 func TestRename_OntoOrphanIndexSideRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -664,7 +697,7 @@ func TestRename_OntoOrphanIndexSideRecord(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "test.db")
 			d, err := Open(ctx, path, nil)
 			require.NoError(t, err)
-			defer func() { require.NoError(t, d.Close()) }()
+			defer closeIfOpen(t, &d)
 			a, err := d.CreateCollection(ctx, "A")
 			require.NoError(t, err)
 			require.NoError(t, a.EnsureIndex(ctx, IndexInfo{Name: "c", Fields: []string{"x"}}))
@@ -673,10 +706,14 @@ func TestRename_OntoOrphanIndexSideRecord(t *testing.T) {
 				anyenc.MustParseJson(`{"id":2,"x":[1,5]}`)))
 			dbi := d.(*db)
 			require.NoError(t, dbi.doWriteTx(ctx, func(tx *btree.WriteTx) error {
+				if err := tx.Delete(dbi.systemNS, multikeyKey(indexNsName("A", "c"))); err != nil {
+					return err
+				}
 				return tx.Put(dbi.systemNS, tc.key, tc.val)
 			}))
 			before, _ := catalogIndexRecords(t, d)
 			require.Equal(t, string(tc.val), before[string(tc.key)])
+			require.NotContains(t, before, "idx_mk:ix:A:c")
 
 			check := func(t *testing.T, a Collection) {
 				t.Helper()
@@ -701,9 +738,7 @@ func TestRename_OntoOrphanIndexSideRecord(t *testing.T) {
 			check(t, a)
 
 			// The same from the file.
-			require.NoError(t, d.Close())
-			d, err = Open(ctx, path, nil)
-			require.NoError(t, err)
+			reopenDB(t, &d, path)
 			a, err = d.OpenCollection(ctx, "A")
 			require.NoError(t, err)
 			check(t, a)
@@ -741,7 +776,7 @@ func TestRenameDrop_IndexNameWithColon(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.db")
 	d, err := Open(ctx, path, nil)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, d.Close()) }()
+	defer closeIfOpen(t, &d)
 	a, err := d.CreateCollection(ctx, "A")
 	require.NoError(t, err)
 	require.NoError(t, a.EnsureIndex(ctx, IndexInfo{Name: "b:c", Fields: []string{"x"}}))
@@ -759,9 +794,7 @@ func TestRenameDrop_IndexNameWithColon(t *testing.T) {
 	require.Equal(t, recs["stat_data:A:b:c"], moved["stat_data:Z:b:c"])
 	assertIndexedFind(t, a, "b:c", `{"x":1}`, 2)
 
-	require.NoError(t, d.Close())
-	d, err = Open(ctx, path, nil)
-	require.NoError(t, err)
+	reopenDB(t, &d, path)
 	z, err := d.OpenCollection(ctx, "Z")
 	require.NoError(t, err)
 	assertIndexedFind(t, z, "b:c", `{"x":1}`, 2)
