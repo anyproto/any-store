@@ -664,8 +664,9 @@ func newSavepointTx(ctx context.Context, parent WriteTx, held bool) (WriteTx, er
 	// btree itself. Without this, buffered postings from before the savepoint
 	// survive its rollback and flush at outer commit — while the seq/docmap
 	// writes they depend on were reverted, attributing ghost postings to
-	// whichever document later reuses the IntDocID.
-	if err := parent.dbRef().flushAllFtsPending(btWtx); err != nil {
+	// whichever document later reuses the IntDocID. The flush is atomic: a
+	// failed one leaves the transaction as it was (flushFtsPendingAtomic).
+	if err := parent.dbRef().flushFtsPendingAtomic(btWtx); err != nil {
 		return nil, err
 	}
 	spId, err := btWtx.Savepoint()

@@ -199,11 +199,45 @@ func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
 	fx.pending.vocab[term] += delta
 }
 
-// flushPending writes the accumulated postings and vocab deltas to the B-tree in
-// sorted key order, then clears the buffer. Called once per write tx at commit.
+// testHookFtsFlush, when set, runs as an index's non-empty buffer is about
+// to be written into the B-tree; testHookFtsFlushVocab before every vocab
+// entry the write changes, and an error it returns fails the write there;
+// testHookFtsFlushUndo in place of a successful undo of a failed write
+// (db.flushFtsPendingAtomic), and an error it returns is the undo's. Tests
+// only.
+var (
+	testHookFtsFlush      func(fx *ftsIndex)
+	testHookFtsFlushVocab func(term string) error
+	testHookFtsFlushUndo  func() error
+)
+
+// flushPending writes the buffer into the B-tree and clears it: the spill
+// of one index (maybeSpill), inside the scope of the operation that filled
+// the buffer, which is what undoes a write that fails part way.
 func (fx *ftsIndex) flushPending(tx *btree.WriteTx) error {
+	if err := fx.c.db.ftsFlushErr; err != nil {
+		return err
+	}
+	if err := fx.writePending(tx); err != nil {
+		return err
+	}
+	fx.pending.reset()
+	return nil
+}
+
+// writePending writes the accumulated postings and vocab deltas to the B-tree
+// in sorted key order. The buffer is left as it is: the vocab deltas are
+// additive, so a buffer written twice counts them twice, and the caller
+// clears it only once every write of the flush has succeeded
+// (flushPending, db.flushAllFtsPending) — a flush that fails is undone as a
+// whole by the B-tree savepoint or transaction it ran in, and the buffer
+// still holds all of it.
+func (fx *ftsIndex) writePending(tx *btree.WriteTx) error {
 	if fx.pending.empty() {
 		return nil
+	}
+	if testHookFtsFlush != nil {
+		testHookFtsFlush(fx)
 	}
 
 	// Postings chunks, flushed in sorted key order for B-tree locality.
@@ -229,8 +263,6 @@ func (fx *ftsIndex) flushPending(tx *btree.WriteTx) error {
 			return err
 		}
 	}
-
-	fx.pending.reset()
 	return nil
 }
 
@@ -314,6 +346,11 @@ func (fx *ftsIndex) flushChunk(tx *btree.WriteTx, pc *pendingChunk) error {
 func (fx *ftsIndex) flushVocab(tx *btree.WriteTx, term string, delta int64) error {
 	if delta == 0 {
 		return nil
+	}
+	if testHookFtsFlushVocab != nil {
+		if err := testHookFtsFlushVocab(term); err != nil {
+			return err
+		}
 	}
 	return fx.bumpVocab(tx, term, delta)
 }

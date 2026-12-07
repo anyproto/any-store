@@ -521,6 +521,11 @@ type db struct {
 	// TestFtsPendingSurvivesCollectionCloseMidTx).
 	sketchDirty []*collection
 	ftsDirty    []*collection
+	// ftsFlushErr is the error of a full-text flush whose undo failed
+	// (flushFtsPendingAtomic): the B-tree may hold part of the buffers, so
+	// every later flush of the write transaction, its commit included,
+	// fails with it. Writer state, cleared as a write transaction begins.
+	ftsFlushErr error
 
 	closed atomic.Bool
 
@@ -738,6 +743,7 @@ func (db *db) newWriteTx(ctx context.Context) (WriteTx, error) {
 	db.checkStale(&btWtx.ReadTx)
 	db.resetUncommittedSketches(&btWtx.ReadTx)
 	db.resetAllFtsPending(&btWtx.ReadTx)
+	db.ftsFlushErr = nil
 
 	tx.version.Store(version)
 	wTx := writeTx{&txHandle{commonTx: tx, version: version}}
@@ -2172,7 +2178,9 @@ func (db *db) persistAllDirtySketches(tx *btree.WriteTx, t *commonTx) error {
 // own uncommitted writes, matching the flush newSavepointTx already performs
 // for the write verbs. A no-op outside an ambient write tx: nothing is
 // buffered at the start of a fresh write tx (resetAllFtsPending), and a
-// read-only ambient tx cannot have buffered anything.
+// read-only ambient tx cannot have buffered anything. The flush is atomic
+// (flushFtsPendingAtomic): a read that fails in it leaves the transaction
+// as it was.
 // Caveat (documented, same class as iterate-while-mutate being undefined):
 // the flush WRITES into the ambient tx, so a $text read performed while an
 // iterator on the same tx is mid-iteration restructures pages under that
@@ -2182,7 +2190,7 @@ func (db *db) flushAmbientFtsPending(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
-	return db.flushAllFtsPending(wtx.btreeWriteTx())
+	return db.flushFtsPendingAtomic(wtx.btreeWriteTx())
 }
 
 // ambientWriteTx extracts a usable write tx carried by ctx: present, not
@@ -2202,11 +2210,19 @@ func (db *db) ambientWriteTx(ctx context.Context) (WriteTx, bool) {
 // transaction as the document writes — preserving strong cross-process
 // consistency (another process opening a read tx after commit sees a
 // complete, consistent index; a crash leaves no doc without its postings).
-// The buffer never survives the commit boundary. A failed flush leaves the
-// list as it was, for the rollback to discard.
+// The buffer never survives the commit boundary.
+//
+// Two phases: every buffer is written, then every buffer is cleared. A
+// flush that fails has cleared nothing and leaves the list as it was; what
+// it wrote is the caller's to undo — the commit unwinds the transaction, a
+// flush inside an open transaction runs in a B-tree savepoint
+// (flushFtsPendingAtomic).
 func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 	if len(db.ftsDirty) == 0 {
 		return nil
+	}
+	if db.ftsFlushErr != nil {
+		return db.ftsFlushErr
 	}
 	for _, c := range db.ftsDirty {
 		// The version the tx has for the collection: an index it created
@@ -2216,13 +2232,68 @@ func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 			continue
 		}
 		for _, fx := range s.ftsIndexes {
-			if err := fx.flushPending(tx); err != nil {
+			if err := fx.writePending(tx); err != nil {
 				return err
 			}
 		}
 	}
+	for _, c := range db.ftsDirty {
+		s, dropped := c.inTx(&tx.ReadTx)
+		if dropped || s == nil {
+			continue
+		}
+		for _, fx := range s.ftsIndexes {
+			fx.pending.reset()
+		}
+	}
 	db.clearFtsDirty()
 	return nil
+}
+
+// flushFtsPendingAtomic is flushAllFtsPending for a flush the transaction
+// outlives — before a savepoint, before a read: it runs inside a B-tree
+// savepoint of its own. A flush that fails part way is rolled back to it,
+// so the B-tree holds none of it and the buffers all of it: the error is
+// the caller's, the transaction is as it was, and a later flush — the
+// commit's — writes the buffers again. Without the savepoint the vocab
+// deltas the failed flush had applied would be applied a second time (a df
+// too high, or a term deleted from the vocabulary while documents hold it).
+//
+// FTS5 has no such undo and needs none: its flush writes a new segment and
+// links it into the structure record last (fts5_index.c fts5FlushOneHash,
+// fts5StructureWrite), so a failed flush leaves pages nothing refers to; it
+// keeps the error instead, and every later flush fails with it until the
+// pending data is discarded (Fts5Index.flushRc, fts5IndexFlush,
+// fts5IndexDiscardData). The flush here rewrites chunks and df counts in
+// place, so what a failed one wrote has to go — and once it is gone nothing
+// is left to fail a retry for. Only if the undo itself fails is the error
+// kept as FTS5 keeps it (db.ftsFlushErr): every later flush and the commit
+// fail with it.
+func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
+	if len(db.ftsDirty) == 0 {
+		return nil
+	}
+	if db.ftsFlushErr != nil {
+		return db.ftsFlushErr
+	}
+	sp, err := tx.Savepoint()
+	if err != nil {
+		return err
+	}
+	if err = db.flushAllFtsPending(tx); err == nil {
+		return tx.ReleaseSavepoint(sp)
+	}
+	undoErr := tx.RollbackToSavepoint(sp)
+	if undoErr == nil {
+		undoErr = tx.ReleaseSavepoint(sp)
+	}
+	if undoErr == nil && testHookFtsFlushUndo != nil {
+		undoErr = testHookFtsFlushUndo()
+	}
+	if undoErr != nil {
+		db.ftsFlushErr = errors.Join(err, undoErr)
+	}
+	return err
 }
 
 // resetAllFtsPending discards the buffered full-text writes of the
