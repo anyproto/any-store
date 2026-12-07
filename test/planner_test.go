@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -3724,4 +3725,234 @@ func TestPlannerRegression_EqualitySelectivityStoredSpace(t *testing.T) {
 		assert.Contains(t, explain.Sql, "IndexScan(", "%s: %s", q, explain.Sql)
 		assert.Contains(t, explain.Sql, "-> Limit(5)", "%s: %s", q, explain.Sql)
 	}
+}
+
+func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
+	collect := func(t *testing.T, q anystore.Query) []string {
+		t.Helper()
+		it, err := q.Iter(ctx)
+		require.NoError(t, err)
+		defer func() { _ = it.Close() }()
+		var ids []string
+		for it.Next() {
+			d, err := it.Doc()
+			require.NoError(t, err)
+			ids = append(ids, d.Value().GetString("id"))
+		}
+		require.NoError(t, it.Err())
+		return ids
+	}
+
+	// 1. 3-field scalar-proven indexes across all 4 (a, b) direction pairs:
+	//    indexScanCoversFilter elides FilterIter when c==1 is covered by
+	//    IndexFilterIter. None of "x\x00" (which would slip under a +0x01
+	//    reverse-End pad), "x\x00\x00", "x\x00\xff" (on the old double-0xFF
+	//    boundary), or "x\x00foo" may leak into forward or reverse scans, nor
+	//    may MergeOverlappingBounds bridge the b==5 gap across $in:["x","x\x00"].
+	for _, fields := range [][]string{
+		{"a", "b", "c"},
+		{"a", "-b", "c"},
+		{"-a", "b", "c"},
+		{"-a", "-b", "c"},
+	} {
+		t.Run("nul_leak/"+fmt.Sprint(fields), func(t *testing.T) {
+			fx := newFixture(t)
+			coll, err := fx.CreateCollection(ctx, "docs")
+			require.NoError(t, err)
+			oracle, err := fx.CreateCollection(ctx, "oracle")
+			require.NoError(t, err)
+
+			var ar anyenc.Arena
+			insertBoth := func(id, av string, bv, cv int) {
+				o := ar.NewObject()
+				o.Set("id", ar.NewString(id))
+				o.Set("a", ar.NewString(av))
+				o.Set("b", ar.NewNumberInt(bv))
+				o.Set("c", ar.NewNumberInt(cv))
+				require.NoError(t, coll.Insert(ctx, o))
+				require.NoError(t, oracle.Insert(ctx, o))
+			}
+
+			for i := 0; i < 40; i++ {
+				insertBoth(fmt.Sprintf("filler_%02d", i), "other", i, 2)
+			}
+			insertBoth("m1", "x", 1, 1)
+			insertBoth("m2", "x", 10, 1)
+			insertBoth("m3", "x", 20, 1)
+			insertBoth("non_match_b5", "x", 5, 1)
+			insertBoth("leak_nul_empty", "x\x00", 5, 1)
+			insertBoth("leak_nul_two", "x\x00\x00", 5, 1)
+			insertBoth("leak_nul_ff", "x\x00\xff", 5, 1)
+			insertBoth("leak_nul_foo", "x\x00foo", 5, 1)
+			insertBoth("match_nul_b9", "x\x00", 9, 1)
+
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{
+				Name:   "idx_abc",
+				Fields: fields,
+			}))
+
+			inCond := func() *anyenc.Value {
+				// {"a":{"$in":["x","x\x00"]},"b":{"$ne":5},"c":1}
+				root := ar.NewObject()
+				inObj := ar.NewObject()
+				arr := ar.NewArray()
+				arr.SetArrayItem(0, ar.NewString("x"))
+				arr.SetArrayItem(1, ar.NewString("x\x00"))
+				inObj.Set("$in", arr)
+				root.Set("a", inObj)
+				neObj := ar.NewObject()
+				neObj.Set("$ne", ar.NewNumberInt(5))
+				root.Set("b", neObj)
+				root.Set("c", ar.NewNumberInt(1))
+				return root
+			}()
+
+			for _, tc := range []struct {
+				cond        any
+				elidesResid bool
+			}{
+				{`{"a":"x","b":{"$ne":5},"c":1}`, true},
+				{inCond, false},
+			} {
+				for _, srt := range []string{"b", "-b"} {
+					explain, err := coll.Find(tc.cond).Sort(srt).Explain(ctx)
+					require.NoError(t, err)
+					assert.Contains(t, explain.Sql, "IndexScan(idx_abc)", explain.Sql)
+					if tc.elidesResid {
+						assert.Contains(t, explain.Sql, "IndexFilter", explain.Sql)
+						assert.NotContains(t, explain.Sql, "-> Filter", explain.Sql)
+					}
+
+					want := collect(t, oracle.Find(tc.cond).Sort(srt))
+					got := collect(t, coll.Find(tc.cond).Sort(srt))
+					assert.Equal(t, want, got, "sort=%s plan=%s", srt, explain.Sql)
+
+					wantLim := collect(t, oracle.Find(tc.cond).Sort(srt).Limit(1))
+					gotLim := collect(t, coll.Find(tc.cond).Sort(srt).Limit(1))
+					assert.Equal(t, wantLim, gotLim, "limit=1 sort=%s", srt)
+				}
+
+				wantCnt, err := oracle.Find(tc.cond).Count(ctx)
+				require.NoError(t, err)
+				gotCnt, err := coll.Find(tc.cond).Count(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, wantCnt, gotCnt)
+			}
+		})
+	}
+
+	// 2. Group-wise sort ([group]) over a 2-field scalar index (a, ±b):
+	//    locateGroupEnd and GroupStop read the open-End ceiling directly.
+	for _, fields := range [][]string{{"a", "b"}, {"a", "-b"}} {
+		t.Run("group_scan/"+fmt.Sprint(fields), func(t *testing.T) {
+			fx := newFixture(t)
+			coll, err := fx.CreateCollection(ctx, "docs")
+			require.NoError(t, err)
+			oracle, err := fx.CreateCollection(ctx, "oracle")
+			require.NoError(t, err)
+
+			var ar anyenc.Arena
+			insertBoth := func(id, av string, bv, cv int) {
+				o := ar.NewObject()
+				o.Set("id", ar.NewString(id))
+				o.Set("a", ar.NewString(av))
+				o.Set("b", ar.NewNumberInt(bv))
+				o.Set("c", ar.NewNumberInt(cv))
+				require.NoError(t, coll.Insert(ctx, o))
+				require.NoError(t, oracle.Insert(ctx, o))
+			}
+
+			for i := 0; i < 120; i++ {
+				insertBoth(fmt.Sprintf("filler_%03d", i), "other", i, i)
+			}
+			for i := 0; i < 40; i++ {
+				insertBoth(fmt.Sprintf("xm_%03d", i), "x", 10+i/2, 100-i)
+				insertBoth(fmt.Sprintf("xnul_%03d", i), "x\x00", 5, i)
+			}
+
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{
+				Name:   "idx_ab",
+				Fields: fields,
+			}))
+
+			cond := `{"a":"x","b":{"$ne":5}}`
+			for _, dir := range []string{"b", "-b"} {
+				explain, err := coll.Find(cond).Sort(dir, "c").Limit(2).Explain(ctx)
+				require.NoError(t, err)
+				assert.Contains(t, explain.Plan, "[group]", explain.Plan)
+
+				want := collect(t, oracle.Find(cond).Sort(dir, "c").Limit(2))
+				got := collect(t, coll.Find(cond).Sort(dir, "c").Limit(2))
+				assert.Equal(t, want, got, "dir=%s plan=%s", dir, explain.Sql)
+			}
+		})
+	}
+
+	// 3. Compound descending tail with a 1-byte bare-tag $ne ($ne: false,
+	//    $ne: true, $ne: null): preserving StartIsTypeEdge when cur.End is
+	//    empty prevents padReverseBounds from appending +0x01 and dropping keys
+	//    whose first inverted payload byte is 0x00 (strings starting with 0xFF).
+	t.Run("preserve_start_type_edge_desc_tail", func(t *testing.T) {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "docs")
+		require.NoError(t, err)
+		oracle, err := fx.CreateCollection(ctx, "oracle")
+		require.NoError(t, err)
+
+		var ar anyenc.Arena
+		put := func(doc *anyenc.Value) {
+			require.NoError(t, coll.Insert(ctx, doc))
+			require.NoError(t, oracle.Insert(ctx, doc))
+		}
+		for i := 0; i < 40; i++ {
+			o := ar.NewObject()
+			o.Set("id", ar.NewString(fmt.Sprintf("f_%02d", i)))
+			o.Set("a", ar.NewString("other"))
+			o.Set("b", ar.NewNumberInt(i))
+			o.Set("c", ar.NewNumberInt(2))
+			put(o)
+		}
+		addCase := func(id, av string, bv *anyenc.Value) {
+			o := ar.NewObject()
+			o.Set("id", ar.NewString(id))
+			o.Set("a", ar.NewString(av))
+			o.Set("b", bv)
+			o.Set("c", ar.NewNumberInt(1))
+			put(o)
+		}
+		addCase("str_ff", "x", ar.NewString("\xff"))
+		addCase("str_ff_tail", "x", ar.NewString("\xffabc"))
+		addCase("str_a", "x", ar.NewString("a"))
+		addCase("max_float", "x", ar.NewNumberFloat64(math.MaxFloat64))
+		addCase("bool_false", "x", ar.NewFalse())
+		addCase("bool_true", "x", ar.NewTrue())
+		addCase("nul_leak", "x\x00", ar.NewFalse())
+
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{
+			Name:   "idx_a_negb_c",
+			Fields: []string{"a", "-b", "c"},
+		}))
+
+		for _, cond := range []string{
+			`{"a":"x","b":{"$ne":false},"c":1}`,
+			`{"a":"x","b":{"$ne":true},"c":1}`,
+			`{"a":"x","b":{"$ne":null},"c":1}`,
+		} {
+			for _, srt := range []string{"-b", "b"} {
+				explain, err := coll.Find(cond).Sort(srt).Explain(ctx)
+				require.NoError(t, err)
+				assert.Contains(t, explain.Sql, "IndexScan(idx_a_negb_c)", explain.Sql)
+				assert.NotContains(t, explain.Sql, "-> Filter", explain.Sql)
+
+				want := collect(t, oracle.Find(cond).Sort(srt))
+				got := collect(t, coll.Find(cond).Sort(srt))
+				assert.Equal(t, want, got, "cond=%s sort=%s plan=%s", cond, srt, explain.Sql)
+			}
+			wantCnt, err := oracle.Find(cond).Count(ctx)
+			require.NoError(t, err)
+			gotCnt, err := coll.Find(cond).Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, wantCnt, gotCnt, cond)
+		}
+	})
 }
