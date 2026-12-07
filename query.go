@@ -679,10 +679,13 @@ func (q *collQuery) Update(ctx context.Context, modifier any) (result ModifyResu
 			if itemErr != nil {
 				return itemErr
 			}
-			if _, uErr := q.c.update(btWtx, s, it, oldItem); uErr != nil {
+			updated, uErr := q.c.update(btWtx, s, it, oldItem)
+			if uErr != nil {
 				return uErr
 			}
-			result.Modified++
+			if updated {
+				result.Modified++
+			}
 		}
 		return nil
 	})

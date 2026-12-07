@@ -3031,7 +3031,143 @@ func TestCollection_UpsertIdUnchangedInsertsId(t *testing.T) {
 		res, err = coll.UpsertId(ctx, objId, mod)
 		require.NoError(t, err)
 		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+
+		// Pairing a reordered equal object id with another field change succeeds
+		// across UpsertId, UpdateId, and Query.Update while keeping the stored id's
+		// byte order intact.
+		modWithX := query.MustParseModifier(`{"$set":{"id":{"b":2,"a":1},"x":2}}`)
+		res, err = coll.Find(nil).Update(ctx, modWithX)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		doc, err = coll.FindId(ctx, objId)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":{"a":1,"b":2},"x":2}`, doc.Value().String())
+
+		res, err = coll.UpdateId(ctx, objId, query.MustParseModifier(`{"$set":{"id":{"b":2,"a":1},"x":3}}`))
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		doc, err = coll.FindId(ctx, objId)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":{"a":1,"b":2},"x":3}`, doc.Value().String())
+
+		objId2 := anyenc.MustParseJson(`{"c":1,"d":2}`)
+		res, err = coll.UpsertId(ctx, objId2, query.MustParseModifier(`{"$set":{"id":{"d":2,"c":1},"x":1}}`))
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 0, Modified: 1}, res)
+		doc, err = coll.FindId(ctx, objId2)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":{"c":1,"d":2},"x":1}`, doc.Value().String())
+
+		// UpsertId on an existing doc with a reordered nested object id and a secondary index on id.a.
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx_id_a", Fields: []string{"id.a"}}))
+		nestedId := anyenc.MustParseJson(`{"a":{"x":1,"y":2},"b":3}`)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":{"a":{"x":1,"y":2},"b":3},"x":1}`)))
+		res, err = coll.UpsertId(ctx, nestedId, query.MustParseModifier(`{"$set":{"id.a":{"y":2,"x":1},"x":2}}`))
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		doc, err = coll.FindId(ctx, nestedId)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":{"a":{"x":1,"y":2},"b":3},"x":2}`, doc.Value().String())
+		assertQueryCount(t, coll.Find(`{"id.a":{"x":1,"y":2}}`), 1)
+		assertQueryCount(t, coll.Find(`{"id.a":{"y":2,"x":1}}`), 0)
+		itIdx, err := coll.Find(`{"id.a":{"x":1,"y":2}}`).Iter(ctx)
+		require.NoError(t, err)
+		require.True(t, itIdx.Next())
+		idxDoc, err := itIdx.Doc()
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":{"a":{"x":1,"y":2},"b":3},"x":2}`, idxDoc.Value().String())
+		require.NoError(t, itIdx.Close())
+
+		// A genuine change to an object id still fails with ErrPrimaryKeyModification.
+		_, err = coll.Find(nil).Update(ctx, `{"$set":{"id":{"b":3,"a":1},"x":4}}`)
+		assert.ErrorIs(t, err, anystore.ErrPrimaryKeyModification)
 	})
+	t.Run("cancelling and zero-delta updates report Modified 0", func(t *testing.T) {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "c")
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"n":5,"arr":[{"b":2,"a":1}]}`)))
+
+		for _, mod := range []string{
+			`{"$inc":{"n":0}}`,
+			`{"$set":{"tmp":1},"$unset":{"tmp":""}}`,
+			`{"$addToSet":{"arr":{"a":1,"b":2}}}`,
+		} {
+			res, err := coll.Find(`{"id":1}`).Update(ctx, mod)
+			require.NoError(t, err, mod)
+			assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res, mod)
+
+			res, err = coll.UpdateId(ctx, 1, query.MustParseModifier(mod))
+			require.NoError(t, err, mod)
+			assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res, mod)
+
+			res, err = coll.UpsertId(ctx, 1, query.MustParseModifier(mod))
+			require.NoError(t, err, mod)
+			assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res, mod)
+		}
+
+		// And $pull removes the reordered object element that $addToSet treated as present.
+		res, err := coll.Find(`{"id":1}`).Update(ctx, `{"$pull":{"arr":{"a":1,"b":2}}}`)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+		doc, err := coll.FindId(ctx, 1)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":1,"n":5,"arr":[]}`, doc.Value().String())
+	})
+	t.Run("ModifyFunc reused owned result keeps caller PK untouched", func(t *testing.T) {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "c")
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":{"a":1,"b":2},"v":1}`),
+			anyenc.MustParseJson(`{"id":{"a":1,"b":9},"v":1}`),
+		))
+
+		owned := anyenc.MustParseJson(`{"id":{"b":2,"a":1},"v":2}`)
+		reusedMod := query.ModifyFunc(func(_ *anyenc.Arena, _ *anyenc.Value) (*anyenc.Value, bool, error) {
+			return owned, true, nil
+		})
+		_, err = coll.Find(nil).Update(ctx, reusedMod)
+		require.ErrorIs(t, err, anystore.ErrPrimaryKeyModification)
+		assert.Equal(t, `{"id":{"b":2,"a":1},"v":2}`, owned.String())
+
+		ownedUpsert := anyenc.MustParseJson(`{"id":{"d":4,"c":3},"v":5}`)
+		upsertMod := query.ModifyFunc(func(_ *anyenc.Arena, _ *anyenc.Value) (*anyenc.Value, bool, error) {
+			return ownedUpsert, true, nil
+		})
+		res, err := coll.UpsertId(ctx, anyenc.MustParseJson(`{"c":3,"d":4}`), upsertMod)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 0, Modified: 1}, res)
+		assert.Equal(t, `{"id":{"d":4,"c":3},"v":5}`, ownedUpsert.String())
+		_, err = coll.UpsertId(ctx, anyenc.MustParseJson(`{"c":3,"d":99}`), upsertMod)
+		require.ErrorIs(t, err, anystore.ErrPrimaryKeyModification)
+	})
+}
+
+func BenchmarkCollection_UpdateWideDocLastField(b *testing.B) {
+	for _, numFields := range []int{100, 1000} {
+		b.Run(fmt.Sprintf("fields=%d", numFields), func(b *testing.B) {
+			fx := newFixture(b)
+			coll, err := fx.CreateCollection(ctx, "c")
+			require.NoError(b, err)
+			a := &anyenc.Arena{}
+			doc := a.NewObject()
+			doc.Set("id", a.NewNumberInt(1))
+			for i := 0; i < numFields; i++ {
+				doc.Set(fmt.Sprintf("field_%04d", i), a.NewNumberInt(i))
+			}
+			require.NoError(b, coll.Insert(ctx, doc))
+			lastField := fmt.Sprintf("field_%04d", numFields-1)
+			mod := query.MustParseModifier(fmt.Sprintf(`{"$inc":{%q:1}}`, lastField))
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := coll.UpdateId(ctx, 1, mod); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // A value that contains itself is refused before anything encodes or

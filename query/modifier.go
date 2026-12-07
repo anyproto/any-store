@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,8 +44,7 @@ func (mRoot ModifierChain) Modify(a *anyenc.Arena, v *anyenc.Value) (result *any
 // paddingStaged is a parsed modifier with a path segment that names an array
 // index past anyencutil.MaxArrayPadding. On an array that segment is refused,
 // and the operations run in order: on the caller's document, a refusal in the
-// middle would leave the operations before it applied, and a $rename whose
-// destination is refused would already have removed its source. Modify
+// middle would leave the operations before it applied. Modify
 // therefore applies the modifier once, to an in-memory copy of the document
 // (anyenc.Arena.Copy), and the copy is the result: on success it replaces the
 // document, and on a refusal it is dropped and the document is as it was.
@@ -117,9 +117,9 @@ func mayExceedPadding(chain ModifierChain) bool {
 		for _, path := range paths {
 			for _, seg := range path {
 				// ParseIndexSegment reports an index too large for an int as
-				// n = -1, a negative one too; only the latter starts with '-'.
+				// n = -1, a negative one too; only unsigned digits index an array.
 				n, ok := anyenc.ParseIndexSegment(seg)
-				if ok && seg[0] != '-' && (n < 0 || n > anyencutil.MaxArrayPadding) {
+				if ok && seg[0] >= '0' && seg[0] <= '9' && (n < 0 || n > anyencutil.MaxArrayPadding) {
 					return true
 				}
 			}
@@ -175,8 +175,13 @@ func (m modifierInc) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Va
 		if value.Type() != anyenc.TypeNumber {
 			return nil, fmt.Errorf("not numeric value '%s'", value.String())
 		}
+		old := value.GetFloat64()
+		next := old + m.val
+		if next == old || (math.IsNaN(old) && math.IsNaN(next) && math.Float64bits(old) == math.Float64bits(next)) {
+			return value, nil
+		}
 		modified = true
-		return a.NewNumberFloat64(value.GetFloat64() + m.val), nil
+		return a.NewNumberFloat64(next), nil
 	})
 	if err != nil {
 		return nil, false, err
@@ -274,26 +279,77 @@ func canHoldField(v *anyenc.Value, part string) bool {
 }
 
 func (m modifierRename) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
-	var oldFieldValue *anyenc.Value
-	err = walkExisting(v, m.fieldPath, "$rename", false, func(value *anyenc.Value) (*anyenc.Value, error) {
-		modified = true
-		oldFieldValue = value
-		return nil, nil
+	srcParent, oldFieldValue, err := findRenameSource(v, m.fieldPath)
+	if err != nil {
+		return nil, false, err
+	}
+	if oldFieldValue == nil {
+		return v, false, nil
+	}
+	if err = checkRenameDest(v, m.val); err != nil {
+		return nil, false, err
+	}
+	moved := stored(a, oldFieldValue)
+	srcParent.Del(m.fieldPath[len(m.fieldPath)-1])
+	err = anyencutil.Walk(a, v, m.val, true, func(_, _ *anyenc.Value) (*anyenc.Value, error) {
+		return moved, nil
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	if modified {
-		err = anyencutil.Walk(a, v, m.val, true, func(prevValue, newFieldValue *anyenc.Value) (res *anyenc.Value, err error) {
-			modified = modified || !anyencutil.Equal(newFieldValue, oldFieldValue)
-			return oldFieldValue, nil
-		})
-		if err != nil {
-			return nil, false, err
+	return v, true, nil
+}
+
+// findRenameSource walks v along path to locate the field to rename and its
+// parent object. Missing object fields and indices past an array's end are a
+// no-op (nil, nil, nil); non-viable segments fail as in walkExisting, and an
+// existing array element fails because MongoDB's $rename forbids array
+// elements on both source and destination.
+func findRenameSource(v *anyenc.Value, path []string) (parent, field *anyenc.Value, err error) {
+	parent = v
+	crossedArray := false
+	for i, part := range path {
+		field = existingChild(parent, part)
+		if field == nil {
+			if canHoldField(parent, part) {
+				return nil, nil, nil
+			}
+			return nil, nil, fmt.Errorf("$rename: cannot use the part '%s' of '%s' to traverse the element %s",
+				part, strings.Join(path, "."), parent.String())
+		}
+		if parent.Type() == anyenc.TypeArray {
+			crossedArray = true
+		}
+		if i < len(path)-1 {
+			parent = field
 		}
 	}
-	result = v
-	return
+	if crossedArray {
+		return nil, nil, fmt.Errorf("$rename: source field '%s' cannot be an array element", strings.Join(path, "."))
+	}
+	return parent, field, nil
+}
+
+// checkRenameDest verifies before the source field is removed that dstPath
+// traverses only objects, never an array or scalar.
+func checkRenameDest(v *anyenc.Value, dstPath []string) error {
+	cur := v
+	for i, part := range dstPath {
+		if cur == nil {
+			return nil
+		}
+		switch cur.Type() {
+		case anyenc.TypeArray:
+			return fmt.Errorf("$rename: destination field '%s' cannot be an array element", strings.Join(dstPath, "."))
+		case anyenc.TypeObject:
+		default:
+			return fmt.Errorf("cannot create field '%s' in element %s", part, cur.String())
+		}
+		if i < len(dstPath)-1 {
+			cur = cur.Get(part)
+		}
+	}
+	return nil
 }
 
 type modifierPop struct {
@@ -365,9 +421,10 @@ func (m modifierPush) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.V
 }
 
 type modifierPull struct {
-	fieldPath []string
-	filter    Filter
-	val       *anyenc.Value
+	fieldPath  []string
+	filter     Filter
+	objectForm bool
+	val        *anyenc.Value
 }
 
 func (m modifierPull) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
@@ -380,12 +437,15 @@ func (m modifierPull) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.V
 			return value, nil
 		}
 		if m.filter != nil {
-			modified = removeElements(arrayOfValues, value, func(value *anyenc.Value) bool {
-				return m.filter.Ok(value, nil)
+			modified = removeElements(arrayOfValues, value, func(el *anyenc.Value) bool {
+				if m.objectForm && el.Type() != anyenc.TypeObject {
+					return false
+				}
+				return m.filter.Ok(el, nil)
 			})
 		} else {
-			modified = removeElements(arrayOfValues, value, func(value *anyenc.Value) bool {
-				return anyencutil.Equal(value, m.val)
+			modified = removeElements(arrayOfValues, value, func(el *anyenc.Value) bool {
+				return anyencutil.Equal(el, m.val)
 			})
 		}
 		return value, nil

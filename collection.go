@@ -911,12 +911,18 @@ func (c *collection) UpdateId(ctx context.Context, id any, mod query.Modifier) (
 		if !modified {
 			return
 		}
-		res.Modified = 1
 		newIt, vErr := c.newItem(newVal)
 		if vErr != nil {
 			return false, vErr
 		}
-		return c.update(tx, s, newIt, it)
+		modified, txErr = c.update(tx, s, newIt, it)
+		if txErr != nil {
+			return false, txErr
+		}
+		if modified {
+			res.Modified = 1
+		}
+		return modified, nil
 	})
 	returned = true
 	if err != nil {
@@ -978,12 +984,18 @@ func (c *collection) UpsertId(ctx context.Context, id any, mod query.Modifier) (
 			if !modified {
 				return
 			}
-			res.Modified = 1
 			newIt, vErr := c.newItem(newVal)
 			if vErr != nil {
 				return false, vErr
 			}
-			return c.update(tx, s, newIt, prevItem)
+			modified, txErr = c.update(tx, s, newIt, prevItem)
+			if txErr != nil {
+				return false, txErr
+			}
+			if modified {
+				res.Modified = 1
+			}
+			return modified, nil
 		}
 		// A new id inserts what the modifier made of {id}, as MongoDB's
 		// upsert inserts the query's equality fields with the update applied
@@ -1013,7 +1025,19 @@ func (c *collection) UpsertId(ctx context.Context, id any, mod query.Modifier) (
 		// of an object id) would store the document under a key the lookup
 		// by id does not find.
 		if !bytes.Equal(c.appendId(buf2.SmallBuf[:0], newVal), buf.SmallBuf) {
-			return false, ErrPrimaryKeyModification
+			origPK, idErr := buf2.Parser.Parse(buf.SmallBuf)
+			if idErr != nil {
+				return false, idErr
+			}
+			if newPK := newVal.Get(c.primaryKey); newPK == nil || !anyencutil.Equal(origPK, newPK) {
+				return false, ErrPrimaryKeyModification
+			}
+			var pkArena anyenc.Arena
+			ownedDoc := pkArena.Copy(newVal)
+			ownedDoc.Set(c.primaryKey, pkArena.Copy(origPK))
+			if newIt, vErr = c.newItem(ownedDoc); vErr != nil {
+				return false, vErr
+			}
 		}
 		res.Modified = 1
 		return true, c.insertDepthChecked(tx, s, buf2, newIt)
@@ -1054,22 +1078,39 @@ func (c *collection) updateDepthChecked(tx *btree.WriteTx, s *collSchema, it, pr
 	defer c.db.syncPool.ReleaseDocBuf(buf)
 
 	buf.SmallBuf = c.appendId(buf.SmallBuf[:0], it.Value())
-	if prevIt.val == nil {
+	hasCallerPrev := prevIt.val != nil
+	if !hasCallerPrev {
 		prevIt, err = c.loadById(tx, s, buf, buf.SmallBuf)
 		if err != nil {
 			return
 		}
-
-		if anyencutil.Equal(prevIt.Value(), it.Value()) {
-			return false, nil
-		}
 	}
 
 	// Primary key is immutable (Mongo _id semantics): reject a pk change
-	// instead of leaving a ghost data record under the old key. buf.SmallBuf
-	// already holds the new pk; compare it against the previous item's pk.
+	// instead of leaving a ghost data record under the old key. On modifier
+	// updates (hasCallerPrev), an object primary key that compares equal
+	// (anyencutil.Equal) with its fields in another order keeps the stored
+	// key's order so the document's id remains byte-identical to its btree key.
 	if oldId := c.appendId(nil, prevIt.Value()); !bytes.Equal(oldId, buf.SmallBuf) {
-		return false, ErrPrimaryKeyModification
+		if !hasCallerPrev {
+			return false, ErrPrimaryKeyModification
+		}
+		oldPK := prevIt.Value().Get(c.primaryKey)
+		newPK := it.Value().Get(c.primaryKey)
+		if oldPK == nil || newPK == nil || !anyencutil.Equal(oldPK, newPK) {
+			return false, ErrPrimaryKeyModification
+		}
+		var pkArena anyenc.Arena
+		ownedDoc := pkArena.Copy(it.Value())
+		ownedDoc.Set(c.primaryKey, pkArena.Copy(oldPK))
+		if it, err = c.newItem(ownedDoc); err != nil {
+			return false, err
+		}
+		buf.SmallBuf = append(buf.SmallBuf[:0], oldId...)
+	}
+
+	if anyencutil.Equal(prevIt.Value(), it.Value()) {
+		return false, nil
 	}
 
 	// Range indexes: each moves this document's entries to its new keys; one

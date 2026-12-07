@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -219,6 +220,21 @@ func parseMod(op string, v *anyenc.Value, create func(key []byte, val *anyenc.Va
 			err = atPath(err, string(key))
 			return
 		}
+		if curRen, isRen := mod.(modifierRename); isRen {
+			for _, prev := range root {
+				prevRen := prev.(modifierRename)
+				if pathsOverlap(curRen.fieldPath, prevRen.fieldPath) ||
+					pathsOverlap(curRen.fieldPath, prevRen.val) ||
+					pathsOverlap(curRen.val, prevRen.fieldPath) ||
+					pathsOverlap(curRen.val, prevRen.val) {
+					err = atPath(&ParseError{
+						Op:     "$rename",
+						Reason: "conflicting $rename paths",
+					}, string(key))
+					return
+				}
+			}
+		}
 		root = append(root, mod)
 	})
 	return
@@ -247,25 +263,49 @@ func newIncModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 	}, nil
 }
 
+func hasPathPrefix(path, prefix []string) bool {
+	return len(prefix) <= len(path) && slices.Equal(path[:len(prefix)], prefix)
+}
+
+func pathsOverlap(a, b []string) bool {
+	return hasPathPrefix(a, b) || hasPathPrefix(b, a)
+}
+
 func newRenameModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 	stringBytes, err := v.StringBytes()
 	if err != nil {
 		return nil, &ParseError{Op: "$rename", Reason: "$rename requires a string target field path, got " + v.String(), Err: err}
 	}
+	srcStr := string(key)
+	dstStr := string(stringBytes)
+	src := strings.Split(srcStr, ".")
+	dst := strings.Split(dstStr, ".")
+	if slices.Equal(src, dst) {
+		return nil, &ParseError{
+			Op:     "$rename",
+			Reason: fmt.Sprintf("the source and target field for $rename must differ: %s: %q", srcStr, dstStr),
+		}
+	}
+	if hasPathPrefix(src, dst) || hasPathPrefix(dst, src) {
+		return nil, &ParseError{
+			Op:     "$rename",
+			Reason: fmt.Sprintf("the source and target field for $rename must not be on the same path: %s: %q", srcStr, dstStr),
+		}
+	}
 	return modifierRename{
-		fieldPath: strings.Split(string(key), "."),
-		val:       strings.Split(string(stringBytes), "."),
+		fieldPath: src,
+		val:       dst,
 	}, nil
 }
 
 func newPopModifier(key []byte, v *anyenc.Value) (Modifier, error) {
-	value, err := v.Int()
-	if err != nil || (value != 1 && value != -1) {
+	f, err := v.Float64()
+	if err != nil || (f != 1 && f != -1) {
 		return nil, &ParseError{Op: "$pop", Reason: "$pop must be 1 (last) or -1 (first), got " + v.String(), Err: err}
 	}
 	return modifierPop{
 		fieldPath: strings.Split(string(key), "."),
-		val:       value,
+		val:       int(f),
 	}, nil
 }
 
@@ -319,17 +359,53 @@ func newPushModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 }
 
 func newPullModifier(key []byte, v *anyenc.Value) (Modifier, error) {
-	var err error
 	pull := modifierPull{
 		fieldPath: strings.Split(string(key), "."),
 	}
 	if v.Type() == anyenc.TypeObject {
-		// An object operand is a condition, as in Mongo; a malformed one is a
-		// rejection, NOT a literal-equality fallback — a swallowed error here
-		// makes the same bytes mean different pulls across library versions.
-		if pull.filter, err = parseCompObj(v); err != nil {
+		// Every object operand to $pull is a condition, as in MongoDB (never a
+		// literal-equality fallback). Its first key decides the form: a
+		// field-level operator other than $not ($gt, $in, $eq, $elemMatch, …)
+		// is a value predicate on each element; anything else (a field name,
+		// {}, or $and/$or/$nor) is a document condition applied to each object
+		// element (MongoDB's ObjectMatcher; leading $not is rejected as an
+		// invalid top-level operator).
+		obj, _ := v.Object()
+		valueForm := false
+		if obj.Len() > 0 {
+			firstKey, _ := obj.Field(0)
+			isOp, op, opErr := isOperator([]byte(firstKey))
+			valueForm = opErr == nil && isOp && !isTopLevel(op) && op != opNot
+		}
+		if valueForm {
+			hasCompOp, cond, err := parseCompObjOp(v)
+			if err != nil {
+				return nil, err
+			}
+			if !hasCompOp {
+				return nil, &ParseError{Op: "$pull", Reason: "expected an object of operators"}
+			}
+			if ContainsKnn(cond) {
+				return nil, &ParseError{Op: "$knn", Reason: "$knn is not allowed under $pull"}
+			}
+			if ContainsSourceFilter(cond) {
+				return nil, &ParseError{Op: "$text", Reason: "$text is not allowed under $pull"}
+			}
+			pull.filter = cond
+			return pull, nil
+		}
+		cond, err := parseAnd(v)
+		if err != nil {
 			return nil, err
 		}
+		if ContainsKnn(cond) {
+			return nil, &ParseError{Op: "$knn", Reason: "$knn is not allowed under $pull"}
+		}
+		if ContainsSourceFilter(cond) {
+			return nil, &ParseError{Op: "$text", Reason: "$text is not allowed under $pull"}
+		}
+		pull.filter = cond
+		pull.objectForm = true
 		return pull, nil
 	}
 	pull.val = v

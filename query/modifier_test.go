@@ -237,6 +237,18 @@ func TestModifierInc_Modify(t *testing.T) {
 				`{"a":3,"b":2}`,
 				true,
 			},
+			{
+				`{"$inc":{"a":0}}`,
+				`{"a":5}`,
+				`{"a":5}`,
+				false,
+			},
+			{
+				`{"$inc":{"a":0}}`,
+				`{}`,
+				`{"a":0}`,
+				true,
+			},
 		}...)
 	})
 
@@ -260,12 +272,6 @@ func TestModifierRename_Modify(t *testing.T) {
 				`{}`,
 				`{}`,
 				false,
-			},
-			{
-				`{"$rename":{"old":"old"}}`,
-				`{"old":"value"}`,
-				`{"old":"value"}`,
-				true,
 			},
 			{
 				`{"$rename":{"old":"new"}}`,
@@ -297,7 +303,80 @@ func TestModifierRename_Modify(t *testing.T) {
 				`{"old":{},"new":{"new1":"value"}}`,
 				true,
 			},
+			{
+				`{"$rename":{"arr.0.x":"y"}}`,
+				`{"arr":[{"z":1}]}`,
+				`{"arr":[{"z":1}]}`,
+				false,
+			},
+			{
+				`{"$rename":{"arr.0.x":"arr.0.y"}}`,
+				`{"arr":[{"z":1}]}`,
+				`{"arr":[{"z":1}]}`,
+				false,
+			},
+			{
+				`{"$rename":{"arr.0.x.q":"y"}}`,
+				`{"arr":[{"z":1}]}`,
+				`{"arr":[{"z":1}]}`,
+				false,
+			},
 		}...)
+	})
+	t.Run("parse error", func(t *testing.T) {
+		testModCasesErr(t, []modifierCaseError{
+			{`{"$rename":{"old":"old"}}`, `{}`, `parse modifier: the source and target field for $rename must differ: old: "old" (at $rename.old)`},
+			{`{"$rename":{"arr.0":"arr.0"}}`, `{}`, `parse modifier: the source and target field for $rename must differ: arr.0: "arr.0" (at $rename.arr.0)`},
+			{`{"$rename":{"a.b":"a"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a.b: "a" (at $rename.a.b)`},
+			{`{"$rename":{"a":"a.b"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a: "a.b" (at $rename.a)`},
+			{`{"$rename":{"a":"a.0"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a: "a.0" (at $rename.a)`},
+			{`{"$rename":{"a":"b","b":"a"}}`, `{}`, `parse modifier: conflicting $rename paths (at $rename.b)`},
+			{`{"$rename":{"a":"c","b":"c.d"}}`, `{}`, `parse modifier: conflicting $rename paths (at $rename.b)`},
+			{`{"$rename":{"a":"x","a.b":"y"}}`, `{}`, `parse modifier: conflicting $rename paths (at $rename.a.b)`},
+		}...)
+	})
+	t.Run("error leaves document unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			mod, doc, errSub string
+		}{
+			{`{"$rename":{"arr.0":"arr.1"}}`, `{"arr":[10,20,30]}`, "source field 'arr.0' cannot be an array element"},
+			{`{"$rename":{"arr.0":"x"}}`, `{"arr":[10,20]}`, "source field 'arr.0' cannot be an array element"},
+			{`{"$rename":{"items.0.x":"y"}}`, `{"items":[{"x":1}]}`, "source field 'items.0.x' cannot be an array element"},
+			{`{"$rename":{"items.0.x.bad":"y"}}`, `{"items":[{"x":1}]}`, "cannot use the part 'bad' of 'items.0.x.bad' to traverse the element 1"},
+			{`{"$rename":{"x":"arr.0"}}`, `{"x":7,"arr":[10,20]}`, "destination field 'arr.0' cannot be an array element"},
+			{`{"$rename":{"x":"arr.0"}}`, `{"x":7,"arr":[]}`, "destination field 'arr.0' cannot be an array element"},
+			{`{"$rename":{"x":"s.y"}}`, `{"x":7,"s":1}`, "cannot create field 'y' in element 1"},
+		} {
+			doc := anyenc.MustParseJson(tc.doc)
+			res, modified, err := MustParseModifier(tc.mod).Modify(&anyenc.Arena{}, doc)
+			require.ErrorContains(t, err, tc.errSub, tc.mod)
+			assert.Nil(t, res)
+			assert.False(t, modified)
+			assert.Equal(t, anyenc.MustParseJson(tc.doc).String(), doc.String(), tc.mod)
+		}
+	})
+	t.Run("shared Go container cannot form a cycle", func(t *testing.T) {
+		a := &anyenc.Arena{}
+		shared := a.NewObject()
+		shared.Set("k", a.NewNumberInt(1))
+		doc := a.NewObject()
+		doc.Set("left", shared)
+		doc.Set("right", shared)
+		res, modified, err := MustParseModifier(`{"$rename":{"left":"right.sub"}}`).Modify(a, doc)
+		require.NoError(t, err)
+		assert.True(t, modified)
+		assert.Equal(t, `{"right":{"k":1,"sub":{"k":1}}}`, res.String())
+
+		a2 := &anyenc.Arena{}
+		shared2 := a2.NewObject()
+		shared2.Set("k", a2.NewNumberInt(1))
+		doc2 := a2.NewObject()
+		doc2.Set("left", shared2)
+		doc2.Set("right", shared2)
+		res2, modified2, err2 := MustParseModifier(`{"$rename":{"left":"right.branch.leaf"}}`).Modify(a2, doc2)
+		require.NoError(t, err2)
+		assert.True(t, modified2)
+		assert.Equal(t, `{"right":{"k":1,"branch":{"leaf":{"k":1}}}}`, res2.String())
 	})
 }
 
@@ -358,6 +437,16 @@ func TestModifierPop_Modify(t *testing.T) {
 				`{"$pop":{"arr":2}}`,
 				`{"arr":[1,2]}`,
 				`parse modifier: $pop must be 1 (last) or -1 (first), got 2 (at $pop.arr)`,
+			},
+			{
+				`{"$pop":{"arr":1.9}}`,
+				`{"arr":[1,2]}`,
+				`parse modifier: $pop must be 1 (last) or -1 (first), got 1.9 (at $pop.arr)`,
+			},
+			{
+				`{"$pop":{"arr":-1.5}}`,
+				`{"arr":[1,2]}`,
+				`parse modifier: $pop must be 1 (last) or -1 (first), got -1.5 (at $pop.arr)`,
 			},
 		}...)
 	})
@@ -441,8 +530,38 @@ func TestModifierPull_Modify(t *testing.T) {
 			},
 			{
 				`{"$pull":{"arr": {"id":"123","name":"one"}}}`,
-				`{"arr": [{"id":"123","name":"two"},{"id":"321","name":"one"},{"id":"123","name":"one"}]}`,
+				`{"arr": [{"id":"123","name":"two"},{"id":"321","name":"one"},{"name":"one","id":"123"}]}`,
 				`{"arr":[{"id":"123","name":"two"},{"id":"321","name":"one"}]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {"id":"123"}}}`,
+				`{"arr": [{"id":"123","name":"two"},{"id":"321","name":"one"},1,[1],null,{}]}`,
+				`{"arr":[{"id":"321","name":"one"},1,[1],null,{}]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {}}}`,
+				`{"arr": [{"id":1},{},1,null,[1]]}`,
+				`{"arr":[1,null,[1]]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {"score":{"$gt":5}}}}`,
+				`{"arr": [{"score":10,"x":1},{"score":3},10]}`,
+				`{"arr":[{"score":3},10]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {"$or":[{"a":1},{"b":2}]}}}`,
+				`{"arr": [{"a":1,"x":9},{"b":2},{"c":3},1]}`,
+				`{"arr":[{"c":3},1]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {"s":{"$all":[{"$schema":"v1"}]}}}}`,
+				`{"arr": [{"s":[{"$schema":"v1"}]},{"s":[{"$schema":"v2"}]}]}`,
+				`{"arr":[{"s":[{"$schema":"v2"}]}]}`,
 				true,
 			},
 			{
@@ -489,6 +608,46 @@ func TestModifierPull_Modify(t *testing.T) {
 				`{"$pull":{"arr":1}}`,
 				`{"arr":"2"}`,
 				`$pull: field 'arr' must be an array: value doesn't contain array; it contains string`,
+			},
+			{
+				`{"$pull":{"arr":{"$knn":{"$query":[1,2],"$k":1}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: $knn is not allowed under $pull (at $pull.arr)`,
+			},
+			{
+				`{"$pull":{"arr":{"v":{"$knn":{"$query":[1,2],"$k":1}}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: $knn is not allowed under $pull (at $pull.arr)`,
+			},
+			{
+				`{"$pull":{"arr":{"$text":{"$search":"hello"}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: $text is not allowed under $pull (at $pull.arr)`,
+			},
+			{
+				`{"$pull":{"arr":{"$not":{"$gt":5}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: operator $not is not valid at the top level (at $pull.arr.$not)`,
+			},
+			{
+				`{"$pull":{"users":{"role":{"$nin":[{"$regex":"^admin"}]}}}}`,
+				`{"users":[{"role":"admin"}]}`,
+				`parse modifier: cannot nest $ under $nin (at $pull.users.role.$nin.0)`,
+			},
+			{
+				`{"$pull":{"a":{"tags":{"$not":{"$size":-1}}}}}`,
+				`{"a":[{"tags":["x"]}]}`,
+				`parse modifier: $size must be a non-negative 32-bit integer (at $pull.a.tags.$not.$size)`,
+			},
+			{
+				`{"$pull":{"a":{"tags":{"$size":2147483648}}}}`,
+				`{"a":[{"tags":["x"]}]}`,
+				`parse modifier: $size must be a non-negative 32-bit integer (at $pull.a.tags.$size)`,
+			},
+			{
+				`{"$pull":{"a":{"tags":{"$size":1.5}}}}`,
+				`{"a":[{"tags":["x"]}]}`,
+				`parse modifier: $size must be an integer (at $pull.a.tags.$size)`,
 			},
 		}...)
 	})
@@ -862,7 +1021,7 @@ func TestModifier_PaddingStagedCopiesTheDocumentAsItIs(t *testing.T) {
 		const src = `{"x":7,"\u001f":[]}`
 		doc := anyenc.MustParseJson(src)
 		require.NotNil(t, doc.Get("\x1f"))
-		res, modified, err := MustParseModifier(`{"$rename":{"x":"\u001f.1500001"}}`).Modify(&anyenc.Arena{}, doc)
+		res, modified, err := MustParseModifier(`{"$set":{"x":8,"\u001f.1500001":1}}`).Modify(&anyenc.Arena{}, doc)
 		require.ErrorContains(t, err, "can't backfill more than 1500000 elements")
 		assert.Nil(t, res)
 		assert.False(t, modified)
@@ -914,6 +1073,7 @@ func TestParseModifier_StagesOnlyPathsPastThePaddingLimit(t *testing.T) {
 		`{"$set":{"a":1,"b.c":2}}`:                                false,
 		`{"$set":{"arr.1500000":1}}`:                              false,
 		`{"$set":{"arr.+5":1,"arr.-1":1,"arr.x":1}}`:              false,
+		`{"$set":{"arr.+1500001":1}}`:                             false,
 		`{"$unset":{"arr.1500000.x":""}}`:                         false,
 		`{"$set":{"arr.1500001":1}}`:                              true,
 		`{"$inc":{"o.arr.2147483647.n":1}}`:                       true,

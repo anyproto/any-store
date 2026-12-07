@@ -362,11 +362,30 @@ build per query and carry no such guarantee.
     the document cannot hold, through a field of a scalar or a name in an
     array (`a.b` on `{"a":1}`, `items.bad.tags` on `{"items":[]}`), is a
     no-op for `$unset` and an error for `$rename`'s source, `$pop`, `$pull`
-    and `$pullAll`, as in MongoDB (`PathNotViable`). For these five, a part
-    is an index into an array only when it is decimal digits, with no sign,
-    up to 2^32−1, as MongoDB reads one: `items.+0` and `items.-0` are names,
-    so on `{"items":[[1,2]]}` a `$pull` of `items.+0` is an error and an
-    `$unset` of it changes nothing. An array operator
+    and `$pullAll`, as in MongoDB (`PathNotViable`). Across every modifier, a
+    part is an index into an array only when it is unsigned decimal digits (up
+    to 2^32−1 for the five removers; creators allow any non-negative `int`
+    index that adds at most 1,500,000 padding nulls): `items.+0` and `items.-0`
+    are names, refused on arrays by `$set`, `$inc`, `$push`, `$addToSet`,
+    `$pull`, `$pullAll`, `$pop` and `$rename`'s source, and skipped by `$unset`.
+    `$rename` rejects equal, prefix-overlapping, or pairwise-conflicting source
+    and destination paths at parse time, and refuses an array anywhere on its
+    destination path as well as any existing array element on a source path
+    whose full field exists, leaving the source field intact when the
+    destination is refused. An object
+    operand to `$pull` is a condition, as in MongoDB: when its first key is a
+    field-level operator other than `$not` (`$gt`, `$in`, `$eq`, `$elemMatch`,
+    …) it is evaluated against each element as a value predicate; otherwise (a
+    field name, `{}`, or `$and`/`$or`/`$nor`) it is evaluated as a document
+    condition against each object element (non-object elements do not match,
+    `$not` at the top level is rejected, `$text` and `$knn` are rejected in any
+    predicate position, and `$`-prefixed keys inside field values are parsed as
+    operators rather than literal field names; use `$pullAll` for
+    key-order-insensitive whole-element removal). Non-object `$pull` operands
+    and `$pullAll` elements compare by whole-value equality (`anyencutil.Equal`).
+    `$pop` requires an exact `1` or `-1` (non-integer floats are rejected), and
+    an `$inc` that leaves the number as it was reports no change.
+    An array operator
     (`$push`, `$addToSet`, `$pop`, `$pull`, `$pullAll`) on a field that
     holds anything else, `null` included, is an error (`$push: field 'tags'
     must be an array: …`), and `$inc` on a non-number is one too; the update
