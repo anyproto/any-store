@@ -315,9 +315,9 @@ func parseCompObjOp(val *anyenc.Value) (hasOp bool, f Filter, err error) {
 	}
 	firstKey, _ := obj.Field(0)
 	if !strings.HasPrefix(firstKey, "$") {
-		// MongoDB classifies an object value by its first key only
-		// (isExpressionDocument): an ordinary first key makes the whole
-		// object a literal value, even when later keys start with '$'.
+		// Classify an object field value by its first key: an ordinary first
+		// key makes the whole object a literal value, even when later keys
+		// start with '$'.
 		return false, nil, nil
 	}
 	var (

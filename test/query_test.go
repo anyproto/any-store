@@ -609,9 +609,17 @@ func TestQuery_FractionalExistsAndLiteralObjectWithLaterDollarKey(t *testing.T) 
 		assertQueryCount(t, coll.Find(`{"t":{"$exists":-0.0}}`), 1)
 		assertQueryCount(t, coll.Find(`{"spec":{"type":"object","$schema":"v1"}}`), 2)
 
-		aggCnt, err := coll.Aggregate(`[{"$match":{"spec":{"type":"object","$schema":"v1"},"t":{"$exists":0.5}}}]`).Count(ctx)
+		aggIt, err := coll.Aggregate(`[{"$match":{"spec":{"type":"object","$schema":"v1"},"t":{"$exists":0.5}}}]`).Iter(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, 1, aggCnt)
+		var aggIDs []string
+		for aggIt.Next() {
+			d, err := aggIt.Doc()
+			require.NoError(t, err)
+			aggIDs = append(aggIDs, d.Value().GetString("id"))
+		}
+		require.NoError(t, aggIt.Err())
+		require.NoError(t, aggIt.Close())
+		assert.Equal(t, []string{"d1"}, aggIDs)
 	}
 	check()
 
@@ -620,7 +628,11 @@ func TestQuery_FractionalExistsAndLiteralObjectWithLaterDollarKey(t *testing.T) 
 	check()
 
 	collectHinted := func(cond, hint string) []string {
-		it, err := coll.Find(cond).IndexHint(anystore.IndexHint{IndexName: hint, Boost: 1000}).Sort("id").Iter(ctx)
+		q := coll.Find(cond).IndexHint(anystore.IndexHint{IndexName: hint, Boost: 1000}).Sort("id")
+		explain, err := q.Explain(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, explain.Sql, "IndexScan("+hint+")", explain.Sql)
+		it, err := q.Iter(ctx)
 		require.NoError(t, err)
 		defer func() { _ = it.Close() }()
 		var ids []string
