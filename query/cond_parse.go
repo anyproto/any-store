@@ -303,16 +303,27 @@ func parseCompObj(v *anyenc.Value) (Filter, error) {
 	}
 }
 
-func parseCompObjOp(val *anyenc.Value) (ok bool, f Filter, err error) {
+func parseCompObjOp(val *anyenc.Value) (hasOp bool, f Filter, err error) {
 	obj, e := val.Object()
 	if e != nil {
 		return false, nil, &ParseError{Reason: "expected an object of operators"}
 	}
+	if obj.Len() == 0 {
+		// No $-operator keys (the empty object {}): treat as an equality
+		// match against the whole object value, like MongoDB.
+		return false, nil, nil
+	}
+	firstKey, _ := obj.Field(0)
+	if !strings.HasPrefix(firstKey, "$") {
+		// MongoDB classifies an object value by its first key only
+		// (isExpressionDocument): an ordinary first key makes the whole
+		// object a literal value, even when later keys start with '$'.
+		return false, nil, nil
+	}
 	var (
-		isOp     bool
-		op       Operator
-		hasNonOp bool
-		hasKnn   bool
+		isOp   bool
+		op     Operator
+		hasKnn bool
 	)
 
 	// $options is a modifier of a sibling $regex, not a predicate of its own:
@@ -348,13 +359,6 @@ func parseCompObjOp(val *anyenc.Value) (ok bool, f Filter, err error) {
 				}, string(key))
 				return
 			}
-			if hasNonOp {
-				err = atPath(&ParseError{
-					Op:     string(key),
-					Reason: "mixed operators and values",
-				}, string(key))
-				return
-			}
 			if op == opOptions {
 				if optionsSeen {
 					// Unreachable via JSON (the parser collapses duplicate keys
@@ -372,7 +376,6 @@ func parseCompObjOp(val *anyenc.Value) (ok bool, f Filter, err error) {
 				}
 				return
 			}
-			ok = true
 			if op == opKnn {
 				hasKnn = true
 			}
@@ -394,13 +397,10 @@ func parseCompObjOp(val *anyenc.Value) (ok bool, f Filter, err error) {
 				fs = append(fs, f)
 			}
 		} else {
-			hasNonOp = true
-			if ok || optionsSeen {
-				err = atPath(&ParseError{
-					Reason: "mixed operators and values",
-				}, string(key))
-				return
-			}
+			err = atPath(&ParseError{
+				Reason: "mixed operators and values",
+			}, string(key))
+			return
 		}
 	})
 	if err != nil {
@@ -430,14 +430,6 @@ func parseCompObjOp(val *anyenc.Value) (ok bool, f Filter, err error) {
 	// stays legal — the residual builder strips by node identity.)
 	if hasKnn && obj.Len() > 1 {
 		return false, nil, &ParseError{Op: "$knn", Reason: "$knn must be the only operator on its field"}
-	}
-	if hasNonOp {
-		return false, nil, nil
-	}
-	if !ok {
-		// No $-operator keys (e.g. the empty object {}): treat as an
-		// equality match against the whole object value, like MongoDB.
-		return false, nil, nil
 	}
 	if fs != nil {
 		// $options occupies a key but compiles into the sibling Regexp, so a
@@ -1009,7 +1001,7 @@ func parseExists(v *anyenc.Value) (f Filter, err error) {
 	case anyenc.TypeFalse, anyenc.TypeNull:
 		return Not{Exists{}}, nil
 	case anyenc.TypeNumber:
-		if i, _ := v.Int(); i == 0 {
+		if v.GetFloat64() == 0 {
 			return Not{Exists{}}, nil
 		}
 	}

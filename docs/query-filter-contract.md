@@ -379,8 +379,9 @@ build per query and carry no such guarantee.
     field name, `{}`, or `$and`/`$or`/`$nor`) it is evaluated as a document
     condition against each object element (non-object elements do not match,
     `$not` at the top level is rejected, `$text` and `$knn` are rejected in any
-    predicate position, and `$`-prefixed keys inside field values are parsed as
-    operators rather than literal field names; use `$pullAll` for
+    predicate position, and an object field value is classified by its first
+    key, as in MongoDB — a leading `$` key parses the object as an operator set
+    rather than a literal value; use `$pullAll` for
     key-order-insensitive whole-element removal). Non-object `$pull` operands
     and `$pullAll` elements compare by whole-value equality (`anyencutil.Equal`).
     `$pop` requires an exact `1` or `-1` (non-integer floats are rejected), and

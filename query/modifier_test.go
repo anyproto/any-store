@@ -565,6 +565,18 @@ func TestModifierPull_Modify(t *testing.T) {
 				true,
 			},
 			{
+				`{"$pull":{"u":{"email":{"$exists":0.5}}}}`,
+				`{"u":[{"n":"A","email":"a"},{"n":"B"}]}`,
+				`{"u":[{"n":"B"}]}`,
+				true,
+			},
+			{
+				`{"$pull":{"items":{"spec":{"type":"object","$schema":"v1"}}}}`,
+				`{"items":[{"spec":{"type":"object","$schema":"v1"}},{"spec":{"type":"string"}}]}`,
+				`{"items":[{"spec":{"type":"string"}}]}`,
+				true,
+			},
+			{
 				`{"$pull":{"arr": {"$in":[2,6]}}}`,
 				`{"arr": [1,2,3,4,5,6,7]}`,
 				`{"arr":[1,3,4,5,7]}`,
@@ -648,6 +660,11 @@ func TestModifierPull_Modify(t *testing.T) {
 				`{"$pull":{"a":{"tags":{"$size":1.5}}}}`,
 				`{"a":[{"tags":["x"]}]}`,
 				`parse modifier: $size must be an integer (at $pull.a.tags.$size)`,
+			},
+			{
+				`{"$pull":{"specs":{"type":"object","$schema":"v1"}}}`,
+				`{"specs":[{"type":"object","$schema":"v1"}]}`,
+				`parse modifier: unknown operator: $schema (at $pull.specs.$schema)`,
 			},
 		}...)
 	})
