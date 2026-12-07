@@ -3289,10 +3289,14 @@ func TestComputeIndexBounds_OpenEndedBound(t *testing.T) {
 		assert.Equal(t, 2, n)
 		if assert.Equal(t, 1, len(bounds)) {
 			assert.Equal(t, []byte{0xaa, 0xbb}, []byte(bounds[0].Start))
-			// Open end: eb.End is prev.End + 0xff, EndInclude=true.
+			// Open end: eb.End is prev.End + 0xff exclusive, marked as an edge
+			// so neither PadInclusiveEnds nor padReverseBounds widens it past
+			// prev.End's tuple prefix.
 			assert.Equal(t, []byte{0xaa, 0xff}, []byte(bounds[0].End))
-			assert.True(t, bounds[0].EndInclude,
-				"open end branch must force EndInclude=true")
+			assert.False(t, bounds[0].EndInclude,
+				"open end branch must keep EndInclude=false so PadInclusiveEnds does not append a second 0xFF")
+			assert.True(t, bounds[0].EndIsTypeEdge(),
+				"open end ceiling must be marked as an edge so padReverseBounds does not append +0x01")
 		}
 	})
 }

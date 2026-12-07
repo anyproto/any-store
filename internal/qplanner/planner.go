@@ -3617,9 +3617,17 @@ func computeIndexBounds(idx *IndexInfo, lookup BoundsLookup, maxFields int) (que
 					arena = append(arena, prev.End...)
 					arena = append(arena, 0xff)
 					n := len(arena) - off
-					arena = append(arena, 0)
-					eb.End = anyenc.Tuple(arena[off : off+n : off+n+1])
-					eb.EndInclude = true
+					// Exclusive tuple-prefix ceiling: every valid next-field
+					// tag (0x01..0x0C ascending, 0xF3..0xFE inverted) sorts
+					// strictly below prev.End‖0xFF, whereas ascending NUL
+					// continuations of prev (prev.End‖0xFF‖…) sort strictly
+					// above it. EndInclude=false prevents PadInclusiveEnds
+					// from appending a second 0xFF, and the end-edge mark
+					// prevents padReverseBounds from appending +0x01 on a
+					// reverse tail field; cur's Start edge mark is preserved.
+					eb.End = anyenc.Tuple(arena[off : off+n : off+n])
+					eb.EndInclude = false
+					eb = eb.WithTypeEdges(len(cur.Start) > 0 && cur.StartIsTypeEdge(), true)
 				}
 				extended = append(extended, eb)
 			}
