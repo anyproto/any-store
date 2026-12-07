@@ -3779,6 +3779,7 @@ func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
 			insertBoth("m1", "x", 1, 1)
 			insertBoth("m2", "x", 10, 1)
 			insertBoth("m3", "x", 20, 1)
+			insertBoth("wrong_c", "x", 10, 2)
 			insertBoth("non_match_b5", "x", 5, 1)
 			insertBoth("leak_nul_empty", "x\x00", 5, 1)
 			insertBoth("leak_nul_two", "x\x00\x00", 5, 1)
@@ -3819,7 +3820,7 @@ func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
 					require.NoError(t, err)
 					assert.Contains(t, explain.Sql, "IndexScan(idx_abc)", explain.Sql)
 					if tc.elidesResid {
-						assert.Contains(t, explain.Sql, "IndexFilter", explain.Sql)
+						assert.Contains(t, explain.Sql, "IndexFilter(field=2)", explain.Sql)
 						assert.NotContains(t, explain.Sql, "-> Filter", explain.Sql)
 					}
 
@@ -3879,7 +3880,7 @@ func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
 			for _, dir := range []string{"b", "-b"} {
 				explain, err := coll.Find(cond).Sort(dir, "c").Limit(2).Explain(ctx)
 				require.NoError(t, err)
-				assert.Contains(t, explain.Plan, "[group]", explain.Plan)
+				assert.Contains(t, explain.Sql, "TopK(2,group)", explain.Sql)
 
 				want := collect(t, oracle.Find(cond).Sort(dir, "c").Limit(2))
 				got := collect(t, coll.Find(cond).Sort(dir, "c").Limit(2))
@@ -3927,6 +3928,12 @@ func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
 		addCase("bool_false", "x", ar.NewFalse())
 		addCase("bool_true", "x", ar.NewTrue())
 		addCase("nul_leak", "x\x00", ar.NewFalse())
+		wrongC := ar.NewObject()
+		wrongC.Set("id", ar.NewString("wrong_c"))
+		wrongC.Set("a", ar.NewString("x"))
+		wrongC.Set("b", ar.NewString("a"))
+		wrongC.Set("c", ar.NewNumberInt(2))
+		put(wrongC)
 
 		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{
 			Name:   "idx_a_negb_c",
@@ -3942,6 +3949,7 @@ func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
 				explain, err := coll.Find(cond).Sort(srt).Explain(ctx)
 				require.NoError(t, err)
 				assert.Contains(t, explain.Sql, "IndexScan(idx_a_negb_c)", explain.Sql)
+				assert.Contains(t, explain.Sql, "IndexFilter(field=2)", explain.Sql)
 				assert.NotContains(t, explain.Sql, "-> Filter", explain.Sql)
 
 				want := collect(t, oracle.Find(cond).Sort(srt))

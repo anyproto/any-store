@@ -115,4 +115,43 @@ func TestFinalizeIndexBounds_CompoundOpenEnd_NoDoubleFFOrReversePad(t *testing.T
 	assert.True(t, idx.Bounds[1].StartInclude)
 	assert.Equal(t, append(append([]byte{}, encX...), 0xff), []byte(idx.Bounds[1].End))
 	assert.False(t, idx.Bounds[1].EndInclude)
+
+	// Direct finalizeIndexBounds check for $in:["x","x\x00"] + b != 5 across
+	// all 4 (±a, ±b) directions: MergeOverlappingBounds must keep ("x\x00", 5)
+	// excluded while admitting ("x\x00", 9).
+	inObj := ar.NewObject()
+	inArr := ar.NewArray()
+	inArr.SetArrayItem(0, ar.NewString("x"))
+	inArr.SetArrayItem(1, ar.NewString("x\x00"))
+	inObj.Set("$in", inArr)
+	inRoot := ar.NewObject()
+	inRoot.Set("a", inObj)
+	neObj := ar.NewObject()
+	neObj.Set("$ne", ar.NewNumberInt(5))
+	inRoot.Set("b", neObj)
+	inCond, err := query.ParseCondition(inRoot)
+	require.NoError(t, err)
+
+	encField := func(v *anyenc.Value, rev bool) []byte {
+		if rev {
+			return anyenc.Tuple(nil).AppendInverted(v)
+		}
+		return v.MarshalTo(nil)
+	}
+	docID := encNum(1)
+	for _, revA := range []bool{false, true} {
+		for _, revB := range []bool{false, true} {
+			dirInfo := &IndexInfo{FieldNames: []string{"a", "b"}, Reverse: []bool{revA, revB}}
+			bs, n := ComputeIndexBounds(dirInfo, buildBoundsResult(dirInfo, inCond))
+			require.Equal(t, 2, n)
+			cbo := &CBOIndex{Info: dirInfo, Reverse: dirInfo.Reverse, BoundFields: 2, Bounds: bs}
+			cbo.Bounds = AdjustBoundsForNonUnique(cbo.Bounds)
+			finalizeIndexBounds(cbo)
+
+			excludedKey := append(append(encField(ar.NewString("x\x00"), revA), encField(ar.NewNumberInt(5), revB)...), docID...)
+			admittedKey := append(append(encField(ar.NewString("x\x00"), revA), encField(ar.NewNumberInt(9), revB)...), docID...)
+			assert.False(t, cbo.Bounds.Contains(excludedKey), "revA=%v revB=%v must exclude (x\\x00, 5)", revA, revB)
+			assert.True(t, cbo.Bounds.Contains(admittedKey), "revA=%v revB=%v must admit (x\\x00, 9)", revA, revB)
+		}
+	}
 }
