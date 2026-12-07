@@ -500,3 +500,154 @@ func TestDeleteRebalance_EmptyLeafCascade(t *testing.T) {
 		require.True(t, bytes.Equal(survivors[i], fwd[i]), "scan key mismatch at %d", i)
 	}
 }
+
+// TestDeleteRebalance_UnderfullCountsFragmentBytes checks that the under-full
+// test after a delete counts a leaf's fragment bytes as free, as SQLite's nFree
+// does: sqlite3BtreeDelete skips balance() iff nFree*3 <= usableSize*2
+// (btree.c:9987), and nFree holds the fragment bytes (btreeComputeFreeSpace,
+// btree.c:2125) and every byte dropCell frees (freeSpace, btree.c:2012; the
+// pointer, btree.c:7292). The leaf below is left with live content just under
+// 1/3 of a 1 KiB page while the cell dropped last sits in a fragment, so the gap
+// between the pointer array and the content area alone stays under 2/3: the
+// delete must still balance the leaf.
+func TestDeleteRebalance_UnderfullCountsFragmentBytes(t *testing.T) {
+	const (
+		pageSize = 1024
+		keyLen   = 16 // a cell is 1+1+16 = 18 bytes, 20 with its pointer
+		total    = 200
+		keep     = 17 // 8 + 17*20 = 348 bytes used: not under-full
+	)
+	db := tempDBWithPageSize(t, pageSize)
+
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	_, err = tx.CreateNamespace("t1")
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	keyOf := func(i int) []byte {
+		k := make([]byte, keyLen)
+		binary.BigEndian.PutUint64(k, uint64(i))
+		return k
+	}
+	tx, err = db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := db.getNamespaceLocked("t1")
+	require.NoError(t, err)
+	for i := 0; i < total; i++ {
+		require.NoError(t, tx.Put(ns, keyOf(i), nil))
+	}
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.IntegrityCheck())
+
+	type leafState struct {
+		pgno, root     uint32
+		usable         int
+		keys           [][]byte
+		offs, sizes    []int
+		contentOff     int
+		frag, cellsLen int
+	}
+	// leafOf reads the leaf that holds key.
+	leafOf := func(key []byte) leafState {
+		rtx, rerr := db.BeginRead()
+		require.NoError(t, rerr)
+		defer func() { _ = rtx.Rollback() }()
+		ns2, nerr := db.getNamespaceLocked("t1")
+		require.NoError(t, nerr)
+		bt := &btree{pager: db.pager, rootPage: ns2.rootPage, walMaxFrame: rtx.walMaxFrame}
+		pg, gerr := bt.getPage(bt.rootPage)
+		require.NoError(t, gerr)
+		for pg.header.isInterior() {
+			child, _, serr := bt.searchInterior(pg, key)
+			require.NoError(t, serr)
+			bt.pager.releasePage(pg)
+			pg, gerr = bt.getPage(child)
+			require.NoError(t, gerr)
+		}
+		defer bt.pager.releasePage(pg)
+		st := leafState{pgno: pg.pgno, root: bt.rootPage, usable: bt.usablePageSize(), frag: int(pg.header.fragBytes)}
+		st.contentOff, gerr = pg.contentAreaOffset(st.usable)
+		require.NoError(t, gerr)
+		for i := 0; i < int(pg.header.cellCount); i++ {
+			off := int(pg.getCellOffset(i))
+			c, size, perr := parseLeafCellWithSize(pg.data, off, bt.leafLimits())
+			require.NoError(t, perr)
+			st.keys = append(st.keys, bytes.Clone(c.key))
+			st.offs = append(st.offs, off)
+			st.sizes = append(st.sizes, size)
+			st.cellsLen += size
+		}
+		return st
+	}
+
+	// A leaf in the middle of the tree, with siblings on both sides.
+	st := leafOf(keyOf(total / 2))
+	require.Equal(t, pageSize, st.usable)
+	require.NotEqual(t, st.root, st.pgno, "the leaf must not be the root")
+	require.Greater(t, len(st.keys), keep)
+
+	// Thin it from the top down to keep cells. The top cell sits at the start
+	// of the content area, so these drops give the gap back and leave no
+	// fragment; with at least keep cells the leaf is not under-full by either
+	// rule, so nothing is balanced.
+	db.pager.deleteRebalanceDispatchCount.Store(0)
+	tx, err = db.BeginWrite()
+	require.NoError(t, err)
+	ns, err = db.getNamespaceLocked("t1")
+	require.NoError(t, err)
+	for i := len(st.keys) - 1; i >= keep; i-- {
+		require.NoError(t, tx.Delete(ns, st.keys[i]))
+	}
+	require.NoError(t, tx.Commit())
+	require.Zero(t, db.pager.deleteRebalanceDispatchCount.Load(), "no leaf is under-full yet")
+
+	st2 := leafOf(st.keys[0])
+	require.Equal(t, st.pgno, st2.pgno)
+	require.Len(t, st2.keys, keep)
+	require.Zero(t, st2.frag)
+	for _, size := range st2.sizes {
+		require.Equal(t, keyLen+2, size)
+	}
+
+	// The cell to drop is not at the start of the content area, and its bytes
+	// keep the fragment count within the 60 bytes that avoid a rebuild: they
+	// stay a fragment.
+	victim := keep / 2
+	require.NotEqual(t, st2.contentOff, st2.offs[victim])
+	fragAfter := st2.frag + st2.sizes[victim]
+	require.LessOrEqual(t, fragAfter, 60)
+
+	const leafHdr = 8
+	usable := st2.usable
+	underfull := func(nFree int) bool { return nFree*3 > usable*2 }
+	nCell := keep - 1
+	live := st2.cellsLen - st2.sizes[victim]
+	nFreeBefore := usable - leafHdr - 2*keep - st2.cellsLen
+	nFreeAfter := usable - leafHdr - 2*nCell - live // SQLite's nFree: gap + fragments
+	gapAfter := nFreeAfter - fragAfter
+	require.False(t, underfull(nFreeBefore), "nFree %d before the delete", nFreeBefore)
+	require.True(t, underfull(nFreeAfter), "nFree %d after the delete", nFreeAfter)
+	require.False(t, underfull(gapAfter), "the gap alone, %d, must not pass the threshold", gapAfter)
+
+	tx, err = db.BeginWrite()
+	require.NoError(t, err)
+	ns, err = db.getNamespaceLocked("t1")
+	require.NoError(t, err)
+	require.NoError(t, tx.Delete(ns, st2.keys[victim]))
+	require.NoError(t, tx.Commit())
+
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(),
+		"a leaf with %d free bytes (gap %d + fragments %d) of %d must be balanced",
+		nFreeAfter, gapAfter, fragAfter, usable)
+	require.NoError(t, db.IntegrityCheck())
+
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	ns2, err := db.getNamespaceLocked("t1")
+	require.NoError(t, err)
+	n, err := rtx.Count(ns2)
+	require.NoError(t, err)
+	require.Equal(t, total-(len(st.keys)-keep)-1, n)
+}
