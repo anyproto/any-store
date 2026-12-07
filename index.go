@@ -235,7 +235,8 @@ type IndexInfo struct {
 	// Presence is existence, as in MongoDB: a field that is explicitly null is
 	// present and is indexed under the null key; only a missing field keeps a
 	// document out. The index therefore holds exactly the documents matching
-	// {$exists: true} on each of its fields.
+	// {$exists: true} on each of its fields. A field a document built in Go
+	// holds as a nil *anyenc.Value is stored as null and is present too.
 	//
 	// A COMPOUND sparse index diverges from MongoDB, which keeps a document
 	// carrying ANY indexed field: here every indexed field must exist.
