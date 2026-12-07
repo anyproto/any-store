@@ -102,9 +102,15 @@ build per query and carry no such guarantee.
    field. Sparse-index selection follows automatically: `GuaranteesPresence`
    probes `Ok(nil)`, so an operator matching a missing field never guarantees
    presence on its own, and keeps sparse indexes out of the plan when it also
-   contributes bounds — `$ne` aside, whose bounds hold every key the index
-   wrote. A sparse index complete for the filter answers `{"$exists":true}`
-   by a whole-index scan. One over a dotted path never provides sort order:
+   contributes bounds — a universal-leaf `$ne` on the field aside, whose bounds
+   hold every key the index wrote (inside an object-form `$elemMatch`, which is
+   existential over elements, a `$ne` that re-keys bounds onto the sub-field is
+   sound for a sparse index only when that same `$elemMatch` branch guarantees
+   the sub-field itself is present — an `$or` or a predicate on a deeper
+   descendant sub-path does not establish presence — with each `$all` branch
+   judged on its own). A sparse index complete for the filter answers
+   `{"$exists":true}` by a whole-index scan. One over a dotted path never
+   provides sort order:
    a document fanning out through an array of objects can keep a single key
    while its sort key is a missing leaf.
 

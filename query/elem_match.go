@@ -82,21 +82,14 @@ func (e Key) ElemMatchSubField(fieldName string) (cond Filter, sub string, ok bo
 	return e.elemMatchSubField(fieldName)
 }
 
-// elemMatchSubField reports whether the Key holds an object-form $elemMatch
-// — or an $all conjunction of them — whose condition constrains fieldName
-// below the Key's path, and returns that condition with the sub-field name.
-// Sound because the index fans an element's values out under the sub-field,
-// so a matching element's value is an entry there. Not on a positional path:
-// its leaf is stored whole and has no element entries to seek. The prefix
-// test joins nothing: Key.IndexBounds asks it for every index field.
-func (e Key) elemMatchSubField(fieldName string) (cond Filter, sub string, ok bool) {
+func (e Key) elemMatchSubPath(fieldName string) (sub string, ok bool) {
 	pathLen := len(e.Path) - 1
 	for _, seg := range e.Path {
 		pathLen += len(seg)
 	}
 	if len(e.Path) == 0 || len(fieldName) <= pathLen+1 || fieldName[pathLen] != '.' ||
 		!e.PathIs(fieldName[:pathLen]) || lastSegmentNumeric(e.Path[len(e.Path)-1]) {
-		return nil, "", false
+		return "", false
 	}
 	sub = fieldName[pathLen+1:]
 	// A numeric first segment indexes the ARRAY on the index side (the leaf
@@ -107,18 +100,37 @@ func (e Key) elemMatchSubField(fieldName string) (cond Filter, sub string, ok bo
 		first = first[:i]
 	}
 	if _, numeric := anyenc.ParseIndexSegment(first); numeric {
+		return "", false
+	}
+	return sub, true
+}
+
+func objectFormElemMatch(f Filter) (Filter, bool) {
+	switch em := f.(type) {
+	case ElemMatch:
+		return em.Cond, !em.ValueForm && em.Cond != nil
+	case *ElemMatch:
+		if em == nil {
+			return nil, false
+		}
+		return em.Cond, !em.ValueForm && em.Cond != nil
+	}
+	return nil, false
+}
+
+// elemMatchSubField reports whether the Key holds an object-form $elemMatch
+// — or an $all conjunction of them — whose condition constrains fieldName
+// below the Key's path, and returns that condition with the sub-field name.
+// Sound because the index fans an element's values out under the sub-field,
+// so a matching element's value is an entry there. Not on a positional path:
+// its leaf is stored whole and has no element entries to seek. The prefix
+// test joins nothing: Key.IndexBounds asks it for every index field.
+func (e Key) elemMatchSubField(fieldName string) (cond Filter, sub string, ok bool) {
+	sub, ok = e.elemMatchSubPath(fieldName)
+	if !ok {
 		return nil, "", false
 	}
-	objectForm := func(f Filter) (Filter, bool) {
-		switch em := f.(type) {
-		case ElemMatch:
-			return em.Cond, !em.ValueForm
-		case *ElemMatch:
-			return em.Cond, !em.ValueForm
-		}
-		return nil, false
-	}
-	if c, ok := objectForm(e.Filter); ok {
+	if c, ok := objectFormElemMatch(e.Filter); ok {
 		return c, sub, true
 	}
 	var children []Filter
@@ -126,6 +138,9 @@ func (e Key) elemMatchSubField(fieldName string) (cond Filter, sub string, ok bo
 	case And:
 		children = ft
 	case *And:
+		if ft == nil {
+			return nil, "", false
+		}
 		children = *ft
 	default:
 		return nil, "", false
@@ -135,13 +150,74 @@ func (e Key) elemMatchSubField(fieldName string) (cond Filter, sub string, ok bo
 	}
 	conds := make(And, 0, len(children))
 	for _, child := range children {
-		c, ok := objectForm(child)
+		c, ok := objectFormElemMatch(child)
 		if !ok {
 			return nil, "", false
 		}
 		conds = append(conds, c)
 	}
 	return conds, sub, true
+}
+
+// elemMatchPresence evaluates sparsePresence for a Key on a parent path of
+// fieldName. An object-form $elemMatch is existential over array elements:
+// when the Key re-keys bounds onto fieldName (elemMatchSubField), each branch
+// (including each $all element) must either guarantee sub is present on its
+// witness element or contribute no bounds on sub; when the Key re-keys no
+// bounds onto fieldName (e.g. $elemMatch mixed with $size), it returns
+// (false, true) in lockstep with elemMatchSubField.
+func (e Key) elemMatchPresence(fieldName string) (guaranteed, sound bool) {
+	sub, ok := e.elemMatchSubPath(fieldName)
+	if !ok {
+		return false, true
+	}
+	if c, ok := objectFormElemMatch(e.Filter); ok {
+		return elemMatchCondPresence(c, sub)
+	}
+	var children []Filter
+	switch ft := e.Filter.(type) {
+	case And:
+		children = ft
+	case *And:
+		if ft == nil {
+			return false, true
+		}
+		children = *ft
+	default:
+		return false, true
+	}
+	if len(children) == 0 {
+		return false, true
+	}
+	for _, child := range children {
+		if _, ok := objectFormElemMatch(child); !ok {
+			return false, true
+		}
+	}
+	sound = true
+	for _, child := range children {
+		c, _ := objectFormElemMatch(child)
+		g, s := elemMatchCondPresence(c, sub)
+		if !s {
+			return false, false
+		}
+		guaranteed = guaranteed || g
+	}
+	return guaranteed, sound
+}
+
+func elemMatchCondPresence(cond Filter, sub string) (guaranteed, sound bool) {
+	if cond == nil {
+		return false, true
+	}
+	g, s := sparsePresence(cond, sub)
+	if !s {
+		return false, false
+	}
+	if g {
+		return true, true
+	}
+	return false, len(cond.IndexBounds(sub, nil)) == 0
 }
 
 func (e ElemMatch) String() string {

@@ -534,6 +534,9 @@ func (e Key) PathIs(fieldName string) bool {
 // {"a.b":{"$gt":1}} would (elemMatchSubField).
 func (e Key) IndexBounds(fieldName string, bs Bounds) (bounds Bounds) {
 	if strings.Join(e.Path, ".") == fieldName {
+		if e.Filter == nil {
+			return bs
+		}
 		return e.Filter.IndexBounds(fieldName, bs)
 	}
 	if cond, sub, ok := e.elemMatchSubField(fieldName); ok {
@@ -617,6 +620,9 @@ func (e And) Ok(v *anyenc.Value, buf *syncpool.DocBuffer) bool {
 // method's contract stays over-approximating regardless.
 func (e And) IndexBounds(fieldName string, bs Bounds) (bounds Bounds) {
 	for _, f := range e {
+		if f == nil {
+			continue
+		}
 		if bounds = f.IndexBounds(fieldName, bs); len(bounds) != len(bs) {
 			return
 		}
@@ -1390,19 +1396,24 @@ func IndexBoundsExact(f Filter, reverse bool) bool {
 // leaf (see index.emitLeaf: presence is the leaf's existence, and an explicit
 // null is indexed), so both hold when
 //
-//   - some top-level conjunct on fieldName rejects a missing field (a nil
+//   - some top-level conjunct on fieldName (or re-keyed onto it from an
+//     object-form $elemMatch on a parent path; predicates on descendant
+//     sub-paths below fieldName do not count) rejects a missing field (a nil
 //     value): {$exists:true}, a range, an equality to a non-null value,
 //     {$type:"null"}, {$ne:null}; and
 //   - no conjunct that admits a missing field contributes bounds on
-//     fieldName — $ne aside, whose bounds hold every existing leaf of a
-//     matching document. Over a path through an array the conjuncts are
-//     satisfied leaf by leaf, so {"x.y":{"$exists":true,"$eq":null}}
+//     fieldName — a universal-leaf $ne on fieldName aside, whose bounds hold
+//     every existing leaf of a matching document. Over a path through an array
+//     the conjuncts are satisfied leaf by leaf, so {"x.y":{"$exists":true,"$eq":null}}
 //     matches {"x":[{"y":1},{"z":2}]} through the missing leaf while its
 //     null bound seeks a key the index never wrote. An $or and any other
 //     bound source are screened the same way; an object-form $elemMatch on
-//     a parent path is re-keyed onto the sub-field and evaluated there — a
-//     matching element carries the leaf, so it can guarantee presence
-//     itself.
+//     a parent path is existential over elements, so each branch (including
+//     each $all element) is evaluated on its own sub-field: a matching
+//     element that rejects a missing sub-field guarantees presence itself,
+//     whereas a branch whose condition admits a missing sub-field (such as
+//     a lone $ne inside that $elemMatch) is sound only when no bounds from
+//     that branch are re-keyed onto fieldName.
 //
 // Probing the predicates' own Ok keeps this in lockstep with match semantics.
 // An OR, a $exists:false, a lone negation that matches a missing field
@@ -1439,10 +1450,7 @@ func sparsePresence(f Filter, fieldName string) (guaranteed, sound bool) {
 		if !pathIsParent(ft.Path, fieldName) {
 			return false, true
 		}
-		if cond, sub, ok := ft.elemMatchSubField(fieldName); ok {
-			return sparsePresence(cond, sub)
-		}
-		return false, true
+		return ft.elemMatchPresence(fieldName)
 	case And:
 		sound = true
 		for _, sub := range ft {
@@ -1454,6 +1462,9 @@ func sparsePresence(f Filter, fieldName string) (guaranteed, sound bool) {
 		}
 		return guaranteed, sound
 	case *And:
+		if ft == nil {
+			return false, true
+		}
 		return sparsePresence(*ft, fieldName)
 	case nil:
 		return false, true
@@ -1465,6 +1476,9 @@ func sparsePresence(f Filter, fieldName string) (guaranteed, sound bool) {
 // leafPresence is sparsePresence for the inner filter of a Key on fieldName,
 // whose conjuncts are quantified over the leaf set independently.
 func leafPresence(f Filter, fieldName string) (guaranteed, sound bool) {
+	if f == nil || isSourceLeaf(f) {
+		return false, true
+	}
 	switch ft := f.(type) {
 	case And:
 		sound = true
@@ -1477,6 +1491,9 @@ func leafPresence(f Filter, fieldName string) (guaranteed, sound bool) {
 		}
 		return guaranteed, sound
 	case *And:
+		if ft == nil {
+			return false, true
+		}
 		return leafPresence(*ft, fieldName)
 	}
 	var buf syncpool.DocBuffer
