@@ -192,14 +192,19 @@ func TestEscapeKeyBijection(t *testing.T) {
 	seen := make(map[string]string, len(keys))
 	allObj := a.NewObject()
 	for idx, k := range keys {
+		// Use a constant value for the wire-injectivity check so distinct values
+		// cannot mask a key-encoding collision.
+		constObj := a.NewObject()
+		constObj.Set(k, a.NewTrue())
+		constEnc := constObj.MarshalTo(nil)
+		if prev, dup := seen[string(constEnc)]; dup {
+			t.Fatalf("wire collision between %q and %q: % x", prev, k, constEnc)
+		}
+		seen[string(constEnc)] = k
+
 		single := a.NewObject()
 		single.Set(k, a.NewNumberInt(idx))
 		enc := single.MarshalTo(nil)
-
-		if prev, dup := seen[string(enc)]; dup {
-			t.Fatalf("wire collision between %q and %q: % x", prev, k, enc)
-		}
-		seen[string(enc)] = k
 
 		parsed, err := p.Parse(enc)
 		require.NoError(t, err, "key %q", k)
@@ -251,7 +256,7 @@ func TestEscapeKeyBijection(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "after", after.GetString())
 
-	// Pin exact wire bytes for legacy-compatible shapes.
+	// Pin exact wire bytes across key shapes.
 	wireKey := func(k string) []byte {
 		o := a.NewObject()
 		o.Set(k, a.NewTrue())
@@ -278,43 +283,77 @@ func TestEmptyKeyWart(t *testing.T) {
 	assert.Equal(t, 1, v.GetInt(""))
 }
 
-// Frozen v2.0.0–v2.6.2 key encoder/decoder compatibility check across all
-// 0..5-byte keys over an alphabet including 0xFE and multi-byte UTF-8:
-//   - re-marshaling any v2.6.2-encoded object reproduces the exact stored bytes;
+// Frozen pre-fix (v2.0..v2.6.2) key encoder/decoder compatibility check across
+// all 0..5-byte keys over an alphabet including 0xFE and multi-byte UTF-8:
+//   - plain MarshalTo of any pre-fix-encoded object reproduces the exact stored bytes;
 //   - every key that v2.6.2 round-tripped decodes unchanged except keys with
 //     >= 2 leading 0x1F bytes followed immediately by 0x00 or 0xFF, which
 //     decode with one fewer leading 0x1F.
 func TestEscapeKeyCompatV262(t *testing.T) {
+	escV262 := func(out, s []byte) []byte {
+		for _, c := range s {
+			out = append(out, c)
+			if c == 0x00 {
+				out = append(out, 0xff)
+			}
+		}
+		return out
+	}
+	unescV262 := func(raw []byte) string {
+		var out []byte
+		for i := 0; i < len(raw); i++ {
+			out = append(out, raw[i])
+			if raw[i] == 0x00 && i+1 < len(raw) && raw[i+1] == 0xff {
+				i++
+			}
+		}
+		return string(out)
+	}
 	encKeyV262 := func(k string) []byte {
 		if len(k) == 0 {
-			return []byte{emptyKey}
+			return []byte{0x1f}
 		}
 		var out []byte
-		if k[0] == EOS || k[0] == ^EOS {
-			out = append(out, emptyKey)
+		if k[0] == 0x00 || k[0] == 0xff {
+			out = append(out, 0x1f)
 		}
-		return appendEscapedSlow(out, []byte(k))
+		return escV262(out, []byte(k))
 	}
 	decKeyV262 := func(raw []byte) string {
-		if len(raw) > 0 && raw[0] == emptyKey {
+		if len(raw) > 0 && raw[0] == 0x1f {
 			if len(raw) == 1 {
 				return ""
 			}
-			if raw[1] == EOS || raw[1] == ^EOS {
+			if raw[1] == 0x00 || raw[1] == 0xff {
 				raw = raw[1:]
 			}
 		}
-		return string(appendUnescaped(nil, raw))
+		return unescV262(raw)
 	}
 	isShiftedV262 := func(k string) bool {
-		if len(k) < 3 || k[0] != emptyKey || k[1] != emptyKey {
+		if len(k) < 3 || k[0] != 0x1f || k[1] != 0x1f {
 			return false
 		}
 		i := 2
-		for i < len(k) && k[i] == emptyKey {
+		for i < len(k) && k[i] == 0x1f {
 			i++
 		}
-		return i < len(k) && (k[i] == EOS || k[i] == ^EOS)
+		return i < len(k) && (k[i] == 0x00 || k[i] == 0xff)
+	}
+
+	// Pin literal v2.6.2 wire fixtures independently of any helper.
+	for _, fx := range []struct {
+		raw  []byte
+		want string
+	}{
+		{[]byte{byte(TypeObject), 0xc3, 0xa9, 0x00, 0xff, 0x00, byte(TypeTrue), 0x00}, "é\x00"},
+		{[]byte{byte(TypeObject), 0x1f, 0xff, 0xfe, 0x00, 0xff, 0x00, byte(TypeTrue), 0x00}, "\xff\xfe\x00"},
+		{[]byte{byte(TypeObject), 0x1f, 0x1f, 0x00, 0xff, 0x00, byte(TypeTrue), 0x00}, "\x1f\x00"},
+	} {
+		v, err := Parse(fx.raw)
+		require.NoError(t, err)
+		assert.True(t, v.GetBool(fx.want))
+		assert.Equal(t, fx.raw, v.MarshalTo(nil))
 	}
 
 	alpha := []byte{0x00, 0x01, emptyKey, 'a', 0xc3, 0xa9, 0xfe, 0xff}

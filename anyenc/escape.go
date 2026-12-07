@@ -22,9 +22,11 @@ import "bytes"
 //   - pre-v2.0 keys whose first byte is 0xFF following a string value (the
 //     value's terminator plus that byte read as an escape pair), or starting
 //     with (0x1F, 0xFF);
-//   - v2.0.0–v2.6.2 keys starting with two or more 0x1F bytes followed
-//     immediately by 0x00 or 0xFF, which decode reads with one fewer leading
-//     0x1F (re-marshaling the parsed document yields the same stored bytes).
+//   - earlier keys starting with two or more 0x1F bytes followed immediately
+//     by 0x00 or 0xFF, which decode reads with one fewer leading 0x1F (plain
+//     MarshalTo of the parsed document yields the same stored bytes; an
+//     existing collection using such a name as its primary key, index field,
+//     or FTS field must be recreated).
 // Numbers: -0.0 now encodes as +0.0 (see AppendFloat64); indexes built
 // before this change that contain -0.0 entries should be rebuilt.
 //
