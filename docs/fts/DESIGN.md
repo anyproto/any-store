@@ -179,7 +179,101 @@ sketch.
 **RAM bound:** once the buffer exceeds `ftsSpillPostings` (~200k buffered posting
 ops) it is flushed mid-tx (safe — same tx, just written earlier), so a single
 huge batch can't grow it without bound. Oversized buffer maps are released after
-a bulk load rather than retained.
+a bulk load rather than retained. The buffer lives across the writes of a
+transaction, so this cap is what bounds a transaction's full-text memory. FTS5
+bounds its hash by bytes (`nHashSize`, 1 MiB by default, checked in
+`sqlite3Fts5IndexBeginWrite`); the cap here counts posting ops, and is far
+larger: 200k ops measured 29 MiB of heap for 4 KiB documents and 54 MiB for
+documents of a few words. The reason is the cost of a flush. FTS5's appends a
+segment; the flush here rewrites every touched chunk in place, so a
+transaction is cheaper the fewer flushes it has: 2,500 documents of 4 KiB in
+one transaction measured 540 µs per document at the 200k cap, 600 at 60k, 770
+at 20k and 1,000 at 7k ops (about 1 MiB of buffer).
+
+**Savepoints: the buffer is journaled.** Every write on an open transaction
+runs in a savepoint of its own (`db.enterWriteTx`), the analogue of SQLite's
+statement journal. What the write puts straight into the B-tree — docmap,
+docinfo, counters, the `IntDocID` sequence — goes with a rollback of that
+savepoint, so the postings it buffered must go too, and the postings buffered
+before it must stay; otherwise a later document that reuses the `IntDocID`
+inherits postings of a document that was never stored. The buffer keeps an undo
+journal for this (`fulltext_pending.go`):
+
+- A savepoint takes a **mark** `{generation, position}` on every buffer the
+  transaction has written to. The generation moves on with every flush; the
+  position is the buffer's op count, 0 for an empty buffer.
+- An op buffered under a mark that found the buffer non-empty logs a
+  **pre-image**: for a posting, the state it replaces — none, a buffered
+  removal, or a buffered posting (with its old value) — and whether the op
+  created the chunk entry; for a `df` delta, the old value or its absence.
+- A **rollback** plays the log back to the mark and cuts the arenas; undo
+  removes the map keys it created (the buffer is empty when its maps are). A
+  mark that found the buffer empty logs nothing and resets the buffer whole.
+- A **release** drops the mark; the log stays for the enclosing savepoints and
+  is dropped when none is left.
+- A flush inside a savepoint that opened over a non-empty buffer (a spill, a
+  `$text` read from a modifier, a schema change from a modifier) writes that
+  buffer into the savepoint's scope, where a rollback un-writes it. Such a flush
+  **parks** the generation it wrote instead of dropping it; the rollback puts
+  it back and undoes it to the mark. A flush of generation `g` parks it iff an
+  open savepoint has `mark.gen == g && mark.pos > 0`; a release drops `g` iff no
+  remaining open savepoint has such a mark. Generations begun inside the
+  savepoint are never parked — they go whole with its rollback — so one write
+  that spills many times keeps one parked generation and the peak is about
+  twice the cap.
+
+The indexes a transaction buffered into are listed on their collection
+(`collection.ftsTouched`) and stay listed, with the collection in
+`db.ftsDirty`, to the end of the transaction: the savepoint hooks and the
+flushes visit that list, not a schema version, so an index a later schema
+change drops still has its marks and its parked generation when that change is
+rolled back.
+
+**Divergence from FTS5, and why.** FTS5 flushes the pending hash in
+`xSavepoint` and discards it in `xRollbackTo` (`fts5_main.c`
+`fts5SavepointMethod`, `fts5RollbackToMethod`). It can afford to: SQLite calls
+`xSavepoint` at statement start only for a statement with a statement journal
+(`vdbe.c` `OP_Transaction`, `p->usesStmtJournal`), which a single-row INSERT
+does not have (`vdbeaux.c`: `usesStmtJournal = isMultiWrite && mayAbort`), so a
+run of single-row writes in one transaction fills one hash and flushes once.
+Here every write has a savepoint; flushing at each one re-decoded and rewrote
+every chunk the documents share, once per document. Giving up the per-write
+savepoint instead would need every write verb to check all its constraints
+before its first B-tree write. The journal keeps the per-write atomicity and
+reaches FTS5's outcome: one flush per transaction for single writes.
+
+**Which savepoints still flush first.** A savepoint handed out (a nested
+`db.WriteTx`) flushes before it opens, exactly as `xSavepoint` does, and so does
+the scope of a schema change (`CreateCollection`, `createIndexes`, `DropIndex`,
+`Rename`, `Drop`, `CompactVectorIndex`), which must find the buffers empty: it
+may drop the trees a buffer would be flushed into. Both flush *before* their
+savepoint, so the flush is outside its scope.
+
+**A flush inside an open transaction is atomic.** The flush before a savepoint
+and the flush for a read run in a B-tree savepoint of their own
+(`db.flushFtsPendingAtomic`); the buffers are cleared only after every write of
+the flush succeeded. A flush that fails is rolled back, the buffers still hold
+everything, and a later flush writes them again. FTS5 instead keeps the error
+(`Fts5Index.flushRc`, `fts5IndexFlush`) and fails every later flush until the
+pending data is discarded; it needs no undo because its flush writes a new
+segment and links it into the structure record last, so a failed flush leaves
+only unreferenced pages. The flush here rewrites chunks and adds `df` deltas in
+place: without the undo, a retry would add the deltas of the terms already
+written a second time. Only when the undo itself fails is the error kept the
+FTS5 way (`db.ftsFlushErr`). A spill needs no savepoint of its own: it runs
+inside the write that filled the buffer, and that write's savepoint (or its
+transaction) undoes it.
+
+**Reads inside a write transaction flush.** FTS5 queries read the pending hash
+as one more segment (`fts5_index.c` `fts5MultiIterNew`, `fts5SegIterHashInit`),
+so they need no flush. The readers here — the search, the prefix walks, the
+prober, the plan statistics, `Collection.Stats` — read the B-tree alone, and
+merging the buffer into each of them (and into every `df` they use) is a larger
+change than this buffer; instead each of them flushes as it starts reading
+(`db.flushFtsPendingFor`): when the plan is compiled (for the statistics), when
+the iterator first moves (the search, the probe), and in `Stats`. The visible
+result matches FTS5's: a statement prepared before a write and stepped after it
+sees the write.
 
 **Strong cross-process consistency:** the buffer is purely a per-transaction,
 in-memory staging area, flushed into the **same atomic btree commit** as the

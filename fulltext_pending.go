@@ -155,13 +155,19 @@ type ftsParked struct {
 // ftsSpillPostings bounds the buffer's RAM: once this many posting ops are
 // buffered, the accumulator is flushed to the B-tree mid-tx (safe — same tx,
 // just written earlier) so a single huge batch can't grow the buffer without
-// bound. ~200k postings ≈ a few MB of buffered positions.
+// bound. 200k posting ops measured 29 MiB of heap for 4 KiB documents and
+// 54 MiB for documents of a few words (150 and 285 bytes per op: the
+// per-chunk maps, not the positions, are most of it).
 //
 // The buffer lives across the writes of a transaction, so this is what
 // bounds a transaction's full-text memory, as nHashSize (1 MiB by default)
 // bounds FTS5's (fts5_index.c sqlite3Fts5IndexBeginWrite). One generation
 // can be parked on top of it while a write is in progress (flushed), so
-// the peak is about twice the cap.
+// the peak is about twice the cap. The cap is far above FTS5's because a
+// flush costs more here: FTS5 appends a segment, this rewrites every
+// touched chunk in place, so the fewer flushes the better — a transaction
+// of 2,500 documents of 4 KiB measured 540 µs per document at this cap,
+// 600 at 60k ops, 770 at 20k and 1,000 at 7k (about 1 MiB).
 const ftsSpillPostings = 200_000
 
 // ftsSpillCap is the cap maybeSpill goes by: ftsSpillPostings, lowered by

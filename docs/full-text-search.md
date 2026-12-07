@@ -64,6 +64,8 @@ Inserts are batched: pass many documents to one `Insert(...)` call (or do many
 writes inside one `WriteTx`) so they share a single transaction — the FTS write
 path buffers postings per-transaction and flushes each touched term once at
 commit, so a batch is far cheaper than the same docs inserted one tx at a time.
+The writes of a `WriteTx` may be separate calls (`Insert`, `UpsertOne`,
+`UpdateOne`, `DeleteId`, …): they all go to the same buffer.
 
 ### The analyzer
 
@@ -361,6 +363,11 @@ res, _ := coll.Find(`{"$text":{"$search":"obsolete"}}`).Delete(ctx)
 exp, _ := coll.Find(`{"$text":{"$search":"crash"}}`).Explain(ctx) // plan shows "FtsSearch"
 ```
 
+Inside a write transaction a `$text` query and `Collection.Stats()` see the
+transaction's own uncommitted writes. An iterator runs its search at its first
+`Next`: it finds the documents the transaction held at that moment, including
+the ones written after `Iter` returned, and not the ones written later.
+
 ## 6. Statistics
 
 `Collection.Stats()` reports per-full-text-index storage and corpus statistics in
@@ -399,6 +406,13 @@ every insert, update, and delete.
   at commit — substantially faster and lower-allocation than per-document
   transactions. Each commit also pays its WAL write (and, with `CommitSync`,
   its sync) once for the whole batch.
+- **What flushes the buffer before the commit.** Inside a `WriteTx`, a `$text`
+  query (a `$text`-driven `Update` or `Delete` included), `Collection.Stats()`,
+  a nested `WriteTx` (a savepoint), and a schema change (`CreateCollection`,
+  `EnsureIndex`/`CreateIndex`, `DropIndex`, `Rename`, `Drop`,
+  `CompactVectorIndex`) each write the buffered postings into the transaction
+  first. Doing one of these between every two writes gives up the batching;
+  doing them before or after a run of writes costs one flush.
 - **Interactive edits are cheap.** The diff-based update touches only changed
   terms, so editing a small note runs at tens of thousands of edits/second.
 - **Queries are interactive.** BM25 ranking over the postings is sub-millisecond
@@ -412,8 +426,10 @@ every insert, update, and delete.
   entropy-coded (delta-varint integers); general-purpose byte compression does
   not help and is intentionally not applied.
 - **Memory.** The write buffer is per-transaction and spills to the btree past a
-  cap, so a huge batch can't grow it without bound; at rest the index holds only
-  small scratch buffers.
+  cap (200,000 buffered postings per index, some 30–55 MiB), so a huge batch
+  can't grow it without bound; while a single write that spills is in
+  progress, up to about twice the cap can be held. At rest the index holds
+  only small scratch buffers.
 
 ## 8. End-to-end example
 
