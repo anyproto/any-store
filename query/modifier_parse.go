@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -247,14 +248,34 @@ func newIncModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 	}, nil
 }
 
+func hasPathPrefix(path, prefix []string) bool {
+	return len(prefix) <= len(path) && slices.Equal(path[:len(prefix)], prefix)
+}
+
 func newRenameModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 	stringBytes, err := v.StringBytes()
 	if err != nil {
 		return nil, &ParseError{Op: "$rename", Reason: "$rename requires a string target field path, got " + v.String(), Err: err}
 	}
+	srcStr := string(key)
+	dstStr := string(stringBytes)
+	src := strings.Split(srcStr, ".")
+	dst := strings.Split(dstStr, ".")
+	if slices.Equal(src, dst) {
+		return nil, &ParseError{
+			Op:     "$rename",
+			Reason: fmt.Sprintf("the source and target field for $rename must differ: %s: %q", srcStr, dstStr),
+		}
+	}
+	if hasPathPrefix(src, dst) || hasPathPrefix(dst, src) {
+		return nil, &ParseError{
+			Op:     "$rename",
+			Reason: fmt.Sprintf("the source and target field for $rename must not be on the same path: %s: %q", srcStr, dstStr),
+		}
+	}
 	return modifierRename{
-		fieldPath: strings.Split(string(key), "."),
-		val:       strings.Split(string(stringBytes), "."),
+		fieldPath: src,
+		val:       dst,
 	}, nil
 }
 
@@ -323,22 +344,50 @@ func newPullModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 		fieldPath: strings.Split(string(key), "."),
 	}
 	if v.Type() == anyenc.TypeObject {
-		// An object operand with operators is a field condition, as in Mongo;
-		// a malformed one is a rejection, NOT a literal-equality fallback — a
-		// swallowed error here makes the same bytes mean different pulls
-		// across library versions. Plain value objects fall through to
-		// anyencutil.Equal, matching $addToSet and $pullAll.
-		hasCompOp, f, err := parseCompObjOp(v)
+		// Every object operand to $pull is a condition, as in MongoDB (never a
+		// literal-equality fallback). Its first key decides the form: a
+		// field-level operator other than $not ($gt, $in, $eq, $elemMatch, …)
+		// is a value predicate on each element; anything else (a field name,
+		// {}, or $and/$or/$nor) is a document condition applied to each object
+		// element (MongoDB's ObjectMatcher; leading $not is rejected as an
+		// invalid top-level operator).
+		obj, _ := v.Object()
+		valueForm := false
+		if obj.Len() > 0 {
+			firstKey, _ := obj.Field(0)
+			isOp, op, opErr := isOperator([]byte(firstKey))
+			valueForm = opErr == nil && isOp && !isTopLevel(op) && op != opNot
+		}
+		if valueForm {
+			hasCompOp, cond, err := parseCompObjOp(v)
+			if err != nil {
+				return nil, err
+			}
+			if !hasCompOp {
+				return nil, &ParseError{Op: "$pull", Reason: "expected an object of operators"}
+			}
+			if ContainsKnn(cond) {
+				return nil, &ParseError{Op: "$knn", Reason: "$knn is not allowed under $pull"}
+			}
+			if ContainsSourceFilter(cond) {
+				return nil, &ParseError{Op: "$text", Reason: "$text is not allowed under $pull"}
+			}
+			pull.filter = cond
+			return pull, nil
+		}
+		cond, err := parseAnd(v)
 		if err != nil {
 			return nil, err
 		}
-		if hasCompOp {
-			if ContainsSourceFilter(f) {
-				return nil, &ParseError{Op: "$knn", Reason: "$knn is not allowed under $pull"}
-			}
-			pull.filter = f
-			return pull, nil
+		if ContainsKnn(cond) {
+			return nil, &ParseError{Op: "$knn", Reason: "$knn is not allowed under $pull"}
 		}
+		if ContainsSourceFilter(cond) {
+			return nil, &ParseError{Op: "$text", Reason: "$text is not allowed under $pull"}
+		}
+		pull.filter = cond
+		pull.objectForm = true
+		return pull, nil
 	}
 	pull.val = v
 	return pull, nil

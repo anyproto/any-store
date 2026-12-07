@@ -9,6 +9,7 @@ import (
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
+	"github.com/anyproto/any-store/v2/syncpool"
 )
 
 type Modifier interface {
@@ -44,8 +45,7 @@ func (mRoot ModifierChain) Modify(a *anyenc.Arena, v *anyenc.Value) (result *any
 // paddingStaged is a parsed modifier with a path segment that names an array
 // index past anyencutil.MaxArrayPadding. On an array that segment is refused,
 // and the operations run in order: on the caller's document, a refusal in the
-// middle would leave the operations before it applied, and a $rename whose
-// destination is refused would already have removed its source. Modify
+// middle would leave the operations before it applied. Modify
 // therefore applies the modifier once, to an in-memory copy of the document
 // (anyenc.Arena.Copy), and the copy is the result: on success it replaces the
 // document, and on a refusal it is dropped and the document is as it was.
@@ -287,12 +287,13 @@ func (m modifierRename) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc
 	if oldFieldValue == nil {
 		return v, false, nil
 	}
-	if err = checkRenameDest(v, m.fieldPath, m.val); err != nil {
+	if err = checkRenameDest(v, m.val); err != nil {
 		return nil, false, err
 	}
+	moved := stored(a, oldFieldValue)
 	srcParent.Del(m.fieldPath[len(m.fieldPath)-1])
 	err = anyencutil.Walk(a, v, m.val, true, func(_, _ *anyenc.Value) (*anyenc.Value, error) {
-		return stored(a, oldFieldValue), nil
+		return moved, nil
 	})
 	if err != nil {
 		return nil, false, err
@@ -331,15 +332,10 @@ func findRenameSource(v *anyenc.Value, path []string) (parent, field *anyenc.Val
 }
 
 // checkRenameDest verifies before the source field is removed that dstPath
-// traverses only objects (or paths below srcPath that become fresh objects
-// once srcPath is deleted), never an array or scalar.
-func checkRenameDest(v *anyenc.Value, srcPath, dstPath []string) error {
+// traverses only objects, never an array or scalar.
+func checkRenameDest(v *anyenc.Value, dstPath []string) error {
 	cur := v
-	samePrefix := true
 	for i, part := range dstPath {
-		if samePrefix && i == len(srcPath) {
-			return nil
-		}
 		if cur == nil {
 			return nil
 		}
@@ -349,9 +345,6 @@ func checkRenameDest(v *anyenc.Value, srcPath, dstPath []string) error {
 		case anyenc.TypeObject:
 		default:
 			return fmt.Errorf("cannot create field '%s' in element %s", part, cur.String())
-		}
-		if samePrefix && (i >= len(srcPath) || srcPath[i] != part) {
-			samePrefix = false
 		}
 		if i < len(dstPath)-1 {
 			cur = cur.Get(part)
@@ -429,9 +422,10 @@ func (m modifierPush) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.V
 }
 
 type modifierPull struct {
-	fieldPath []string
-	filter    Filter
-	val       *anyenc.Value
+	fieldPath  []string
+	filter     Filter
+	objectForm bool
+	val        *anyenc.Value
 }
 
 func (m modifierPull) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.Value, modified bool, err error) {
@@ -444,12 +438,16 @@ func (m modifierPull) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.V
 			return value, nil
 		}
 		if m.filter != nil {
-			modified = removeElements(arrayOfValues, value, func(value *anyenc.Value) bool {
-				return m.filter.Ok(value, nil)
+			var scratch syncpool.DocBuffer
+			modified = removeElements(arrayOfValues, value, func(el *anyenc.Value) bool {
+				if m.objectForm && el.Type() != anyenc.TypeObject {
+					return false
+				}
+				return m.filter.Ok(el, &scratch)
 			})
 		} else {
-			modified = removeElements(arrayOfValues, value, func(value *anyenc.Value) bool {
-				return anyencutil.Equal(value, m.val)
+			modified = removeElements(arrayOfValues, value, func(el *anyenc.Value) bool {
+				return anyencutil.Equal(el, m.val)
 			})
 		}
 		return value, nil

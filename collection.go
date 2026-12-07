@@ -1032,7 +1032,12 @@ func (c *collection) UpsertId(ctx context.Context, id any, mod query.Modifier) (
 			if newPK := newVal.Get(c.primaryKey); newPK == nil || !anyencutil.Equal(origPK, newPK) {
 				return false, ErrPrimaryKeyModification
 			}
-			newVal.Set(c.primaryKey, origPK)
+			var pkArena anyenc.Arena
+			ownedDoc := pkArena.Copy(newVal)
+			ownedDoc.Set(c.primaryKey, pkArena.Copy(origPK))
+			if newIt, vErr = c.newItem(ownedDoc); vErr != nil {
+				return false, vErr
+			}
 		}
 		res.Modified = 1
 		return true, c.insertDepthChecked(tx, s, buf2, newIt)
@@ -1095,7 +1100,12 @@ func (c *collection) updateDepthChecked(tx *btree.WriteTx, s *collSchema, it, pr
 		if oldPK == nil || newPK == nil || !anyencutil.Equal(oldPK, newPK) {
 			return false, ErrPrimaryKeyModification
 		}
-		it.Value().Set(c.primaryKey, oldPK)
+		var pkArena anyenc.Arena
+		ownedDoc := pkArena.Copy(it.Value())
+		ownedDoc.Set(c.primaryKey, pkArena.Copy(oldPK))
+		if it, err = c.newItem(ownedDoc); err != nil {
+			return false, err
+		}
 		buf.SmallBuf = append(buf.SmallBuf[:0], oldId...)
 	}
 

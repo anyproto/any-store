@@ -52,6 +52,12 @@ func (o *Object) Len() int {
 	return len(o.kvs)
 }
 
+// Field returns the i-th key-value pair of the object.
+func (o *Object) Field(i int) (key string, value *Value) {
+	kv := o.kvs[i]
+	return kv.key, kv.value
+}
+
 func s2b(s string) (b []byte) {
 	return unsafe.Slice(unsafe.StringData(s), len(s))
 }

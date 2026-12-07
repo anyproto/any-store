@@ -80,36 +80,46 @@ func equalArray(a *anyenc.Value, b *anyenc.Value) bool {
 func equalObject(a *anyenc.Value, b *anyenc.Value) bool {
 	aa := a.GetObject()
 	ba := b.GetObject()
-	eq := true
-	var la, lb int
-	aa.Visit(func(ka []byte, va *anyenc.Value) {
-		la++
-		lb = 0
-		if !eq {
-			return
-		}
-		var bFound bool
-		ba.Visit(func(kb []byte, vb *anyenc.Value) {
-			lb++
-			if !eq {
-				return
-			}
-			if bytes.Equal(ka, kb) {
-				bFound = true
-				eq = Equal(va, vb)
-			}
-		})
-		if !bFound || lb < la {
-			eq = false
-		}
-	})
-	if la == 0 {
-		ba.Visit(func(_ []byte, _ *anyenc.Value) {
-			lb++
-		})
-	}
-	if la != lb {
+	n := aa.Len()
+	if n != ba.Len() {
 		return false
 	}
-	return eq
+	for i := 0; i < n; i++ {
+		ka, va := aa.Field(i)
+		kb, vb := ba.Field(i)
+		if ka == kb {
+			if !Equal(va, vb) {
+				return false
+			}
+			continue
+		}
+		rem := n - i
+		var stackMatched [64]bool
+		var matched []bool
+		if rem <= len(stackMatched) {
+			matched = stackMatched[:rem]
+		} else {
+			matched = make([]bool, rem)
+		}
+		for j := i; j < n; j++ {
+			kaj, vaj := aa.Field(j)
+			found := false
+			for k := i; k < n; k++ {
+				if matched[k-i] {
+					continue
+				}
+				kbk, vbk := ba.Field(k)
+				if kaj == kbk && Equal(vaj, vbk) {
+					matched[k-i] = true
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	return true
 }

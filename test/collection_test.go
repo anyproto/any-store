@@ -3068,6 +3068,15 @@ func TestCollection_UpsertIdUnchangedInsertsId(t *testing.T) {
 		doc, err = coll.FindId(ctx, nestedId)
 		require.NoError(t, err)
 		assert.Equal(t, `{"id":{"a":{"x":1,"y":2},"b":3},"x":2}`, doc.Value().String())
+		assertQueryCount(t, coll.Find(`{"id.a":{"x":1,"y":2}}`), 1)
+		assertQueryCount(t, coll.Find(`{"id.a":{"y":2,"x":1}}`), 0)
+		itIdx, err := coll.Find(`{"id.a":{"x":1,"y":2}}`).Iter(ctx)
+		require.NoError(t, err)
+		require.True(t, itIdx.Next())
+		idxDoc, err := itIdx.Doc()
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":{"a":{"x":1,"y":2},"b":3},"x":2}`, idxDoc.Value().String())
+		require.NoError(t, itIdx.Close())
 
 		// A genuine change to an object id still fails with ErrPrimaryKeyModification.
 		_, err = coll.Find(nil).Update(ctx, `{"$set":{"id":{"b":3,"a":1},"x":4}}`)
@@ -3105,6 +3114,60 @@ func TestCollection_UpsertIdUnchangedInsertsId(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, `{"id":1,"n":5,"arr":[]}`, doc.Value().String())
 	})
+	t.Run("ModifyFunc reused owned result keeps caller PK untouched", func(t *testing.T) {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "c")
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":{"a":1,"b":2},"v":1}`),
+			anyenc.MustParseJson(`{"id":{"a":1,"b":9},"v":1}`),
+		))
+
+		owned := anyenc.MustParseJson(`{"id":{"b":2,"a":1},"v":2}`)
+		reusedMod := query.ModifyFunc(func(_ *anyenc.Arena, _ *anyenc.Value) (*anyenc.Value, bool, error) {
+			return owned, true, nil
+		})
+		_, err = coll.Find(nil).Update(ctx, reusedMod)
+		require.ErrorIs(t, err, anystore.ErrPrimaryKeyModification)
+		assert.Equal(t, `{"id":{"b":2,"a":1},"v":2}`, owned.String())
+
+		ownedUpsert := anyenc.MustParseJson(`{"id":{"d":4,"c":3},"v":5}`)
+		upsertMod := query.ModifyFunc(func(_ *anyenc.Arena, _ *anyenc.Value) (*anyenc.Value, bool, error) {
+			return ownedUpsert, true, nil
+		})
+		res, err := coll.UpsertId(ctx, anyenc.MustParseJson(`{"c":3,"d":4}`), upsertMod)
+		require.NoError(t, err)
+		assert.Equal(t, anystore.ModifyResult{Matched: 0, Modified: 1}, res)
+		assert.Equal(t, `{"id":{"d":4,"c":3},"v":5}`, ownedUpsert.String())
+		_, err = coll.UpsertId(ctx, anyenc.MustParseJson(`{"c":3,"d":99}`), upsertMod)
+		require.ErrorIs(t, err, anystore.ErrPrimaryKeyModification)
+	})
+}
+
+func BenchmarkCollection_UpdateWideDocLastField(b *testing.B) {
+	for _, numFields := range []int{100, 1000} {
+		b.Run(fmt.Sprintf("fields=%d", numFields), func(b *testing.B) {
+			fx := newFixture(b)
+			coll, err := fx.CreateCollection(ctx, "c")
+			require.NoError(b, err)
+			a := &anyenc.Arena{}
+			doc := a.NewObject()
+			doc.Set("id", a.NewNumberInt(1))
+			for i := 0; i < numFields; i++ {
+				doc.Set(fmt.Sprintf("field_%04d", i), a.NewNumberInt(i))
+			}
+			require.NoError(b, coll.Insert(ctx, doc))
+			lastField := fmt.Sprintf("field_%04d", numFields-1)
+			mod := query.MustParseModifier(fmt.Sprintf(`{"$inc":{%q:1}}`, lastField))
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := coll.UpdateId(ctx, 1, mod); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // A value that contains itself is refused before anything encodes or

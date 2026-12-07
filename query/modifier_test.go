@@ -274,12 +274,6 @@ func TestModifierRename_Modify(t *testing.T) {
 				false,
 			},
 			{
-				`{"$rename":{"old":"old"}}`,
-				`{"old":"value"}`,
-				`{"old":"value"}`,
-				true,
-			},
-			{
 				`{"$rename":{"old":"new"}}`,
 				`{"old":"value"}`,
 				`{"new":"value"}`,
@@ -329,11 +323,19 @@ func TestModifierRename_Modify(t *testing.T) {
 			},
 		}...)
 	})
+	t.Run("parse error", func(t *testing.T) {
+		testModCasesErr(t, []modifierCaseError{
+			{`{"$rename":{"old":"old"}}`, `{}`, `parse modifier: the source and target field for $rename must differ: old: "old" (at $rename.old)`},
+			{`{"$rename":{"arr.0":"arr.0"}}`, `{}`, `parse modifier: the source and target field for $rename must differ: arr.0: "arr.0" (at $rename.arr.0)`},
+			{`{"$rename":{"a.b":"a"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a.b: "a" (at $rename.a.b)`},
+			{`{"$rename":{"a":"a.b"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a: "a.b" (at $rename.a)`},
+			{`{"$rename":{"a":"a.0"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a: "a.0" (at $rename.a)`},
+		}...)
+	})
 	t.Run("error leaves document unchanged", func(t *testing.T) {
 		for _, tc := range []struct {
 			mod, doc, errSub string
 		}{
-			{`{"$rename":{"arr.0":"arr.0"}}`, `{"arr":[10,20]}`, "source field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"arr.0":"arr.1"}}`, `{"arr":[10,20,30]}`, "source field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"arr.0":"x"}}`, `{"arr":[10,20]}`, "source field 'arr.0' cannot be an array element"},
 			{`{"$rename":{"items.0.x":"y"}}`, `{"items":[{"x":1}]}`, "source field 'items.0.x' cannot be an array element"},
@@ -361,6 +363,17 @@ func TestModifierRename_Modify(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, modified)
 		assert.Equal(t, `{"right":{"k":1,"sub":{"k":1}}}`, res.String())
+
+		a2 := &anyenc.Arena{}
+		shared2 := a2.NewObject()
+		shared2.Set("k", a2.NewNumberInt(1))
+		doc2 := a2.NewObject()
+		doc2.Set("left", shared2)
+		doc2.Set("right", shared2)
+		res2, modified2, err2 := MustParseModifier(`{"$rename":{"left":"right.branch.leaf"}}`).Modify(a2, doc2)
+		require.NoError(t, err2)
+		assert.True(t, modified2)
+		assert.Equal(t, `{"right":{"k":1,"branch":{"leaf":{"k":1}}}}`, res2.String())
 	})
 }
 
@@ -519,6 +532,30 @@ func TestModifierPull_Modify(t *testing.T) {
 				true,
 			},
 			{
+				`{"$pull":{"arr": {"id":"123"}}}`,
+				`{"arr": [{"id":"123","name":"two"},{"id":"321","name":"one"},1,[1],null,{}]}`,
+				`{"arr":[{"id":"321","name":"one"},1,[1],null,{}]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {}}}`,
+				`{"arr": [{"id":1},{},1,null,[1]]}`,
+				`{"arr":[1,null,[1]]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {"score":{"$gt":5}}}}`,
+				`{"arr": [{"score":10,"x":1},{"score":3},10]}`,
+				`{"arr":[{"score":3},10]}`,
+				true,
+			},
+			{
+				`{"$pull":{"arr": {"$or":[{"a":1},{"b":2}]}}}`,
+				`{"arr": [{"a":1,"x":9},{"b":2},{"c":3},1]}`,
+				`{"arr":[{"c":3},1]}`,
+				true,
+			},
+			{
 				`{"$pull":{"arr": {"$in":[2,6]}}}`,
 				`{"arr": [1,2,3,4,5,6,7]}`,
 				`{"arr":[1,3,4,5,7]}`,
@@ -567,6 +604,21 @@ func TestModifierPull_Modify(t *testing.T) {
 				`{"$pull":{"arr":{"$knn":{"$query":[1,2],"$k":1}}}}`,
 				`{"arr":[]}`,
 				`parse modifier: $knn is not allowed under $pull (at $pull.arr)`,
+			},
+			{
+				`{"$pull":{"arr":{"v":{"$knn":{"$query":[1,2],"$k":1}}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: $knn is not allowed under $pull (at $pull.arr)`,
+			},
+			{
+				`{"$pull":{"arr":{"$text":{"$search":"hello"}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: $text is not allowed under $pull (at $pull.arr)`,
+			},
+			{
+				`{"$pull":{"arr":{"$not":{"$gt":5}}}}`,
+				`{"arr":[]}`,
+				`parse modifier: operator $not is not valid at the top level (at $pull.arr.$not)`,
 			},
 		}...)
 	})

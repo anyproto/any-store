@@ -1,6 +1,7 @@
 package anyencutil
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -69,6 +70,80 @@ func TestEqual(t *testing.T) {
 		assert.False(t, Equal(bytesVal, strVal))
 		assert.False(t, Equal(bytesVal, numVal))
 	})
+	t.Run("wide and reordered objects", func(t *testing.T) {
+		a := &anyenc.Arena{}
+		o1 := a.NewObject()
+		o2 := a.NewObject()
+		oDiffLast := a.NewObject()
+		oRev := a.NewObject()
+		for i := 0; i < 200; i++ {
+			k := fmt.Sprintf("field_%04d", i)
+			o1.Set(k, a.NewNumberInt(i))
+			o2.Set(k, a.NewNumberInt(i))
+			v := i
+			if i == 199 {
+				v = -1
+			}
+			oDiffLast.Set(k, a.NewNumberInt(v))
+		}
+		for i := 199; i >= 0; i-- {
+			oRev.Set(fmt.Sprintf("field_%04d", i), a.NewNumberInt(i))
+		}
+		assert.True(t, Equal(o1, o2))
+		assert.True(t, Equal(o1, oRev))
+		assert.False(t, Equal(o1, oDiffLast))
+		assert.False(t, Equal(oRev, oDiffLast))
+
+		// Reordered nil *Value fields stay symmetric.
+		nilA := a.NewObject()
+		nilA.Set("x", nil)
+		nilA.Set("y", a.NewNumberInt(1))
+		nilB := a.NewObject()
+		nilB.Set("y", a.NewNumberInt(1))
+		nilB.Set("x", nil)
+		assert.True(t, Equal(nilA, nilB))
+		assert.True(t, Equal(nilB, nilA))
+
+		// Duplicate keys in malformed wire bytes match 1-to-1 symmetrically.
+		dup1, err := anyenc.Parse([]byte{
+			byte(anyenc.TypeObject),
+			'a', 0, byte(anyenc.TypeTrue),
+			'a', 0, byte(anyenc.TypeTrue),
+			'b', 0, byte(anyenc.TypeFalse),
+			0,
+		})
+		assert.NoError(t, err)
+		dup2, err := anyenc.Parse([]byte{
+			byte(anyenc.TypeObject),
+			'a', 0, byte(anyenc.TypeTrue),
+			'b', 0, byte(anyenc.TypeFalse),
+			'a', 0, byte(anyenc.TypeFalse),
+			0,
+		})
+		assert.NoError(t, err)
+		assert.False(t, Equal(dup1, dup2))
+		assert.False(t, Equal(dup2, dup1))
+	})
+}
+
+func BenchmarkEqual_WideObject(b *testing.B) {
+	a := &anyenc.Arena{}
+	o1 := a.NewObject()
+	o2 := a.NewObject()
+	for i := 0; i < 1000; i++ {
+		k := fmt.Sprintf("field_%04d", i)
+		o1.Set(k, a.NewNumberInt(i))
+		v := i
+		if i == 999 {
+			v = -1
+		}
+		o2.Set(k, a.NewNumberInt(v))
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = Equal(o1, o2)
+	}
 }
 
 func BenchmarkEqual(b *testing.B) {
