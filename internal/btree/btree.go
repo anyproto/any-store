@@ -2701,7 +2701,6 @@ func (bt *btree) splitRoot(oldRoot *page, sepKey []byte, rightChildPgno uint32) 
 //
 // When fragmentation exceeds the threshold (60 bytes, matching SQLite's limit),
 // a full rebuild is triggered to defragment the page.
-// DRIFT: the under-full trigger counts fragment bytes as used. See docs/btree/NOTES.md#drift-37-delete-rebalance-underfull-trigger-counts-fragbytes-as-used
 // DRIFT: a dropped cell's space becomes fragment bytes, not a freeblock. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
 func (bt *btree) Delete(key []byte) error {
 	// The cursors open on this tree are saved first (sqlite3BtreeDelete →
@@ -2855,18 +2854,18 @@ func (bt *btree) Delete(key []byte) error {
 		wpg.header.serialize(wpg.data[hdrOff:])
 	}
 
-	// Delete-time rebalancing (spec §1, byte-exact mirror of SQLite's underfull
-	// gate at btree.c:10005). After dropping the cell, decide whether the leaf
-	// has fallen far enough below capacity to warrant pooling it with siblings.
-	//
-	//   nFree = usable - used; underfull iff nFree*3 > usable*2  (>2/3 free).
-	//
-	// any-store's leafUsedSpace counts fragBytes as used (it is reclaimed on the
-	// next rebuild), so nFree here is <= SQLite's nFree; the trigger therefore
-	// fires slightly LESS eagerly than SQLite, which is safe (an over-fragmented
-	// page that SQLite would rebalance, any-store leaves until the next mutation).
+	// Delete-time rebalancing. sqlite3BtreeDelete skips balance() iff
+	// pPage->nFree*3 <= usableSize*2 (btree.c:9987), so the leaf is balanced
+	// once more than 2/3 of it is free. nFree is every free byte on the page
+	// outside the header and the cell-pointer array: btreeComputeFreeSpace
+	// counts the fragment bytes, the gap up to the content area and every
+	// freeblock (btree.c:2117-2165), and dropCell keeps it current by adding
+	// the dropped cell's bytes (freeSpace, btree.c:2012) and its pointer
+	// (btree.c:7292). any-store keeps no freeblocks: a dropped cell's bytes
+	// become fragment bytes or go back to the gap, so nFree is the gap plus
+	// fragBytes.
 	usable := bt.usablePageSize()
-	nFree := usable - bt.leafUsedSpace(wpg)
+	nFree := usable - bt.leafUsedSpace(wpg) + int(wpg.header.fragBytes)
 	underfull := nFree*3 > usable*2
 
 	// Empty leaf (0 cells) on a non-root page: keep the existing free-empty-leaf

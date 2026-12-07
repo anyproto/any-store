@@ -2673,7 +2673,7 @@ documentation/maintenance drift.
 
 <a id="drift-37-delete-rebalance-underfull-trigger-counts-fragbytes-as-used"></a>
 ### Drift: Delete Rebalance Underfull Trigger Counts fragBytes As Used
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-07: `btree.Delete` tests SQLite's `nFree`, the gap between the cell-pointer array and the content area plus the leaf's fragment bytes (any-store keeps no freeblocks, so those are all of a dropped cell's bytes that do not go back to the gap). A leaf is balanced once its live content falls under 1/3 of the page, however its free bytes are split, as `sqlite3BtreeDelete` does (`btree.c:9987`, `nFree` from `btreeComputeFreeSpace`, `btree.c:2117-2165`, kept by `freeSpace`, `btree.c:2012`, and `dropCell`, `btree.c:7292`). Before, a tree on 1 KiB pages of 40000 random short keys thinned to 8000 kept 3.6% of its leaves under 1/3 full (the lowest at 0.285); none are now, as in SQLite. Interior pages carry no fragment bytes (`rebuildInteriorPage` writes 0 and `insertSepIntoInterior` takes its cell from the gap), so `interiorUnderfull`'s gap is already their `nFree`. Test: `TestDeleteRebalance_UnderfullCountsFragmentBytes`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.Delete` (`btree.go:2567`).
 
 SQLite gates post-delete rebalancing on the page's *true* free space: after `dropCell`,
