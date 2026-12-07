@@ -7,6 +7,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fastjson"
+
+	"github.com/anyproto/any-store/v2/anyenc"
 )
 
 // TestParseError pins the structured rejection contract: every parse-rejection
@@ -130,6 +132,12 @@ func TestParseError(t *testing.T) {
 			wantReason: "cannot nest $ under $nin",
 		},
 		{
+			name: "$all element starting with known operator",
+			json: `{"a":{"$all":[{"$gt":1}]}}`,
+			wantPath: "a.$all.0", wantOp: "$all",
+			wantReason: "cannot nest $ under $all",
+		},
+		{
 			name: "$all operand not an array",
 			json: `{"a":{"$all":"x"}}`,
 			wantPath: "a.$all", wantOp: "$all",
@@ -210,7 +218,13 @@ func TestParseError(t *testing.T) {
 			name: "$size operand negative",
 			json: `{"a":{"$size":-1}}`,
 			wantPath: "a.$size", wantOp: "$size",
-			wantReason: "$size must be a non-negative integer",
+			wantReason: "$size must be a non-negative 32-bit integer",
+		},
+		{
+			name: "$size operand exceeds int32",
+			json: `{"a":{"$size":2147483648}}`,
+			wantPath: "a.$size", wantOp: "$size",
+			wantReason: "$size must be a non-negative 32-bit integer",
 		},
 		{
 			name: "$type out of range",
@@ -503,4 +517,15 @@ func TestOperators(t *testing.T) {
 	// The slice is a fresh copy: mutating it must not poison later calls.
 	ops[0] = "$corrupted"
 	assert.Equal(t, "$all", Operators()[0])
+}
+
+func TestAllLiteralDollarKeyAndSizeInt32Max(t *testing.T) {
+	f, err := ParseCondition(`{"s":{"$all":[{"$schema":"v1"}]}}`)
+	require.NoError(t, err)
+	assert.True(t, f.Ok(anyenc.MustParseJson(`{"s":[{"$schema":"v1"}]}`), nil))
+	assert.False(t, f.Ok(anyenc.MustParseJson(`{"s":[{"$schema":"v2"}]}`), nil))
+
+	fSize, err := ParseCondition(`{"a":{"$size":2147483647}}`)
+	require.NoError(t, err)
+	assert.False(t, fSize.Ok(anyenc.MustParseJson(`{"a":[1]}`), nil))
 }

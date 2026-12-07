@@ -357,9 +357,10 @@ build per query and carry no such guarantee.
     are names, refused on arrays by `$set`, `$inc`, `$push`, `$addToSet`,
     `$pull`, `$pullAll`, `$pop` and `$rename`'s source, and skipped by `$unset`.
     `$rename` rejects equal, prefix-overlapping, or pairwise-conflicting source
-    and destination paths at parse time, and refuses any existing array element
-    on its destination path or on a source path whose full field exists,
-    leaving the source field intact when the destination is refused. An object
+    and destination paths at parse time, and refuses an array anywhere on its
+    destination path as well as any existing array element on a source path
+    whose full field exists, leaving the source field intact when the
+    destination is refused. An object
     operand to `$pull` is a condition, as in MongoDB: when its first key is a
     field-level operator other than `$not` (`$gt`, `$in`, `$eq`, `$elemMatch`,
     …) it is evaluated against each element as a value predicate; otherwise (a

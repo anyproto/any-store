@@ -866,11 +866,11 @@ func appendTextClauses(dst []TextClause, raw string, op TextOp) []TextClause {
 
 func parseSize(v *anyenc.Value) (Filter, error) {
 	f, err := v.Float64()
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f >= 9223372036854775808.0 || f < -9223372036854775808.0 {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
 		return nil, &ParseError{Op: "$size", Reason: "$size must be an integer", Err: err}
 	}
-	if f < 0 {
-		return nil, &ParseError{Op: "$size", Reason: "$size must be a non-negative integer"}
+	if f < 0 || f > math.MaxInt32 {
+		return nil, &ParseError{Op: "$size", Reason: "$size must be a non-negative 32-bit integer"}
 	}
 	return Size{Size: int64(f)}, nil
 }
@@ -923,17 +923,23 @@ func parseRegexpOptions(v *anyenc.Value) (string, error) {
 	return string(flags), nil
 }
 
-func rejectDollarArrayElements(op Operator, vals []*anyenc.Value) error {
+func rejectDollarArrayElements(op Operator, vals []*anyenc.Value, knownOpsOnly bool) error {
 	for i, el := range vals {
 		if el != nil && el.Type() == anyenc.TypeObject {
 			if obj := el.GetObject(); obj.Len() > 0 {
 				k0, _ := obj.Field(0)
-				if strings.HasPrefix(k0, "$") {
-					return atPath(&ParseError{
-						Op:     opName(op),
-						Reason: "cannot nest $ under " + opName(op),
-					}, strconv.Itoa(i))
+				if !strings.HasPrefix(k0, "$") {
+					continue
 				}
+				if knownOpsOnly {
+					if isOp, _, opErr := isOperator([]byte(k0)); opErr != nil || !isOp {
+						continue
+					}
+				}
+				return atPath(&ParseError{
+					Op:     opName(op),
+					Reason: "cannot nest $ under " + opName(op),
+				}, strconv.Itoa(i))
 			}
 		}
 	}
@@ -947,12 +953,12 @@ func makeArrComp(op Operator, v *anyenc.Value) (Filter, error) {
 	vals, _ := v.Array()
 	switch op {
 	case opIn:
-		if err := rejectDollarArrayElements(op, vals); err != nil {
+		if err := rejectDollarArrayElements(op, vals, false); err != nil {
 			return nil, err
 		}
 		return NewInValue(vals...), nil
 	case opNin:
-		if err := rejectDollarArrayElements(op, vals); err != nil {
+		if err := rejectDollarArrayElements(op, vals, false); err != nil {
 			return nil, err
 		}
 		return Nor(makeEqArray(v)), nil
@@ -968,7 +974,7 @@ func makeArrComp(op Operator, v *anyenc.Value) (Filter, error) {
 		if f, ok, err := parseAllElemMatch(vals); err != nil || ok {
 			return f, err
 		}
-		if err := rejectDollarArrayElements(op, vals); err != nil {
+		if err := rejectDollarArrayElements(op, vals, true); err != nil {
 			return nil, err
 		}
 		return And(makeEqArray(v)), nil

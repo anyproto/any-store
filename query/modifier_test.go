@@ -559,6 +559,12 @@ func TestModifierPull_Modify(t *testing.T) {
 				true,
 			},
 			{
+				`{"$pull":{"arr": {"s":{"$all":[{"$schema":"v1"}]}}}}`,
+				`{"arr": [{"s":[{"$schema":"v1"}]},{"s":[{"$schema":"v2"}]}]}`,
+				`{"arr":[{"s":[{"$schema":"v2"}]}]}`,
+				true,
+			},
+			{
 				`{"$pull":{"arr": {"$in":[2,6]}}}`,
 				`{"arr": [1,2,3,4,5,6,7]}`,
 				`{"arr":[1,3,4,5,7]}`,
@@ -631,7 +637,12 @@ func TestModifierPull_Modify(t *testing.T) {
 			{
 				`{"$pull":{"a":{"tags":{"$not":{"$size":-1}}}}}`,
 				`{"a":[{"tags":["x"]}]}`,
-				`parse modifier: $size must be a non-negative integer (at $pull.a.tags.$not.$size)`,
+				`parse modifier: $size must be a non-negative 32-bit integer (at $pull.a.tags.$not.$size)`,
+			},
+			{
+				`{"$pull":{"a":{"tags":{"$size":2147483648}}}}`,
+				`{"a":[{"tags":["x"]}]}`,
+				`parse modifier: $size must be a non-negative 32-bit integer (at $pull.a.tags.$size)`,
 			},
 			{
 				`{"$pull":{"a":{"tags":{"$size":1.5}}}}`,
