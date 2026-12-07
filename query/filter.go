@@ -534,6 +534,9 @@ func (e Key) PathIs(fieldName string) bool {
 // {"a.b":{"$gt":1}} would (elemMatchSubField).
 func (e Key) IndexBounds(fieldName string, bs Bounds) (bounds Bounds) {
 	if strings.Join(e.Path, ".") == fieldName {
+		if e.Filter == nil {
+			return bs
+		}
 		return e.Filter.IndexBounds(fieldName, bs)
 	}
 	if cond, sub, ok := e.elemMatchSubField(fieldName); ok {
@@ -617,6 +620,9 @@ func (e And) Ok(v *anyenc.Value, buf *syncpool.DocBuffer) bool {
 // method's contract stays over-approximating regardless.
 func (e And) IndexBounds(fieldName string, bs Bounds) (bounds Bounds) {
 	for _, f := range e {
+		if f == nil {
+			continue
+		}
 		if bounds = f.IndexBounds(fieldName, bs); len(bounds) != len(bs) {
 			return
 		}
@@ -1390,7 +1396,9 @@ func IndexBoundsExact(f Filter, reverse bool) bool {
 // leaf (see index.emitLeaf: presence is the leaf's existence, and an explicit
 // null is indexed), so both hold when
 //
-//   - some top-level conjunct on fieldName rejects a missing field (a nil
+//   - some top-level conjunct on fieldName (or re-keyed onto it from an
+//     object-form $elemMatch on a parent path; predicates on descendant
+//     sub-paths below fieldName do not count) rejects a missing field (a nil
 //     value): {$exists:true}, a range, an equality to a non-null value,
 //     {$type:"null"}, {$ne:null}; and
 //   - no conjunct that admits a missing field contributes bounds on

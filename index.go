@@ -255,9 +255,9 @@ type IndexInfo struct {
 	// and any other predicate that matches a missing field do not. A sibling
 	// predicate that admits a missing field and bounds the same field takes
 	// the index back out — {$exists: true, $eq: null} does not use it —
-	// except a universal-leaf $ne (or an object-form $elemMatch branch that
-	// itself guarantees the sub-field is present), whose bounds hold a key the
-	// index wrote for every matching document.
+	// except a universal-leaf $ne (or a $ne inside an object-form $elemMatch
+	// branch that itself guarantees the sub-field is present), whose bounds
+	// hold a key the index wrote for every matching document.
 	//
 	// An index whose fields are all top-level provides its sort order; one
 	// over a DOTTED path never does. A document fanning out through an array

@@ -108,12 +108,12 @@ func (e Key) elemMatchSubPath(fieldName string) (sub string, ok bool) {
 func objectFormElemMatch(f Filter) (Filter, bool) {
 	switch em := f.(type) {
 	case ElemMatch:
-		return em.Cond, !em.ValueForm
+		return em.Cond, !em.ValueForm && em.Cond != nil
 	case *ElemMatch:
 		if em == nil {
 			return nil, false
 		}
-		return em.Cond, !em.ValueForm
+		return em.Cond, !em.ValueForm && em.Cond != nil
 	}
 	return nil, false
 }
