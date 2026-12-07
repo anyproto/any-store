@@ -1863,7 +1863,7 @@ func (c *collection) Drop(ctx context.Context) error {
 				}
 			}
 		}
-		if err = c.db.removeCollection(tx, s.name); err != nil {
+		if err = c.db.removeCollection(tx, s.name, idxInfos); err != nil {
 			return
 		}
 		// Delete the collection namespace

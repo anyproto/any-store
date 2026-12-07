@@ -197,6 +197,224 @@ func TestRegisterIndex_KeyOfAnotherCollectionsIndex(t *testing.T) {
 	require.NoError(t, fx.IntegrityCheck(ctx))
 }
 
+// catalogIndexRecords returns the index records of the system namespace
+// (idx:, stat_data:, idx_mk:), key to value, and their keys in key order.
+func catalogIndexRecords(t *testing.T, d DB) (recs map[string]string, keys []string) {
+	t.Helper()
+	dbi := d.(*db)
+	recs = map[string]string{}
+	require.NoError(t, dbi.doReadTx(ctx, func(tx *btree.ReadTx) error {
+		cur := tx.NewCursor(dbi.systemNS)
+		defer cur.Close()
+		if err := cur.First(); err != nil {
+			return err
+		}
+		for cur.Valid() {
+			key, err := cur.Key()
+			if err != nil {
+				return err
+			}
+			k := string(key)
+			if strings.HasPrefix(k, "idx:") || strings.HasPrefix(k, "stat_data:") || strings.HasPrefix(k, "idx_mk:") {
+				val, err := cur.Value()
+				if err != nil {
+					return err
+				}
+				recs[k] = string(val)
+				keys = append(keys, k)
+			}
+			if err := cur.Next(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	return recs, keys
+}
+
+// assertIndexedFind checks that the collection has the range index, that
+// the filter can be answered through it, and that it then finds want
+// documents.
+func assertIndexedFind(t *testing.T, coll Collection, index, filter string, want int) {
+	t.Helper()
+	var names []string
+	for _, idx := range coll.GetIndexes() {
+		names = append(names, idx.Info().Name)
+	}
+	require.Contains(t, names, index, "collection %q", coll.Name())
+	// Hinted: on a few documents the planner would rather scan them all.
+	hint := IndexHint{IndexName: index, Boost: 1_000_000}
+	explain, err := coll.Find(filter).IndexHint(hint).Explain(ctx)
+	require.NoError(t, err)
+	require.Contains(t, explain.Sql, "IndexScan("+index+")", "plan of %s on %q", filter, coll.Name())
+	n, err := coll.Find(filter).IndexHint(hint).Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, want, n, "%s on %q", filter, coll.Name())
+}
+
+// openColonPair creates collection "A" with index "a" and collection "A:b"
+// with index "c", three documents in each. With withArray the third holds
+// an array, and the multikey records of both indexes say "multikey";
+// without, they say "scalar".
+func openColonPair(t *testing.T, path string, withArray bool) (d DB, a, ab Collection) {
+	t.Helper()
+	d, err := Open(ctx, path, nil)
+	require.NoError(t, err)
+	a, err = d.CreateCollection(ctx, "A")
+	require.NoError(t, err)
+	ab, err = d.CreateCollection(ctx, "A:b")
+	require.NoError(t, err)
+	require.NoError(t, a.EnsureIndex(ctx, IndexInfo{Name: "a", Fields: []string{"x"}}))
+	require.NoError(t, ab.EnsureIndex(ctx, IndexInfo{Name: "c", Fields: []string{"x"}}))
+	third := `{"id":3,"x":3}`
+	if withArray {
+		third = `{"id":3,"x":[1,5]}`
+	}
+	for _, coll := range []Collection{a, ab} {
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":1,"x":1}`),
+			anyenc.MustParseJson(`{"id":2,"x":2}`),
+			anyenc.MustParseJson(third)))
+	}
+	return d, a, ab
+}
+
+// Dropping collection "A" leaves the indexes of collection "A:b" alone:
+// their catalog records lie under "idx:A:", the key prefix of A's own, and
+// they are not A's.
+func TestDrop_NameBeginsAnotherCollection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, a, ab := openColonPair(t, path, true)
+	defer func() { require.NoError(t, d.Close()) }()
+
+	require.NoError(t, a.Drop(ctx))
+
+	abRecords := []string{"idx:A:b:c", "idx_mk:ix:A:b:c", "stat_data:A:b:c"}
+	check := func(t *testing.T, ab Collection) {
+		t.Helper()
+		recs, keys := catalogIndexRecords(t, d)
+		require.Equal(t, abRecords, keys)
+		require.Equal(t, string(mkValMultiKey), recs["idx_mk:ix:A:b:c"])
+		assertIndexedFind(t, ab, "c", `{"x":1}`, 2)
+		// The index is there: asking for it again is a no-op, not a failure
+		// on the namespace the lost record would have left behind.
+		require.NoError(t, ab.EnsureIndex(ctx, IndexInfo{Name: "c", Fields: []string{"x"}}))
+		require.ErrorIs(t, ab.CreateIndex(ctx, IndexInfo{Name: "c", Fields: []string{"x"}}), ErrIndexExists)
+		assertCollCount(t, ab, 3)
+	}
+	check(t, ab)
+	names, err := d.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"A:b"}, names)
+
+	// The same from the file.
+	require.NoError(t, d.Close())
+	d, err = Open(ctx, path, nil)
+	require.NoError(t, err)
+	ab, err = d.OpenCollection(ctx, "A:b")
+	require.NoError(t, err)
+	check(t, ab)
+	require.NoError(t, d.IntegrityCheck(ctx))
+
+	// And the index can be dropped and made again.
+	require.NoError(t, ab.DropIndex(ctx, "c"))
+	require.Empty(t, ab.GetIndexes())
+	_, keys := catalogIndexRecords(t, d)
+	require.Empty(t, keys)
+	require.NoError(t, ab.EnsureIndex(ctx, IndexInfo{Name: "c", Fields: []string{"x"}}))
+	check(t, ab)
+}
+
+// Renaming collection "A" moves A's index records and leaves those of
+// collection "A:b" under their keys: every index record has its namespace
+// behind it, and both collections open from the file.
+func TestRename_NameBeginsAnotherCollection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, a, ab := openColonPair(t, path, true)
+	defer func() { require.NoError(t, d.Close()) }()
+
+	require.NoError(t, a.Rename(ctx, "Z"))
+
+	check := func(t *testing.T, z, ab Collection) {
+		t.Helper()
+		recs, keys := catalogIndexRecords(t, d)
+		require.Equal(t, []string{
+			"idx:A:b:c", "idx:Z:a",
+			"idx_mk:ix:A:b:c", "idx_mk:ix:Z:a",
+			"stat_data:A:b:c", "stat_data:Z:a",
+		}, keys)
+		require.Equal(t, string(mkValMultiKey), recs["idx_mk:ix:A:b:c"])
+		require.Equal(t, string(mkValMultiKey), recs["idx_mk:ix:Z:a"])
+		require.Len(t, z.GetIndexes(), 1)
+		assertIndexedFind(t, z, "a", `{"x":1}`, 2)
+		require.Len(t, ab.GetIndexes(), 1)
+		assertIndexedFind(t, ab, "c", `{"x":1}`, 2)
+		assertCollCount(t, z, 3)
+		assertCollCount(t, ab, 3)
+	}
+	check(t, a, ab)
+
+	// The same from the file.
+	require.NoError(t, d.Close())
+	d, err := Open(ctx, path, nil)
+	require.NoError(t, err)
+	names, err := d.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"A:b", "Z"}, names)
+	z, err := d.OpenCollection(ctx, "Z")
+	require.NoError(t, err)
+	ab, err = d.OpenCollection(ctx, "A:b")
+	require.NoError(t, err)
+	check(t, z, ab)
+	require.NoError(t, d.IntegrityCheck(ctx))
+}
+
+// The other owner of the key "idx:A:b:c": collection "A" with index "b:c",
+// and no collection "A:b". Its index, sketch and multikey records move with
+// a rename and go with a drop.
+func TestRenameDrop_IndexNameWithColon(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	d, err := Open(ctx, path, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, d.Close()) }()
+	a, err := d.CreateCollection(ctx, "A")
+	require.NoError(t, err)
+	require.NoError(t, a.EnsureIndex(ctx, IndexInfo{Name: "b:c", Fields: []string{"x"}}))
+	require.NoError(t, a.Insert(ctx,
+		anyenc.MustParseJson(`{"id":1,"x":1}`),
+		anyenc.MustParseJson(`{"id":2,"x":[1,5]}`)))
+	recs, keys := catalogIndexRecords(t, d)
+	require.Equal(t, []string{"idx:A:b:c", "idx_mk:ix:A:b:c", "stat_data:A:b:c"}, keys)
+
+	require.NoError(t, a.Rename(ctx, "Z"))
+	moved, keys := catalogIndexRecords(t, d)
+	require.Equal(t, []string{"idx:Z:b:c", "idx_mk:ix:Z:b:c", "stat_data:Z:b:c"}, keys)
+	require.Equal(t, recs["idx:A:b:c"], moved["idx:Z:b:c"])
+	require.Equal(t, string(mkValMultiKey), moved["idx_mk:ix:Z:b:c"])
+	require.Equal(t, recs["stat_data:A:b:c"], moved["stat_data:Z:b:c"])
+	assertIndexedFind(t, a, "b:c", `{"x":1}`, 2)
+
+	require.NoError(t, d.Close())
+	d, err = Open(ctx, path, nil)
+	require.NoError(t, err)
+	z, err := d.OpenCollection(ctx, "Z")
+	require.NoError(t, err)
+	assertIndexedFind(t, z, "b:c", `{"x":1}`, 2)
+
+	require.NoError(t, z.Drop(ctx))
+	_, keys = catalogIndexRecords(t, d)
+	require.Empty(t, keys)
+	names, err := d.GetCollectionNames(ctx)
+	require.NoError(t, err)
+	require.Empty(t, names)
+	require.NoError(t, d.IntegrityCheck(ctx))
+	// Nothing is left behind the name: the collection and its index can be
+	// made again.
+	a, err = d.CreateCollection(ctx, "A")
+	require.NoError(t, err)
+	require.NoError(t, a.EnsureIndex(ctx, IndexInfo{Name: "b:c", Fields: []string{"x"}}))
+}
+
 func TestDb_GetCollectionNames(t *testing.T) {
 	fx := newFixture(t)
 	var collNames = []string{"c1", "c2", "c3"}
