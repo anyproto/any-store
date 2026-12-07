@@ -164,9 +164,8 @@ func (e Key) elemMatchSubField(fieldName string) (cond Filter, sub string, ok bo
 // when the Key re-keys bounds onto fieldName (elemMatchSubField), each branch
 // (including each $all element) must either guarantee sub is present on its
 // witness element or contribute no bounds on sub; when the Key re-keys no
-// bounds onto fieldName (e.g. $elemMatch mixed with $size), sound is true and
-// any conjunctive object-form $elemMatch branch that guarantees sub is present
-// still establishes presence.
+// bounds onto fieldName (e.g. $elemMatch mixed with $size), it returns
+// (false, true) in lockstep with elemMatchSubField.
 func (e Key) elemMatchPresence(fieldName string) (guaranteed, sound bool) {
 	sub, ok := e.elemMatchSubPath(fieldName)
 	if !ok {
@@ -192,7 +191,7 @@ func (e Key) elemMatchPresence(fieldName string) (guaranteed, sound bool) {
 	}
 	for _, child := range children {
 		if _, ok := objectFormElemMatch(child); !ok {
-			return elemMatchGuaranteesOnly(children, sub), true
+			return false, true
 		}
 	}
 	sound = true
@@ -219,32 +218,6 @@ func elemMatchCondPresence(cond Filter, sub string) (guaranteed, sound bool) {
 		return true, true
 	}
 	return false, len(cond.IndexBounds(sub, nil)) == 0
-}
-
-// elemMatchGuaranteesOnly checks conjunctive children of a parent-path Key that
-// emits no bounds on fieldName (elemMatchSubField is inactive): any object-form
-// $elemMatch conjunct whose condition guarantees sub is present still proves
-// the matching document carries fieldName.
-func elemMatchGuaranteesOnly(children []Filter, sub string) bool {
-	for _, child := range children {
-		if c, ok := objectFormElemMatch(child); ok {
-			if c != nil && GuaranteesPresence(c, sub) {
-				return true
-			}
-			continue
-		}
-		switch ft := child.(type) {
-		case And:
-			if elemMatchGuaranteesOnly(ft, sub) {
-				return true
-			}
-		case *And:
-			if ft != nil && elemMatchGuaranteesOnly(*ft, sub) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (e ElemMatch) String() string {

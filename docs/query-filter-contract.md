@@ -106,10 +106,11 @@ build per query and carry no such guarantee.
    hold every key the index wrote (inside an object-form `$elemMatch`, which is
    existential over elements, a `$ne` that re-keys bounds onto the sub-field is
    sound for a sparse index only when that same `$elemMatch` branch guarantees
-   the sub-field itself is present — predicates on deeper descendant sub-paths
-   do not count — with each `$all` branch judged on its own). A sparse index
-   complete for the filter answers `{"$exists":true}` by a whole-index scan.
-   One over a dotted path never provides sort order:
+   the sub-field itself is present — an `$or` or a predicate on a deeper
+   descendant sub-path does not establish presence — with each `$all` branch
+   judged on its own). A sparse index complete for the filter answers
+   `{"$exists":true}` by a whole-index scan. One over a dotted path never
+   provides sort order:
    a document fanning out through an array of objects can keep a single key
    while its sort key is a missing leaf.
 

@@ -1451,11 +1451,6 @@ func sparsePresence(f Filter, fieldName string) (guaranteed, sound bool) {
 			return false, true
 		}
 		return ft.elemMatchPresence(fieldName)
-	case *Key:
-		if ft == nil {
-			return false, true
-		}
-		return sparsePresence(*ft, fieldName)
 	case And:
 		sound = true
 		for _, sub := range ft {

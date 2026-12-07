@@ -86,10 +86,11 @@ func TestGuaranteesPresence(t *testing.T) {
 		{"two top-level elemMatch split exists and ne", `{"$and":[{"x":{"$elemMatch":{"y":{"$exists":true}}}},{"x":{"$elemMatch":{"y":{"$ne":1}}}}]}`, "x.y", false},
 		{"exists true beside parent elemMatch nin", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y":{"$nin":[1,2]}}}}`, "x.y", true},
 		{"exists true beside parent elemMatch ne mixed with size", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y":{"$ne":1}},"$size":2}}`, "x.y", true},
-		{"parent elemMatch eq mixed with size", `{"x":{"$elemMatch":{"y":1},"$size":2}}`, "x.y", true},
-		{"parent all elemMatch eq mixed with size", `{"x":{"$all":[{"$elemMatch":{"y":1}},{"$elemMatch":{"z":2}}],"$size":2}}`, "x.y", true},
+		{"parent elemMatch eq mixed with size", `{"x":{"$elemMatch":{"y":1},"$size":2}}`, "x.y", false},
+		{"parent all elemMatch eq mixed with size", `{"x":{"$all":[{"$elemMatch":{"y":1}},{"$elemMatch":{"z":2}}],"$size":2}}`, "x.y", false},
 		{"exists true beside or with elemMatch ne and bounded arm", `{"x.y":{"$exists":true},"$or":[{"x":{"$elemMatch":{"y":{"$ne":1}}}},{"x.y":2}]}`, "x.y", false},
 		{"exists true beside or with elemMatch ne and unbounded arm", `{"x.y":{"$exists":true},"$or":[{"x":{"$elemMatch":{"y":{"$ne":1}}}},{"z":2}]}`, "x.y", true},
+		{"exists true beside elemMatch or and ne on sub-field", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y":{"$ne":1},"$or":[{"y":2},{"y":{"$exists":true},"z":3}]}}}`, "x.y", false},
 		{"exists true beside elemMatch descendant eq and ne on ancestor", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y.c":2,"y":{"$ne":1}}}}`, "x.y", false},
 		{"value-form elemMatch ne on array field", `{"a":{"$elemMatch":{"$ne":1}}}`, "a", true},
 		{"value-form elemMatch ne on dotted array field", `{"x.y":{"$elemMatch":{"$ne":1}}}`, "x.y", true},
@@ -128,7 +129,6 @@ func TestGuaranteesPresence(t *testing.T) {
 
 		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: em2}, "x.y"))
 		assert.True(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: emSafe}, "x.y"))
-		assert.True(t, GuaranteesPresence(&Key{Path: []string{"x"}, Filter: emSafe}, "x.y"))
 
 		splitAll := And{em1, em2}
 		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: &splitAll}, "x.y"))
@@ -147,8 +147,9 @@ func TestGuaranteesPresence(t *testing.T) {
 		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: (*And)(nil)}, "x.y"))
 		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: nil}, "x"))
 		assert.False(t, GuaranteesPresence((*And)(nil), "x"))
-		assert.False(t, GuaranteesPresence((*Key)(nil), "x"))
 		assert.False(t, GuaranteesPresence(Key{Path: []string{"v"}, Filter: And{NewKnn([]float32{1}, 3)}}, "v"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"a"}, Filter: And{Size{Size: 1}, ElemMatch{Cond: Or{MustParseCondition(`{"b":1}`), nil}}}}, "a.b"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"a"}, Filter: And{Size{Size: 1}, ElemMatch{Cond: (*ElemMatch)(nil)}}}, "a.b"))
 	})
 }
 
