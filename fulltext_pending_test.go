@@ -373,34 +373,47 @@ func TestFtsPending_SavepointRollback(t *testing.T) {
 			require.NoError(t, outer.Commit())
 		}, map[string][]int{"before": {1}, "outer": {2}, "inner": {3}, "after": {4}, "all": {1, 2, 3, 4}}},
 	} {
-		t.Run("nested savepoints: "+tc.name, func(t *testing.T) {
-			fx := newFixture(t)
-			coll := ftsPendingColl(t, fx, "docs")
-			tx, err := fx.WriteTx(ctx)
-			require.NoError(t, err)
-			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(1, "all before")))
-			outer, err := fx.WriteTx(tx.Context())
-			require.NoError(t, err)
-			require.NoError(t, coll.Insert(outer.Context(), ftsDoc(2, "all outer")))
-			inner, err := fx.WriteTx(outer.Context())
-			require.NoError(t, err)
-			require.NoError(t, coll.Insert(inner.Context(), ftsDoc(3, "all inner")))
-			// A failed write inside the inner savepoint, over its buffer.
-			require.ErrorIs(t, coll.Insert(inner.Context(), ftsDoc(9, "all ghost"), ftsDoc(3, "dup")), ErrDocExists)
-			tc.end(t, outer, inner)
-			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(4, "all after")))
-
-			check := func(c context.Context) {
-				for search, ids := range tc.want {
-					assert.Equal(t, ids, ftsIDs(t, c, coll, search), search)
-					assert.Equal(t, len(ids), ftsDF(t, c, coll, search), search)
-				}
-				assert.Equal(t, []int{}, ftsIDs(t, c, coll, "ghost"))
+		for _, read := range []bool{false, true} {
+			name := "nested savepoints: " + tc.name
+			if read {
+				// A $text read inside the inner savepoint flushes what was
+				// buffered in it into its scope.
+				name += ", after a $text read"
 			}
-			check(tx.Context())
-			require.NoError(t, tx.Commit())
-			check(ctx)
-		})
+			t.Run(name, func(t *testing.T) {
+				fx := newFixture(t)
+				coll := ftsPendingColl(t, fx, "docs")
+				tx, err := fx.WriteTx(ctx)
+				require.NoError(t, err)
+				require.NoError(t, coll.Insert(tx.Context(), ftsDoc(1, "all before")))
+				outer, err := fx.WriteTx(tx.Context())
+				require.NoError(t, err)
+				require.NoError(t, coll.Insert(outer.Context(), ftsDoc(2, "all outer")))
+				inner, err := fx.WriteTx(outer.Context())
+				require.NoError(t, err)
+				require.NoError(t, coll.Insert(inner.Context(), ftsDoc(3, "all inner")))
+				// A failed write inside the inner savepoint, over its buffer.
+				require.ErrorIs(t, coll.Insert(inner.Context(), ftsDoc(9, "all ghost"), ftsDoc(3, "dup")), ErrDocExists)
+				if read {
+					assert.Equal(t, []int{1, 2, 3}, ftsIDs(t, inner.Context(), coll, "all"))
+					require.NoError(t, coll.Insert(inner.Context(), ftsDoc(8, "ghost")))
+					require.NoError(t, coll.DeleteId(inner.Context(), 8))
+				}
+				tc.end(t, outer, inner)
+				require.NoError(t, coll.Insert(tx.Context(), ftsDoc(4, "all after")))
+
+				check := func(c context.Context) {
+					for search, ids := range tc.want {
+						assert.Equal(t, ids, ftsIDs(t, c, coll, search), search)
+						assert.Equal(t, len(ids), ftsDF(t, c, coll, search), search)
+					}
+					assert.Equal(t, []int{}, ftsIDs(t, c, coll, "ghost"))
+				}
+				check(tx.Context())
+				require.NoError(t, tx.Commit())
+				check(ctx)
+			})
+		}
 	}
 }
 
@@ -612,7 +625,7 @@ func TestFtsPending_SchemaChangeFlushesFirst(t *testing.T) {
 	// because it was written before the savepoint.
 	t.Run("a failed rename leaves the flush in place", func(t *testing.T) {
 		fx, coll, tx, p := setup(t)
-		_, err := fx.CreateCollection(ctx2(tx), "taken")
+		_, err := fx.CreateCollection(tx.Context(), "taken")
 		require.NoError(t, err)
 		flushes := countFtsFlushes(t)
 		require.ErrorIs(t, coll.Rename(tx.Context(), "taken"), ErrCollectionExists)
@@ -713,9 +726,6 @@ func TestFtsPending_SchemaChangeFlushesFirst(t *testing.T) {
 		require.ErrorIs(t, err, ErrCollectionNotFound)
 	})
 }
-
-// ctx2 is the context of tx (for a call that reads better with it inline).
-func ctx2(tx WriteTx) context.Context { return tx.Context() }
 
 // The journal's pre-images: a posting op finds, for its chunk and document,
 // no buffered op, a buffered removal, or a buffered posting, and its undo
