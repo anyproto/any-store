@@ -1523,3 +1523,158 @@ func TestCollection_GoNilIdRefused(t *testing.T) {
 	assert.Equal(t, `{"id":1,"tag":"x"}`, doc.Value().String())
 	assertQueryCount(t, coll.Find(`{"tag":null}`), 0)
 }
+
+// An update that sets a field to a Go nil where another document holds the
+// null is refused with the unique violation, and leaves the document as it
+// was: the nil is the null the other document holds.
+func TestIndex_UniqueSparse_GoNilUpdateConflict(t *testing.T) {
+	newConflict := func(t *testing.T) anystore.Collection {
+		coll := newTagColl(t)
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":1,"tag":null}`),
+			anyenc.MustParseJson(`{"id":2,"tag":"x"}`),
+		))
+		return coll
+	}
+	assertUnchanged := func(t *testing.T, coll anystore.Collection) {
+		t.Helper()
+		doc, err := coll.FindId(ctx, 2)
+		require.NoError(t, err)
+		assert.Equal(t, `{"id":2,"tag":"x"}`, doc.Value().String())
+		assertIndexLen(t, coll.GetIndexes()[0], 2)
+		assertQueryCount(t, coll.Find(`{"tag":"x"}`), 1)
+		assertQueryCount(t, coll.Find(`{"tag":{"$type":"null"}}`), 1)
+	}
+	t.Run("UpdateId", func(t *testing.T) {
+		coll := newConflict(t)
+		_, err := coll.UpdateId(ctx, 2, setTagNil)
+		require.ErrorIs(t, err, anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+	t.Run("UpsertId", func(t *testing.T) {
+		coll := newConflict(t)
+		_, err := coll.UpsertId(ctx, 2, setTagNil)
+		require.ErrorIs(t, err, anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+	t.Run("Find Update", func(t *testing.T) {
+		coll := newConflict(t)
+		_, err := coll.Find(`{"id":2}`).Update(ctx, setTagNil)
+		require.ErrorIs(t, err, anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+	t.Run("UpdateOne", func(t *testing.T) {
+		coll := newConflict(t)
+		d := goNilDoc(2, "tag")
+		require.ErrorIs(t, coll.UpdateOne(ctx, d), anystore.ErrUniqueConstraint)
+		assert.True(t, holdsGoNil(d, "tag"), "the caller's document keeps its nil")
+		assertUnchanged(t, coll)
+	})
+	t.Run("UpsertOne", func(t *testing.T) {
+		coll := newConflict(t)
+		require.ErrorIs(t, coll.UpsertOne(ctx, goNilDoc(2, "tag")), anystore.ErrUniqueConstraint)
+		assertUnchanged(t, coll)
+	})
+}
+
+// A Go nil written in a write transaction that rolls back leaves nothing
+// behind: inside the transaction the unique sparse index holds its null, and
+// after the rollback the null is free.
+func TestIndex_UniqueSparse_GoNilRollback(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "tag", Fields: []string{"tag"}, Unique: true, Sparse: true}))
+
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(tx.Context(), goNilDoc(1, "tag")))
+	require.ErrorIs(t, coll.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"tag":null}`)), anystore.ErrUniqueConstraint)
+	assertQueryCount(t, coll.Find(`{"tag":{"$exists":true}}`), 0)
+	n, err := coll.Find(`{"tag":{"$exists":true}}`).Count(tx.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	require.NoError(t, tx.Rollback())
+
+	assertCollCount(t, coll, 0)
+	assertIndexLen(t, coll.GetIndexes()[0], 0)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2,"tag":null}`)))
+	assertIndexLen(t, coll.GetIndexes()[0], 1)
+	assertQueryCount(t, coll.Find(`{"tag":{"$exists":true}}`), 1)
+}
+
+// A Go nil array element on the path of a full-text index (a.0.text) and of
+// a vector index (a.0.vec) is null there: the write stores [null], neither
+// index finds text or a vector under it, and a ModifyFunc that puts the nil
+// over a stored null changes nothing.
+func TestIndex_GoNilOnFulltextAndVectorPath(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "c")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "text", Kind: anystore.IndexKindFulltext, Fields: []string{"a.0.text"}}))
+	require.NoError(t, coll.CreateIndex(ctx, anystore.IndexInfo{
+		Name: "emb", Kind: anystore.IndexKindVector,
+		Vector: &anystore.VectorParams{Field: "a.0.vec", Dim: 2, Metric: anystore.VectorL2},
+	}))
+	nilElem := func(id int) *anyenc.Value {
+		a := &anyenc.Arena{}
+		arr := a.NewArray()
+		arr.SetArrayItem(0, nil)
+		d := a.NewObject()
+		d.Set("id", a.NewNumberInt(id))
+		d.Set("a", arr)
+		return d
+	}
+	setElemNil := query.ModifyFunc(func(_ *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		v.Get("a").SetArrayItem(0, nil)
+		return v, true, nil
+	})
+	textIds := func() []int { return sortedIds(t, coll.Find(`{"$text":{"$search":"hello"}}`)) }
+	knnIds := func() []int {
+		return sortedIds(t, coll.Find(`{"a.0.vec":{"$knn":{"$query":[1,0],"$k":10}}}`))
+	}
+
+	d := nilElem(1)
+	require.NoError(t, coll.Insert(ctx, d))
+	assert.Nil(t, d.GetArray("a")[0], "the caller's document keeps its nil")
+	doc, err := coll.FindId(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":1,"a":[null]}`, doc.Value().String())
+
+	require.NoError(t, coll.Insert(ctx,
+		anyenc.MustParseJson(`{"id":2,"a":[{"text":"hello","vec":[1,0]}]}`),
+		anyenc.MustParseJson(`{"id":3,"a":[null]}`),
+	))
+	assert.Equal(t, []int{2}, textIds())
+	assert.Equal(t, []int{2}, knnIds())
+
+	res, err := coll.UpdateId(ctx, 3, setElemNil)
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+	res, err = coll.Find(`{"id":1}`).Update(ctx, setElemNil)
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 0}, res)
+
+	res, err = coll.UpdateId(ctx, 2, setElemNil)
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 1, Modified: 1}, res)
+	doc, err = coll.FindId(ctx, 2)
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":2,"a":[null]}`, doc.Value().String())
+	assert.Empty(t, textIds())
+	assert.Empty(t, knnIds())
+
+	res, err = coll.UpsertId(ctx, 4, query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+		arr := a.NewArray()
+		arr.SetArrayItem(0, nil)
+		v.Set("a", arr)
+		return v, true, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, anystore.ModifyResult{Matched: 0, Modified: 1}, res)
+	require.NoError(t, coll.UpsertOne(ctx, nilElem(5)))
+	require.NoError(t, coll.UpdateOne(ctx, nilElem(5)))
+	assert.Empty(t, textIds())
+	assert.Empty(t, knnIds())
+	assertCollCount(t, coll, 5)
+}
