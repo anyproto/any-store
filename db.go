@@ -627,7 +627,11 @@ func indexKeyPrefix(collName string) string {
 // CreateIndex and EnsureIndex alike and whatever the definition, since the
 // record's index is the other collection's. The scan of collection "A"'s
 // prefix "idx:A:" also meets the records of "A:b"; getIndexInfos takes a
-// record only under the key its own name derives. Rejecting ":" would also strand pre-validation
+// record only under the key its own name derives, and it is the one reader
+// of that prefix: Drop and Rename delete and move the records of the indexes
+// it lists, by their derived keys. A rename is the other way to arrive at
+// such a pair, and renameCollection refuses the new name the same way
+// registerIndex does. Rejecting ":" would also strand pre-validation
 // files whose collection names legally contain it.
 // maxNameLen caps collection and index names. Derived namespace names embed
 // both plus a family prefix/suffix (widest: fts "ftx:"+coll+":"+index+":vocab",
@@ -2626,59 +2630,31 @@ func (db *db) moveOptionalRecord(tx *btree.WriteTx, from, to []byte) error {
 	return tx.Put(db.systemNS, to, val)
 }
 
-// removeCollection removes collection metadata from the system namespace
-func (db *db) removeCollection(tx *btree.WriteTx, collName string) error {
+// removeCollection removes collection metadata from the system namespace:
+// the collection's key and config, and the idx:, stat_data: and idx_mk:
+// records of the indexes in infos. infos is what getIndexInfos returned for
+// collName in this transaction, the list Drop deletes the index namespaces
+// from: the records and the namespaces that go are those of one set of
+// indexes, the collection's own. The key prefix "idx:<coll>:" is not that
+// set, it also holds the records of a collection named "<coll>:..." (see
+// validateCollectionName).
+func (db *db) removeCollection(tx *btree.WriteTx, collName string, infos []IndexInfo) error {
 	tx.MarkSchemaChanged()
 	// Remove collection key
 	if err := tx.Delete(db.systemNS, collKey(collName)); err != nil {
 		return err
 	}
-	// Remove all index keys for this collection
-	prefix := indexKeyPrefix(collName)
-	cursor := tx.NewCursor(db.systemNS)
-	defer cursor.Close()
-	// A Seek error is a read failure, not a collection without indexes (a
-	// prefix nothing matches leaves the cursor on the next key, or invalid
-	// past the last one, with a nil error).
-	if err := cursor.Seek([]byte(prefix)); err != nil {
-		return err
-	}
-	var keysToDelete [][]byte
-	var idxNames []string
-	var p anyenc.Parser
-	for cursor.Valid() {
-		key, err := cursor.Key()
-		if err != nil {
+	for _, info := range infos {
+		if err := tx.Delete(db.systemNS, indexKey(collName, info.Name)); err != nil {
 			return err
 		}
-		if !strings.HasPrefix(string(key), prefix) {
-			break
-		}
-		keysToDelete = append(keysToDelete, append([]byte(nil), key...))
-		val, err := cursor.Value()
-		if err != nil {
+		// The per-index sketch and multikey records too. The sketch is keyed
+		// by collection name; the multikey flag is keyed by the namespace
+		// name.
+		if err := db.deleteOptionalRecord(tx, sketchKey(collName, info.Name)); err != nil {
 			return err
 		}
-		if v, err := p.Parse(val); err == nil {
-			idxNames = append(idxNames, v.GetString("name"))
-		}
-		if err := cursor.Next(); err != nil {
-			return err
-		}
-	}
-	for _, key := range keysToDelete {
-		if err := tx.Delete(db.systemNS, key); err != nil {
-			return err
-		}
-	}
-	// Remove the per-index sketch and multikey records too. The sketch is
-	// keyed by collection name; the multikey flag is keyed by the namespace
-	// name.
-	for _, name := range idxNames {
-		if err := db.deleteOptionalRecord(tx, sketchKey(collName, name)); err != nil {
-			return err
-		}
-		if err := db.deleteOptionalRecord(tx, multikeyKey(indexNsName(collName, name))); err != nil {
+		if err := db.deleteOptionalRecord(tx, multikeyKey(indexNsName(collName, info.Name))); err != nil {
 			return err
 		}
 	}
@@ -2704,14 +2680,68 @@ func (db *db) renameCollection(tx *btree.WriteTx, oldName, newName string) error
 	} else if !errors.Is(err, btree.ErrKeyNotFound) {
 		return err
 	}
-	tx.MarkSchemaChanged()
 
 	// Enumerate the on-disk index metadata BEFORE the idx: keys move (the
-	// same source Drop uses, for the same reason).
+	// same source Drop uses, for the same reason). The namespaces renamed and
+	// the records moved below are those of this one list: the collection's
+	// own indexes, not every record under the key prefix "idx:<oldName>:".
 	infos, err := db.getIndexInfos(&tx.ReadTx, oldName)
 	if err != nil {
 		return err
 	}
+	// Refuse, before anything is renamed, a new name under which the catalog
+	// key of one of the indexes is taken: idx:<newName>:<index> is also the
+	// key of an index of a collection whose name continues newName past a
+	// ":", or begins it up to one (see validateCollectionName). registerIndex
+	// refuses to create such a pair; a rename must not build one by writing
+	// over the other collection's record. The namespace renames below do not
+	// catch it when the two indexes are of different kinds ("ix:", "ftx:",
+	// "vix:"). The key can also hold another index of this same collection,
+	// when one name continues the other past a ":" ("A" with indexes "c" and
+	// "b:c" renamed to "A:b": "c" would move to the key "b:c" leaves). That
+	// is refused too: the moves below are not ordered to free a key before
+	// it is written, and in the wrong order an index's record would be lost.
+	// The index's stat_data: and idx_mk: targets are read too. They derive
+	// from the same "<coll>:<index>" string as its idx: key, and a healthy
+	// file holds them only beside their idx: record, so one found where the
+	// idx: key is free is left from damage: it is refused, not written over
+	// or adopted (a stale "scalar" multikey flag would make tight seeks drop
+	// documents). For the same reason a side target is a record of one of the
+	// collection's own indexes only when its idx: target is, which the first
+	// check refuses.
+	for _, info := range infos {
+		key := indexKey(newName, info.Name)
+		for _, own := range infos {
+			if string(key) == string(indexKey(oldName, own.Name)) {
+				return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q holds the collection's own index %q, which the rename would move to %q: %w",
+					oldName, newName, info.Name, key, own.Name, indexKey(newName, own.Name), btree.ErrNamespaceExists)
+			}
+		}
+		existing, gerr := tx.AppendValue(db.systemNS, key, nil)
+		if gerr == nil {
+			var p anyenc.Parser
+			if v, perr := p.Parse(existing); perr == nil {
+				return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q holds index %q of another collection: %w",
+					oldName, newName, info.Name, key, v.GetString("name"), btree.ErrNamespaceExists)
+			}
+			return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q is taken: %w",
+				oldName, newName, info.Name, key, btree.ErrNamespaceExists)
+		}
+		if !errors.Is(gerr, btree.ErrKeyNotFound) {
+			return gerr
+		}
+		for _, side := range [][]byte{sketchKey(newName, info.Name), multikeyKey(indexNsName(newName, info.Name))} {
+			taken, herr := tx.Has(db.systemNS, side)
+			if herr != nil {
+				return herr
+			}
+			if taken {
+				return fmt.Errorf("any-store: rename %q -> %q: index %q: the catalog key %q is taken: %w",
+					oldName, newName, info.Name, side, btree.ErrNamespaceExists)
+			}
+		}
+	}
+	tx.MarkSchemaChanged()
 
 	// Data namespace: hard error if missing — "renaming" only the metadata of
 	// a contents-less collection would recreate the pre-fix half-rename breakage.
@@ -2779,53 +2809,18 @@ func (db *db) renameCollection(tx *btree.WriteTx, oldName, newName string) error
 		return err
 	}
 
-	// Rename index keys. A Seek error is a real read failure (an empty or
-	// non-matching prefix leaves the cursor invalid with a nil error) — it
-	// must fail the rename, or the tx would commit with the namespaces
-	// renamed but the idx:/stat_data:/idx_mk: records left under the old name.
-	oldPrefix := indexKeyPrefix(oldName)
-	cursor := tx.NewCursor(db.systemNS)
-	defer cursor.Close()
-	if err := cursor.Seek([]byte(oldPrefix)); err != nil {
-		return err
-	}
-	type kv struct {
-		oldKey []byte
-		name   string
-		val    []byte
-	}
-	var entries []kv
-	var p anyenc.Parser
-	for cursor.Valid() {
-		key, err := cursor.Key()
+	// Move the index records. Each is read under the key getIndexInfos found
+	// it at, in this transaction: an absent one is an error, not skipped.
+	for _, info := range infos {
+		oldKey := indexKey(oldName, info.Name)
+		val, err := tx.AppendValue(db.systemNS, oldKey, nil)
 		if err != nil {
 			return err
 		}
-		if !strings.HasPrefix(string(key), oldPrefix) {
-			break
-		}
-		val, err := cursor.Value()
-		if err != nil {
+		if err = tx.Delete(db.systemNS, oldKey); err != nil {
 			return err
 		}
-		v, err := p.Parse(val)
-		if err != nil {
-			return err
-		}
-		entries = append(entries, kv{
-			oldKey: append([]byte(nil), key...),
-			name:   v.GetString("name"),
-			val:    append([]byte(nil), val...),
-		})
-		if err := cursor.Next(); err != nil {
-			return err
-		}
-	}
-	for _, e := range entries {
-		if err := tx.Delete(db.systemNS, e.oldKey); err != nil {
-			return err
-		}
-		if err := tx.Put(db.systemNS, indexKey(newName, e.name), e.val); err != nil {
+		if err = tx.Put(db.systemNS, indexKey(newName, info.Name), val); err != nil {
 			return err
 		}
 		// The per-index sketch and multikey records derive from the collection
@@ -2833,10 +2828,10 @@ func (db *db) renameCollection(tx *btree.WriteTx, oldName, newName string) error
 		// rename back resurrect a stale record — for the multikey flag that
 		// means tight seeks against an index that has since seen arrays,
 		// i.e. silently dropped docs. Moved (delete+put), never copied.
-		if err := db.moveOptionalRecord(tx, sketchKey(oldName, e.name), sketchKey(newName, e.name)); err != nil {
+		if err = db.moveOptionalRecord(tx, sketchKey(oldName, info.Name), sketchKey(newName, info.Name)); err != nil {
 			return err
 		}
-		if err := db.moveOptionalRecord(tx, multikeyKey(indexNsName(oldName, e.name)), multikeyKey(indexNsName(newName, e.name))); err != nil {
+		if err = db.moveOptionalRecord(tx, multikeyKey(indexNsName(oldName, info.Name)), multikeyKey(indexNsName(newName, info.Name))); err != nil {
 			return err
 		}
 	}
