@@ -9,7 +9,6 @@ import (
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
-	"github.com/anyproto/any-store/v2/syncpool"
 )
 
 type Modifier interface {
@@ -438,12 +437,11 @@ func (m modifierPull) Modify(a *anyenc.Arena, v *anyenc.Value) (result *anyenc.V
 			return value, nil
 		}
 		if m.filter != nil {
-			var scratch syncpool.DocBuffer
 			modified = removeElements(arrayOfValues, value, func(el *anyenc.Value) bool {
 				if m.objectForm && el.Type() != anyenc.TypeObject {
 					return false
 				}
-				return m.filter.Ok(el, &scratch)
+				return m.filter.Ok(el, nil)
 			})
 		} else {
 			modified = removeElements(arrayOfValues, value, func(el *anyenc.Value) bool {

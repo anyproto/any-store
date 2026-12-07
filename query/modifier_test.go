@@ -330,6 +330,9 @@ func TestModifierRename_Modify(t *testing.T) {
 			{`{"$rename":{"a.b":"a"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a.b: "a" (at $rename.a.b)`},
 			{`{"$rename":{"a":"a.b"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a: "a.b" (at $rename.a)`},
 			{`{"$rename":{"a":"a.0"}}`, `{}`, `parse modifier: the source and target field for $rename must not be on the same path: a: "a.0" (at $rename.a)`},
+			{`{"$rename":{"a":"b","b":"a"}}`, `{}`, `parse modifier: conflicting $rename paths (at $rename.b)`},
+			{`{"$rename":{"a":"c","b":"c.d"}}`, `{}`, `parse modifier: conflicting $rename paths (at $rename.b)`},
+			{`{"$rename":{"a":"x","a.b":"y"}}`, `{}`, `parse modifier: conflicting $rename paths (at $rename.a.b)`},
 		}...)
 	})
 	t.Run("error leaves document unchanged", func(t *testing.T) {
@@ -619,6 +622,21 @@ func TestModifierPull_Modify(t *testing.T) {
 				`{"$pull":{"arr":{"$not":{"$gt":5}}}}`,
 				`{"arr":[]}`,
 				`parse modifier: operator $not is not valid at the top level (at $pull.arr.$not)`,
+			},
+			{
+				`{"$pull":{"users":{"role":{"$nin":[{"$regex":"^admin"}]}}}}`,
+				`{"users":[{"role":"admin"}]}`,
+				`parse modifier: cannot nest $ under $nin (at $pull.users.role.$nin.0)`,
+			},
+			{
+				`{"$pull":{"a":{"tags":{"$not":{"$size":-1}}}}}`,
+				`{"a":[{"tags":["x"]}]}`,
+				`parse modifier: $size must be a non-negative integer (at $pull.a.tags.$not.$size)`,
+			},
+			{
+				`{"$pull":{"a":{"tags":{"$size":1.5}}}}`,
+				`{"a":[{"tags":["x"]}]}`,
+				`parse modifier: $size must be an integer (at $pull.a.tags.$size)`,
 			},
 		}...)
 	})

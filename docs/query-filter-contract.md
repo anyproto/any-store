@@ -356,20 +356,20 @@ build per query and carry no such guarantee.
     index that adds at most 1,500,000 padding nulls): `items.+0` and `items.-0`
     are names, refused on arrays by `$set`, `$inc`, `$push`, `$addToSet`,
     `$pull`, `$pullAll`, `$pop` and `$rename`'s source, and skipped by `$unset`.
-    `$rename` rejects equal or prefix-overlapping source and destination paths
-    at parse time, and refuses any existing array element on its source or
-    destination path, leaving the source field intact when the destination is
-    refused. An object operand to `$pull` is a condition, as in MongoDB: when
-    its first key is a field-level operator other than `$not` (`$gt`, `$in`,
-    `$eq`, `$elemMatch`, …) it is evaluated against each element as a value
-    predicate; otherwise (a field name, `{}`, or `$and`/`$or`/`$nor`) it is
-    evaluated as a document condition against each object element (non-object
-    elements do not match, `$not` at the top level is rejected, `$text` and
-    `$knn` are rejected anywhere inside, and `$`-prefixed keys inside field
-    values are parsed as operators rather than literal field names; use
-    `$pullAll` for key-order-insensitive whole-object removal or `$eq` for
-    byte-exact whole-object equality). Non-object `$pull` operands and
-    `$pullAll` elements compare by whole-value equality (`anyencutil.Equal`).
+    `$rename` rejects equal, prefix-overlapping, or pairwise-conflicting source
+    and destination paths at parse time, and refuses any existing array element
+    on its destination path or on a source path whose full field exists,
+    leaving the source field intact when the destination is refused. An object
+    operand to `$pull` is a condition, as in MongoDB: when its first key is a
+    field-level operator other than `$not` (`$gt`, `$in`, `$eq`, `$elemMatch`,
+    …) it is evaluated against each element as a value predicate; otherwise (a
+    field name, `{}`, or `$and`/`$or`/`$nor`) it is evaluated as a document
+    condition against each object element (non-object elements do not match,
+    `$not` at the top level is rejected, `$text` and `$knn` are rejected in any
+    predicate position, and `$`-prefixed keys inside field values are parsed as
+    operators rather than literal field names; use `$pullAll` for
+    key-order-insensitive whole-element removal). Non-object `$pull` operands
+    and `$pullAll` elements compare by whole-value equality (`anyencutil.Equal`).
     `$pop` requires an exact `1` or `-1` (non-integer floats are rejected), and
     an `$inc` that leaves the number as it was reports no change.
     An array operator

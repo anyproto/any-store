@@ -112,10 +112,22 @@ func TestParseError(t *testing.T) {
 			wantReason: "$in must be an array",
 		},
 		{
+			name: "$in element starting with $",
+			json: `{"a":{"$in":[{"$regex":"^x"}]}}`,
+			wantPath: "a.$in.0", wantOp: "$in",
+			wantReason: "cannot nest $ under $in",
+		},
+		{
 			name: "$nin operand not an array",
 			json: `{"a":{"$nin":1}}`,
 			wantPath: "a.$nin", wantOp: "$nin",
 			wantReason: "$nin must be an array",
+		},
+		{
+			name: "$nin element starting with $",
+			json: `{"a":{"$nin":[1,{"$regex":"^x"}]}}`,
+			wantPath: "a.$nin.1", wantOp: "$nin",
+			wantReason: "cannot nest $ under $nin",
 		},
 		{
 			name: "$all operand not an array",
@@ -187,6 +199,18 @@ func TestParseError(t *testing.T) {
 			json: `{"a":{"$size":"x"}}`,
 			wantPath: "a.$size", wantOp: "$size",
 			wantReason: "$size must be an integer",
+		},
+		{
+			name: "$size operand fractional",
+			json: `{"a":{"$size":1.5}}`,
+			wantPath: "a.$size", wantOp: "$size",
+			wantReason: "$size must be an integer",
+		},
+		{
+			name: "$size operand negative",
+			json: `{"a":{"$size":-1}}`,
+			wantPath: "a.$size", wantOp: "$size",
+			wantReason: "$size must be a non-negative integer",
 		},
 		{
 			name: "$type out of range",

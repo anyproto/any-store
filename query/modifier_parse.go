@@ -220,6 +220,21 @@ func parseMod(op string, v *anyenc.Value, create func(key []byte, val *anyenc.Va
 			err = atPath(err, string(key))
 			return
 		}
+		if curRen, isRen := mod.(modifierRename); isRen {
+			for _, prev := range root {
+				prevRen := prev.(modifierRename)
+				if pathsOverlap(curRen.fieldPath, prevRen.fieldPath) ||
+					pathsOverlap(curRen.fieldPath, prevRen.val) ||
+					pathsOverlap(curRen.val, prevRen.fieldPath) ||
+					pathsOverlap(curRen.val, prevRen.val) {
+					err = atPath(&ParseError{
+						Op:     "$rename",
+						Reason: "conflicting $rename paths",
+					}, string(key))
+					return
+				}
+			}
+		}
 		root = append(root, mod)
 	})
 	return
@@ -250,6 +265,10 @@ func newIncModifier(key []byte, v *anyenc.Value) (Modifier, error) {
 
 func hasPathPrefix(path, prefix []string) bool {
 	return len(prefix) <= len(path) && slices.Equal(path[:len(prefix)], prefix)
+}
+
+func pathsOverlap(a, b []string) bool {
+	return hasPathPrefix(a, b) || hasPathPrefix(b, a)
 }
 
 func newRenameModifier(key []byte, v *anyenc.Value) (Modifier, error) {
