@@ -2,6 +2,7 @@ package test
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"testing"
 
@@ -1142,6 +1143,108 @@ func TestIndex_UniqueSparse_CompoundNullComponent(t *testing.T) {
 
 			assertIndexLen(t, coll.GetIndexes()[0], 3)
 			assertCollCount(t, coll, 7)
+		})
+	}
+}
+
+func TestIndex_Sparse_ElemMatchNePresence(t *testing.T) {
+	for _, idxFields := range [][]string{{"a.b"}, {"-a.b"}, {"a.b", "a.e"}, {"k", "a.b"}} {
+		t.Run(fmt.Sprint(idxFields), func(t *testing.T) {
+			fx := newFixture(t)
+			coll, err := fx.CreateCollection(ctx, "indexed")
+			require.NoError(t, err)
+			oracle, err := fx.CreateCollection(ctx, "oracle")
+			require.NoError(t, err)
+
+			insertBoth := func(raw string) {
+				doc := anyenc.MustParseJson(raw)
+				require.NoError(t, coll.Insert(ctx, doc))
+				require.NoError(t, oracle.Insert(ctx, doc))
+			}
+
+			// Filler docs missing "a.b" and "a.e" so the sparse index stays
+			// small and wins CBO whenever GuaranteesPresence permits it.
+			for i := 0; i < 60; i++ {
+				insertBoth(fmt.Sprintf(`{"id":"f_%02d","k":1,"x":%d}`, i, i))
+			}
+			// Match set and non-match set deliberately have different sizes so
+			// Count cannot agree by coincidence; "a.e" shares array "a" with
+			// "a.b" and is missing on element 1 of d1/d2 so {"a.b", "a.e"}
+			// omits element 1's all-missing key too, while d0 lacks "a.b" in
+			// every element so {"k", "a.b"} omits d0 completely.
+			insertBoth(`{"id":"d0","k":1,"a":[{"c":2}]}`)
+			insertBoth(`{"id":"d1","k":1,"a":[{"b":1,"e":1},{"c":2}]}`)
+			insertBoth(`{"id":"d2","k":1,"a":[{"b":1,"e":1},{"d":3}]}`)
+			insertBoth(`{"id":"d3","k":1,"a":[{"b":1,"e":1}]}`)
+			insertBoth(`{"id":"d4","k":1,"a":[{"b":2,"e":1},{"c":2}]}`)
+
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{
+				Name:   "idx_sparse",
+				Fields: idxFields,
+				Sparse: true,
+			}))
+
+			collectIDs := func(c anystore.Collection, q string) []string {
+				it, err := c.Find(q).Iter(ctx)
+				require.NoError(t, err)
+				defer func() { _ = it.Close() }()
+				var ids []string
+				for it.Next() {
+					d, err := it.Doc()
+					require.NoError(t, err)
+					ids = append(ids, d.Value().GetString("id"))
+				}
+				require.NoError(t, it.Err())
+				slices.Sort(ids)
+				return ids
+			}
+
+			// Unsound for sparse index: $ne inside $elemMatch is satisfied by
+			// an element missing "b" (and "e"), which the sparse index omits.
+			for _, tc := range []struct {
+				q    string
+				want []string
+			}{
+				{`{"k":1,"a.b":{"$exists":true},"a.e":{"$exists":true},"a":{"$elemMatch":{"b":{"$ne":1}}}}`, []string{"d1", "d2", "d4"}},
+				{`{"k":1,"a.e":{"$exists":true},"a":{"$all":[{"$elemMatch":{"b":{"$exists":true}}},{"$elemMatch":{"b":{"$ne":1}}}]}}`, []string{"d1", "d2", "d4"}},
+				{`{"k":1,"a":{"$elemMatch":{"b":{"$ne":1}}}}`, []string{"d0", "d1", "d2", "d4"}},
+			} {
+				explain, err := coll.Find(tc.q).Explain(ctx)
+				require.NoError(t, err)
+				assert.NotContains(t, explain.Sql, "idx_sparse", "must not use sparse index for %s: %s", tc.q, explain.Sql)
+
+				want := collectIDs(oracle, tc.q)
+				require.Equal(t, tc.want, want, tc.q)
+				assert.Equal(t, want, collectIDs(coll, tc.q), tc.q)
+
+				wantCnt, err := oracle.Find(tc.q).Count(ctx)
+				require.NoError(t, err)
+				gotCnt, err := coll.Find(tc.q).Count(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, wantCnt, gotCnt, tc.q)
+			}
+
+			// Sound for sparse index: the same $elemMatch branch guarantees "b"
+			// is present on the witness element, so the sparse index holds a
+			// key with b != 1 for every matching document ("d4" only).
+			for _, q := range []string{
+				`{"k":1,"a.e":{"$exists":true},"a":{"$elemMatch":{"b":{"$exists":true,"$ne":1}}}}`,
+				`{"k":1,"a.e":{"$exists":true},"a":{"$all":[{"$elemMatch":{"c":2}},{"$elemMatch":{"b":{"$exists":true,"$ne":1}}}]}}`,
+			} {
+				explain, err := coll.Find(q).Explain(ctx)
+				require.NoError(t, err)
+				assert.Contains(t, explain.Sql, "idx_sparse", "sparse index must remain eligible for %s: %s", q, explain.Sql)
+
+				want := collectIDs(oracle, q)
+				require.Equal(t, []string{"d4"}, want)
+				assert.Equal(t, want, collectIDs(coll, q), q)
+
+				wantCnt, err := oracle.Find(q).Count(ctx)
+				require.NoError(t, err)
+				gotCnt, err := coll.Find(q).Count(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, wantCnt, gotCnt, q)
+			}
 		})
 	}
 }

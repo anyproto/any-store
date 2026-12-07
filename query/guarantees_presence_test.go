@@ -71,6 +71,28 @@ func TestGuaranteesPresence(t *testing.T) {
 		{"range beside parent elemMatch", `{"x.y":{"$gt":0},"x":{"$elemMatch":{"y":{"$gt":1}}}}`, "x.y", true},
 		{"parent elemMatch alone", `{"x":{"$elemMatch":{"y":{"$gt":1}}}}`, "x.y", true},
 		{"parent elemMatch on null", `{"x":{"$elemMatch":{"y":null}}}`, "x.y", false},
+		// Object-form $elemMatch is existential over elements: $ne inside one
+		// branch is sound for a sparse index only when that same element's
+		// condition guarantees the sub-field is present, and each $all branch
+		// is judged on its own.
+		{"exists true beside parent elemMatch ne", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y":{"$ne":1}}}}`, "x.y", false},
+		{"parent elemMatch ne alone", `{"x":{"$elemMatch":{"y":{"$ne":1}}}}`, "x.y", false},
+		{"parent elemMatch exists true and ne same element", `{"x":{"$elemMatch":{"y":{"$exists":true,"$ne":1}}}}`, "x.y", true},
+		{"parent elemMatch and-wrapped exists true and ne", `{"x":{"$elemMatch":{"$and":[{"y":{"$exists":true}},{"y":{"$ne":1}}]}}}`, "x.y", true},
+		{"parent elemMatch type and ne same element", `{"x":{"$elemMatch":{"y":{"$type":"number","$ne":1}}}}`, "x.y", true},
+		{"parent elemMatch ne null", `{"x":{"$elemMatch":{"y":{"$ne":null}}}}`, "x.y", true},
+		{"parent all elemMatch split exists and ne", `{"x":{"$all":[{"$elemMatch":{"y":{"$exists":true}}},{"$elemMatch":{"y":{"$ne":1}}}]}}`, "x.y", false},
+		{"parent all elemMatch unbound branch plus present ne branch", `{"x":{"$all":[{"$elemMatch":{"z":2}},{"$elemMatch":{"y":{"$exists":true,"$ne":1}}}]}}`, "x.y", true},
+		{"two top-level elemMatch split exists and ne", `{"$and":[{"x":{"$elemMatch":{"y":{"$exists":true}}}},{"x":{"$elemMatch":{"y":{"$ne":1}}}}]}`, "x.y", false},
+		{"exists true beside parent elemMatch nin", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y":{"$nin":[1,2]}}}}`, "x.y", true},
+		{"exists true beside parent elemMatch ne mixed with size", `{"x.y":{"$exists":true},"x":{"$elemMatch":{"y":{"$ne":1}},"$size":2}}`, "x.y", true},
+		{"parent elemMatch eq mixed with size", `{"x":{"$elemMatch":{"y":1},"$size":2}}`, "x.y", true},
+		{"parent all elemMatch eq mixed with size", `{"x":{"$all":[{"$elemMatch":{"y":1}},{"$elemMatch":{"z":2}}],"$size":2}}`, "x.y", true},
+		{"value-form elemMatch ne on array field", `{"a":{"$elemMatch":{"$ne":1}}}`, "a", true},
+		{"value-form elemMatch ne on dotted array field", `{"x.y":{"$elemMatch":{"$ne":1}}}`, "x.y", true},
+		{"object-form elemMatch ne on parent array field itself", `{"a":{"$elemMatch":{"b":{"$ne":1}}}}`, "a", true},
+		{"nested elemMatch split exists and ne", `{"a":{"$elemMatch":{"b.c":{"$exists":true},"b":{"$elemMatch":{"c":{"$ne":1}}}}}}`, "a.b.c", false},
+		{"nested elemMatch inner exists and ne", `{"a":{"$elemMatch":{"b":{"$elemMatch":{"c":{"$exists":true,"$ne":1}}}}}}`, "a.b.c", true},
 
 		// OR is not a conjunction — presence cannot be guaranteed.
 		{"or", `{"$or":[{"a":1},{"b":2}]}`, "a", false},
@@ -81,6 +103,31 @@ func TestGuaranteesPresence(t *testing.T) {
 			assert.Equal(t, tc.want, GuaranteesPresence(f, tc.field))
 		})
 	}
+
+	t.Run("programmatic pointers and nil guards", func(t *testing.T) {
+		em1 := &ElemMatch{Cond: MustParseCondition(`{"y":{"$exists":true}}`)}
+		em2 := &ElemMatch{Cond: MustParseCondition(`{"y":{"$ne":1}}`)}
+		emSafe := &ElemMatch{Cond: MustParseCondition(`{"y":{"$exists":true,"$ne":1}}`)}
+
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: em2}, "x.y"))
+		assert.True(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: emSafe}, "x.y"))
+		assert.True(t, GuaranteesPresence(&Key{Path: []string{"x"}, Filter: emSafe}, "x.y"))
+
+		splitAll := And{em1, em2}
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: &splitAll}, "x.y"))
+
+		safeAll := And{&ElemMatch{Cond: MustParseCondition(`{"z":2}`)}, emSafe}
+		assert.True(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: &safeAll}, "x.y"))
+
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: ElemMatch{}}, "x.y"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: &ElemMatch{}}, "x.y"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: (*ElemMatch)(nil)}, "x.y"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: (*And)(nil)}, "x.y"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"x"}, Filter: nil}, "x"))
+		assert.False(t, GuaranteesPresence((*And)(nil), "x"))
+		assert.False(t, GuaranteesPresence((*Key)(nil), "x"))
+		assert.False(t, GuaranteesPresence(Key{Path: []string{"v"}, Filter: And{NewKnn([]float32{1}, 3)}}, "v"))
+	})
 }
 
 func TestPathIsParent(t *testing.T) {
