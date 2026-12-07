@@ -2200,35 +2200,42 @@ func (db *db) persistAllDirtySketches(tx *btree.WriteTx, t *commonTx) error {
 	return nil
 }
 
-// flushAmbientFtsPending flushes buffered full-text postings into the write
-// tx carried by ctx, if any — so a $text READ inside that tx sees the tx's
-// own uncommitted writes, matching the flush newSavepointTx already performs
-// for the write verbs. A no-op outside an ambient write tx: nothing is
-// buffered at the start of a fresh write tx (resetAllFtsPending), and a
-// read-only ambient tx cannot have buffered anything. The flush is atomic
-// (flushFtsPendingAtomic): a read that fails in it leaves the transaction
-// as it was.
+// flushFtsPendingFor flushes the buffered full-text postings before a read
+// of the full-text trees through tx, when tx is the open write
+// transaction: the read then sees the transaction's own writes, and sees
+// them whole — the docmap, the docinfo and the counters are written as a
+// document is, the postings and the df counts only by a flush, so a read
+// between the two would pair the new document count with the old postings.
+// A no-op for a read transaction: nothing of it is buffered.
+//
+// Called by every such read as it starts reading: the planner's statistics
+// (compilePlan), the search and the probe as the iterator first moves
+// (detectFtsQuery), Collection.Stats. FTS5 needs no flush for this — a
+// query reads the pending hash as one more segment (fts5_index.c
+// fts5MultiIterNew, fts5SegIterHashInit) — and gives the same view: a
+// statement prepared before a write and stepped after it sees the write.
+// Here the readers of the postings and the vocabulary (the search, the
+// prefix walks, the prober, the plan statistics, the index statistics)
+// read the B-tree alone, and the buffer is flushed under them instead.
+//
+// The transaction is taken from tx, not from the context of the call: a
+// context derived from the transaction's and cancelled since carries the
+// transaction no longer (ctxWriteTx), and the flush would be skipped
+// without a word.
+//
+// The flush is atomic (flushFtsPendingAtomic): a read that fails in it
+// leaves the transaction as it was.
 // Caveat (documented, same class as iterate-while-mutate being undefined):
-// the flush WRITES into the ambient tx, so a $text read performed while an
+// the flush WRITES the full-text trees of the transaction, so a $text read
+// started — an iterator's first Next included — while another $text
 // iterator on the same tx is mid-iteration restructures pages under that
 // iterator's cursors — collect results before issuing in-tx $text reads.
-func (db *db) flushAmbientFtsPending(ctx context.Context) error {
-	wtx, ok := db.ambientWriteTx(ctx)
-	if !ok {
+func (db *db) flushFtsPendingFor(tx *btree.ReadTx) error {
+	ct, ok := tx.Aux().(*commonTx)
+	if !ok || ct.writeTx == nil || &ct.writeTx.ReadTx != tx {
 		return nil
 	}
-	return db.flushFtsPendingAtomic(wtx.btreeWriteTx())
-}
-
-// ambientWriteTx extracts a usable write tx carried by ctx: present, not
-// done, and belonging to this db instance. For a caller inside a call on
-// the transaction.
-func (db *db) ambientWriteTx(ctx context.Context) (WriteTx, bool) {
-	wtx, _, err := db.ctxWriteTx(ctx)
-	if err != nil || wtx == nil || db.usable(wtx) != nil {
-		return nil, false
-	}
-	return wtx, true
+	return db.flushFtsPendingAtomic(ct.writeTx)
 }
 
 // flushAllFtsPending flushes the full-text write-back buffers of the

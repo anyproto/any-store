@@ -1237,10 +1237,19 @@ func (q *collQuery) detectFtsQuery(s *collSchema) (*qplanner.FtsQuerySpec, query
 		Ordered:    true, // searchCandidates returns score-descending
 		NeedScores: true, // compilePlan sets this from planOpts (Iter only)
 		// fx is of the version resolved for the transaction the plan runs in.
+		// Search and Probe run as the iterator first moves, before any of
+		// its cursors opens: what the transaction buffered since the plan
+		// was compiled is flushed first (flushFtsPendingFor).
 		Search: func(tx *btree.ReadTx) (qplanner.FtsCandidateStream, error) {
+			if err := fx.c.db.flushFtsPendingFor(tx); err != nil {
+				return nil, err
+			}
 			return fx.searchCandidates(tx, text)
 		},
 		Probe: func(tx *btree.ReadTx) (qplanner.FtsProber, error) {
+			if err := fx.c.db.flushFtsPendingFor(tx); err != nil {
+				return nil, err
+			}
 			return fx.newFtsProber(tx, text)
 		},
 		StatsFn: func(tx *btree.ReadTx) (qplanner.FtsPlanStats, error) {

@@ -192,6 +192,9 @@ type FtsIndexStats struct {
 // It performs a full scan of the collection and is therefore O(documents +
 // index entries); it is intended for diagnostics, not hot paths. All figures
 // are read within a single read transaction and are mutually consistent.
+// Called with the context of a write transaction it reports that
+// transaction's state; the postings the transaction has buffered for the
+// collection's full-text indexes are written into it first.
 func (c *collection) Stats(ctx context.Context) (stats CollectionStats, err error) {
 	if err = c.alive(); err != nil {
 		return
@@ -203,6 +206,13 @@ func (c *collection) Stats(ctx context.Context) (stats CollectionStats, err erro
 		s, rErr := c.resolve(tx)
 		if rErr != nil {
 			return rErr
+		}
+		// Inside a write transaction the full-text counters are ahead of
+		// the postings and the vocabulary until the buffer is flushed.
+		if len(s.ftsIndexes) > 0 {
+			if rErr = c.db.flushFtsPendingFor(tx); rErr != nil {
+				return rErr
+			}
 		}
 		stats.Name = s.name
 		indexes, vindexes, ftsindexes := s.indexes, s.vindexes, s.ftsIndexes

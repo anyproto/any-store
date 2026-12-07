@@ -1144,3 +1144,109 @@ func TestFtsPending_Differential(t *testing.T) {
 		})
 	}
 }
+
+// A $text iterator runs its search when it first moves, not when it is
+// made. The buffer was flushed for it as it was made only: a document the
+// transaction wrote in between had its counters in the B-tree and its
+// postings in the buffer, and the search missed it (and scored the others
+// with the new document count and the old document frequencies). The
+// search and the probe flush as they start.
+func TestFtsRead_LazyIterSeesLaterWrites(t *testing.T) {
+	plans := []struct {
+		name string
+		// plan is what Explain must show: the driver's search, or the probe
+		// of the rows another index yields, ranking or streaming.
+		plan, notPlan string
+		query         func(coll Collection) Query
+	}{
+		{"driver", "FtsSearch", "FtsProbe", func(coll Collection) Query {
+			return coll.Find(`{"$text":{"$search":"quantum"}}`)
+		}},
+		{"probe, rank", "FtsProbe(rank)", "FtsSearch", func(coll Collection) Query {
+			return coll.Find(`{"$text":{"$search":"quantum"},"id":{"$in":[2,3,4]}}`).
+				IndexHint(IndexHint{IndexName: "id", Boost: ftsProbeBoost})
+		}},
+		{"probe, stream", "FtsProbe", "FtsProbe(rank)", func(coll Collection) Query {
+			return coll.Find(`{"$text":{"$search":"quantum"},"id":{"$in":[2,3,4]}}`).Sort("id").
+				IndexHint(IndexHint{IndexName: "id", Boost: ftsProbeBoost})
+		}},
+	}
+	for _, p := range plans {
+		for _, cancelled := range []bool{false, true} {
+			name := p.name
+			if cancelled {
+				// The context the iterator was made with is derived from
+				// the transaction's and cancelled before the first Next:
+				// the flush must not depend on it.
+				name += ", its context cancelled"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := newFixture(t)
+				coll := ftsPendingColl(t, fx, "articles")
+				require.NoError(t, coll.Insert(ctx, ftsDoc(1, "classical mechanics"), ftsDoc(2, "quantum field")))
+				ex, err := p.query(coll).Explain(ctx)
+				require.NoError(t, err)
+				// The chosen plan's iterator chain, not the candidates.
+				_, chain, _ := strings.Cut(ex.Plan, "Iterator:")
+				chain, _, _ = strings.Cut(chain, "\n")
+				require.Contains(t, chain, p.plan, "setup: the plan under test")
+				require.NotContains(t, chain, p.notPlan, "setup: the plan under test")
+
+				wtx, err := fx.WriteTx(ctx)
+				require.NoError(t, err)
+				defer func() { _ = wtx.Rollback() }()
+				iterCtx, cancel := context.WithCancel(wtx.Context())
+				defer cancel()
+				it, err := p.query(coll).Iter(iterCtx)
+				require.NoError(t, err)
+				defer func() { _ = it.Close() }()
+				if cancelled {
+					cancel()
+				}
+
+				// Written between Iter and the first Next.
+				require.NoError(t, coll.DeleteId(wtx.Context(), 2))
+				require.NoError(t, coll.Insert(wtx.Context(), ftsDoc(3, "quantum entanglement")))
+
+				got := []int{}
+				for it.Next() {
+					d, err := it.Doc()
+					require.NoError(t, err)
+					got = append(got, d.Value().GetInt("id"))
+				}
+				if cancelled && errors.Is(it.Err(), context.Canceled) {
+					// An iterator that reads through its context ends with
+					// the context's error; it must not end silently short.
+					return
+				}
+				require.NoError(t, it.Err())
+				assert.Equal(t, []int{3}, got, "the documents of the transaction as the iterator first moved")
+			})
+		}
+	}
+}
+
+// Collection.Stats inside a write transaction read the full-text counters
+// of the documents written so far next to the vocabulary and the postings
+// of the last flush.
+func TestFtsRead_StatsInWriteTxAreConsistent(t *testing.T) {
+	fx := newFixture(t)
+	coll := ftsPendingColl(t, fx, "articles")
+	wtx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = wtx.Rollback() }()
+	require.NoError(t, coll.Insert(wtx.Context(), ftsDoc(1, "quantum entanglement")))
+
+	stats, err := coll.Stats(wtx.Context())
+	require.NoError(t, err)
+	require.Len(t, stats.FtsIndexes, 1)
+	fs := stats.FtsIndexes[0]
+	assert.Equal(t, 1, fs.DocCount)
+	assert.Equal(t, 2, fs.TotalTokens)
+	assert.Equal(t, 2, fs.VocabSize, "the vocabulary of the documents counted")
+
+	require.NoError(t, wtx.Commit())
+	committed, err := coll.Stats(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, fs, committed.FtsIndexes[0], "what the transaction saw is what it committed")
+}
