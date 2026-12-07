@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
 	"github.com/anyproto/any-store/v2/internal/parser"
 )
 
@@ -85,9 +86,13 @@ func ParseModifier(modifier any) (Modifier, error) {
 		if nestsDeeper(goValue, maxModifierDepth) {
 			return nil, &ParseError{Source: "modifier", Reason: fmt.Sprintf("modifier is nested deeper than %d levels", maxModifierDepth)}
 		}
+		// A nil field or element of the copy is given an explicit null: as an
+		// operand, nil would be a removal to $set (anyencutil.Walk removes a
+		// field its finalize returns nil for) and match no null to $pull. The
+		// copy is bounded by maxModifierDepth.
 		a := &anyenc.Arena{}
 		v = a.Copy(goValue)
-		fillNulls(a, v)
+		anyencutil.FillNulls(a, v)
 	}
 	m, err := parseModRoot(v)
 	if err != nil {
@@ -129,38 +134,6 @@ func nestsDeeper(v *anyenc.Value, levels int) bool {
 		}
 	}
 	return false
-}
-
-// fillNulls gives each nil field and element of v, a copy the parsed modifier
-// owns, an explicit null. Built in Go, Set("x", nil) leaves a nil value that
-// marshals as null, and the modifier reads it as the parsed form reads null:
-// as an operand, nil would be a removal to $set (anyencutil.Walk removes a
-// field its finalize returns nil for) and match no null to $pull. v is
-// bounded by maxModifierDepth.
-func fillNulls(a *anyenc.Arena, v *anyenc.Value) {
-	switch v.Type() {
-	case anyenc.TypeObject:
-		obj := v.GetObject()
-		var nils []string
-		obj.Visit(func(k []byte, f *anyenc.Value) {
-			if f == nil {
-				nils = append(nils, string(k))
-			} else {
-				fillNulls(a, f)
-			}
-		})
-		for _, k := range nils {
-			obj.Set(k, a.NewNull())
-		}
-	case anyenc.TypeArray:
-		for i, e := range v.GetArray() {
-			if e == nil {
-				v.SetArrayItem(i, a.NewNull())
-			} else {
-				fillNulls(a, e)
-			}
-		}
-	}
 }
 
 func parseModRoot(v *anyenc.Value) (m Modifier, err error) {
