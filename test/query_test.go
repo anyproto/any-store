@@ -590,3 +590,67 @@ func TestQuery_WriteVerbChecksTxBeforeReadOnly(t *testing.T) {
 	assertQueryCount(t, coll.Find(`{"y":1}`), 0)
 	assertQueryCount(t, coll.Find(nil), 1)
 }
+
+func TestQuery_FractionalExistsAndLiteralObjectWithLaterDollarKey(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+
+	insertJSON(t, coll,
+		`{"id":"d1","t":1,"spec":{"type":"object","$schema":"v1"},"u":[{"n":"A","email":"a"},{"n":"B"}]}`,
+		`{"id":"d2","t":2,"spec":{"type":"object","$schema":"v2"}}`,
+		`{"id":"d3","spec":{"type":"object","$schema":"v1"}}`,
+	)
+
+	check := func() {
+		assertQueryCount(t, coll.Find(`{"t":{"$exists":0.5}}`), 2)
+		assertQueryCount(t, coll.Find(`{"t":{"$exists":-0.5}}`), 2)
+		assertQueryCount(t, coll.Find(`{"t":{"$exists":0.0}}`), 1)
+		assertQueryCount(t, coll.Find(`{"t":{"$exists":-0.0}}`), 1)
+		assertQueryCount(t, coll.Find(`{"spec":{"type":"object","$schema":"v1"}}`), 2)
+
+		aggIt, err := coll.Aggregate(`[{"$match":{"spec":{"type":"object","$schema":"v1"},"t":{"$exists":0.5}}}]`).Iter(ctx)
+		require.NoError(t, err)
+		var aggIDs []string
+		for aggIt.Next() {
+			d, err := aggIt.Doc()
+			require.NoError(t, err)
+			aggIDs = append(aggIDs, d.Value().GetString("id"))
+		}
+		require.NoError(t, aggIt.Err())
+		require.NoError(t, aggIt.Close())
+		assert.Equal(t, []string{"d1"}, aggIDs)
+	}
+	check()
+
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx_spec", Fields: []string{"spec"}}))
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx_t_sparse", Fields: []string{"t"}, Sparse: true}))
+	check()
+
+	collectHinted := func(cond, hint string) []string {
+		q := coll.Find(cond).IndexHint(anystore.IndexHint{IndexName: hint, Boost: 1000}).Sort("id")
+		explain, err := q.Explain(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, explain.Sql, "IndexScan("+hint+")", explain.Sql)
+		it, err := q.Iter(ctx)
+		require.NoError(t, err)
+		defer func() { _ = it.Close() }()
+		var ids []string
+		for it.Next() {
+			d, err := it.Doc()
+			require.NoError(t, err)
+			ids = append(ids, d.Value().GetString("id"))
+		}
+		require.NoError(t, it.Err())
+		return ids
+	}
+	assert.Equal(t, []string{"d1", "d3"}, collectHinted(`{"spec":{"type":"object","$schema":"v1"}}`, "idx_spec"))
+	assert.Equal(t, []string{"d1", "d2"}, collectHinted(`{"t":{"$exists":0.5}}`, "idx_t_sparse"))
+
+	res, err := coll.Find(`{"id":"d1"}`).Update(ctx, `{"$pull":{"u":{"email":{"$exists":0.5}}}}`)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.Modified)
+	doc, err := coll.FindId(ctx, "d1")
+	require.NoError(t, err)
+	assert.Equal(t, `{"id":"d1","t":1,"spec":{"type":"object","$schema":"v1"},"u":[{"n":"B"}]}`, doc.Value().String())
+}

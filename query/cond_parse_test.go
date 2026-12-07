@@ -1,6 +1,7 @@
 package query
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -70,6 +71,14 @@ var validParserCases = []parserCase{
 		`{"a": {"$eq": {"b":"c"}}}`,
 	},
 	{
+		`{"a":{"b":2, "$gt":1}}`,
+		`{"a": {"$eq": {"b":2,"$gt":1}}}`,
+	},
+	{
+		`{"spec":{"type":"object", "$schema":"v1"}}`,
+		`{"spec": {"$eq": {"type":"object","$schema":"v1"}}}`,
+	},
+	{
 		`{"a":[1,2,3]}`,
 		`{"a": {"$eq": [1,2,3]}}`,
 	},
@@ -88,6 +97,18 @@ var validParserCases = []parserCase{
 	{
 		`{"a": {"$exists": 0}}`,
 		`{"a": {"$not": {"$exists": true}}}`,
+	},
+	{
+		`{"a": {"$exists": -0.0}}`,
+		`{"a": {"$not": {"$exists": true}}}`,
+	},
+	{
+		`{"a": {"$exists": 0.5}}`,
+		`{"a": {"$exists": true}}`,
+	},
+	{
+		`{"a": {"$exists": -0.5}}`,
+		`{"a": {"$exists": true}}`,
 	},
 	{
 		`{"a": {"$exists": false}}`,
@@ -146,13 +167,16 @@ var errorParserCases = []parserCase{
 		`{"a":{"$gt":2, "b":1}}`, ``,
 	},
 	{
-		`{"a":{"b":2, "$gt":1}}`, ``,
+		`{"a":{"$schema":"v1", "type":"object"}}`, ``,
 	},
 	{
 		`{"a":{"$not":1}}`, ``,
 	},
 	{
 		`{"a":{"$not":{"a":"b"}}}`, ``,
+	},
+	{
+		`{"a":{"$not":{"b":2, "$gt":1}}}`, ``,
 	},
 	{
 		`{"a":{"$and":[{}]}}`, ``,
@@ -401,4 +425,37 @@ func TestMatchesEverything_OnlyEmptyNodes(t *testing.T) {
 	assert.True(t, matchesEverything(&And{}))
 	assert.False(t, matchesEverything(And{nil}))
 	assert.False(t, matchesEverything(&And{nil, nil}))
+}
+
+func TestParseCondition_ExistsNumericTruthinessAndFirstKeyLiteralObject(t *testing.T) {
+	present := anyenc.MustParseJson(`{"t": 1}`)
+	absent := anyenc.MustParseJson(`{"other": 1}`)
+
+	var ar anyenc.Arena
+	buildExists := func(num float64) Filter {
+		root := ar.NewObject()
+		op := ar.NewObject()
+		op.Set("$exists", ar.NewNumberFloat64(num))
+		root.Set("t", op)
+		f, err := ParseCondition(root)
+		require.NoError(t, err)
+		return f
+	}
+
+	for _, truthy := range []float64{0.5, -0.5, 1e-300, math.Inf(1), math.Inf(-1), math.NaN()} {
+		f := buildExists(truthy)
+		assert.True(t, f.Ok(present, nil), "num=%v", truthy)
+		assert.False(t, f.Ok(absent, nil), "num=%v", truthy)
+	}
+	for _, falsy := range []float64{0.0, math.Copysign(0, -1)} {
+		f := buildExists(falsy)
+		assert.False(t, f.Ok(present, nil), "num=%v", falsy)
+		assert.True(t, f.Ok(absent, nil), "num=%v", falsy)
+	}
+
+	fSpec, err := ParseCondition(`{"spec":{"type":"object","$schema":"v1"}}`)
+	require.NoError(t, err)
+	assert.True(t, fSpec.Ok(anyenc.MustParseJson(`{"spec":{"type":"object","$schema":"v1"}}`), nil))
+	assert.False(t, fSpec.Ok(anyenc.MustParseJson(`{"spec":{"type":"object","$schema":"v2"}}`), nil))
+	assert.False(t, fSpec.Ok(anyenc.MustParseJson(`{"spec":{"$schema":"v1","type":"object"}}`), nil))
 }

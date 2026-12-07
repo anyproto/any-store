@@ -215,6 +215,13 @@ build per query and carry no such guarantee.
     `TestParseCondition_AllWithEmptyArrayMatchesNothing` and, through every
     verb and with an index on the field, by
     `TestQuery_AllWithEmptyArrayMatchesNothing`.
+    An object field value is classified by its first key: an empty object or an
+    ordinary first key makes the whole object a literal equality value (later
+    `$`-prefixed keys included), while a leading `$` key parses the object as
+    an operator set (and rejects mixed ordinary keys). `$exists` treats
+    `false`, `null` and numeric `0` (`±0.0`) as false and every other value
+    (non-zero numbers including fractions, `NaN` and `±Inf`, strings, arrays
+    and objects) as true.
     Each vocabulary is data: `query.Operators()`, `query.ModifierOperators()`,
     `anystore.AggregateStages()` and `anystore.AggregateAccumulators()`
     return exactly what the parsers recognize, so callers advertising a
@@ -385,8 +392,9 @@ build per query and carry no such guarantee.
     field name, `{}`, or `$and`/`$or`/`$nor`) it is evaluated as a document
     condition against each object element (non-object elements do not match,
     `$not` at the top level is rejected, `$text` and `$knn` are rejected in any
-    predicate position, and `$`-prefixed keys inside field values are parsed as
-    operators rather than literal field names; use `$pullAll` for
+    predicate position, and an object field value is classified by its first
+    key — an ordinary first key makes the value a literal, while a leading `$`
+    key parses it as an operator set; use `$pullAll` for
     key-order-insensitive whole-element removal). Non-object `$pull` operands
     and `$pullAll` elements compare by whole-value equality (`anyencutil.Equal`).
     `$pop` requires an exact `1` or `-1` (non-integer floats are rejected), and

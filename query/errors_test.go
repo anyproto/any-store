@@ -102,10 +102,16 @@ func TestParseError(t *testing.T) {
 			wantReason: "mixed operators and values",
 		},
 		{
-			name: "operator after value keys",
-			json: `{"a":{"b":2,"$gt":1}}`,
-			wantPath: "a.$gt", wantOp: "$gt",
-			wantReason: "mixed operators and values",
+			name: "unknown leading $ key before value key",
+			json: `{"a":{"$schema":"v1","type":"object"}}`,
+			wantPath: "a.$schema", wantOp: "$schema",
+			wantReason: "unknown operator", wantIs: ErrUnknownOperator,
+		},
+		{
+			name: "$not with value key before operator",
+			json: `{"a":{"$not":{"b":2,"$gt":1}}}`,
+			wantPath: "a.$not", wantOp: "$not",
+			wantReason: "no operators found for $not",
 		},
 		{
 			name: "$in operand not an array",
