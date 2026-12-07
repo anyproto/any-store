@@ -14,18 +14,19 @@ import "bytes"
 // of input. Order is preserved: "a" < "a\x00" < "a\x01b" ⇔
 // (61 00) < (61 00 FF 00) < (61 01 62 00).
 //
-// BACK-COMPATIBILITY: the historical encoder silently STRIPPED EOS bytes
-// from strings and keys, so existing stored data contains no escape pairs
+// BACK-COMPATIBILITY: the pre-v2.0 encoder silently STRIPPED EOS bytes
+// from strings and keys, so data written by it contains no escape pairs
 // and parses bit-identically under these rules; NUL-free values also
 // encode bit-identically, so old and new encodings interoperate inside
-// the same btree. Two legacy shapes are documented as UNSUPPORTED — both
-// require an object key that is invalid UTF-8 at byte 0, which the JSON
-// ingestion path cannot produce, written by the OLD encoder:
-//   - a key whose first byte is 0xFF following a string value (the value's
-//     terminator plus that byte read as an escape pair); new writes
-//     emptyKey-prefix such keys;
-//   - a key starting with the two bytes (0x1F, 0xFF), which the decode
-//     prefix-strip rule below reads as a new-format escaped key "\xff...".
+// the same btree. Unsupported legacy key shapes:
+//   - pre-v2.0 keys whose first byte is 0xFF following a string value (the
+//     value's terminator plus that byte read as an escape pair), or starting
+//     with (0x1F, 0xFF);
+//   - earlier keys starting with two or more 0x1F bytes followed immediately
+//     by 0x00 or 0xFF, which decode reads with one fewer leading 0x1F (plain
+//     MarshalTo of the parsed document yields the same stored bytes; an
+//     existing collection using such a name as its primary key, index field,
+//     or FTS field must be recreated).
 // Numbers: -0.0 now encodes as +0.0 (see AppendFloat64); indexes built
 // before this change that contain -0.0 entries should be rebuilt.
 //
@@ -36,17 +37,16 @@ import "bytes"
 // account for escape continuations (0xFF after a complete ascending
 // encoding, 0x00 after an inverted one) — see qplanner bound padding.
 //
-// Object keys reserve their FIRST byte:
+// Object keys reserve their leading bytes:
 //   - emptyKey (0x1F) alone encodes the empty key "";
-//   - a key whose first byte is 0x00 or 0xFF is prefixed with emptyKey.
-//     Decode strips the prefix only when the byte after it is 0x00 (which
-//     the old encoder could never produce there) or 0xFF (possible in old
-//     data only for an invalid-UTF-8 key, unsupported — see above), so
-//     old-format keys that genuinely start with 0x1F otherwise decode
-//     verbatim. A key therefore never starts with EOS (keeps the
-//     end-of-object check unambiguous; a leading 0x00 would also invert
-//     to the inverted end-of-object 0xFF) nor with 0xFF (would collide
-//     with the escape tail after a preceding string's terminator).
+//   - a key starting with zero or more emptyKey bytes followed immediately by
+//     0x00 or 0xFF is prefixed with one emptyKey, and decode strips one
+//     leading emptyKey on that same pattern (hasReservedKeyHead). Keys starting
+//     with 0x00 or 0xFF therefore never appear unprefixed on wire (keeping the
+//     end-of-object check and preceding-string escape scan unambiguous in both
+//     normal and inverted forms), keys starting with "\x1f\x00" or "\x1f\xff"
+//     do not collide with "\x00" or "\xff", and literal 0x1F-leading keys such
+//     as "\x1fk" or "\x1f\x1f" decode verbatim;
 //   - known wart kept for compatibility: the single-byte key "\x1f"
 //     still collides with the empty key and decodes as "".
 //
@@ -121,30 +121,42 @@ func scanTerm(b []byte, eos byte) (term int, escaped bool, ok bool) {
 	}
 }
 
+// hasReservedKeyHead reports whether b starts with zero or more emptyKey bytes
+// followed immediately by EOS or ^EOS.
+func hasReservedKeyHead(b []byte) bool {
+	for _, c := range b {
+		if c != emptyKey {
+			return c == EOS || c == ^EOS
+		}
+	}
+	return false
+}
+
 // appendEscapedKey appends an object key with the rules described above,
 // followed by the EOS terminator. marshalObject open-codes the common case
-// (non-empty key, no reserved leading byte, no NUL) and only calls this for
-// the rest.
+// (key of 1..32 bytes with first byte in 0x20..0xFE and no NUL) and calls
+// this for the rest.
 func appendEscapedKey(dst []byte, key string) []byte {
 	if len(key) == 0 {
 		return append(dst, emptyKey, EOS)
 	}
-	if key[0] == EOS || key[0] == ^EOS {
+	kb := s2b(key)
+	if hasReservedKeyHead(kb) {
 		dst = append(dst, emptyKey)
 	}
-	dst = appendEscapedSlow(dst, s2b(key))
+	dst = appendEscapedSlow(dst, kb)
 	return append(dst, EOS)
 }
 
 // decodeKey converts a raw escaped key segment (terminator excluded) into the
 // key string. Zero-copy (unsafe view into raw) on the common path; allocates
-// only when the key was escaped.
+// only when the key contains escaped EOS bytes.
 func decodeKey(raw []byte, escaped bool) string {
 	if len(raw) > 0 && raw[0] == emptyKey {
 		if len(raw) == 1 {
 			return ""
 		}
-		if raw[1] == EOS || raw[1] == ^EOS {
+		if hasReservedKeyHead(raw[1:]) {
 			raw = raw[1:]
 		}
 	}

@@ -266,7 +266,7 @@ func parseValue(b []byte, c *cache, depth int) (v *Value, tail []byte, err error
 //
 // The b[0] == eos end-of-object check below is unambiguous because an encoded
 // key never starts with EOS (nor an inverted key with ^EOS): keys whose first
-// byte is EOS, emptyKey or ^EOS are emptyKey-prefixed at marshal (escape.go).
+// byte is EOS or ^EOS are emptyKey-prefixed at marshal (escape.go).
 func parseObject(b []byte, c *cache, eos byte, depth int) (*Value, []byte, error) {
 	var o *Value
 	if c != nil {

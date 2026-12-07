@@ -447,7 +447,7 @@ func (v *Value) marshalObject(dst []byte) []byte {
 		// TypeString case and escape.go); empty, reserved-leading-byte, long
 		// or NUL-containing keys take the cold path.
 		key := kv.key
-		if len(key) == 0 || len(key) > 32 || key[0] == EOS || key[0] == ^EOS {
+		if len(key) == 0 || len(key) > 32 || key[0] <= emptyKey || key[0] == ^EOS {
 			dst = appendEscapedKey(dst, key)
 		} else {
 			mark := len(dst)
