@@ -519,6 +519,9 @@ func (fx *ftsIndex) deleteDoc(tx *btree.WriteTx, it item) error {
 // removeIndexedDoc buffers removal of all of a doc's postings/df and deletes its
 // docmap/docinfo + counters. Shared by deleteDoc and the "update to empty" path.
 func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, docLen uint32) error {
+	if err := fx.reserve(tx, 0, len(terms)); err != nil {
+		return err
+	}
 	for term := range terms {
 		fx.vocabDeltaPending(fx.removePostingPending(term, docID), -1)
 	}

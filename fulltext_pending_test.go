@@ -903,6 +903,63 @@ func TestFtsPending_ParkedGenerations(t *testing.T) {
 		assert.Equal(t, 0, ftsDF(t, ctx, coll, "b2x1"))
 	})
 
+	// The removals of a document are buffered as its postings are: a
+	// delete, or an update to no text, of a document over the cap does not
+	// park it with the generation the write found either.
+	for _, op := range []string{"a delete", "an update to no text"} {
+		t.Run(op+" over the cap is not parked with the generation it found", func(t *testing.T) {
+			fx := newFixture(t)
+			coll := ftsPendingColl(t, fx, "docs")
+			p := &coll.loadFtsIndexes()[0].pending
+			const spillCap, docTerms = 4, 12
+			body := func(id int) string {
+				words := make([]string, docTerms)
+				for j := range words {
+					words[j] = fmt.Sprintf("d%dx%d", id, j)
+				}
+				return strings.Join(words, " ")
+			}
+			require.NoError(t, coll.Insert(ctx, ftsDoc(1, body(1)), ftsDoc(2, body(2))))
+			lowerFtsSpillCap(t, spillCap)
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			c := tx.Context()
+			require.NoError(t, coll.Insert(c, ftsDoc(3, "seed")))
+
+			maxParked, maxOps := 0, 0
+			testHookFtsFlush = func(fx *ftsIndex) {
+				parked := 0
+				for _, g := range fx.pending.parked {
+					parked += g.count
+				}
+				maxParked, maxOps = max(maxParked, parked), max(maxOps, parked+fx.pending.count)
+			}
+			t.Cleanup(func() { testHookFtsFlush = nil })
+			// By primary key: the plan reads no full-text statistics and
+			// flushes nothing, and the write opens over the seed.
+			q := coll.Find(`{"id":{"$in":[1,2]}}`)
+			var res ModifyResult
+			if op == "a delete" {
+				res, err = q.Delete(c)
+			} else {
+				res, err = q.Update(c, `{"$set":{"body":""}}`)
+			}
+			require.NoError(t, err)
+			require.Equal(t, 2, res.Modified)
+			assert.Equal(t, 1, maxParked, "the parked generation holds what the write found")
+			assert.LessOrEqual(t, maxOps, 2*spillCap+docTerms, "two caps and one document at most")
+			assert.Empty(t, p.parked)
+
+			require.NoError(t, tx.Commit())
+			assert.Equal(t, []int{3}, ftsIDs(t, ctx, coll, "seed"))
+			assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "d1x0"))
+			assert.Equal(t, 0, ftsDF(t, ctx, coll, "d2x11"))
+			stats, err := coll.Stats(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 1, stats.FtsIndexes[0].DocCount)
+		})
+	}
+
 	// A savepoint that opened over an empty buffer parks nothing: all a
 	// spill inside it writes was buffered inside it.
 	t.Run("spills over an empty buffer park nothing", func(t *testing.T) {

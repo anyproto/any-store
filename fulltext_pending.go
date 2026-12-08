@@ -581,7 +581,9 @@ func (fx *ftsIndex) maybeSpill(tx *btree.WriteTx) error {
 var errFtsDocTooLong = errors.New("any-store: document has too many tokens for a full-text index")
 
 // reserve makes room for a document of docLen tokens in nTerms postings,
-// before any of them is buffered. It flushes the buffer in two cases.
+// before any of them is buffered — or for the removal of a document's
+// nTerms postings, which adds nothing to the arenas (docLen 0). It flushes
+// the buffer in two cases.
 //
 // The arenas: a posSpan addresses an arena with 32 bits, and an offset past
 // that would wrap. A document adds at most docLen entries to each arena —
@@ -600,8 +602,9 @@ var errFtsDocTooLong = errors.New("any-store: document has too many tokens for a
 // parked generation stays under the cap, the document starts a generation
 // begun inside the write, which spills without parking, and the peak is
 // two caps and one document. FTS5 has the check in the same place, as a
-// row's write begins (fts5_index.c sqlite3Fts5IndexBeginWrite), and parks
-// nothing — its bound is one cap and one document. The document's size is
+// row's write begins (fts5_index.c sqlite3Fts5IndexBeginWrite), for a
+// delete as for an insert, and parks nothing — its bound is one cap and
+// one document. The document's size is
 // taken at its most, every posting a new chunk and vocab entry: a spill a
 // little early, never one too late.
 func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32, nTerms int) error {
