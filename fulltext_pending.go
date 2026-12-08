@@ -593,7 +593,10 @@ func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32) error {
 // term's chunk. positions (global) are copied into posArena; the FieldMask and
 // per-occupied-field TFs (derived from denseTF, length nFields) into tfArena. One
 // shared buffer each, no per-term clone.
-func (fx *ftsIndex) addPostingPending(term string, docID uint64, positions, denseTF []uint32) {
+//
+// The returned string is the term as the buffer owns it (pendingChunk.term):
+// what the caller hands on to vocabDeltaPending.
+func (fx *ftsIndex) addPostingPending(term string, docID uint64, positions, denseTF []uint32) (owned string) {
 	pc, created := fx.pendingChunkFor(term, docID)
 	if fx.pending.journaled() {
 		fx.pending.journalPosting(pc, docID, created)
@@ -622,10 +625,12 @@ func (fx *ftsIndex) addPostingPending(term string, docID uint64, positions, dens
 	delete(pc.dels, docID) // an add supersedes a same-tx delete
 	fx.pending.count++
 	fx.pending.bytes += ftsOpBytes + 4*(len(positions)+int(k))
+	return pc.term
 }
 
-// removePosting buffers a removal of docID from the term's chunk.
-func (fx *ftsIndex) removePostingPending(term string, docID uint64) {
+// removePosting buffers a removal of docID from the term's chunk, and
+// returns the term as the buffer owns it (addPostingPending).
+func (fx *ftsIndex) removePostingPending(term string, docID uint64) (owned string) {
 	pc, created := fx.pendingChunkFor(term, docID)
 	if fx.pending.journaled() {
 		fx.pending.journalPosting(pc, docID, created)
@@ -639,6 +644,7 @@ func (fx *ftsIndex) removePostingPending(term string, docID uint64) {
 	pc.dels[docID] = struct{}{}
 	fx.pending.count++
 	fx.pending.bytes += ftsOpBytes
+	return pc.term
 }
 
 // journalPosting logs what a posting op on (pc, docID) is about to replace.
@@ -686,9 +692,17 @@ func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) (pc *pendingChunk
 	// string is materialized only when a new chunk entry is inserted.
 	pc = fx.pending.chunks[string(fx.keyBuf)]
 	if pc == nil {
+		// The term the analyzer hands out is a substring of the whole
+		// normalized field: kept as it is, every buffered term would keep
+		// a field alive, which the size estimate does not see — FTS5
+		// copies the token's bytes into its hash entry (fts5_hash.c
+		// sqlite3Fts5HashWrite). The key the entry needs anyway holds the
+		// term's bytes between its length prefix and the chunk id, so the
+		// chunk's term is that part of the key, and costs nothing more.
+		key := string(fx.keyBuf)
 		pc = fx.pending.getChunk()
-		pc.term, pc.chunkID = term, chunkID
-		fx.pending.chunks[string(fx.keyBuf)] = pc
+		pc.term, pc.chunkID = key[len(key)-8-len(term):len(key)-8], chunkID
+		fx.pending.chunks[key] = pc
 		fx.pending.bytes += ftsChunkBytes + len(term)
 		fx.pending.hiChunks = max(fx.pending.hiChunks, len(fx.pending.chunks))
 		created = true
@@ -696,6 +710,9 @@ func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) (pc *pendingChunk
 	return pc, created
 }
 
+// term must be one the buffer owns — what addPostingPending or
+// removePostingPending returned for it: it becomes a key of vocab and an
+// entry of the journal, which outlive the document it came from.
 func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
 	fx.markDirty()
 	p := &fx.pending

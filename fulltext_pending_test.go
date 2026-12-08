@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/stretchr/testify/assert"
@@ -856,6 +857,64 @@ func TestFtsPending_ByteBound(t *testing.T) {
 			require.Nil(t, posting.FieldTF)
 		}
 	})
+}
+
+// The analyzer hands out terms as substrings of the whole normalized field.
+// The buffer keeps a term for as long as the transaction buffers — in the
+// chunk, in the vocab map, in the journal — and must keep its own copy, or
+// every buffered document keeps its text alive, unseen by the size estimate.
+func TestFtsPending_TermsAreOwned(t *testing.T) {
+	fx := newFixture(t)
+	coll := ftsPendingColl(t, fx, "docs")
+	idx := coll.loadFtsIndexes()[0]
+	p := &idx.pending
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	c := tx.Context()
+	// A document of a megabyte and three words; the second write is
+	// journaled, and updates a vocab entry and creates others.
+	pad := strings.Repeat(" ", 1<<20)
+	require.NoError(t, coll.Insert(c, ftsDoc(1, "alpha"+pad+"beta")))
+	require.NoError(t, coll.Insert(c, ftsDoc(2, "alpha"+pad+"gamma")))
+	require.NoError(t, coll.UpdateOne(c, ftsDoc(1, "delta"+pad+"beta")))
+
+	// A term is the buffer's own when it lies inside the key string of a
+	// chunk, which is a few bytes longer than the term.
+	owned := func(term string) bool {
+		at := uintptr(unsafe.Pointer(unsafe.StringData(term)))
+		for key := range p.chunks {
+			base := uintptr(unsafe.Pointer(unsafe.StringData(key)))
+			if at >= base && at+uintptr(len(term)) <= base+uintptr(len(key)) {
+				return true
+			}
+		}
+		return false
+	}
+	require.Len(t, p.chunks, 4)
+	for key, pc := range p.chunks {
+		assert.Less(t, len(key), 32)
+		assert.True(t, owned(pc.term), "chunk term %q", pc.term)
+	}
+	require.Len(t, p.vocab, 4)
+	for term := range p.vocab {
+		assert.True(t, owned(term), "vocab key %q", term)
+	}
+	assert.Less(t, p.bytes, 8<<10, "the estimate, for comparison")
+
+	// The journal of a write in progress.
+	terms := 0
+	idx.pending.savepointOpened(1 << 60)
+	require.True(t, p.journaled())
+	fields := "omega" + pad + "alpha"
+	idx.vocabDeltaPending(idx.addPostingPending(fields[:5], 7, []uint32{0}, []uint32{1}), +1)
+	idx.vocabDeltaPending(idx.removePostingPending(fields[len(fields)-5:], 1), -1)
+	for _, u := range p.vocabLog {
+		terms++
+		assert.True(t, owned(u.term), "journal term %q", u.term)
+	}
+	assert.Equal(t, 2, terms)
+	require.True(t, p.savepointRolledBack(1<<60))
 }
 
 // A write nested in another — made by its modifier — over a buffer that

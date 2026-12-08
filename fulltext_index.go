@@ -489,8 +489,8 @@ func (fx *ftsIndex) insertDoc(tx *btree.WriteTx, it item) error {
 	// the dense TF into the per-tx arena).
 	for term, positions := range terms {
 		_, denseTF := fx.fieldBreakdown(positions)
-		fx.addPostingPending(term, docID, positions, denseTF)
-		fx.vocabDeltaPending(term, +1)
+		owned := fx.addPostingPending(term, docID, positions, denseTF)
+		fx.vocabDeltaPending(owned, +1)
 	}
 
 	// global counters — direct (same meta page, coalesced in the page cache).
@@ -520,8 +520,7 @@ func (fx *ftsIndex) deleteDoc(tx *btree.WriteTx, it item) error {
 // docmap/docinfo + counters. Shared by deleteDoc and the "update to empty" path.
 func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, docLen uint32) error {
 	for term := range terms {
-		fx.removePostingPending(term, docID)
-		fx.vocabDeltaPending(term, -1)
+		fx.vocabDeltaPending(fx.removePostingPending(term, docID), -1)
 	}
 	fx.keyBuf = appendDocIDKey(fx.keyBuf, docID)
 	if err := deleteIfExists(tx, fx.nsDocinfo, fx.keyBuf); err != nil {
@@ -592,8 +591,7 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 		newPos, inNew := newTerms[term]
 		switch {
 		case !inNew:
-			fx.removePostingPending(term, docID)
-			fx.vocabDeltaPending(term, -1)
+			fx.vocabDeltaPending(fx.removePostingPending(term, docID), -1)
 		case startsChanged || !slices.Equal(oldPos, newPos):
 			// term still present, positions changed (or the field ranges moved):
 			// re-add (df unchanged). With unchanged fieldStarts, identical positions
@@ -608,8 +606,8 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	for term, newPos := range newTerms {
 		if _, inOld := oldTerms[term]; !inOld {
 			_, denseTF := fx.fieldBreakdown(newPos)
-			fx.addPostingPending(term, docID, newPos, denseTF)
-			fx.vocabDeltaPending(term, +1)
+			owned := fx.addPostingPending(term, docID, newPos, denseTF)
+			fx.vocabDeltaPending(owned, +1)
 		}
 	}
 
