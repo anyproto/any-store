@@ -775,11 +775,14 @@ func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
 // entry the write changes, and an error it returns fails the write there;
 // testHookFtsFlushUndo before the undo of a failed write
 // (db.flushFtsPendingAtomic), and an error it returns is the undo's, in
-// place of the undo: the B-tree keeps what the flush wrote. Tests only.
+// place of the undo: the B-tree keeps what the flush wrote;
+// testHookFtsFlushRelease before the release of the savepoint of a flush
+// that succeeded. Tests only.
 var (
-	testHookFtsFlush      func(fx *ftsIndex)
-	testHookFtsFlushVocab func(term string) error
-	testHookFtsFlushUndo  func() error
+	testHookFtsFlush        func(fx *ftsIndex)
+	testHookFtsFlushVocab   func(term string) error
+	testHookFtsFlushUndo    func() error
+	testHookFtsFlushRelease func()
 )
 
 // flushPending writes the buffer into the B-tree and ends its generation

@@ -236,11 +236,15 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		count := p.count
 
 		injected, stop := failFtsVocab(t, "kept")
-		flushes := countFtsFlushes(t)
+		// The op count of each buffer the flushes write: the spill after
+		// the document would fail on "kept" too, with the document in it.
+		var flushed []int
+		testHookFtsFlush = func(fx *ftsIndex) { flushed = append(flushed, fx.pending.count) }
+		t.Cleanup(func() { testHookFtsFlush = nil })
 		err = coll.Insert(tx.Context(), ftsDoc(3, "alpha beta gamma zeta"))
 		require.ErrorIs(t, err, injected)
 		stop()
-		assert.Equal(t, 1, *flushes, "setup: the spill before the document failed")
+		assert.Equal(t, []int{count}, flushed, "setup: the one flush was the spill before the document, of what it found")
 		assert.Equal(t, count, p.count, "the buffer is as the write found it")
 		assert.Empty(t, p.parked)
 		assert.Equal(t, 1, ftsDF(t, tx.Context(), coll, "alpha"), "the spill's writes are undone")
@@ -290,19 +294,31 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		assert.Equal(t, []int{2}, ftsIDs(t, ctx, coll, "gamma"))
 	})
 
-	// The undo of the flush panics in turn, the flush having returned an
-	// error or panicked: the B-tree may hold what the flush wrote, and the
-	// buffer is whole — a commit would write it a second time. The panic
-	// that goes on is the first one.
-	for _, first := range []string{"an error", "a panic"} {
-		t.Run("a panic in the undo of a flush that ended in "+first+" fails the commit", func(t *testing.T) {
+	// The flush returns an error or panics, and its undo panics or fails in
+	// turn; or the flush succeeds, and the release of its savepoint panics,
+	// with the buffers already at their next generation. The B-tree may
+	// hold what the flush wrote and the buffers all of it — a commit would
+	// write it a second time. The panic that goes on is the first one.
+	for _, tc := range []struct{ flush, end string }{
+		{"an error", "an undo that panics"},
+		{"a panic", "an undo that panics"},
+		{"a panic", "an undo that fails"},
+		{"success", "a release that panics"},
+	} {
+		t.Run("a flush that ends in "+tc.flush+", then "+tc.end+", fails the commit", func(t *testing.T) {
 			fx, coll := setup(t)
 			tx, err := fx.WriteTx(ctx)
 			require.NoError(t, err)
 			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha beta gamma")))
 
-			want := "injected undo panic"
-			if first == "a panic" {
+			t.Cleanup(func() {
+				testHookFtsFlushVocab, testHookFtsFlushUndo, testHookFtsFlushRelease = nil, nil, nil
+			})
+			var want string
+			switch tc.flush {
+			case "an error":
+				failFtsVocab(t, "beta")
+			case "a panic":
 				want = "injected flush panic"
 				testHookFtsFlushVocab = func(term string) error {
 					if term == "beta" {
@@ -310,15 +326,22 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 					}
 					return nil
 				}
-				t.Cleanup(func() { testHookFtsFlushVocab = nil })
-			} else {
-				failFtsVocab(t, "beta")
 			}
-			testHookFtsFlushUndo = func() error { panic("injected undo panic") }
-			t.Cleanup(func() { testHookFtsFlushUndo = nil })
+			switch tc.end {
+			case "an undo that panics":
+				if want == "" {
+					want = "injected undo panic"
+				}
+				testHookFtsFlushUndo = func() error { panic("injected undo panic") }
+			case "an undo that fails":
+				testHookFtsFlushUndo = func() error { return errors.New("injected undo failure") }
+			case "a release that panics":
+				want = "injected release panic"
+				testHookFtsFlushRelease = func() { panic(want) }
+			}
 			require.PanicsWithValue(t, want, func() { _, _ = coll.Stats(tx.Context()) })
-			testHookFtsFlushVocab, testHookFtsFlushUndo = nil, nil
-			assert.Equal(t, 2, ftsDF(t, tx.Context(), coll, "alpha"), "setup: the B-tree holds the part the flush wrote")
+			testHookFtsFlushVocab, testHookFtsFlushUndo, testHookFtsFlushRelease = nil, nil, nil
+			assert.Equal(t, 2, ftsDF(t, tx.Context(), coll, "alpha"), "setup: the B-tree holds what the flush wrote")
 
 			require.ErrorIs(t, tx.Commit(), errFtsFlushPanicked)
 			assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
@@ -399,6 +422,7 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 			insert := func() error {
 				return coll.Insert(tx.Context(), ftsDoc(2, "alpha beta"), ftsDoc(3, "alpha"), ftsDoc(1, "dup"))
 			}
+			t.Cleanup(func() { testHookRollbackToSavepoint = nil })
 			if failure == "a panic" {
 				testHookRollbackToSavepoint = func() error { panic("injected rollback panic") }
 				rollbackErr = errSavepointRollbackPanicked
@@ -407,7 +431,6 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 				testHookRollbackToSavepoint = func() error { return rollbackErr }
 				require.ErrorIs(t, insert(), ErrDocExists)
 			}
-			t.Cleanup(func() { testHookRollbackToSavepoint = nil })
 			testHookRollbackToSavepoint = nil
 
 			require.ErrorIs(t, tx.Commit(), rollbackErr)
@@ -420,6 +443,31 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 			assert.Empty(t, fx.DB.(*db).ftsDirty)
 		})
 	}
+
+	// The rollback of a write's savepoint panics after the B-tree's
+	// rollback, before the buffers are put back: they still hold what the
+	// write buffered over the generation it found, and a commit would
+	// write postings of documents the B-tree no longer has.
+	t.Run("a panic between a savepoint's B-tree rollback and the buffers' fails the commit", func(t *testing.T) {
+		fx, coll := setup(t)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(4, "gamma")))
+		t.Cleanup(func() { testHookSavepointRolledBack = nil })
+		testHookSavepointRolledBack = func() { panic("injected panic after the rollback") }
+		require.PanicsWithValue(t, "injected panic after the rollback", func() {
+			_ = coll.Insert(tx.Context(), ftsDoc(2, "alpha beta"), ftsDoc(3, "alpha"), ftsDoc(1, "dup"))
+		})
+		testHookSavepointRolledBack = nil
+		_, err = coll.FindId(tx.Context(), 2)
+		require.ErrorIs(t, err, ErrDocNotFound, "setup: the B-tree was rolled back")
+
+		require.ErrorIs(t, tx.Commit(), errSavepointRollbackPanicked)
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
+		n, err := coll.Count(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+	})
 
 	// The scope that buffered the transaction's only postings is rolled
 	// back, and the index leaves the list: the transaction had full-text
@@ -1093,46 +1141,80 @@ func TestFtsPending_ByteBound(t *testing.T) {
 	})
 
 	// A term's bytes are charged twice, to its chunk and to its vocab
-	// entry: the spill before a document that could take a pinned
-	// generation past the byte cap counts them, or a document of long
-	// words is parked with the generation it found.
-	t.Run("a document of long words over the byte cap is not parked with the generation it found", func(t *testing.T) {
-		fx := newFixture(t)
-		coll := ftsPendingColl(t, fx, "docs")
-		p := &coll.loadFtsIndexes()[0].pending
-		const byteCap, wordLen = 4 << 10, 4 << 10
-		ftsSpillBytesCap = byteCap
-		t.Cleanup(func() { ftsSpillBytesCap = ftsSpillBytes })
-		word := func(c byte) string { return strings.Repeat(string(c), wordLen) }
-		tx, err := fx.WriteTx(ctx)
-		require.NoError(t, err)
-		c := tx.Context()
-		require.NoError(t, coll.Insert(c, ftsDoc(1, "seed")))
-		seed := p.bytes
-
-		maxParked, maxBytes := 0, 0
-		testHookFtsFlush = func(fx *ftsIndex) {
-			parked := 0
-			for _, g := range fx.pending.parked {
-				parked += g.bytes
-			}
-			maxParked, maxBytes = max(maxParked, parked), max(maxBytes, parked+fx.pending.bytes)
+	// entry, and an update's old terms as its new ones: the spill before a
+	// document that could take a pinned generation past the byte cap counts
+	// them so, or a document of long words is parked with the generation it
+	// found. A word of 1,600 bytes over the seed fits the cap counted once,
+	// and crosses it counted twice, as the buffer charges it.
+	const byteCap, wordLen = 4 << 10, 1600
+	word := func(c byte) string { return strings.Repeat(string(c), wordLen) }
+	// What one document is charged at most, journaled: a posting op (with
+	// one position and one field TF for an add), a new chunk and vocab
+	// entry with their copies of the term, and the journal of both.
+	most := func(add bool, term string) int {
+		n := ftsOpBytes + ftsChunkBytes + ftsVocabBytes + 2*len(term) + ftsPostUndo + ftsVocabUndo
+		if add {
+			n += 8
 		}
-		t.Cleanup(func() { testHookFtsFlush = nil })
-		require.ErrorIs(t, coll.Insert(c, ftsDoc(2, word('a')), ftsDoc(3, word('b')), ftsDoc(1, "dup")), ErrDocExists)
-		// One posting of one position and one field TF, a new chunk and
-		// vocab entry, and their journal.
-		doc := ftsOpBytes + 8 + ftsChunkBytes + ftsVocabBytes + 2*wordLen + ftsPostUndo + ftsVocabUndo
-		assert.Equal(t, seed, maxParked, "the parked generation holds what the write found")
-		assert.LessOrEqual(t, maxBytes, 2*byteCap+doc, "two caps and one document at most")
-		assert.Empty(t, p.parked)
+		return n
+	}
+	for _, op := range []string{"an insert", "an update from a long word to a short one"} {
+		t.Run(op+" of long words over the byte cap is not parked with the generation it found", func(t *testing.T) {
+			fx := newFixture(t)
+			coll := ftsPendingColl(t, fx, "docs")
+			p := &coll.loadFtsIndexes()[0].pending
+			insert := op == "an insert"
+			if !insert {
+				require.NoError(t, coll.Insert(ctx, ftsDoc(2, word('a')), ftsDoc(3, word('b'))))
+			}
+			ftsSpillBytesCap = byteCap
+			t.Cleanup(func() { ftsSpillBytesCap = ftsSpillBytes })
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			c := tx.Context()
+			require.NoError(t, coll.Insert(c, ftsDoc(1, "seed")))
+			seed := p.bytes
+			require.Less(t, seed+most(true, word('a'))-wordLen, byteCap, "setup: one copy of the word fits")
+			require.GreaterOrEqual(t, seed+most(true, word('a')), byteCap, "setup: two cross the cap")
 
-		require.NoError(t, coll.Insert(c, ftsDoc(4, word('c'))))
-		require.NoError(t, tx.Commit())
-		assert.Equal(t, []int{1}, ftsIDs(t, ctx, coll, "seed"))
-		assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, word('a')))
-		assert.Equal(t, []int{4}, ftsIDs(t, ctx, coll, word('c')))
-	})
+			maxParked, maxBytes := 0, 0
+			testHookFtsFlush = func(fx *ftsIndex) {
+				parked := 0
+				for _, g := range fx.pending.parked {
+					parked += g.bytes
+				}
+				maxParked, maxBytes = max(maxParked, parked), max(maxBytes, parked+fx.pending.bytes)
+			}
+			t.Cleanup(func() { testHookFtsFlush = nil })
+			doc := most(true, word('a'))
+			if insert {
+				require.ErrorIs(t, coll.Insert(c, ftsDoc(2, word('a')), ftsDoc(3, word('b')), ftsDoc(1, "dup")), ErrDocExists)
+			} else {
+				// By primary key: the plan flushes nothing, and the update
+				// opens over the seed.
+				res, err := coll.Find(`{"id":{"$in":[2,3]}}`).Update(c, `{"$set":{"body":"short"}}`)
+				require.NoError(t, err)
+				require.Equal(t, 2, res.Modified)
+				doc = most(false, word('a')) + most(true, "short")
+			}
+			assert.Equal(t, seed, maxParked, "the parked generation holds what the write found")
+			assert.LessOrEqual(t, maxBytes, 2*byteCap+doc, "two caps and one document at most")
+			assert.Empty(t, p.parked)
+
+			if insert {
+				require.NoError(t, coll.Insert(c, ftsDoc(4, word('c'))))
+			}
+			require.NoError(t, tx.Commit())
+			assert.Equal(t, []int{1}, ftsIDs(t, ctx, coll, "seed"))
+			assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, word('a')))
+			assert.Equal(t, 0, ftsDF(t, ctx, coll, word('a')))
+			if insert {
+				assert.Equal(t, []int{4}, ftsIDs(t, ctx, coll, word('c')))
+			} else {
+				assert.Equal(t, []int{2, 3}, ftsIDs(t, ctx, coll, "short"))
+			}
+		})
+	}
 
 	t.Run("the estimate follows the buffer", func(t *testing.T) {
 		fx := newFixture(t)
@@ -1442,9 +1524,13 @@ func TestFtsPending_OneBufferAcrossCloseAndReopen(t *testing.T) {
 
 			coll, err := fx.OpenCollection(ctx, "docs")
 			require.NoError(t, err)
-			for search, want := range tc.want {
+			// The ids a search finds. Its iterator holds a reader of its
+			// own, closed on a failed requirement too: the fixture's
+			// Close waits for every reader.
+			ids := func(search string) []string {
 				it, err := coll.Find(fmt.Sprintf(`{"$text":{"$search":%q}}`, search)).Iter(ctx)
 				require.NoError(t, err)
+				defer func() { _ = it.Close() }()
 				got := []string{}
 				for it.Next() {
 					d, err := it.Doc()
@@ -1452,8 +1538,10 @@ func TestFtsPending_OneBufferAcrossCloseAndReopen(t *testing.T) {
 					got = append(got, d.Value().GetString("id"))
 				}
 				require.NoError(t, it.Err())
-				require.NoError(t, it.Close())
-				assert.Equal(t, want, got, "search %q", search)
+				return got
+			}
+			for search, want := range tc.want {
+				assert.Equal(t, want, ids(search), "search %q", search)
 				assert.Equal(t, len(want), ftsDF(t, ctx, coll.(*collection), search), "df of %q", search)
 			}
 			assert.Equal(t, 6, ftsCount(t, ctx, coll, "filler"))
@@ -1517,10 +1605,10 @@ func TestFtsPending_FailedBuildLeavesNoIndexListed(t *testing.T) {
 			IndexInfo{Name: "ft2", Kind: IndexKindFulltext, Fields: []string{"body"}})
 		require.ErrorIs(t, err, ErrMultipleFulltextIndexes)
 		assert.Empty(t, coll.ftsTouched, "the index of the failed build is not kept")
+		assert.Empty(t, dbi.ftsDirty, "nor its collection")
+		assert.False(t, coll.ftsDirty)
 	}
 	require.NoError(t, tx.Commit())
-	assert.Empty(t, dbi.ftsDirty, "a commit that wrote nothing empties the list")
-	assert.False(t, coll.ftsDirty)
 
 	// An index that keeps state across a rolled-back scope stays listed.
 	require.NoError(t, coll.EnsureIndex(ctx, IndexInfo{Name: "ft", Kind: IndexKindFulltext, Fields: []string{"body"}}))
@@ -1532,6 +1620,26 @@ func TestFtsPending_FailedBuildLeavesNoIndexListed(t *testing.T) {
 	require.NoError(t, tx.Commit())
 	assert.Equal(t, []int{100}, ftsIDs(t, ctx, coll, "gamma"))
 	assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "delta"))
+}
+
+// The commit of a transaction that modified nothing drops what is listed —
+// here an index listed with an empty buffer — under the write lock, rather
+// than leaving it to the next writer's begin.
+func TestFtsPending_UnmodifiedCommitEmptiesTheList(t *testing.T) {
+	fx := newFixture(t)
+	dbi := fx.DB.(*db)
+	coll := ftsPendingColl(t, fx, "docs")
+	idx := coll.loadFtsIndexes()[0]
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	idx.markDirty()
+	require.Len(t, dbi.ftsDirty, 1, "setup: the index is listed")
+	require.True(t, idx.pending.empty(), "setup: with nothing buffered")
+	require.NoError(t, tx.Commit())
+	assert.Empty(t, dbi.ftsDirty)
+	assert.Empty(t, coll.ftsTouched)
+	assert.False(t, coll.ftsDirty)
+	assert.False(t, idx.touched)
 }
 
 // A schema change flushes the buffers before its savepoint opens, as a

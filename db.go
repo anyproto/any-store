@@ -2446,6 +2446,9 @@ func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) (err error
 	err = db.flushFtsPending(tx, pinned)
 	returned = true
 	if err == nil {
+		if testHookFtsFlushRelease != nil {
+			testHookFtsFlushRelease()
+		}
 		err = tx.ReleaseSavepoint(sp)
 		done = true
 		return err

@@ -371,6 +371,10 @@ var (
 // rollback's too. Tests only.
 var testHookRollbackToSavepoint func() error
 
+// testHookSavepointRolledBack, when set, runs after the btree rollback of
+// a savepoint, before the state in memory is put back. Tests only.
+var testHookSavepointRolledBack func()
+
 // release returns the pooled state, with nothing pinned. A log still there
 // belongs to a commit that did not come back (a panic in the btree): its
 // handles are released as after a rollback.
@@ -961,6 +965,9 @@ func (w savepointWrapper) Rollback() error {
 		// SQLite's statement journal closes the same way: rollback to,
 		// then release (vdbeCloseStatement).
 		err = btWtx.ReleaseSavepoint(w.sp.savepointId)
+	}
+	if testHookSavepointRolledBack != nil {
+		testHookSavepointRolledBack()
 	}
 	// The btree state the scope's writes were derived from has just been
 	// reverted: put the sketches the scope wrote back, discard the scope's
