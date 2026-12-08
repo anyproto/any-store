@@ -213,7 +213,7 @@ var (
 
 // ftsPendingShrink: if the chunks map grew past this after a big batch, drop it
 // on reset so a one-off bulk load doesn't pin large map capacity for the life of
-// the writer.
+// the writer. Also the most recycled chunks kept (ftsPending.free).
 const ftsPendingShrink = 4096
 
 func (p *ftsPending) empty() bool {
@@ -228,9 +228,7 @@ func (p *ftsPending) reset() {
 		// Recycle the pendingChunks: clear their maps but keep capacity, so
 		// steady-state write transactions allocate no per-chunk state at all.
 		for _, pc := range p.chunks {
-			clear(pc.adds)
-			clear(pc.dels)
-			p.free = append(p.free, pc)
+			p.recycle(pc)
 		}
 		clear(p.chunks)
 	}
@@ -252,6 +250,20 @@ func (p *ftsPending) reset() {
 	p.count = 0
 	p.dropJournal()
 	p.bytes = 0
+}
+
+// recycle keeps a chunk that left chunks for reuse (getChunk), emptied and
+// without its term, unless enough are kept: what is recycled is bounded
+// whichever way the chunks leave — a reset, or the undo of the ops that
+// created them, which a write of any number of chunks can come to.
+func (p *ftsPending) recycle(pc *pendingChunk) {
+	if len(p.free) >= ftsPendingShrink {
+		return
+	}
+	clear(pc.adds)
+	clear(pc.dels)
+	pc.term = ""
+	p.free = append(p.free, pc)
 }
 
 // dropJournal empties the journal of the live generation, and takes it off
@@ -450,9 +462,7 @@ func (p *ftsPending) undoTo(m ftsMark) {
 		if u.created {
 			p.keyBuf = postingsKey(p.keyBuf, pc.term, pc.chunkID)
 			delete(p.chunks, string(p.keyBuf))
-			clear(pc.adds)
-			clear(pc.dels)
-			p.free = append(p.free, pc)
+			p.recycle(pc)
 		}
 		u.pc = nil
 	}
@@ -819,6 +829,10 @@ func (fx *ftsIndex) flushChunk(tx *btree.WriteTx, pc *pendingChunk) error {
 		return deleteIfExists(tx, fx.nsPost, fx.keyBuf)
 	}
 	fx.valBuf = fts.AppendChunk(fx.valBuf[:0], merged)
+	// The merged postings point into the buffer's arenas, which a parked
+	// generation takes with it: left in the scratch, each would keep an
+	// arena of a generation long gone reachable.
+	clear(merged)
 	return tx.Put(fx.nsPost, fx.keyBuf, fx.valBuf)
 }
 
