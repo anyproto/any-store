@@ -581,6 +581,18 @@ func (w writeTx) commit() error {
 		// Every non-committed exit below must discard the schema log
 		// BEFORE its btree rollback releases the global write lock (see
 		// unwind).
+		//
+		// A doomed full-text state fails the commit whatever the
+		// transaction modified: the write whose rollback the btree failed
+		// may be its only one, which leaves it unmodified, with that
+		// write's documents still in the btree and their postings nowhere.
+		// SQLite rolls the transaction back when it cannot close a
+		// statement's journal, without asking what else it changed
+		// (vdbeaux.c sqlite3VdbeHalt).
+		if err := w.db.ftsFlushErr; err != nil {
+			_ = w.unwind()
+			return err
+		}
 		if w.modified.Load() {
 			w.writeTx.MarkDataChanged()
 			// Flush the full-text write-back buffer into this same tx BEFORE the
