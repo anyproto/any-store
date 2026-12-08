@@ -205,6 +205,31 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		assert.Equal(t, []int{4}, ftsIDs(t, ctx, coll, "after"))
 	})
 
+	// A panic out of the flush — a storage layer's, here the hook's — must
+	// not leave the flush half written with the transaction usable.
+	t.Run("a panic in the flush undoes it", func(t *testing.T) {
+		fx, coll := setup(t)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha beta gamma")))
+
+		testHookFtsFlushVocab = func(term string) error {
+			if term == "beta" {
+				panic("injected flush panic")
+			}
+			return nil
+		}
+		t.Cleanup(func() { testHookFtsFlushVocab = nil })
+		require.PanicsWithValue(t, "injected flush panic", func() { _, _ = coll.Stats(tx.Context()) })
+		testHookFtsFlushVocab = nil
+
+		assert.Equal(t, 1, ftsDF(t, tx.Context(), coll, "alpha"), "the half-written flush is undone")
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
+		assert.Equal(t, 2, ftsDF(t, ctx, coll, "beta"))
+		assert.Equal(t, []int{2}, ftsIDs(t, ctx, coll, "gamma"))
+	})
+
 	// The B-tree fails to roll a write's savepoint back: it may still hold
 	// the flush the write ran, and the buffer is put back as before the
 	// write. A commit would write the buffer a second time.

@@ -2390,7 +2390,7 @@ func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
 
 // flushFtsPendingAtomicOf is flushFtsPendingAtomic of all the buffers, or
 // of the pinned ones (flushFtsPending).
-func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) error {
+func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) (err error) {
 	if db.ftsFlushErr != nil {
 		return db.ftsFlushErr
 	}
@@ -2401,7 +2401,36 @@ func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) error {
 	if err != nil {
 		return err
 	}
-	if err = db.flushFtsPending(tx, pinned); err == nil {
+	// A panic out of the flush — the B-tree's, a storage layer's — leaves
+	// it half written like an error does, and the caller may recover and go
+	// on with the transaction: the flush is undone the same way, then the
+	// panic goes on. A write scope does the same for a panic of its own
+	// (doWriteScope rolls its savepoint back and re-panics). If the undo
+	// fails, or panics in turn, the state is doomed (db.ftsFlushErr).
+	flushed := false
+	defer func() {
+		if flushed {
+			return
+		}
+		r := recover()
+		if r == nil {
+			return
+		}
+		undone := false
+		func() {
+			defer func() { _ = recover() }()
+			if tx.RollbackToSavepoint(sp) == nil && tx.ReleaseSavepoint(sp) == nil {
+				undone = true
+			}
+		}()
+		if !undone && db.ftsFlushErr == nil {
+			db.ftsFlushErr = errFtsFlushPanicked
+		}
+		panic(r)
+	}()
+	err = db.flushFtsPending(tx, pinned)
+	flushed = true // returned: what follows is the undo of an error
+	if err == nil {
 		return tx.ReleaseSavepoint(sp)
 	}
 	undoErr := tx.RollbackToSavepoint(sp)
@@ -2435,6 +2464,10 @@ func (db *db) resetAllFtsPending() {
 	}
 	db.ftsDirty = db.ftsDirty[:0]
 }
+
+// errFtsFlushPanicked fails the commit of a transaction in which a flush of
+// the full-text buffers panicked and could not be undone.
+var errFtsFlushPanicked = errors.New("any-store: a full-text flush panicked and was not undone")
 
 // errFtsPendingLost fails the commit of a transaction whose savepoint
 // rollback could not bring back a flushed generation of a full-text buffer
