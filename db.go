@@ -2258,6 +2258,13 @@ func (db *db) flushFtsPendingFor(tx *btree.ReadTx) error {
 // buffer — the DDL flushed it before it began (enterWriteTx) and nothing
 // writes through a dropped handle.
 func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
+	return db.flushFtsPending(tx, false)
+}
+
+// flushFtsPending is flushAllFtsPending; with pinned, for the buffers alone
+// that a savepoint opening now would pin a second generation of
+// (ftsPending.wouldPinSecond).
+func (db *db) flushFtsPending(tx *btree.WriteTx, pinned bool) error {
 	if len(db.ftsDirty) == 0 {
 		return nil
 	}
@@ -2266,6 +2273,9 @@ func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 	}
 	for _, c := range db.ftsDirty {
 		for _, fx := range c.ftsTouched {
+			if pinned && !fx.pending.wouldPinSecond() {
+				continue
+			}
 			if err := fx.writePending(tx); err != nil {
 				return err
 			}
@@ -2273,6 +2283,9 @@ func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 	}
 	for _, c := range db.ftsDirty {
 		for _, fx := range c.ftsTouched {
+			if pinned && !fx.pending.wouldPinSecond() {
+				continue
+			}
 			if !fx.pending.empty() {
 				fx.pending.flushed()
 			}
@@ -2291,16 +2304,46 @@ func (db *db) commitFtsPending(tx *btree.WriteTx) error {
 	return nil
 }
 
-// ftsPendingBuffered reports a non-empty full-text buffer.
-func (db *db) ftsPendingBuffered() bool {
+// ftsPendingBuffered reports a non-empty full-text buffer; with pinned, one
+// that a savepoint opening now would pin a second generation of.
+func (db *db) ftsPendingBuffered(pinned bool) bool {
 	for _, c := range db.ftsDirty {
 		for _, fx := range c.ftsTouched {
-			if !fx.pending.empty() {
+			if pinned {
+				if fx.pending.wouldPinSecond() {
+					return true
+				}
+			} else if !fx.pending.empty() {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// flushFtsBeforeStmt runs before the savepoint of a document write opens,
+// which no flush precedes as a rule (newSavepointTx): the buffers the
+// savepoint would pin a second generation of are flushed, atomically.
+//
+// A buffer has a parked generation only while a write is in progress whose
+// savepoint found it non-empty, and a flush has happened inside that
+// write: this write is then nested in that one — made by its modifier —
+// and what the buffer holds now was all buffered inside it. A savepoint
+// opened over that would pin it as the outer one pins the parked
+// generation, and a spill inside this write would park it too: two parked
+// generations and a live one, three caps. Flushed here instead, the live
+// generation is written inside the outer write's scope, whose rollback
+// un-writes it whole, so nothing has to keep it; this write's savepoint
+// opens over an empty buffer and parks nothing. One parked generation and
+// one live one are the most a buffer holds.
+//
+// This is FTS5's flush in xSavepoint (fts5_main.c fts5SavepointMethod),
+// kept for the one case where the journal alone would not hold the bound.
+func (db *db) flushFtsBeforeStmt(tx *btree.WriteTx) error {
+	if len(db.ftsDirty) == 0 || !db.ftsPendingBuffered(true) {
+		return nil
+	}
+	return db.flushFtsPendingAtomicOf(tx, true)
 }
 
 // flushFtsPendingAtomic is flushAllFtsPending for a flush the transaction
@@ -2323,20 +2366,26 @@ func (db *db) ftsPendingBuffered() bool {
 // kept as FTS5 keeps it (db.ftsFlushErr): every later flush and the commit
 // fail with it.
 func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
+	return db.flushFtsPendingAtomicOf(tx, false)
+}
+
+// flushFtsPendingAtomicOf is flushFtsPendingAtomic of all the buffers, or
+// of the pinned ones (flushFtsPending).
+func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) error {
 	if len(db.ftsDirty) == 0 {
 		return nil
 	}
 	if db.ftsFlushErr != nil {
 		return db.ftsFlushErr
 	}
-	if !db.ftsPendingBuffered() {
+	if !db.ftsPendingBuffered(pinned) {
 		return nil
 	}
 	sp, err := tx.Savepoint()
 	if err != nil {
 		return err
 	}
-	if err = db.flushAllFtsPending(tx); err == nil {
+	if err = db.flushFtsPending(tx, pinned); err == nil {
 		return tx.ReleaseSavepoint(sp)
 	}
 	undoErr := tx.RollbackToSavepoint(sp)

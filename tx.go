@@ -660,7 +660,8 @@ var savepointPool = &sync.Pool{
 // in xSavepoint (fts5_main.c fts5SavepointMethod), and for a schema
 // change's scope (enterWriteTx). The flush is atomic: a failed one leaves
 // the transaction as it was (flushFtsPendingAtomic). The scope of a
-// document write opens without it. Either way the buffers take the
+// document write opens without it, but for the buffers it would pin a
+// second generation of (flushFtsBeforeStmt). Either way the buffers take the
 // savepoint's mark (ftsSavepointOpened): its rollback leaves in them what
 // was buffered before it, and nothing of what was buffered inside — the
 // postings of a document go with the seq/docmap writes the btree reverts,
@@ -672,6 +673,8 @@ func newSavepointTx(ctx context.Context, parent WriteTx, held, flush bool) (Writ
 		if err := db.flushFtsPendingAtomic(btWtx); err != nil {
 			return nil, err
 		}
+	} else if err := db.flushFtsBeforeStmt(btWtx); err != nil {
+		return nil, err
 	}
 	spId, err := btWtx.Savepoint()
 	if err != nil {

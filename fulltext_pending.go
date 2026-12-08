@@ -177,9 +177,9 @@ type ftsParked struct {
 // is the bound for documents that repeat their terms.
 //
 // One generation can be parked on top of the live one while a write is in
-// progress (flushed), so the peak is about twice the cap: 128 MiB by the
-// estimate, plus the document being written — the caps are checked after
-// each document.
+// progress (flushed), and never a second (db.flushFtsBeforeStmt), so the
+// peak is about twice the cap: 128 MiB by the estimate, plus the document
+// being written — the caps are checked after each document.
 //
 // The caps are far above FTS5's because a flush costs more here: FTS5
 // appends a segment, this rewrites every touched chunk in place, so the
@@ -291,6 +291,14 @@ func (p *ftsPending) resetAll() {
 func (p *ftsPending) journaled() bool {
 	n := len(p.marks)
 	return n > 0 && p.marks[n-1].gen == p.gen && p.marks[n-1].pos > 0
+}
+
+// wouldPinSecond reports that a savepoint opening now would pin a second
+// generation: the buffer is non-empty, so the savepoint's mark would hold
+// the live generation, and an older one is parked already. See
+// db.flushFtsBeforeStmt.
+func (p *ftsPending) wouldPinSecond() bool {
+	return len(p.parked) > 0 && p.count > 0
 }
 
 // savepointOpened takes the mark of the savepoint sp.
