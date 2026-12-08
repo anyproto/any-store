@@ -429,14 +429,18 @@ every insert, update, and delete.
   `EnsureIndex`/`CreateIndex`, `DropIndex`, `Rename`, `Drop`,
   `CompactVectorIndex`) each write the buffered postings into the transaction
   first. So does a write made from a `query.Modifier` once a flush earlier in
-  the same operation — for a `$text` query, `Stats()` or a schema change made
-  from the modifier, or a spill — has written a buffer that held postings when
-  the operation began: each such write, whatever collection it goes to,
-  flushes again what the operation has buffered into that index since. A bulk `Update` whose modifier runs a `$text`
-  query or `Stats()` on its first call and writes on every call therefore
-  flushes once per document; make such reads before the bulk write. Doing one
-  of these between every two writes gives up the batching; doing them before or
-  after a run of writes costs one flush.
+  the same operation — the plan of a `$text`-driven `Update` or `Delete`
+  itself, a `$text` query, `Stats()` or a schema change made from the
+  modifier, or a spill — has written a buffer that held postings when the
+  operation began: each such write, whatever collection it goes to, flushes
+  again what the operation has buffered into that index since. So a bulk
+  `Update` whose modifier runs a `$text` query or `Stats()` on its first call
+  and writes on every call flushes once per document, and so does a
+  `$text`-driven `Update` whose modifier writes to another collection for every
+  match, after writes to the updated collection earlier in the transaction.
+  Make such reads before the bulk write, or move the other collection's writes
+  after it. Doing one of these between every two writes gives up the batching;
+  doing them before or after a run of writes costs one flush.
 - **Interactive edits are cheap.** The diff-based update touches only changed
   terms, so editing a small note runs at tens of thousands of edits/second.
 - **Queries are interactive.** BM25 ranking over the postings is sub-millisecond
