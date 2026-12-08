@@ -956,9 +956,11 @@ func (w savepointWrapper) Rollback() error {
 	// savepoint found them (after the log: the indexes are again the ones
 	// the savepoint opened over). All three run even when the rollback or
 	// the release fails: RollbackToSavepoint's error returns happen before
-	// any mutation, the outer tx is doomed either way, and matching the
-	// in-memory schema state to the last committed disk state is the
-	// conservative choice.
+	// any mutation, and matching the in-memory schema state to the last
+	// committed disk state is the conservative choice. A transaction that
+	// has buffered full-text postings is doomed by the failed rollback
+	// (ftsRollbackFailed); any other stays committable, with what the
+	// scope wrote still in the btree.
 	// RollbackToSavepoint keeps the write lock in all cases, so the
 	// discard runs inside the critical section.
 	w.sp.restoreImages()

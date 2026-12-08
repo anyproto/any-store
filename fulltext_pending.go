@@ -767,9 +767,9 @@ func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
 // testHookFtsFlush, when set, runs as an index's non-empty buffer is about
 // to be written into the B-tree; testHookFtsFlushVocab before every vocab
 // entry the write changes, and an error it returns fails the write there;
-// testHookFtsFlushUndo in place of a successful undo of a failed write
-// (db.flushFtsPendingAtomic), and an error it returns is the undo's. Tests
-// only.
+// testHookFtsFlushUndo before the undo of a failed write
+// (db.flushFtsPendingAtomic), and an error it returns is the undo's, in
+// place of the undo: the B-tree keeps what the flush wrote. Tests only.
 var (
 	testHookFtsFlush      func(fx *ftsIndex)
 	testHookFtsFlushVocab func(term string) error

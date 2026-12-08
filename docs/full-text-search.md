@@ -364,10 +364,13 @@ exp, _ := coll.Find(`{"$text":{"$search":"crash"}}`).Explain(ctx) // plan shows 
 ```
 
 Inside a write transaction a `$text` query and `Collection.Stats()` see the
-transaction's own uncommitted writes. An iterator reads the full-text index —
-the postings, the document frequencies, the document count and lengths that
-scores are computed from — at its first `Next`, as the transaction has it at
-that moment, including what was written after `Iter` returned. Two limits:
+transaction's own uncommitted writes. An iterator reads the statistics that
+scores are computed from — the document count, the average document length and
+the document frequencies of the query's terms — at its first `Next`, as the
+transaction has them at that moment, including what was written after `Iter`
+returned. The postings and the length of each document are read when the
+document is scored: all at the first `Next` when the full-text index drives the
+query, one by one as rows are produced when another index does. Two limits:
 
 - What else the plan uses is fixed when `Iter` returns: the index it scans
   beside the full-text index, and the bounds of that scan. A write between
@@ -440,11 +443,12 @@ every insert, update, and delete.
   cap (200,000 buffered postings per index or an estimated 64 MiB, whichever
   comes first; ordinary text reaches the count at some 30–55 MiB), so neither
   a huge batch nor a long transaction can grow it without bound; while a
-  single write that spills is in progress, up to about twice the cap can be
+  single write that spills is in progress, up to twice the cap and one document can be
   held. A flush before the commit — for a `$text` query, `Stats()`, a nested
   `WriteTx`, a schema change, or a write that a modifier makes to a collection
   whose buffer was flushed earlier in the same modifier's operation — also
-  keeps a copy of every page it rewrites until it is done: about 21 MiB for a full buffer of 4 KiB documents going
+  keeps a copy of every page it rewrites until it is done, or, inside a nested
+  `WriteTx`, until that one ends: about 21 MiB for a full buffer of 4 KiB documents going
   into an index that already holds a few thousand of them. At rest the index
   holds only small scratch buffers.
 

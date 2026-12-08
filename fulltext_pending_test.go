@@ -46,7 +46,11 @@ func ftsDF(t *testing.T, c context.Context, coll *collection, term string) int {
 		if err != nil {
 			return err
 		}
-		require.Len(t, s.ftsIndexes, 1)
+		// An error, not a failed requirement: that would leave the
+		// callback without releasing the read.
+		if len(s.ftsIndexes) != 1 {
+			return fmt.Errorf("ftsDF: the collection has %d full-text indexes", len(s.ftsIndexes))
+		}
 		v, err := tx.Get(s.ftsIndexes[0].nsVocab, []byte(term))
 		if errors.Is(err, btree.ErrKeyNotFound) {
 			return nil
@@ -168,8 +172,22 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		require.ErrorIs(t, err, injected, "Explain")
 		_, err = coll.Find(`{"$text":{"$search":"gamma"}}`).Iter(tx.Context())
 		require.ErrorIs(t, err, injected, "Iter, not stepped")
+		// A shape whose plan prices a probe from the full-text statistics.
+		probe := func(c context.Context) (Explain, error) {
+			return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$in":[1,2,3]}}`).Explain(c)
+		}
+		_, err = probe(tx.Context())
+		require.ErrorIs(t, err, injected, "Explain of a plan that reads the statistics")
 		stop()
+		// The plan made over the buffered writes is the plan made after
+		// them: the statistics it read were flushed first.
+		buffered, err := probe(tx.Context())
+		require.NoError(t, err)
+		require.Contains(t, buffered.Plan, "FtsProbe", "setup: the probe was priced")
 		require.NoError(t, tx.Commit())
+		committed, err := probe(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, committed.Plan, buffered.Plan)
 		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
 	})
 
@@ -342,11 +360,17 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		require.ErrorIs(t, err, injected)
 		stop()
 		testHookFtsFlushUndo = nil
+		assert.Equal(t, 2, ftsDF(t, tx.Context(), coll, "alpha"), "setup: the B-tree holds the part the flush wrote")
 
 		_, err = coll.Find(`{"$text":{"$search":"gamma"}}`).Count(tx.Context())
 		require.ErrorIs(t, err, undoErr, "a later read's flush")
 		require.ErrorIs(t, tx.Commit(), undoErr, "the commit's flush")
 
+		_, err = coll.FindId(ctx, 2)
+		require.ErrorIs(t, err, ErrDocNotFound, "the failed commit rolled back")
+		stats, err := coll.Stats(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, stats.FtsIndexes[0].DocCount)
 		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "the failed commit rolled back")
 		require.NoError(t, coll.Insert(ctx, ftsDoc(3, "alpha")), "the next transaction starts clean")
 		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
@@ -1532,6 +1556,28 @@ func TestFtsPending_UndoPreImages(t *testing.T) {
 		assert.NotZero(t, cap(p.marks))
 	})
 
+	// The same through a flush that parks the generation and a rollback
+	// that brings it back: the record of the maps' largest size goes with
+	// the maps both ways.
+	t.Run("the maps' high-water size follows a parked generation back", func(t *testing.T) {
+		fx := newIndex()
+		p := &fx.pending
+		add(fx, "a", 1, 1)
+		p.savepointOpened(1)
+		for i := 0; i < ftsPendingShrink+500; i++ {
+			add(fx, fmt.Sprintf("term%d", i), 1, 1)
+		}
+		p.flushed() // a spill inside the write: parked
+		require.Len(t, p.parked, 1)
+		add(fx, "later", 2, 1)
+		require.True(t, p.savepointRolledBack(1)) // the write fails
+		require.Empty(t, p.parked)
+		require.Len(t, p.chunks, 1, "the op before the write")
+		p.flushed() // the commit's flush of the small buffer that is left
+		assert.Nil(t, p.chunks, "the maps that held the write are dropped")
+		assert.Nil(t, p.vocab)
+	})
+
 	t.Run("a mark over an empty buffer journals nothing and resets", func(t *testing.T) {
 		fx := newIndex()
 		fx.pending.savepointOpened(1)
@@ -1861,6 +1907,56 @@ func TestFtsPending_Differential(t *testing.T) {
 	}
 }
 
+// ftsLazyPlans are the plans a $text iterator can run: the driver's search,
+// and the probe of the rows another index yields — ranking them, or
+// streaming them in that index's order with no sort above. chain is what
+// the iterator chain of Explain must hold, and must not.
+var ftsLazyPlans = []struct {
+	name            string
+	chain, notChain string
+	query           func(coll Collection) Query
+}{
+	{"driver", "FtsSearch", "FtsProbe", func(coll Collection) Query {
+		return coll.Find(`{"$text":{"$search":"quantum"}}`)
+	}},
+	{"probe, rank", "FtsProbe(rank)", "FtsSearch", func(coll Collection) Query {
+		return coll.Find(`{"$text":{"$search":"quantum"},"n":{"$in":[2,3,4,5]}}`).
+			IndexHint(IndexHint{IndexName: "n", Boost: ftsProbeBoost})
+	}},
+	{"probe, stream", "FtsProbe ", "Sort", func(coll Collection) Query {
+		return coll.Find(`{"$text":{"$search":"quantum"},"n":{"$gte":2,"$lte":5}}`).Sort("n").
+			IndexHint(IndexHint{IndexName: "n", Boost: ftsProbeBoost})
+	}},
+}
+
+// ftsLazyColl is a collection with a full-text index on "body" and a range
+// index on "n", holding three documents; n is the id.
+func ftsLazyColl(t *testing.T, fx *fixture) *collection {
+	coll := ftsPendingColl(t, fx, "articles")
+	require.NoError(t, coll.EnsureIndex(ctx, IndexInfo{Name: "n", Fields: []string{"n"}}))
+	require.NoError(t, coll.Insert(ctx, ftsLazyDoc(1, "classical mechanics"), ftsLazyDoc(2, "quantum field"), ftsLazyDoc(4, "quantum quantum theory")))
+	return coll
+}
+
+func ftsLazyDoc(id int, body string) *anyenc.Value {
+	return anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"n":%d,"body":%q}`, id, id, body))
+}
+
+type ftsHitScore struct {
+	id    int
+	score float64
+}
+
+// ftsLazyRest drains it into the rows it yields, in order, with scores.
+func ftsLazyRest(t *testing.T, it Iterator, rows []ftsHitScore) []ftsHitScore {
+	for it.Next() {
+		d, err := it.Doc()
+		require.NoError(t, err)
+		rows = append(rows, ftsHitScore{d.Value().GetInt("id"), it.Score()})
+	}
+	return rows
+}
+
 // A $text iterator runs its search when it first moves, not when it is
 // made. The buffer was flushed for it as it was made only: a document the
 // transaction wrote in between had its counters in the B-tree and its
@@ -1868,26 +1964,7 @@ func TestFtsPending_Differential(t *testing.T) {
 // with the new document count and the old document frequencies). The
 // search and the probe flush as they start.
 func TestFtsRead_LazyIterSeesLaterWrites(t *testing.T) {
-	plans := []struct {
-		name string
-		// plan is what Explain must show: the driver's search, or the probe
-		// of the rows another index yields, ranking or streaming.
-		plan, notPlan string
-		query         func(coll Collection) Query
-	}{
-		{"driver", "FtsSearch", "FtsProbe", func(coll Collection) Query {
-			return coll.Find(`{"$text":{"$search":"quantum"}}`)
-		}},
-		{"probe, rank", "FtsProbe(rank)", "FtsSearch", func(coll Collection) Query {
-			return coll.Find(`{"$text":{"$search":"quantum"},"id":{"$in":[2,3,4,5]}}`).
-				IndexHint(IndexHint{IndexName: "id", Boost: ftsProbeBoost})
-		}},
-		{"probe, stream", "FtsProbe", "FtsProbe(rank)", func(coll Collection) Query {
-			return coll.Find(`{"$text":{"$search":"quantum"},"id":{"$in":[2,3,4,5]}}`).Sort("id").
-				IndexHint(IndexHint{IndexName: "id", Boost: ftsProbeBoost})
-		}},
-	}
-	for _, p := range plans {
+	for _, p := range ftsLazyPlans {
 		for _, cancelled := range []bool{false, true} {
 			name := p.name
 			if cancelled {
@@ -1898,16 +1975,14 @@ func TestFtsRead_LazyIterSeesLaterWrites(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				fx := newFixture(t)
-				coll := ftsPendingColl(t, fx, "articles")
-				require.NoError(t, coll.Insert(ctx,
-					ftsDoc(1, "classical mechanics"), ftsDoc(2, "quantum field"), ftsDoc(4, "quantum quantum theory")))
+				coll := ftsLazyColl(t, fx)
 				ex, err := p.query(coll).Explain(ctx)
 				require.NoError(t, err)
 				// The chosen plan's iterator chain, not the candidates.
 				_, chain, _ := strings.Cut(ex.Plan, "Iterator:")
 				chain, _, _ = strings.Cut(chain, "\n")
-				require.Contains(t, chain, p.plan, "setup: the plan under test")
-				require.NotContains(t, chain, p.notPlan, "setup: the plan under test")
+				require.Contains(t, chain+" ", p.chain, "setup: the plan under test")
+				require.NotContains(t, chain, p.notChain, "setup: the plan under test")
 
 				wtx, err := fx.WriteTx(ctx)
 				require.NoError(t, err)
@@ -1926,46 +2001,136 @@ func TestFtsRead_LazyIterSeesLaterWrites(t *testing.T) {
 				// average length changes, so a search over the new postings
 				// with the statistics of Iter's time would score differently.
 				c := wtx.Context()
-				require.NoError(t, coll.Insert(c, ftsDoc(6, "a long text about something else entirely with many words")))
-				require.NoError(t, coll.Insert(c, ftsDoc(7, "unrelated")))
-				require.NoError(t, coll.Insert(c, ftsDoc(5, "quantum")))
-				require.NoError(t, coll.Insert(c, ftsDoc(3, "quantum entanglement")))
+				require.NoError(t, coll.Insert(c, ftsLazyDoc(6, "a long text about something else entirely with many words")))
+				require.NoError(t, coll.Insert(c, ftsLazyDoc(7, "unrelated")))
+				require.NoError(t, coll.Insert(c, ftsLazyDoc(5, "quantum")))
+				require.NoError(t, coll.Insert(c, ftsLazyDoc(3, "quantum entanglement")))
 				pending := &coll.loadFtsIndexes()[0].pending
 				require.False(t, pending.empty(), "setup: the last writes are buffered")
 
-				got := map[int]float64{}
-				for it.Next() {
+				// The first step flushes, whatever it goes on to return.
+				var got []ftsHitScore
+				if it.Next() {
 					d, err := it.Doc()
 					require.NoError(t, err)
-					got[d.Value().GetInt("id")] = it.Score()
+					got = append(got, ftsHitScore{d.Value().GetInt("id"), it.Score()})
 				}
-				// Whatever the iterator goes on to return, its first step
-				// flushed the buffer.
-				assert.True(t, pending.empty(), "the first Next flushed")
+				require.True(t, pending.empty(), "the first Next flushed")
 				if cancelled && errors.Is(it.Err(), context.Canceled) {
 					// An iterator that reads through its context ends with
 					// the context's error; it must not end silently short.
 					return
 				}
+				require.Len(t, got, 1)
+				// Another read of the transaction between two yields.
+				stats, err := coll.Stats(c)
+				require.NoError(t, err)
+				require.Equal(t, 7, stats.FtsIndexes[0].DocCount)
+				require.Equal(t, 4, ftsCount(t, c, coll, "quantum"))
+				got = ftsLazyRest(t, it, got)
 				require.NoError(t, it.Err())
 
 				// A query made now, with everything flushed.
 				fresh, err := p.query(coll).Iter(c)
 				require.NoError(t, err)
 				defer func() { _ = fresh.Close() }()
-				want := map[int]float64{}
-				for fresh.Next() {
-					d, err := fresh.Doc()
-					require.NoError(t, err)
-					want[d.Value().GetInt("id")] = fresh.Score()
-				}
+				want := ftsLazyRest(t, fresh, nil)
 				require.NoError(t, fresh.Err())
 				require.Len(t, want, 4, "setup: documents 2, 3, 4 and 5 match")
-				require.NotEqual(t, want[2], want[5], "setup: the scores tell the documents apart")
-				assert.Equal(t, want, got, "the documents and the scores of the transaction as the iterator first moved")
+				scores := map[float64]bool{}
+				for _, row := range want {
+					scores[row.score] = true
+				}
+				require.Greater(t, len(scores), 1, "setup: the scores tell documents apart")
+				assert.Equal(t, want, got, "the rows, their order and their scores, as the transaction was at the first Next")
 			})
 		}
 	}
+}
+
+// The flush at an iterator's first step fails: the step fails with the
+// flush's error, the transaction is as it was, and its commit writes the
+// buffer.
+func TestFtsRead_FirstStepFlushFailure(t *testing.T) {
+	for _, p := range ftsLazyPlans {
+		t.Run(p.name, func(t *testing.T) {
+			fx := newFixture(t)
+			coll := ftsLazyColl(t, fx)
+			wtx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			defer func() { _ = wtx.Rollback() }()
+			c := wtx.Context()
+			it, err := p.query(coll).Iter(c)
+			require.NoError(t, err)
+			require.NoError(t, coll.Insert(c, ftsLazyDoc(3, "quantum entanglement")))
+
+			injected, stop := failFtsVocab(t, "quantum")
+			require.False(t, it.Next())
+			require.ErrorIs(t, it.Err(), injected)
+			require.NoError(t, it.Close())
+			stop()
+			assert.Equal(t, 2, ftsDF(t, c, coll, "quantum"), "the failed flush is undone")
+			assert.False(t, coll.loadFtsIndexes()[0].pending.empty())
+
+			require.NoError(t, wtx.Commit())
+			assert.Equal(t, []int{2, 3, 4}, ftsIDs(t, ctx, coll, "quantum"))
+			assert.Equal(t, 3, ftsDF(t, ctx, coll, "quantum"))
+			assert.Equal(t, 1, ftsDF(t, ctx, coll, "entanglement"))
+		})
+	}
+}
+
+// The flush before a read is the writing transaction's alone: a read of
+// another transaction, at its own snapshot, flushes nothing and sees
+// nothing of the buffer; a transaction of another database is refused.
+func TestFtsRead_OtherTransactionsDoNotFlush(t *testing.T) {
+	fx := newFixture(t)
+	coll := ftsLazyColl(t, fx)
+	pending := &coll.loadFtsIndexes()[0].pending
+	wtx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = wtx.Rollback() }()
+	require.NoError(t, coll.Insert(wtx.Context(), ftsLazyDoc(3, "quantum entanglement")))
+	count := pending.count
+	flushes := countFtsFlushes(t)
+
+	rtx, err := fx.ReadTx(ctx)
+	require.NoError(t, err)
+	for _, c := range []context.Context{rtx.Context(), ctx} {
+		for _, p := range ftsLazyPlans {
+			it, err := p.query(coll).Iter(c)
+			require.NoError(t, err)
+			rows := ftsLazyRest(t, it, nil)
+			require.NoError(t, it.Err())
+			require.NoError(t, it.Close())
+			ids := []int{}
+			for _, row := range rows {
+				ids = append(ids, row.id)
+			}
+			slices.Sort(ids)
+			assert.Equal(t, []int{2, 4}, ids, p.name)
+		}
+		stats, err := coll.Stats(c)
+		require.NoError(t, err)
+		assert.Equal(t, 3, stats.FtsIndexes[0].DocCount)
+		assert.Equal(t, 2, ftsDF(t, c, coll, "quantum"))
+	}
+	require.NoError(t, rtx.Commit())
+	assert.Equal(t, 0, *flushes, "no read of another transaction flushed")
+	assert.Equal(t, count, pending.count, "the writer's buffer is as it was")
+
+	other := newFixture(t)
+	otx, err := other.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = otx.Rollback() }()
+	_, err = coll.Find(`{"$text":{"$search":"quantum"}}`).Iter(otx.Context())
+	require.ErrorIs(t, err, ErrTxOtherInstance)
+	_, err = coll.Stats(otx.Context())
+	require.ErrorIs(t, err, ErrTxOtherInstance)
+	assert.Equal(t, count, pending.count)
+
+	require.NoError(t, wtx.Commit())
+	assert.Equal(t, []int{2, 3, 4}, ftsIDs(t, ctx, coll, "quantum"))
 }
 
 // Collection.Stats inside a write transaction read the full-text counters

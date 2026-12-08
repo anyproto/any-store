@@ -235,8 +235,13 @@ journal for this (`fulltext_pending.go`):
   open savepoint has `mark.gen == g && mark.pos > 0`; a release drops `g` iff no
   remaining open savepoint has such a mark. Generations begun inside the
   savepoint are never parked — they go whole with its rollback — so one write
-  that spills many times keeps one parked generation and the peak is about
-  twice the cap.
+  that spills many times keeps one parked generation. A parked generation is
+  under the caps: the caps are checked after a document, but a generation that
+  a savepoint pins and that the next document could take past a cap is spilled
+  before that document (`ftsIndex.reserve`), so an oversized document is never
+  parked with it. The live generation can pass a cap by the document being
+  written. The peak is two caps and one document; FTS5, which parks nothing,
+  has one cap and one document.
 - A write nested in another (made by its modifier) can open over a buffer that
   already has a generation parked for the outer write; its mark would pin the
   live generation too, and a spill would park a second one. Before such a
@@ -247,10 +252,14 @@ journal for this (`fulltext_pending.go`):
   would not hold the bound. A buffer never has more than one parked
   generation.
 - If the B-tree fails to roll a savepoint back, it may still hold what the
-  scope wrote while the buffers are put back: the transaction's full-text
-  state is doomed (`db.ftsFlushErr`) and its commit fails. SQLite rolls the
-  whole transaction back when it cannot close a statement journal
-  (`vdbeaux.c` `sqlite3VdbeHalt`).
+  scope wrote while the buffers are put back. In a transaction that has
+  buffered full-text postings (`db.ftsUsed`) the full-text state is doomed
+  (`db.ftsFlushErr`) and the commit fails, whatever the transaction modified.
+  A transaction that has buffered none is not covered: it stays committable.
+  SQLite rolls the whole transaction back when it cannot close a statement
+  journal (`vdbeaux.c` `sqlite3VdbeHalt`).
+- A flush that panics is undone like one that returns an error, and the panic
+  goes on; if the undo fails or panics too, the state is doomed the same way.
 
 The indexes a transaction buffered into are listed on their collection
 (`collection.ftsTouched`), with the collection in `db.ftsDirty`. An index
@@ -307,7 +316,11 @@ flush rewrites until the savepoint is released (`pager.getWritablePage`). A
 near-cap buffer of 4 KiB documents (199k ops) flushed this way copied 618
 pages (2.4 MiB) into an empty index and 5,316 pages (20.8 MiB) into one that
 already held 5,000 such documents — about one page per touched chunk and vocab
-leaf, held for the duration of the flush on top of the buffer.
+leaf, on top of the buffer. With no savepoint open around the flush the copies
+go when the flush is done. Inside one — a nested `WriteTx`, or the write whose
+modifier caused the flush — the release of the flush's savepoint hands them to
+the enclosing savepoint (`pager.releaseSavepoint`), and they stay until that
+one ends.
 
 **Reads inside a write transaction flush.** FTS5 queries read the pending hash
 as one more segment (`fts5_index.c` `fts5MultiIterNew`, `fts5SegIterHashInit`),

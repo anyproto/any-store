@@ -2237,11 +2237,14 @@ func (db *db) persistAllDirtySketches(tx *btree.WriteTx, t *commonTx) error {
 // changes the bounds an index scan of the plan would have is not seen by
 // that scan, and an iterator that goes on scanning after its first step
 // scores what it meets with the statistics of that step.
-// Caveat (documented, same class as iterate-while-mutate being undefined):
-// the flush WRITES the full-text trees of the transaction, so a $text read
-// started — an iterator's first Next included — while another $text
-// iterator on the same tx is mid-iteration restructures pages under that
-// iterator's cursors — collect results before issuing in-tx $text reads.
+// The flush WRITES the full-text trees of the transaction, and it can run
+// between two steps of another $text iterator of the same transaction — a
+// read started meanwhile, an iterator's first Next included. That iterator
+// holds no cursor on those trees across its steps: the driver closes its
+// term, phrase and prefix cursors as it collects its candidates at the
+// first step, and the prober reads a posting chunk per candidate by key.
+// What the other iterator is left with is the limit above, not a broken
+// cursor: statistics of its own first step, postings of now.
 func (db *db) flushFtsPendingFor(tx *btree.ReadTx) error {
 	ct, ok := tx.Aux().(*commonTx)
 	if !ok || ct.writeTx == nil || &ct.writeTx.ReadTx != tx {
@@ -2433,12 +2436,14 @@ func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) (err error
 	if err == nil {
 		return tx.ReleaseSavepoint(sp)
 	}
-	undoErr := tx.RollbackToSavepoint(sp)
-	if undoErr == nil {
-		undoErr = tx.ReleaseSavepoint(sp)
-	}
-	if undoErr == nil && testHookFtsFlushUndo != nil {
+	var undoErr error
+	if testHookFtsFlushUndo != nil {
 		undoErr = testHookFtsFlushUndo()
+	}
+	if undoErr == nil {
+		if undoErr = tx.RollbackToSavepoint(sp); undoErr == nil {
+			undoErr = tx.ReleaseSavepoint(sp)
+		}
 	}
 	if undoErr != nil {
 		db.ftsFlushErr = errors.Join(err, undoErr)

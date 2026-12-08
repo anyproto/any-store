@@ -3344,18 +3344,30 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 
 		tx, err := fx.WriteTx(ctx)
 		require.NoError(t, err)
-		require.NoError(t, a.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"body":"term ghostword"}`)))
+		// "aaghost" sorts before the undecodable chunk of "term": the
+		// flush writes its chunk, then fails.
+		require.NoError(t, a.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"body":"term aaghost"}`)))
 		_, err = fx.CreateCollection(tx.Context(), "b")
-		require.Error(t, err, "the flush before the schema change reads the undecodable chunk")
+		require.ErrorIs(t, err, ErrFtsFormatOutdated, "the flush before the schema change reads the undecodable chunk")
 		assert.Equal(t, []string{"a"}, names(dbi.ftsDirty))
+		// The chunk the failed flush wrote is gone with the flush's undo,
+		// before anything is repaired or rolled back.
+		ghost := func(c context.Context) error {
+			return dbi.doReadTx(c, func(rtx *btree.ReadTx) error {
+				_, err := rtx.Get(nsPost, postingsKey(nil, "aaghost", 0))
+				return err
+			})
+		}
+		require.ErrorIs(t, ghost(tx.Context()), btree.ErrKeyNotFound)
 		require.NoError(t, tx.Rollback())
 		assert.Empty(t, names(dbi.ftsDirty))
+		require.ErrorIs(t, ghost(ctx), btree.ErrKeyNotFound, "postings of the rolled-back tx must not surface")
 
 		rewritePostings(true)
 		require.NoError(t, a.Insert(ctx, anyenc.MustParseJson(`{"id":3,"body":"fresh"}`)))
-		n, err := a.Find(`{"$text":{"$search":"ghostword"}}`).Count(ctx)
+		n, err := a.Find(`{"$text":{"$search":"aaghost"}}`).Count(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, 0, n, "postings of the rolled-back tx must not surface")
+		assert.Equal(t, 0, n)
 	})
 }
 
