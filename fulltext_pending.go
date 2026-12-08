@@ -313,6 +313,12 @@ func (p *ftsPending) wouldPinSecond() bool {
 	return len(p.parked) > 0 && p.count > 0
 }
 
+// idle reports a buffer with no state: nothing buffered, nothing parked,
+// no mark.
+func (p *ftsPending) idle() bool {
+	return p.empty() && len(p.parked) == 0 && len(p.marks) == 0
+}
+
 // savepointOpened takes the mark of the savepoint sp.
 func (p *ftsPending) savepointOpened(sp uint64) {
 	p.cutMarks(sp)

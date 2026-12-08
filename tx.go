@@ -588,6 +588,11 @@ func (w writeTx) commit() error {
 				_ = w.unwind()
 				return err
 			}
+		} else {
+			// Nothing was written, so nothing is buffered; what failed
+			// writes left listed goes now, under the write lock, not at
+			// the next writer's begin.
+			w.db.resetAllFtsPending()
 		}
 		if w.writeTx.SchemaChanged() && w.writeTx.HasChanges() {
 			// See formatSettledKey. An empty commit (EnsureIndex of an

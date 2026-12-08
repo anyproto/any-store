@@ -2454,11 +2454,26 @@ func (db *db) ftsSavepointReleased(sp uint64) {
 
 func (db *db) ftsSavepointRolledBack(sp uint64) {
 	for _, c := range db.ftsDirty {
+		kept := c.ftsTouched[:0]
 		for _, fx := range c.ftsTouched {
 			if !fx.pending.savepointRolledBack(sp) && db.ftsFlushErr == nil {
 				db.ftsFlushErr = errFtsPendingLost
 			}
+			// An index the rollback leaves with nothing — no buffer, no
+			// parked generation, no mark of a savepoint still open —
+			// leaves the list: it joined inside the scope, or holds
+			// nothing an enclosing scope would bring back. An index whose
+			// build failed is unreachable but from here, and each retry
+			// of the build would add another.
+			if fx.pending.idle() {
+				fx.pending.resetAll()
+				fx.touched = false
+				continue
+			}
+			kept = append(kept, fx)
 		}
+		clear(c.ftsTouched[len(kept):])
+		c.ftsTouched = kept
 	}
 }
 
