@@ -367,7 +367,8 @@ var (
 
 // testHookRollbackToSavepoint, when set, runs in place of the btree
 // rollback of a savepoint when it returns an error, which is then the
-// rollback's: the btree keeps what the scope wrote. Tests only.
+// rollback's: the btree keeps what the scope wrote; a panic of it is the
+// rollback's too. Tests only.
 var testHookRollbackToSavepoint func() error
 
 // release returns the pooled state, with nothing pinned. A log still there
@@ -924,6 +925,18 @@ func (w savepointWrapper) Rollback() error {
 	w.savepointEnded(w.sp)
 	btWtx := w.btreeWriteTx()
 	db := w.dbRef()
+	// The savepoint is this call's from here, and no second rollback
+	// reaches it: a panic before the fts pending buffers are put back —
+	// the btree's, a storage layer's — leaves the btree and the buffers in
+	// no known relation to each other, and is a failed rollback
+	// (ftsRollbackFailed). SQLite rolls the transaction back when closing
+	// a statement's journal fails (vdbeaux.c sqlite3VdbeHalt).
+	restored := false
+	defer func() {
+		if !restored {
+			db.ftsRollbackFailed(errSavepointRollbackPanicked)
+		}
+	}()
 	// The iterators opened or moved inside the scope stand on pages the
 	// rollback discards or restores: tripped first, as SQLite trips the
 	// write cursors of a ROLLBACK TO and saves the read ones before the
@@ -966,6 +979,7 @@ func (w savepointWrapper) Rollback() error {
 	w.sp.restoreImages()
 	db.discardLog(w.schemaLog(), w.sp.logMark)
 	db.ftsSavepointRolledBack(w.sp.mark)
+	restored = true
 	if err != nil {
 		return err
 	}

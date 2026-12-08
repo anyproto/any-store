@@ -355,24 +355,39 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 	// The same when the write whose rollback fails is the transaction's
 	// only one: nothing counts as modified, and the B-tree still holds the
 	// documents the write stored before it failed, without their postings.
-	t.Run("a failed savepoint rollback fails the commit of a transaction that modified nothing", func(t *testing.T) {
-		fx, coll := setup(t)
-		tx, err := fx.WriteTx(ctx)
-		require.NoError(t, err)
-		rollbackErr := errors.New("injected rollback failure")
-		testHookRollbackToSavepoint = func() error { return rollbackErr }
-		t.Cleanup(func() { testHookRollbackToSavepoint = nil })
-		err = coll.Insert(tx.Context(), ftsDoc(2, "alpha beta"), ftsDoc(3, "alpha"), ftsDoc(1, "dup"))
-		require.ErrorIs(t, err, ErrDocExists)
-		testHookRollbackToSavepoint = nil
+	// A rollback that panics is one that failed: the savepoint is gone
+	// with the call that claimed it, and no second rollback can bring it
+	// back.
+	for _, failure := range []string{"an error", "a panic"} {
+		t.Run("a savepoint rollback that ends in "+failure+" fails the commit of a transaction that modified nothing", func(t *testing.T) {
+			fx, coll := setup(t)
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			rollbackErr := errors.New("injected rollback failure")
+			insert := func() error {
+				return coll.Insert(tx.Context(), ftsDoc(2, "alpha beta"), ftsDoc(3, "alpha"), ftsDoc(1, "dup"))
+			}
+			if failure == "a panic" {
+				testHookRollbackToSavepoint = func() error { panic("injected rollback panic") }
+				rollbackErr = errSavepointRollbackPanicked
+				require.PanicsWithValue(t, "injected rollback panic", func() { _ = insert() })
+			} else {
+				testHookRollbackToSavepoint = func() error { return rollbackErr }
+				require.ErrorIs(t, insert(), ErrDocExists)
+			}
+			t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+			testHookRollbackToSavepoint = nil
 
-		require.ErrorIs(t, tx.Commit(), rollbackErr)
-		n, err := coll.Count(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, 1, n, "nothing of the transaction is committed")
-		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"))
-		assert.Empty(t, fx.DB.(*db).ftsDirty)
-	})
+			require.ErrorIs(t, tx.Commit(), rollbackErr)
+			n, err := coll.Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 1, n, "nothing of the transaction is committed")
+			_, err = coll.FindId(ctx, 2)
+			require.ErrorIs(t, err, ErrDocNotFound)
+			assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"))
+			assert.Empty(t, fx.DB.(*db).ftsDirty)
+		})
+	}
 
 	t.Run("a delete's flush fails, the term stays in the vocabulary", func(t *testing.T) {
 		fx, coll := setup(t)

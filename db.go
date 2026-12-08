@@ -2550,6 +2550,10 @@ func (db *db) ftsSavepointRolledBack(sp uint64) {
 	db.ftsDirty = listed
 }
 
+// errSavepointRollbackPanicked dooms the full-text state of a transaction
+// in which the rollback of a savepoint panicked (savepointWrapper.Rollback).
+var errSavepointRollbackPanicked = errors.New("any-store: a savepoint rollback panicked")
+
 // ftsRollbackFailed dooms the transaction's full-text state after the
 // B-tree failed to roll a savepoint back: the B-tree may still hold what
 // the scope wrote — a flush among it — while the buffers are put back as
