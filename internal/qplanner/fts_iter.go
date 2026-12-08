@@ -1,6 +1,8 @@
 package qplanner
 
 import (
+	"errors"
+
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/btree"
 	"github.com/anyproto/any-store/v2/query"
@@ -88,23 +90,27 @@ type FtsIter struct {
 	arena    anyenc.Arena
 	stream   FtsCandidateStream
 	inited   bool
+	failed   error
 	idSorted bool
 }
 
+// errFtsStepIncomplete fails every step of a full-text iterator after a
+// first step that did not return: a panic out of it — out of the flush the
+// search or the probe begins with (FtsQuerySpec.Search, Probe), say — that
+// the caller recovered. What the step had set up is not known to be whole,
+// and the step is not run again: SQLite aborts the statement whose xFilter
+// fails (vdbe.c OP_VFilter).
+var errFtsStepIncomplete = errors.New("any-store: a full-text iterator's first step did not complete")
+
 func (it *FtsIter) Next() (key []byte, docId []byte, multiKey bool, err error) {
 	if !it.inited {
-		it.inited = true
-		it.stream, err = it.Spec.Search(it.Data.Tx)
-		if err != nil {
-			return nil, nil, false, err
-		}
-		if it.stream != nil && it.Plan != nil && it.Plan.Scores == nil && it.Spec.NeedScores {
-			it.Plan.Scores = &FloatSidecar{}
-		}
-		// One canonical-form check enables the binary-search gate; a
-		// non-canonical set (never produced by IndexBounds, but the contract
-		// is the caller's) falls back to the linear Contains.
-		it.idSorted = it.IDBounds.SortedDisjoint()
+		// Until the first step returns, the iterator has failed
+		// (errFtsStepIncomplete); then it has the step's error, or none.
+		it.inited, it.failed = true, errFtsStepIncomplete
+		it.failed = it.init()
+	}
+	if it.failed != nil {
+		return nil, nil, false, it.failed
 	}
 	if it.stream == nil {
 		return nil, nil, false, nil
@@ -150,6 +156,20 @@ func (it *FtsIter) Next() (key []byte, docId []byte, multiKey bool, err error) {
 		}
 		return cDocId, cDocId, false, nil
 	}
+}
+
+func (it *FtsIter) init() (err error) {
+	if it.stream, err = it.Spec.Search(it.Data.Tx); err != nil {
+		return err
+	}
+	if it.stream != nil && it.Plan != nil && it.Plan.Scores == nil && it.Spec.NeedScores {
+		it.Plan.Scores = &FloatSidecar{}
+	}
+	// One canonical-form check enables the binary-search gate; a
+	// non-canonical set (never produced by IndexBounds, but the contract
+	// is the caller's) falls back to the linear Contains.
+	it.idSorted = it.IDBounds.SortedDisjoint()
+	return nil
 }
 
 // injectScore sets the _score virtual field on the in-flight document. The arena

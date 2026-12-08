@@ -2273,6 +2273,53 @@ func TestFtsRead_FirstStepFlushFailure(t *testing.T) {
 	}
 }
 
+// The flush at an iterator's first step panics, and the caller recovers:
+// the flush is undone, and the iterator's next step fails — it neither
+// panics nor ends as if nothing matched. SQLite aborts the statement whose
+// xFilter fails.
+func TestFtsRead_FirstStepFlushPanic(t *testing.T) {
+	for _, p := range ftsLazyPlans {
+		t.Run(p.name, func(t *testing.T) {
+			fx := newFixture(t)
+			coll := ftsLazyColl(t, fx)
+			wtx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			defer func() { _ = wtx.Rollback() }()
+			c := wtx.Context()
+			it, err := p.query(coll).Iter(c)
+			require.NoError(t, err)
+			defer func() { _ = it.Close() }()
+			require.NoError(t, coll.Insert(c, ftsLazyDoc(3, "quantum entanglement")))
+
+			testHookFtsFlushVocab = func(term string) error {
+				if term == "quantum" {
+					panic("injected flush panic")
+				}
+				return nil
+			}
+			t.Cleanup(func() { testHookFtsFlushVocab = nil })
+			require.PanicsWithValue(t, "injected flush panic", func() { it.Next() })
+			testHookFtsFlushVocab = nil
+			assert.Equal(t, 0, ftsDF(t, c, coll, "entanglement"), "the flush is undone")
+
+			require.NotPanics(t, func() { assert.False(t, it.Next()) }, "the next step")
+			require.ErrorContains(t, it.Err(), "first step did not complete")
+			require.NoError(t, it.Close())
+
+			again, err := p.query(coll).Iter(c)
+			require.NoError(t, err)
+			defer func() { _ = again.Close() }()
+			rows := ftsLazyRest(t, again, nil)
+			require.NoError(t, again.Err())
+			assert.Len(t, rows, 3, "a query made again finds documents 2, 3 and 4")
+			require.NoError(t, wtx.Commit())
+			assert.Equal(t, []int{2, 3, 4}, ftsIDs(t, ctx, coll, "quantum"))
+			assert.Equal(t, 3, ftsDF(t, ctx, coll, "quantum"))
+			assert.Equal(t, 1, ftsDF(t, ctx, coll, "entanglement"))
+		})
+	}
+}
+
 // The flush before a read is the writing transaction's alone: a read of
 // another transaction, at its own snapshot, flushes nothing and sees
 // nothing of the buffer; a transaction of another database is refused.

@@ -82,6 +82,7 @@ type FtsProbeIter struct {
 	Rank bool
 
 	inited bool
+	failed error
 	prober FtsProber
 
 	// rank state: docId bytes live in arena, entries reference spans.
@@ -161,7 +162,6 @@ type probeEntry struct {
 }
 
 func (it *FtsProbeIter) init() error {
-	it.inited = true
 	prober, err := it.Spec.Probe(it.Tx)
 	if err != nil {
 		return err
@@ -258,9 +258,12 @@ func (it *FtsProbeIter) init() error {
 
 func (it *FtsProbeIter) Next() (key []byte, docId []byte, multiKey bool, err error) {
 	if !it.inited {
-		if err = it.init(); err != nil {
-			return nil, nil, false, err
-		}
+		// As FtsIter's first step (errFtsStepIncomplete).
+		it.inited, it.failed = true, errFtsStepIncomplete
+		it.failed = it.init()
+	}
+	if it.failed != nil {
+		return nil, nil, false, it.failed
 	}
 	if it.Rank {
 		if it.idx >= len(it.entries) {
