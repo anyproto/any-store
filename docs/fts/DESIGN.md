@@ -179,7 +179,184 @@ sketch.
 **RAM bound:** once the buffer exceeds `ftsSpillPostings` (~200k buffered posting
 ops) it is flushed mid-tx (safe — same tx, just written earlier), so a single
 huge batch can't grow it without bound. Oversized buffer maps are released after
-a bulk load rather than retained.
+a bulk load rather than retained. The buffer lives across the writes of a
+transaction, so the caps are what bounds a transaction's full-text memory. FTS5
+bounds its hash by bytes (`nHashSize`, 1 MiB by default, checked in
+`sqlite3Fts5IndexBeginWrite` as a document write begins). Here there are two
+caps, checked after each document: `ftsSpillPostings` (200k posting ops) and
+`ftsSpillBytes` (64 MiB of estimated heap). The op count alone is no bound — an
+op is one (term, document) posting with as many positions as the term occurs,
+so documents that repeat their terms hold any number of positions in few ops —
+and the byte cap is FTS5's shape. The estimate (`ftsPending.bytes`) charges the
+arenas, the journal and a fixed cost per op, chunk and vocab entry; it was
+fitted to, and reproduces within 2%, the heap measured at 200k ops for two
+shapes: 29 MiB for 4 KiB documents, 54 MiB for documents of a few words. The
+byte cap sits just above the larger, so both shapes still spill at the op cap.
+The peak is two caps (one parked generation, one live) plus the document being
+written: 128 MiB by the estimate. Outside the bound are the savepoint marks
+(below): one per buffered index for every savepoint open, O(savepoint depth),
+dropped when oversized at the end of the transaction.
+
+Both caps are far above FTS5's 1 MiB because of the cost of a flush. FTS5's
+appends a segment; the flush here rewrites every touched chunk in place, so a
+transaction is cheaper the fewer flushes it has: 2,500 documents of 4 KiB in
+one transaction measured 540 µs per document at the 200k cap, 600 at 60k, 770
+at 20k and 1,000 at 7k ops (about 1 MiB of buffer).
+
+A `posSpan` addresses an arena with 32 bits. Before a document's postings are
+buffered, `ftsIndex.reserve` checks that the arenas can take them, spills if
+not, and refuses a document that fits no arena; the byte cap keeps the arenas
+far below that, the check is what makes the spans safe.
+
+**Savepoints: the buffer is journaled.** Every write on an open transaction
+runs in a savepoint of its own (`db.enterWriteTx`), the analogue of SQLite's
+statement journal. What the write puts straight into the B-tree — docmap,
+docinfo, counters, the `IntDocID` sequence — goes with a rollback of that
+savepoint, so the postings it buffered must go too, and the postings buffered
+before it must stay; otherwise a later document that reuses the `IntDocID`
+inherits postings of a document that was never stored. The buffer keeps an undo
+journal for this (`fulltext_pending.go`):
+
+- A savepoint takes a **mark** `{generation, position}` on every buffer the
+  transaction has written to. The generation moves on with every flush; the
+  position is the buffer's op count, 0 for an empty buffer.
+- An op buffered under a mark that found the buffer non-empty logs a
+  **pre-image**: for a posting, the state it replaces — none, a buffered
+  removal, or a buffered posting (with its old value) — and whether the op
+  created the chunk entry; for a `df` delta, the old value or its absence.
+- A **rollback** plays the log back to the mark and cuts the arenas; undo
+  removes the map keys it created (the buffer is empty when its maps are). A
+  mark that found the buffer empty logs nothing and resets the buffer whole.
+- A **release** drops the mark; the log stays for the enclosing savepoints and
+  is dropped when none is left.
+- A flush inside a savepoint that opened over a non-empty buffer (a spill, a
+  `$text` read from a modifier, a schema change from a modifier) writes that
+  buffer into the savepoint's scope, where a rollback un-writes it. Such a flush
+  **parks** the generation it wrote instead of dropping it; the rollback puts
+  it back and undoes it to the mark. A flush of generation `g` parks it iff an
+  open savepoint has `mark.gen == g && mark.pos > 0`; a release drops `g` iff no
+  remaining open savepoint has such a mark. Generations begun inside the
+  savepoint are never parked — they go whole with its rollback — so one write
+  that spills many times keeps one parked generation. A parked generation is
+  under the caps: the caps are checked after a document, but a generation that
+  a savepoint pins and that the next document could take past a cap is spilled
+  before that document (`ftsIndex.reserve`, which takes the document at its
+  most, every term's bytes counted, and a delete's removals as an insert's
+  postings), so an oversized document is never parked with it. The live
+  generation can pass a cap by the document being written. The peak is two
+  caps and one document; FTS5, which parks nothing, has one cap and one
+  document.
+- A write nested in another (made by its modifier) can open over a buffer that
+  already has a generation parked for the outer write; its mark would pin the
+  live generation too, and a spill would park a second one. Before such a
+  savepoint opens, the live generation of that buffer is flushed
+  (`db.flushFtsBeforeStmt`): it was buffered inside the outer write, whose
+  rollback un-writes the flush whole, so nothing has to keep it. This is
+  FTS5's flush in `xSavepoint`, kept for the one case where the journal alone
+  would not hold the bound. A buffer never has more than one parked
+  generation.
+- If the B-tree fails to roll a savepoint back, it may still hold what the
+  scope wrote while the buffers are put back. In a transaction that has
+  buffered full-text postings (`db.ftsUsed`) the full-text state is doomed
+  (`db.ftsFlushErr`) and the commit fails, whatever the transaction modified.
+  A rollback that panics after it has claimed the savepoint is one that failed.
+  In a transaction that has buffered none the full-text layer adds no error:
+  the pager alone decides whether the commit can go on (a failed write can
+  leave it in its error state, which fails the commit). SQLite rolls the whole
+  transaction back when it cannot close a statement journal (`vdbeaux.c`
+  `sqlite3VdbeHalt`).
+- A flush inside an open transaction that panics — the atomic one before a
+  savepoint, a schema change or a read (`db.flushFtsPendingAtomic`) — is undone
+  like one that returns an error, and the panic goes on. If the undo fails or
+  panics too, or the panic is the undo's of a returned error, or the release's
+  after a flush that succeeded, the state is doomed the same way. A spill that
+  panics is a panic of the write it runs in, whose savepoint is rolled back.
+  The commit's own flush (`commitFtsPending`) has no such guard: a panic there
+  is a panic of the commit, before the B-tree commit.
+
+The indexes a transaction buffered into are listed on their collection
+(`collection.ftsTouched`), with the collection in `db.ftsDirty`. An index
+stays listed until the end of the transaction, or until a rollback leaves it
+with no buffer, no parked generation and no mark (an index whose build failed
+is reachable from nowhere else). The savepoint hooks and the flushes visit
+that list, not a schema version, so an index a later schema change drops still
+has its marks and its parked generation when that change is rolled back.
+
+One index has one buffer in a transaction, as FTS5 has one pending hash per
+table per connection (`Fts5Index.pHash`): a write transaction pins a
+collection's handle at its first use of it (`refreshLiveSketches`), so a
+`Close()` waits for the transaction's end and an open by name returns the same
+handle. Two buffers over the same trees would not compose once one of them can
+be flushed alone, by a spill.
+
+**Divergence from FTS5, and why.** FTS5 flushes the pending hash in
+`xSavepoint` and discards it in `xRollbackTo` (`fts5_main.c`
+`fts5SavepointMethod`, `fts5RollbackToMethod`). It can afford to: SQLite calls
+`xSavepoint` at statement start only for a statement with a statement journal
+(`vdbe.c` `OP_Transaction`, `p->usesStmtJournal`), which a single-row INSERT
+does not have (`vdbeaux.c`: `usesStmtJournal = isMultiWrite && mayAbort`), so a
+run of single-row writes in one transaction fills one hash and flushes once.
+Here every write has a savepoint; flushing at each one re-decoded and rewrote
+every chunk the documents share, once per document. Giving up the per-write
+savepoint instead would need every write verb to check all its constraints
+before its first B-tree write. The journal keeps the per-write atomicity and
+reaches FTS5's outcome: one flush per transaction for single writes.
+
+**Which savepoints still flush first.** A savepoint handed out (a nested
+`db.WriteTx`) flushes before it opens, exactly as `xSavepoint` does, and so does
+the scope of a schema change (`CreateCollection`, `createIndexes`, `DropIndex`,
+`Rename`, `Drop`, `CompactVectorIndex`), which must find the buffers empty: it
+may drop the trees a buffer would be flushed into. Both flush *before* their
+savepoint, so the flush is outside its scope.
+
+**A flush inside an open transaction is atomic.** The flush before a savepoint
+and the flush for a read run in a B-tree savepoint of their own
+(`db.flushFtsPendingAtomic`); the buffers are cleared only after every write of
+the flush succeeded. A flush that fails is rolled back, the buffers still hold
+everything, and a later flush writes them again. FTS5 instead keeps the error
+(`Fts5Index.flushRc`, `fts5IndexFlush`) and fails every later flush until the
+pending data is discarded; it needs no undo because its flush writes a new
+segment and links it into the structure record last, so a failed flush leaves
+only unreferenced pages. The flush here rewrites chunks and adds `df` deltas in
+place: without the undo, a retry would add the deltas of the terms already
+written a second time. Only when the undo itself fails is the error kept the
+FTS5 way (`db.ftsFlushErr`). A spill needs no savepoint of its own: it runs
+inside the write that filled the buffer, and that write's savepoint (or its
+transaction) undoes it.
+
+The cost of the savepoint: the pager keeps a copy of every existing page the
+flush rewrites until the savepoint is released (`pager.getWritablePage`). A
+near-cap buffer of 4 KiB documents (199k ops) flushed this way copied 618
+pages (2.4 MiB) into an empty index and 5,316 pages (20.8 MiB) into one that
+already held 5,000 such documents — about one page per touched chunk and vocab
+leaf, on top of the buffer. With no savepoint open around the flush the copies
+go when the flush is done. Inside one — a nested `WriteTx`, or the write whose
+modifier caused the flush — the release of the flush's savepoint hands them to
+the enclosing savepoint (`pager.releaseSavepoint`), and they stay until that
+one ends.
+
+**Reads inside a write transaction flush.** FTS5 queries read the pending hash
+as one more segment (`fts5_index.c` `fts5MultiIterNew`, `fts5SegIterHashInit`),
+so they need no flush. The readers here — the search, the prefix walks, the
+prober, the plan statistics, `Collection.Stats` — read the B-tree alone, and
+merging the buffer into each of them (and into every `df` they use) is a larger
+change than this buffer; instead each of them flushes as it starts reading
+(`db.flushFtsPendingFor`): when the plan is compiled (for the statistics), when
+the iterator first moves (the search, the probe), and in `Stats`. For the
+full-text state the visible result matches FTS5's: a statement prepared before
+a write and stepped after it reads the postings, `df` and `N` of the write.
+What the flush does not cover is the rest of the plan, compiled at `Iter`: the
+bounds of a secondary-index scan a probe plan runs on are those of `Iter`'s
+time, and a streaming probe that goes on after its first step reads later
+postings with the statistics of the first step. Both hold for any iterator
+made in a write transaction and are documented as limits
+(`docs/full-text-search.md`, §5). An iterator whose first step panics — its
+flush, say — and is recovered fails its later steps with an error; SQLite
+aborts a statement whose `xFilter` fails (`vdbe.c` `OP_VFilter`). That holds
+for the full-text iterator itself: a parent that drains it at its own first
+step, such as an in-memory sort, can still end with a partial result after a
+recovered panic, as it does over any child that panics — the iterator layer's
+behavior, not the full-text index's.
 
 **Strong cross-process consistency:** the buffer is purely a per-transaction,
 in-memory staging area, flushed into the **same atomic btree commit** as the

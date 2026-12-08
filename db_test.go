@@ -3233,11 +3233,11 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 		assert.Equal(t, []string{"a"}, names(dbi.ftsDirty))
 		assert.False(t, pending.empty())
 
-		// The next verb's savepoint flushes first.
+		// The next verb's savepoint journals the buffer and flushes nothing.
 		require.NoError(t, b.Insert(tx.Context(), doc(1)))
-		assert.Empty(t, names(dbi.ftsDirty))
-		assert.False(t, a.ftsDirty)
-		assert.True(t, pending.empty())
+		assert.Equal(t, []string{"a"}, names(dbi.ftsDirty))
+		assert.True(t, a.ftsDirty)
+		assert.False(t, pending.empty())
 
 		require.NoError(t, a.Insert(tx.Context(), doc(2)))
 		assert.Equal(t, []string{"a"}, names(dbi.ftsDirty))
@@ -3257,7 +3257,7 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 		assert.Equal(t, 0, n, "rolled-back postings must not surface")
 	})
 
-	t.Run("fulltext: a long tx keeps one entry", func(t *testing.T) {
+	t.Run("fulltext: a long tx keeps one entry per collection", func(t *testing.T) {
 		fx := newFixture(t)
 		dbi := fx.DB.(*db)
 		colls := make([]*collection, 8)
@@ -3269,7 +3269,7 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 		require.NoError(t, err)
 		for i, c := range colls {
 			require.NoError(t, c.Insert(tx.Context(), doc(i)))
-			assert.Equal(t, []string{c.cur().name}, names(dbi.ftsDirty))
+			assert.Equal(t, names(colls[:i+1]), names(dbi.ftsDirty))
 		}
 		assert.Equal(t, names(colls), names(dbi.sketchDirty))
 		require.NoError(t, tx.Commit())
@@ -3344,18 +3344,32 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 
 		tx, err := fx.WriteTx(ctx)
 		require.NoError(t, err)
-		require.NoError(t, a.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"body":"term ghostword"}`)))
+		// The chunk of "aaa" sorts before the undecodable chunk of "term" —
+		// the keys sort by the term's length first: the flush writes it,
+		// then fails.
+		require.Negative(t, bytes.Compare(postingsKey(nil, "aaa", 0), postingsKey(nil, "term", 0)), "setup: the flush order")
+		require.NoError(t, a.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"body":"term aaa"}`)))
 		_, err = fx.CreateCollection(tx.Context(), "b")
-		require.Error(t, err, "the verb's savepoint flush reads the undecodable chunk")
+		require.ErrorIs(t, err, ErrFtsFormatOutdated, "the flush before the schema change reads the undecodable chunk")
 		assert.Equal(t, []string{"a"}, names(dbi.ftsDirty))
+		// The chunk the failed flush wrote is gone with the flush's undo,
+		// before anything is repaired or rolled back.
+		ghost := func(c context.Context) error {
+			return dbi.doReadTx(c, func(rtx *btree.ReadTx) error {
+				_, err := rtx.Get(nsPost, postingsKey(nil, "aaa", 0))
+				return err
+			})
+		}
+		require.ErrorIs(t, ghost(tx.Context()), btree.ErrKeyNotFound)
 		require.NoError(t, tx.Rollback())
 		assert.Empty(t, names(dbi.ftsDirty))
+		require.ErrorIs(t, ghost(ctx), btree.ErrKeyNotFound, "postings of the rolled-back tx must not surface")
 
 		rewritePostings(true)
 		require.NoError(t, a.Insert(ctx, anyenc.MustParseJson(`{"id":3,"body":"fresh"}`)))
-		n, err := a.Find(`{"$text":{"$search":"ghostword"}}`).Count(ctx)
+		n, err := a.Find(`{"$text":{"$search":"aaa"}}`).Count(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, 0, n, "postings of the rolled-back tx must not surface")
+		assert.Equal(t, 0, n)
 	})
 }
 

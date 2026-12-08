@@ -365,6 +365,16 @@ var (
 	testHookAfterBtreeCommit  func()
 )
 
+// testHookRollbackToSavepoint, when set, runs in place of the btree
+// rollback of a savepoint when it returns an error, which is then the
+// rollback's: the btree keeps what the scope wrote; a panic of it is the
+// rollback's too. Tests only.
+var testHookRollbackToSavepoint func() error
+
+// testHookSavepointRolledBack, when set, runs after the btree rollback of
+// a savepoint, before the state in memory is put back. Tests only.
+var testHookSavepointRolledBack func()
+
 // release returns the pooled state, with nothing pinned. A log still there
 // belongs to a commit that did not come back (a panic in the btree): its
 // handles are released as after a rollback.
@@ -525,7 +535,7 @@ type writeTx struct {
 // the global write lock inside Rollback: the log is writer state.
 func (w writeTx) unwind() error {
 	w.commonTx.tripIters()
-	w.db.resetAllFtsPending(w.readTx)
+	w.db.resetAllFtsPending()
 	w.db.discardLog(&w.commonTx.schema, 0)
 	return w.writeTx.Rollback()
 }
@@ -576,11 +586,23 @@ func (w writeTx) commit() error {
 		// Every non-committed exit below must discard the schema log
 		// BEFORE its btree rollback releases the global write lock (see
 		// unwind).
+		//
+		// A doomed full-text state fails the commit whatever the
+		// transaction modified: the write whose rollback the btree failed
+		// may be its only one, which leaves it unmodified, with that
+		// write's documents still in the btree and their postings nowhere.
+		// SQLite rolls the transaction back when it cannot close a
+		// statement's journal, without asking what else it changed
+		// (vdbeaux.c sqlite3VdbeHalt).
+		if err := w.db.ftsFlushErr; err != nil {
+			_ = w.unwind()
+			return err
+		}
 		if w.modified.Load() {
 			w.writeTx.MarkDataChanged()
 			// Flush the full-text write-back buffer into this same tx BEFORE the
 			// btree commit, so postings commit atomically with the documents.
-			if err := w.db.flushAllFtsPending(w.writeTx); err != nil {
+			if err := w.db.commitFtsPending(w.writeTx); err != nil {
 				_ = w.unwind()
 				return err
 			}
@@ -588,6 +610,11 @@ func (w writeTx) commit() error {
 				_ = w.unwind()
 				return err
 			}
+		} else {
+			// Nothing was written, so nothing is buffered; what failed
+			// writes left listed goes now, under the write lock, not at
+			// the next writer's begin.
+			w.db.resetAllFtsPending()
 		}
 		if w.writeTx.SchemaChanged() && w.writeTx.HasChanges() {
 			// See formatSettledKey. An empty commit (EnsureIndex of an
@@ -653,19 +680,27 @@ var savepointPool = &sync.Pool{
 // (enterWriteTx), opened inside a callback when the call is a modifier's
 // write: its own methods begin no call, and the context it hands out
 // marks the transaction as held for the calls made through it.
-func newSavepointTx(ctx context.Context, parent WriteTx, held bool) (WriteTx, error) {
+//
+// flush: the buffered full-text writes are flushed BEFORE the savepoint is
+// created, so their btree writes land outside its scope and the savepoint
+// opens over empty buffers — for a savepoint handed out, as FTS5 flushes
+// in xSavepoint (fts5_main.c fts5SavepointMethod), and for a schema
+// change's scope (enterWriteTx). The flush is atomic: a failed one leaves
+// the transaction as it was (flushFtsPendingAtomic). The scope of a
+// document write opens without it, but for the buffers it would pin a
+// second generation of (flushFtsBeforeStmt). Either way the buffers take the
+// savepoint's mark (ftsSavepointOpened): its rollback leaves in them what
+// was buffered before it, and nothing of what was buffered inside — the
+// postings of a document go with the seq/docmap writes the btree reverts,
+// or a later document reusing the IntDocID would inherit them.
+func newSavepointTx(ctx context.Context, parent WriteTx, held, flush bool) (WriteTx, error) {
 	btWtx := parent.btreeWriteTx()
-	// Flush buffered full-text writes BEFORE creating the savepoint, so their
-	// btree writes land outside its scope. This keeps the fts pending buffer
-	// savepoint-consistent: at every savepoint creation the buffer is empty, so
-	// after RollbackToSavepoint (a) the buffer holds only ops made inside the
-	// rolled-back scope (discarded by resetAllFtsPending), and (b) everything
-	// flushed after this point sits inside the scope and is reverted by the
-	// btree itself. Without this, buffered postings from before the savepoint
-	// survive its rollback and flush at outer commit — while the seq/docmap
-	// writes they depend on were reverted, attributing ghost postings to
-	// whichever document later reuses the IntDocID.
-	if err := parent.dbRef().flushAllFtsPending(btWtx); err != nil {
+	db := parent.dbRef()
+	if flush {
+		if err := db.flushFtsPendingAtomic(btWtx); err != nil {
+			return nil, err
+		}
+	} else if err := db.flushFtsBeforeStmt(btWtx); err != nil {
 		return nil, err
 	}
 	spId, err := btWtx.Savepoint()
@@ -675,6 +710,7 @@ func newSavepointTx(ctx context.Context, parent WriteTx, held bool) (WriteTx, er
 	sp := savepointPool.Get().(*savepointTx)
 	version := sp.reset(spId, len(parent.schemaLog().log))
 	parent.savepointOpened(sp)
+	db.ftsSavepointOpened(sp.mark)
 	return savepointWrapper{WriteTx: parent, sp: sp, version: version, held: held, ctx: ctx}, nil
 }
 
@@ -868,6 +904,7 @@ func (w savepointWrapper) Commit() error {
 		return ErrTxIsUsed
 	}
 	w.sp.releaseImages(w.savepointEnded(w.sp))
+	w.dbRef().ftsSavepointReleased(w.sp.mark)
 	if err := w.btreeWriteTx().ReleaseSavepoint(w.sp.savepointId); err != nil {
 		return err
 	}
@@ -892,13 +929,34 @@ func (w savepointWrapper) Rollback() error {
 	w.savepointEnded(w.sp)
 	btWtx := w.btreeWriteTx()
 	db := w.dbRef()
+	// The savepoint is this call's from here, and no second rollback
+	// reaches it: a panic before the fts pending buffers are put back —
+	// the btree's, a storage layer's — leaves the btree and the buffers in
+	// no known relation to each other, and is a failed rollback
+	// (ftsRollbackFailed). SQLite rolls the transaction back when closing
+	// a statement's journal fails (vdbeaux.c sqlite3VdbeHalt).
+	restored := false
+	defer func() {
+		if !restored {
+			db.ftsRollbackFailed(errSavepointRollbackPanicked)
+		}
+	}()
 	// The iterators opened or moved inside the scope stand on pages the
 	// rollback discards or restores: tripped first, as SQLite trips the
 	// write cursors of a ROLLBACK TO and saves the read ones before the
 	// pager plays the savepoint back (vdbe.c OP_Savepoint,
 	// sqlite3BtreeSavepoint).
 	w.tripItersFrom(w.sp.mark)
-	err := btWtx.RollbackToSavepoint(w.sp.savepointId)
+	var err error
+	if testHookRollbackToSavepoint != nil {
+		err = testHookRollbackToSavepoint()
+	}
+	if err == nil {
+		err = btWtx.RollbackToSavepoint(w.sp.savepointId)
+	}
+	if err != nil {
+		db.ftsRollbackFailed(err)
+	}
 	if err == nil {
 		// The savepoint is gone with its rollback (savepointEnded above):
 		// the btree level it rolled back to is released with it. Left on
@@ -908,21 +966,27 @@ func (w savepointWrapper) Rollback() error {
 		// then release (vdbeCloseStatement).
 		err = btWtx.ReleaseSavepoint(w.sp.savepointId)
 	}
-	// The fts pending buffers hold only ops made inside this savepoint's
-	// scope (they were flushed empty at its creation), and the btree state
-	// those ops were derived from has just been reverted — discard them,
-	// with the scope's schema log, and put the sketches the scope wrote
-	// back (before the log goes: the flags the discard propagates are the
-	// restored ones). All three run even when the rollback or the
-	// release fails: RollbackToSavepoint's error returns happen before any
-	// mutation, the outer tx is doomed either way, and matching the
-	// in-memory schema state to the last committed disk state is the
-	// conservative choice.
+	if testHookSavepointRolledBack != nil {
+		testHookSavepointRolledBack()
+	}
+	// The btree state the scope's writes were derived from has just been
+	// reverted: put the sketches the scope wrote back, discard the scope's
+	// schema log (after the sketches: the flags the discard propagates are
+	// the restored ones), and put the fts pending buffers back as the
+	// savepoint found them (after the log: the indexes are again the ones
+	// the savepoint opened over). All three run even when the rollback or
+	// the release fails: RollbackToSavepoint's error returns happen before
+	// any mutation, and matching the in-memory schema state to the last
+	// committed disk state is the conservative choice. A transaction that
+	// has buffered full-text postings is doomed by the failed rollback
+	// (ftsRollbackFailed); any other stays committable, with what the
+	// scope wrote still in the btree.
 	// RollbackToSavepoint keeps the write lock in all cases, so the
 	// discard runs inside the critical section.
-	db.resetAllFtsPending(&btWtx.ReadTx)
 	w.sp.restoreImages()
 	db.discardLog(w.schemaLog(), w.sp.logMark)
+	db.ftsSavepointRolledBack(w.sp.mark)
+	restored = true
 	if err != nil {
 		return err
 	}

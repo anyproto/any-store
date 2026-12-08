@@ -64,6 +64,8 @@ Inserts are batched: pass many documents to one `Insert(...)` call (or do many
 writes inside one `WriteTx`) so they share a single transaction — the FTS write
 path buffers postings per-transaction and flushes each touched term once at
 commit, so a batch is far cheaper than the same docs inserted one tx at a time.
+The writes of a `WriteTx` may be separate calls (`Insert`, `UpsertOne`,
+`UpdateOne`, `DeleteId`, …): they all go to the same buffer.
 
 ### The analyzer
 
@@ -361,6 +363,28 @@ res, _ := coll.Find(`{"$text":{"$search":"obsolete"}}`).Delete(ctx)
 exp, _ := coll.Find(`{"$text":{"$search":"crash"}}`).Explain(ctx) // plan shows "FtsSearch"
 ```
 
+Inside a write transaction a `$text` query and `Collection.Stats()` see the
+transaction's own uncommitted writes. An iterator reads the statistics that
+scores are computed from — the document count, the average document length and
+the document frequencies of the query's terms — at its first `Next`, as the
+transaction has them at that moment, including what was written after `Iter`
+returned. The postings and the length of each document are read when the
+document is scored. Every document is scored at the first `Next` when the
+full-text index drives the query, and when another index does and its rows are
+ranked by score or sorted; each one is scored as its row is produced only when
+another index drives the query and its rows come in that index's order, with
+nothing sorting them. Two limits:
+
+- What else the plan uses is fixed when `Iter` returns: the index it scans
+  beside the full-text index, and the bounds of that scan. A write between
+  `Iter` and the first `Next` that changes what those bounds would be — a
+  document that puts an array into an index that held none — can be missed, as
+  by any iterator made before a write.
+- A document written after the first `Next` may or may not appear, depending
+  on the plan, and every score the iterator reports uses the statistics it read
+  at the first `Next`. To read a transaction's writes reliably, make the query
+  after them.
+
 ## 6. Statistics
 
 `Collection.Stats()` reports per-full-text-index storage and corpus statistics in
@@ -399,6 +423,24 @@ every insert, update, and delete.
   at commit — substantially faster and lower-allocation than per-document
   transactions. Each commit also pays its WAL write (and, with `CommitSync`,
   its sync) once for the whole batch.
+- **What flushes the buffer before the commit.** Inside a `WriteTx`, a `$text`
+  query (a `$text`-driven `Update` or `Delete` included), `Collection.Stats()`,
+  a nested `WriteTx` (a savepoint), and a schema change (`CreateCollection`,
+  `EnsureIndex`/`CreateIndex`, `DropIndex`, `Rename`, `Drop`,
+  `CompactVectorIndex`) each write the buffered postings into the transaction
+  first. So does a write made from a `query.Modifier` once a flush earlier in
+  the same operation — the plan of a `$text`-driven `Update` or `Delete`
+  itself, a `$text` query, `Stats()` or a schema change made from the
+  modifier, or a spill — has written a buffer that held postings when the
+  operation began: each such write, whatever collection it goes to, flushes
+  again what the operation has buffered into that index since. So a bulk
+  `Update` whose modifier runs a `$text` query or `Stats()` on its first call
+  and writes on every call flushes once per document, and so does a
+  `$text`-driven `Update` whose modifier writes to another collection for every
+  match, after writes to the updated collection earlier in the transaction.
+  Make such reads before the bulk write, or move the other collection's writes
+  after it. Doing one of these between every two writes gives up the batching;
+  doing them before or after a run of writes costs one flush.
 - **Interactive edits are cheap.** The diff-based update touches only changed
   terms, so editing a small note runs at tens of thousands of edits/second.
 - **Queries are interactive.** BM25 ranking over the postings is sub-millisecond
@@ -412,8 +454,22 @@ every insert, update, and delete.
   entropy-coded (delta-varint integers); general-purpose byte compression does
   not help and is intentionally not applied.
 - **Memory.** The write buffer is per-transaction and spills to the btree past a
-  cap, so a huge batch can't grow it without bound; at rest the index holds only
-  small scratch buffers.
+  cap (200,000 buffered postings per index or an estimated 64 MiB, whichever
+  comes first; ordinary text reaches the count at some 30–55 MiB), so neither
+  a huge batch nor a long transaction can grow it without bound; while a
+  single write that spills is in progress, up to twice the cap and one document can be
+  held. Besides that, each index the transaction has written to keeps a small
+  record for every savepoint open, so nesting savepoints without end grows it.
+  A flush before the commit — for a `$text` query, `Stats()`, a nested
+  `WriteTx`, a schema change, or a write made from a modifier after such a
+  flush earlier in the same operation (it flushes the index that flush wrote,
+  whatever collection the write goes to) — also keeps a copy of
+  every page it rewrites until it is done, or, inside an
+  enclosing savepoint, until that one ends: a nested `WriteTx`, and also the
+  operation whose modifier made the call (`B.Stats()` from an `A.UpdateId`
+  modifier). That is about 21 MiB for a full buffer of 4 KiB documents going
+  into an index that already holds a few thousand of them. At rest the index
+  holds only small scratch buffers.
 
 ## 8. End-to-end example
 

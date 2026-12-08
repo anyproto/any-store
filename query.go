@@ -368,12 +368,13 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 		return nil, nil, err
 	}
 	if ftsSpec != nil {
-		// Read-your-writes: inside an ambient write tx the pending full-text
-		// postings buffer is flushed before the search, so a $text read sees
-		// the tx's own uncommitted writes — the same view the savepoint path
-		// gives the write verbs. One entry point, one visibility rule; a
-		// rollback still discards everything (resetAllFtsPending).
-		if err = q.c.db.flushAmbientFtsPending(ctx); err != nil {
+		// Read-your-writes: inside a write tx the pending full-text postings
+		// buffer is flushed before the plan statistics below read the
+		// vocabulary, and again before the search or the probe reads the
+		// postings (detectFtsQuery) — the iterator first moves later, and
+		// the tx may have written in between. A rollback still discards
+		// everything. See flushFtsPendingFor.
+		if err = q.c.db.flushFtsPendingFor(btx); err != nil {
 			return nil, nil, err
 		}
 		// The score sidecar/decoration is needed by the public iterator, or by
@@ -753,7 +754,7 @@ func (q *collQuery) bulkWrite(ctx context.Context, mutate func(wtx WriteTx, btWt
 	if err = q.c.db.ctxTxUsable(ctx); err != nil {
 		return
 	}
-	tx, entered, err := q.c.db.enterWriteTx(ctx)
+	tx, entered, err := q.c.db.enterWriteTx(ctx, false)
 	if err != nil {
 		return
 	}
