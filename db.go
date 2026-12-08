@@ -2404,50 +2404,56 @@ func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) (err error
 	if err != nil {
 		return err
 	}
+	undo := func() error {
+		if testHookFtsFlushUndo != nil {
+			if err := testHookFtsFlushUndo(); err != nil {
+				return err
+			}
+		}
+		if err := tx.RollbackToSavepoint(sp); err != nil {
+			return err
+		}
+		return tx.ReleaseSavepoint(sp)
+	}
 	// A panic out of the flush — the B-tree's, a storage layer's — leaves
 	// it half written like an error does, and the caller may recover and go
-	// on with the transaction: the flush is undone the same way, then the
-	// panic goes on. A write scope does the same for a panic of its own
-	// (doWriteScope rolls its savepoint back and re-panics). If the undo
-	// fails, or panics in turn, the state is doomed (db.ftsFlushErr).
-	flushed := false
+	// on with the transaction: the flush is undone the same way, and the
+	// panic goes on, as a write scope rolls its savepoint back on a panic of
+	// its own and re-panics (doWriteScope). The guard is armed until the
+	// savepoint is released or rolled back, by a flag, not by the panic's
+	// value — a panic(nil) recovers as nil under GODEBUG=panicnil=1 — and it
+	// recovers nothing: the panic goes on with its own value. The state is
+	// doomed (db.ftsFlushErr) if the undo fails or panics in turn, or if the
+	// panic is the undo's of a returned error, or the release's after a
+	// flush that ended its buffers' generation, which nothing undoes. FTS5
+	// keeps a failed flush's error the same way (Fts5Index.flushRc).
+	returned, done := false, false
 	defer func() {
-		if flushed {
-			return
-		}
-		r := recover()
-		if r == nil {
+		if done {
 			return
 		}
 		undone := false
-		func() {
-			defer func() { _ = recover() }()
-			if tx.RollbackToSavepoint(sp) == nil && tx.ReleaseSavepoint(sp) == nil {
-				undone = true
-			}
-		}()
-		if !undone && db.ftsFlushErr == nil {
-			db.ftsFlushErr = errFtsFlushPanicked
+		if !returned {
+			func() {
+				defer func() { _ = recover() }()
+				undone = undo() == nil
+			}()
 		}
-		panic(r)
+		if !undone && db.ftsFlushErr == nil {
+			db.ftsFlushErr = errors.Join(err, errFtsFlushPanicked)
+		}
 	}()
 	err = db.flushFtsPending(tx, pinned)
-	flushed = true // returned: what follows is the undo of an error
+	returned = true
 	if err == nil {
-		return tx.ReleaseSavepoint(sp)
+		err = tx.ReleaseSavepoint(sp)
+		done = true
+		return err
 	}
-	var undoErr error
-	if testHookFtsFlushUndo != nil {
-		undoErr = testHookFtsFlushUndo()
-	}
-	if undoErr == nil {
-		if undoErr = tx.RollbackToSavepoint(sp); undoErr == nil {
-			undoErr = tx.ReleaseSavepoint(sp)
-		}
-	}
-	if undoErr != nil {
+	if undoErr := undo(); undoErr != nil {
 		db.ftsFlushErr = errors.Join(err, undoErr)
 	}
+	done = true
 	return err
 }
 
@@ -2471,7 +2477,8 @@ func (db *db) resetAllFtsPending() {
 }
 
 // errFtsFlushPanicked fails the commit of a transaction in which a flush of
-// the full-text buffers panicked and could not be undone.
+// the full-text buffers, or its undo, panicked, and the flush could not be
+// undone.
 var errFtsFlushPanicked = errors.New("any-store: a full-text flush panicked and was not undone")
 
 // errFtsPendingLost fails the commit of a transaction whose savepoint

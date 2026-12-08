@@ -238,13 +238,92 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 			return nil
 		}
 		t.Cleanup(func() { testHookFtsFlushVocab = nil })
+		// The depth of the B-tree's savepoint stack: the next savepoint's id.
+		bt := tx.btreeWriteTx()
+		depth := func() int {
+			id, err := bt.Savepoint()
+			require.NoError(t, err)
+			require.NoError(t, bt.ReleaseSavepoint(id))
+			return id
+		}
+		before := depth()
 		require.PanicsWithValue(t, "injected flush panic", func() { _, _ = coll.Stats(tx.Context()) })
 		testHookFtsFlushVocab = nil
 
+		assert.Equal(t, before, depth(), "the flush's savepoint is released after its undo")
 		assert.Equal(t, 1, ftsDF(t, tx.Context(), coll, "alpha"), "the half-written flush is undone")
 		require.NoError(t, tx.Commit())
 		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
 		assert.Equal(t, 2, ftsDF(t, ctx, coll, "beta"))
+		assert.Equal(t, []int{2}, ftsIDs(t, ctx, coll, "gamma"))
+	})
+
+	// The undo of the flush panics in turn, the flush having returned an
+	// error or panicked: the B-tree may hold what the flush wrote, and the
+	// buffer is whole — a commit would write it a second time. The panic
+	// that goes on is the first one.
+	for _, first := range []string{"an error", "a panic"} {
+		t.Run("a panic in the undo of a flush that ended in "+first+" fails the commit", func(t *testing.T) {
+			fx, coll := setup(t)
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha beta gamma")))
+
+			want := "injected undo panic"
+			if first == "a panic" {
+				want = "injected flush panic"
+				testHookFtsFlushVocab = func(term string) error {
+					if term == "beta" {
+						panic(want)
+					}
+					return nil
+				}
+				t.Cleanup(func() { testHookFtsFlushVocab = nil })
+			} else {
+				failFtsVocab(t, "beta")
+			}
+			testHookFtsFlushUndo = func() error { panic("injected undo panic") }
+			t.Cleanup(func() { testHookFtsFlushUndo = nil })
+			require.PanicsWithValue(t, want, func() { _, _ = coll.Stats(tx.Context()) })
+			testHookFtsFlushVocab, testHookFtsFlushUndo = nil, nil
+			assert.Equal(t, 2, ftsDF(t, tx.Context(), coll, "alpha"), "setup: the B-tree holds the part the flush wrote")
+
+			require.ErrorIs(t, tx.Commit(), errFtsFlushPanicked)
+			assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
+			_, err = coll.FindId(ctx, 2)
+			require.ErrorIs(t, err, ErrDocNotFound)
+		})
+	}
+
+	// A panic(nil) is recovered as nil under GODEBUG=panicnil=1: the
+	// flush's guard must not take it for no panic. Called directly, as the
+	// layers above recover by value too.
+	t.Run("a nil panic in the flush undoes it", func(t *testing.T) {
+		t.Setenv("GODEBUG", "panicnil=1")
+		fx, coll := setup(t)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha beta gamma")))
+
+		testHookFtsFlushVocab = func(term string) error {
+			if term == "beta" {
+				panic(nil)
+			}
+			return nil
+		}
+		t.Cleanup(func() { testHookFtsFlushVocab = nil })
+		panicked := true
+		func() {
+			defer func() { require.Nil(t, recover(), "setup: panicnil=1") }()
+			_ = fx.DB.(*db).flushFtsPendingAtomic(tx.btreeWriteTx())
+			panicked = false
+		}()
+		testHookFtsFlushVocab = nil
+		require.True(t, panicked, "the panic goes on")
+
+		assert.Equal(t, 1, ftsDF(t, tx.Context(), coll, "alpha"), "the half-written flush is undone")
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
 		assert.Equal(t, []int{2}, ftsIDs(t, ctx, coll, "gamma"))
 	})
 
