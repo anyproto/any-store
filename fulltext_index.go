@@ -461,7 +461,7 @@ func (fx *ftsIndex) insertDoc(tx *btree.WriteTx, it item) error {
 		return nil
 	}
 
-	if err := fx.reserve(tx, docLen); err != nil {
+	if err := fx.reserve(tx, docLen, len(terms)); err != nil {
 		return err
 	}
 	stringID := fx.c.appendId(nil, it.Value())
@@ -580,7 +580,7 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 		// Doc lost all indexable text → drop it from the index entirely.
 		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, oldLen)
 	}
-	if err = fx.reserve(tx, newLen); err != nil {
+	if err = fx.reserve(tx, newLen, len(oldTerms)+len(newTerms)); err != nil {
 		return err
 	}
 

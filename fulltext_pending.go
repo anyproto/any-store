@@ -508,8 +508,11 @@ func (p *ftsPending) undoTo(m ftsMark) {
 // generation is parked then, with its journal, for savepointRolledBack to
 // bring back, until the savepoint is released. Only this generation: the
 // ones a write goes on to fill and spill were begun inside the scope and
-// go with it, so however often one write spills, one generation is kept —
-// the peak is about twice the cap.
+// go with it, so however often one write spills, one generation is kept.
+// A parked generation is under the caps: one that a document would take
+// past a cap is spilled before the document (reserve). The live one can
+// pass a cap by the document being written, so the peak is two caps and
+// one document.
 func (p *ftsPending) flushed() {
 	if p.journaled() {
 		p.parked = append(p.parked, ftsParked{
@@ -569,24 +572,46 @@ func (fx *ftsIndex) maybeSpill(tx *btree.WriteTx) error {
 // address.
 var errFtsDocTooLong = errors.New("any-store: document has too many tokens for a full-text index")
 
-// reserve makes room in the arenas for a document of docLen tokens, before
-// any of its postings is buffered: a posSpan addresses an arena with 32
-// bits, and an offset past that would wrap. A document adds at most docLen
-// entries to each arena — its positions, and no more per-field TFs than
-// that. The buffer is flushed if they would not fit, which leaves the live
-// arenas empty, parked or not; a document that does not fit an empty arena
-// is refused. The byte cap keeps the arenas far below this; the check is
-// what makes the spans safe whatever the caps are.
-func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32) error {
+// reserve makes room for a document of docLen tokens in nTerms postings,
+// before any of them is buffered. It flushes the buffer in two cases.
+//
+// The arenas: a posSpan addresses an arena with 32 bits, and an offset past
+// that would wrap. A document adds at most docLen entries to each arena —
+// its positions, and no more per-field TFs than that. The buffer is flushed
+// if they would not fit, which leaves the live arenas empty, parked or not;
+// a document that does not fit an empty arena is refused. The byte cap
+// keeps the arenas far below this; the check is what makes the spans safe
+// whatever the caps are.
+//
+// A generation an open savepoint pins (journaled): the caps are checked
+// after a document, so a generation can pass one by a whole document, and
+// a spill of a pinned generation parks all of it — a document of any size
+// then stays parked while the write goes on filling the next generation.
+// So when this document could take a pinned generation past a cap, the
+// generation is spilled first, with what it held before the document: the
+// parked generation stays under the cap, the document starts a generation
+// begun inside the write, which spills without parking, and the peak is
+// two caps and one document. FTS5 has the check in the same place, as a
+// row's write begins (fts5_index.c sqlite3Fts5IndexBeginWrite), and parks
+// nothing — its bound is one cap and one document. The document's size is
+// taken at its most, every posting a new chunk and vocab entry: a spill a
+// little early, never one too late.
+func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32, nTerms int) error {
 	p := &fx.pending
 	n := uint64(max(len(p.posArena), len(p.tfArena)))
-	if n+uint64(docLen) <= ftsArenaMax {
-		return nil
+	if n+uint64(docLen) > ftsArenaMax {
+		if uint64(docLen) > ftsArenaMax {
+			return errFtsDocTooLong
+		}
+		return fx.flushPending(tx)
 	}
-	if uint64(docLen) > ftsArenaMax {
-		return errFtsDocTooLong
+	if p.journaled() {
+		most := nTerms*(ftsOpBytes+ftsChunkBytes+ftsVocabBytes+ftsPostUndo+ftsVocabUndo) + 8*int(docLen)
+		if p.count+nTerms >= ftsSpillCap || p.bytes+most >= ftsSpillBytesCap {
+			return fx.flushPending(tx)
+		}
 	}
-	return fx.flushPending(tx)
+	return nil
 }
 
 // addPosting buffers an insertion of (docID, positions, per-field TF) into the

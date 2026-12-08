@@ -190,7 +190,7 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		err = coll.Insert(tx.Context(), ftsDoc(3, "alpha beta gamma zeta"))
 		require.ErrorIs(t, err, injected)
 		stop()
-		assert.Equal(t, 1, *flushes, "setup: the write spilled")
+		assert.Equal(t, 2, *flushes, "setup: the buffer was spilled before the document, and the document's spill failed")
 		assert.Equal(t, count, p.count, "what was buffered before the write is still buffered")
 		assert.Empty(t, p.parked)
 		assert.Equal(t, 1, ftsDF(t, tx.Context(), coll, "alpha"), "the spill's writes are undone")
@@ -716,6 +716,50 @@ func TestFtsPending_ParkedGenerations(t *testing.T) {
 		check(ctx)
 	})
 
+	// A document larger than the cap, written over a pinned generation:
+	// the generation is spilled before the document, so what is parked is
+	// what the write found, not that and the document.
+	t.Run("a document over the cap is not parked with the generation it found", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		p := &coll.loadFtsIndexes()[0].pending
+		const spillCap, docTerms = 16, 40
+		lowerFtsSpillCap(t, spillCap)
+		big := func(id int) *anyenc.Value {
+			body := "big"
+			for j := 1; j < docTerms; j++ {
+				body += fmt.Sprintf(" b%dx%d", id, j)
+			}
+			return ftsDoc(id, body)
+		}
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		c := tx.Context()
+		require.NoError(t, coll.Insert(c, ftsDoc(1, "kept before")))
+
+		maxParked, maxOps := 0, 0
+		testHookFtsFlush = func(fx *ftsIndex) {
+			parked := 0
+			for _, g := range fx.pending.parked {
+				parked += g.count
+			}
+			maxParked, maxOps = max(maxParked, parked), max(maxOps, parked+fx.pending.count)
+		}
+		t.Cleanup(func() { testHookFtsFlush = nil })
+		require.ErrorIs(t, coll.Insert(c, big(2), big(3), ftsDoc(1, "dup")), ErrDocExists)
+		assert.Equal(t, 2, maxParked, "the parked generation holds what the write found")
+		assert.LessOrEqual(t, maxOps, 2+docTerms, "and the peak is that and one document")
+		assert.Equal(t, 2, p.count)
+		assert.Empty(t, p.parked)
+
+		require.NoError(t, coll.Insert(c, big(4)))
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, []int{1}, ftsIDs(t, ctx, coll, "kept"))
+		assert.Equal(t, []int{4}, ftsIDs(t, ctx, coll, "big"))
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "big"))
+		assert.Equal(t, 0, ftsDF(t, ctx, coll, "b2x1"))
+	})
+
 	// A savepoint that opened over an empty buffer parks nothing: all a
 	// spill inside it writes was buffered inside it.
 	t.Run("spills over an empty buffer park nothing", func(t *testing.T) {
@@ -740,7 +784,7 @@ func TestFtsPending_ParkedGenerations(t *testing.T) {
 		require.NoError(t, coll.Insert(sp.Context(), ftsDoc(4, "u")))
 		require.ErrorIs(t, coll.Insert(sp.Context(),
 			ftsDoc(5, "k l m n o p q r s t"), ftsDoc(6, "k l m n o p q r s t"), ftsDoc(1, "dup")), ErrDocExists)
-		assert.Equal(t, 1, parked, "seen by the second spill")
+		assert.Equal(t, 2, parked, "parked before the first document, seen by the spill after each")
 		assert.Equal(t, []int{4}, ftsIDs(t, sp.Context(), coll, "u"))
 		assert.Empty(t, coll.loadFtsIndexes()[0].pending.parked)
 		require.NoError(t, sp.Rollback())
