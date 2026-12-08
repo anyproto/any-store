@@ -352,7 +352,11 @@ postings with the statistics of the first step. Both hold for any iterator
 made in a write transaction and are documented as limits
 (`docs/full-text-search.md`, §5). An iterator whose first step panics — its
 flush, say — and is recovered fails its later steps with an error; SQLite
-aborts a statement whose `xFilter` fails (`vdbe.c` `OP_VFilter`).
+aborts a statement whose `xFilter` fails (`vdbe.c` `OP_VFilter`). That holds
+for the full-text iterator itself: a parent that drains it at its own first
+step, such as an in-memory sort, can still end with a partial result after a
+recovered panic, as it does over any child that panics — the iterator layer's
+behavior, not the full-text index's.
 
 **Strong cross-process consistency:** the buffer is purely a per-transaction,
 in-memory staging area, flushed into the **same atomic btree commit** as the

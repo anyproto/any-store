@@ -428,8 +428,15 @@ every insert, update, and delete.
   a nested `WriteTx` (a savepoint), and a schema change (`CreateCollection`,
   `EnsureIndex`/`CreateIndex`, `DropIndex`, `Rename`, `Drop`,
   `CompactVectorIndex`) each write the buffered postings into the transaction
-  first. Doing one of these between every two writes gives up the batching;
-  doing them before or after a run of writes costs one flush.
+  first. So does a write made from a `query.Modifier` once a flush earlier in
+  the same operation — for a `$text` query, `Stats()` or a schema change made
+  from the modifier, or a spill — has written a buffer that held postings when
+  the operation began: each such write, whatever collection it goes to,
+  flushes again what the operation has buffered into that index since. A bulk `Update` whose modifier runs a `$text`
+  query or `Stats()` on its first call and writes on every call therefore
+  flushes once per document; make such reads before the bulk write. Doing one
+  of these between every two writes gives up the batching; doing them before or
+  after a run of writes costs one flush.
 - **Interactive edits are cheap.** The diff-based update touches only changed
   terms, so editing a small note runs at tens of thousands of edits/second.
 - **Queries are interactive.** BM25 ranking over the postings is sub-millisecond
@@ -450,9 +457,10 @@ every insert, update, and delete.
   held. Besides that, each index the transaction has written to keeps a small
   record for every savepoint open, so nesting savepoints without end grows it.
   A flush before the commit — for a `$text` query, `Stats()`, a nested
-  `WriteTx`, a schema change, or a write that a modifier makes to a collection
-  whose buffer was flushed earlier in the same modifier's operation — also
-  keeps a copy of every page it rewrites until it is done, or, inside an
+  `WriteTx`, a schema change, or a write made from a modifier after such a
+  flush earlier in the same operation (it flushes the index that flush wrote,
+  whatever collection the write goes to) — also keeps a copy of
+  every page it rewrites until it is done, or, inside an
   enclosing savepoint, until that one ends: a nested `WriteTx`, and also the
   operation whose modifier made the call (`B.Stats()` from an `A.UpdateId`
   modifier). That is about 21 MiB for a full buffer of 4 KiB documents going
