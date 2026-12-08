@@ -193,8 +193,9 @@ type FtsIndexStats struct {
 // index entries); it is intended for diagnostics, not hot paths. All figures
 // are read within a single read transaction and are mutually consistent.
 // Called with the context of a write transaction it reports that
-// transaction's state; the postings the transaction has buffered for the
-// collection's full-text indexes are written into it first.
+// transaction's state; if the collection has a full-text index, the postings
+// the transaction has buffered — for the full-text indexes of every
+// collection — are written into it first.
 func (c *collection) Stats(ctx context.Context) (stats CollectionStats, err error) {
 	if err = c.alive(); err != nil {
 		return

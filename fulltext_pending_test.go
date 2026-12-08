@@ -798,8 +798,9 @@ func TestFtsPending_ByteBound(t *testing.T) {
 		require.ErrorIs(t, coll.Insert(tx.Context(), ftsDoc(2, "gamma delta epsilon"), ftsDoc(1, "dup")), ErrDocExists)
 		assert.Equal(t, one, p.bytes, "a failed write leaves the estimate as it found it")
 		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(3, "alpha beta")))
-		assert.Greater(t, p.bytes, one)
-		assert.Less(t, p.bytes, 2*one, "a released write's journal is not counted")
+		// Two postings into the chunks and vocab entries of document 1:
+		// an op and a position and a field TF each, and no journal.
+		assert.Equal(t, one+2*(ftsOpBytes+8), p.bytes, "a released write's journal is not counted")
 		assert.Equal(t, 1, ftsCount(t, tx.Context(), coll, "alpha")-1)
 		assert.Zero(t, p.bytes, "a flush empties it")
 		require.NoError(t, tx.Rollback())
@@ -943,6 +944,64 @@ func TestFtsPending_NeverTwoParkedGenerations(t *testing.T) {
 			}
 			require.NoError(t, tx.Commit())
 			check(ctx)
+		})
+	}
+}
+
+// A collection closed and opened again inside a write transaction must not
+// get a second buffer for its index: a flush of one buffer alone — a spill —
+// would write the later ops before the earlier ones they undo. The
+// transaction pins the handle at its first use, so the Close() waits and
+// the open returns the same handle.
+func TestFtsPending_OneBufferAcrossCloseAndReopen(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write func(t *testing.T, c context.Context, coll Collection)
+		want  map[string][]string
+	}{
+		{"an update", func(t *testing.T, c context.Context, coll Collection) {
+			require.NoError(t, coll.UpdateOne(c, anyenc.MustParseJson(`{"id":"a","body":"omega zeta"}`)))
+		}, map[string][]string{"alpha": {}, "omega": {"a"}, "zeta": {"a"}}},
+		{"a delete", func(t *testing.T, c context.Context, coll Collection) {
+			require.NoError(t, coll.DeleteId(c, "a"))
+		}, map[string][]string{"alpha": {}, "omega": {}, "zeta": {}}},
+	} {
+		t.Run(tc.name+" through the reopened handle, then a spill", func(t *testing.T) {
+			fx := newFixture(t)
+			first := ftsPendingColl(t, fx, "docs")
+			lowerFtsSpillCap(t, 8)
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			c := tx.Context()
+			require.NoError(t, first.Insert(c, anyenc.MustParseJson(`{"id":"a","body":"alpha zeta"}`)))
+			require.NoError(t, first.Close())
+			second, err := fx.OpenCollection(c, "docs")
+			require.NoError(t, err)
+			require.Same(t, first, second.(*collection), "one handle, so one buffer")
+			tc.write(t, c, second)
+			// Past the cap: the buffer these go to spills.
+			for i := 0; i < 6; i++ {
+				require.NoError(t, second.Insert(c, anyenc.MustParseJson(fmt.Sprintf(`{"id":"f%d","body":"filler w%da w%db"}`, i, i, i))))
+			}
+			require.NoError(t, tx.Commit())
+
+			coll, err := fx.OpenCollection(ctx, "docs")
+			require.NoError(t, err)
+			for search, want := range tc.want {
+				it, err := coll.Find(fmt.Sprintf(`{"$text":{"$search":%q}}`, search)).Iter(ctx)
+				require.NoError(t, err)
+				got := []string{}
+				for it.Next() {
+					d, err := it.Doc()
+					require.NoError(t, err)
+					got = append(got, d.Value().GetString("id"))
+				}
+				require.NoError(t, it.Err())
+				require.NoError(t, it.Close())
+				assert.Equal(t, want, got, "search %q", search)
+				assert.Equal(t, len(want), ftsDF(t, ctx, coll.(*collection), search), "df of %q", search)
+			}
+			assert.Equal(t, 6, ftsCount(t, ctx, coll, "filler"))
 		})
 	}
 }

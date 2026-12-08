@@ -253,11 +253,19 @@ journal for this (`fulltext_pending.go`):
   (`vdbeaux.c` `sqlite3VdbeHalt`).
 
 The indexes a transaction buffered into are listed on their collection
-(`collection.ftsTouched`) and stay listed, with the collection in
-`db.ftsDirty`, to the end of the transaction: the savepoint hooks and the
-flushes visit that list, not a schema version, so an index a later schema
-change drops still has its marks and its parked generation when that change is
-rolled back.
+(`collection.ftsTouched`), with the collection in `db.ftsDirty`. An index
+stays listed until the end of the transaction, or until a rollback leaves it
+with no buffer, no parked generation and no mark (an index whose build failed
+is reachable from nowhere else). The savepoint hooks and the flushes visit
+that list, not a schema version, so an index a later schema change drops still
+has its marks and its parked generation when that change is rolled back.
+
+One index has one buffer in a transaction, as FTS5 has one pending hash per
+table per connection (`Fts5Index.pHash`): a write transaction pins a
+collection's handle at its first use of it (`refreshLiveSketches`), so a
+`Close()` waits for the transaction's end and an open by name returns the same
+handle. Two buffers over the same trees would not compose once one of them can
+be flushed alone, by a spill.
 
 **Divergence from FTS5, and why.** FTS5 flushes the pending hash in
 `xSavepoint` and discards it in `xRollbackTo` (`fts5_main.c`

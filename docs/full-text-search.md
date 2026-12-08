@@ -442,8 +442,9 @@ every insert, update, and delete.
   a huge batch nor a long transaction can grow it without bound; while a
   single write that spills is in progress, up to about twice the cap can be
   held. A flush before the commit — for a `$text` query, `Stats()`, a nested
-  `WriteTx` or a schema change — also keeps a copy of every page it rewrites
-  until it is done: about 21 MiB for a full buffer of 4 KiB documents going
+  `WriteTx`, a schema change, or a write that a modifier makes to a collection
+  whose buffer was flushed earlier in the same modifier's operation — also
+  keeps a copy of every page it rewrites until it is done: about 21 MiB for a full buffer of 4 KiB documents going
   into an index that already holds a few thousand of them. At rest the index
   holds only small scratch buffers.
 
