@@ -2477,6 +2477,21 @@ func (db *db) ftsSavepointRolledBack(sp uint64) {
 	}
 }
 
+// ftsRollbackFailed dooms the transaction's full-text state after the
+// B-tree failed to roll a savepoint back: the B-tree may still hold what
+// the scope wrote — a flush among it — while the buffers are put back as
+// the savepoint found them, and a commit would write them a second time
+// (a df counted twice). Every later flush and the commit fail with the
+// error (db.ftsFlushErr). SQLite rolls the whole transaction back when it
+// cannot close a statement's journal (vdbeaux.c sqlite3VdbeHalt,
+// vdbeCloseStatement); this refuses the commit, for the transactions that
+// have full-text state only.
+func (db *db) ftsRollbackFailed(err error) {
+	if len(db.ftsDirty) > 0 && db.ftsFlushErr == nil {
+		db.ftsFlushErr = err
+	}
+}
+
 // getIndexInfos reads all index metadata for a collection from the system
 // namespace. The scan of the key prefix "idx:<coll>:" also meets the records
 // of a collection whose name begins with "<coll>:" — "idx:A:b:c" is index "c"

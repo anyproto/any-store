@@ -365,6 +365,11 @@ var (
 	testHookAfterBtreeCommit  func()
 )
 
+// testHookRollbackToSavepoint, when set, runs in place of the btree
+// rollback of a savepoint when it returns an error, which is then the
+// rollback's: the btree keeps what the scope wrote. Tests only.
+var testHookRollbackToSavepoint func() error
+
 // release returns the pooled state, with nothing pinned. A log still there
 // belongs to a commit that did not come back (a panic in the btree): its
 // handles are released as after a rollback.
@@ -913,7 +918,16 @@ func (w savepointWrapper) Rollback() error {
 	// pager plays the savepoint back (vdbe.c OP_Savepoint,
 	// sqlite3BtreeSavepoint).
 	w.tripItersFrom(w.sp.mark)
-	err := btWtx.RollbackToSavepoint(w.sp.savepointId)
+	var err error
+	if testHookRollbackToSavepoint != nil {
+		err = testHookRollbackToSavepoint()
+	}
+	if err == nil {
+		err = btWtx.RollbackToSavepoint(w.sp.savepointId)
+	}
+	if err != nil {
+		db.ftsRollbackFailed(err)
+	}
 	if err == nil {
 		// The savepoint is gone with its rollback (savepointEnded above):
 		// the btree level it rolled back to is released with it. Left on
