@@ -75,13 +75,18 @@ type pendingChunk struct {
 
 // ftsPending is the per-tx accumulator for one full-text index.
 type ftsPending struct {
-	chunks   map[string]*pendingChunk // key = string(postingsKey(term, chunkID))
-	vocab    map[string]int64         // term -> df delta
-	count    int                      // buffered posting ops (adds+dels), for the spill cap
-	bytes    int                      // estimated heap the generation holds, for the spill cap (ftsSpillBytes)
-	posArena []uint32                 // all buffered positions, addressed by posSpan
-	tfArena  []uint32                 // all buffered per-field TFs, addressed by posSpan
-	free     []*pendingChunk          // recycled pendingChunks (maps cleared, capacity kept)
+	chunks map[string]*pendingChunk // key = string(postingsKey(term, chunkID))
+	vocab  map[string]int64         // term -> df delta
+	count  int                      // buffered posting ops (adds+dels), for the spill cap
+	bytes  int                      // estimated heap the generation holds, for the spill cap (ftsSpillBytes)
+	// hiChunks and hiVocab are the most entries chunks and vocab have held
+	// in this generation: a Go map keeps the buckets of its largest size,
+	// so these, not the lengths an undo may have cut back, are what reset
+	// goes by when it decides to drop the maps.
+	hiChunks, hiVocab int
+	posArena          []uint32        // all buffered positions, addressed by posSpan
+	tfArena           []uint32        // all buffered per-field TFs, addressed by posSpan
+	free              []*pendingChunk // recycled pendingChunks (maps cleared, capacity kept)
 
 	// gen numbers the buffer's generations: it moves on with every flush,
 	// and back to a savepoint's with the rollback that undoes the flush.
@@ -150,6 +155,8 @@ type ftsParked struct {
 	vocab    map[string]int64
 	count    int
 	bytes    int
+	hiChunks int
+	hiVocab  int
 	posArena []uint32
 	tfArena  []uint32
 	postLog  []postUndo
@@ -221,7 +228,7 @@ func (p *ftsPending) empty() bool {
 }
 
 func (p *ftsPending) reset() {
-	if len(p.chunks) > ftsPendingShrink {
+	if p.hiChunks > ftsPendingShrink {
 		p.chunks = nil // release capacity back to GC after a bulk load
 		p.free = nil
 	} else if p.chunks != nil {
@@ -232,11 +239,12 @@ func (p *ftsPending) reset() {
 		}
 		clear(p.chunks)
 	}
-	if len(p.vocab) > ftsPendingShrink {
+	if p.hiVocab > ftsPendingShrink {
 		p.vocab = nil
 	} else if p.vocab != nil {
 		clear(p.vocab)
 	}
+	p.hiChunks, p.hiVocab = 0, 0
 	if cap(p.posArena) > ftsSpillPostings*4 {
 		p.posArena = nil // don't pin a giant arena after a bulk load
 	} else {
@@ -427,6 +435,7 @@ func (p *ftsPending) savepointRolledBack(sp uint64) bool {
 				kept = append(kept, *g)
 			case g.gen == m.gen && m.pos > 0:
 				p.chunks, p.vocab, p.count, p.bytes = g.chunks, g.vocab, g.count, g.bytes
+				p.hiChunks, p.hiVocab = g.hiChunks, g.hiVocab
 				p.posArena, p.tfArena = g.posArena, g.tfArena
 				p.postLog, p.vocabLog = g.postLog, g.vocabLog
 				restored = true
@@ -509,12 +518,15 @@ func (p *ftsPending) flushed() {
 			vocab:    p.vocab,
 			count:    p.count,
 			bytes:    p.bytes,
+			hiChunks: p.hiChunks,
+			hiVocab:  p.hiVocab,
 			posArena: p.posArena,
 			tfArena:  p.tfArena,
 			postLog:  p.postLog,
 			vocabLog: p.vocabLog,
 		})
 		p.chunks, p.vocab, p.count, p.bytes = nil, nil, 0, 0
+		p.hiChunks, p.hiVocab = 0, 0
 		p.posArena, p.tfArena = nil, nil
 		p.postLog, p.vocabLog = nil, nil
 	} else {
@@ -643,10 +655,16 @@ func (p *ftsPending) journalPosting(pc *pendingChunk, docID uint64, created bool
 
 // markDirty lists the index among the ones this transaction has buffered
 // into (collection.ftsTouched), and its collection in db.ftsDirty. The
-// index stays listed to the end of the transaction, whatever becomes of
-// the schema version it was reached through: an index a later DDL drops
-// may still hold a mark or a parked generation that the rollback of that
-// DDL needs.
+// index stays listed until the end of the transaction, or until a rollback
+// leaves it with no buffer, no parked generation and no mark
+// (db.ftsSavepointRolledBack) — whatever becomes of the schema version it
+// was reached through: an index a later DDL drops may still hold a mark or
+// a parked generation that the rollback of that DDL needs.
+//
+// One index has one buffer in a transaction: the transaction pins a
+// collection's handle at its first use of it (refreshLiveSketches), so a
+// Close() waits for its end and an open by name returns the same handle,
+// with this index.
 func (fx *ftsIndex) markDirty() {
 	if !fx.touched {
 		fx.touched = true
@@ -672,6 +690,7 @@ func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) (pc *pendingChunk
 		pc.term, pc.chunkID = term, chunkID
 		fx.pending.chunks[string(fx.keyBuf)] = pc
 		fx.pending.bytes += ftsChunkBytes + len(term)
+		fx.pending.hiChunks = max(fx.pending.hiChunks, len(fx.pending.chunks))
 		created = true
 	}
 	return pc, created
@@ -690,6 +709,7 @@ func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
 	}
 	if !had {
 		p.bytes += ftsVocabBytes + len(term)
+		p.hiVocab = max(p.hiVocab, len(p.vocab)+1)
 	}
 	p.vocab[term] = prev + delta
 }

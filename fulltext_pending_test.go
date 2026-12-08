@@ -1243,6 +1243,31 @@ func TestFtsPending_UndoPreImages(t *testing.T) {
 		assert.Equal(t, ftsOpBytes+ftsChunkBytes+ftsVocabBytes+2*len("a")+8, p.bytes, "one op is left in the estimate")
 	})
 
+	// A Go map keeps the buckets of its largest size: after an undo of
+	// many created keys the maps are small in length only, and the reset
+	// that goes by their length would keep them.
+	t.Run("maps that an undo emptied of many keys are dropped", func(t *testing.T) {
+		fx := newIndex()
+		p := &fx.pending
+		add(fx, "a", 1, 1)
+		p.savepointOpened(1)
+		for i := 0; i < ftsPendingShrink+500; i++ {
+			add(fx, fmt.Sprintf("term%d", i), 1, 1)
+		}
+		require.True(t, p.savepointRolledBack(1))
+		require.Len(t, p.chunks, 1)
+		p.reset()
+		assert.Nil(t, p.chunks, "dropped, not cleared")
+		assert.Nil(t, p.vocab)
+		assert.Len(t, p.free, 0)
+
+		// A buffer that stayed small keeps its maps and its chunks.
+		add(fx, "a", 1, 1)
+		p.reset()
+		assert.NotNil(t, p.chunks)
+		assert.Len(t, p.free, 1)
+	})
+
 	t.Run("a mark over an empty buffer journals nothing and resets", func(t *testing.T) {
 		fx := newIndex()
 		fx.pending.savepointOpened(1)
