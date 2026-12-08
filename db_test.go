@@ -3344,9 +3344,11 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 
 		tx, err := fx.WriteTx(ctx)
 		require.NoError(t, err)
-		// "aaghost" sorts before the undecodable chunk of "term": the
-		// flush writes its chunk, then fails.
-		require.NoError(t, a.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"body":"term aaghost"}`)))
+		// The chunk of "aaa" sorts before the undecodable chunk of "term" —
+		// the keys sort by the term's length first: the flush writes it,
+		// then fails.
+		require.Negative(t, bytes.Compare(postingsKey(nil, "aaa", 0), postingsKey(nil, "term", 0)), "setup: the flush order")
+		require.NoError(t, a.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"body":"term aaa"}`)))
 		_, err = fx.CreateCollection(tx.Context(), "b")
 		require.ErrorIs(t, err, ErrFtsFormatOutdated, "the flush before the schema change reads the undecodable chunk")
 		assert.Equal(t, []string{"a"}, names(dbi.ftsDirty))
@@ -3354,7 +3356,7 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 		// before anything is repaired or rolled back.
 		ghost := func(c context.Context) error {
 			return dbi.doReadTx(c, func(rtx *btree.ReadTx) error {
-				_, err := rtx.Get(nsPost, postingsKey(nil, "aaghost", 0))
+				_, err := rtx.Get(nsPost, postingsKey(nil, "aaa", 0))
 				return err
 			})
 		}
@@ -3365,7 +3367,7 @@ func TestWriteTx_DirtyLists(t *testing.T) {
 
 		rewritePostings(true)
 		require.NoError(t, a.Insert(ctx, anyenc.MustParseJson(`{"id":3,"body":"fresh"}`)))
-		n, err := a.Find(`{"$text":{"$search":"aaghost"}}`).Count(ctx)
+		n, err := a.Find(`{"$text":{"$search":"aaa"}}`).Count(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, 0, n)
 	})

@@ -223,6 +223,38 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		assert.Equal(t, []int{4}, ftsIDs(t, ctx, coll, "after"))
 	})
 
+	// The spill before a document fails, on a term of what the buffer
+	// held before the write: the write fails before it buffers anything,
+	// and the buffer is as the write found it.
+	t.Run("the spill before a document fails", func(t *testing.T) {
+		fx, coll := setup(t)
+		lowerFtsSpillCap(t, 4)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha kept")))
+		p := &coll.loadFtsIndexes()[0].pending
+		count := p.count
+
+		injected, stop := failFtsVocab(t, "kept")
+		flushes := countFtsFlushes(t)
+		err = coll.Insert(tx.Context(), ftsDoc(3, "alpha beta gamma zeta"))
+		require.ErrorIs(t, err, injected)
+		stop()
+		assert.Equal(t, 1, *flushes, "setup: the spill before the document failed")
+		assert.Equal(t, count, p.count, "the buffer is as the write found it")
+		assert.Empty(t, p.parked)
+		assert.Equal(t, 1, ftsDF(t, tx.Context(), coll, "alpha"), "the spill's writes are undone")
+		assert.Equal(t, 0, ftsDF(t, tx.Context(), coll, "kept"))
+
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, []int{1, 2}, ftsIDs(t, ctx, coll, "alpha"))
+		assert.Equal(t, []int{2}, ftsIDs(t, ctx, coll, "kept"))
+		assert.Equal(t, 2, ftsDF(t, ctx, coll, "alpha"))
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "kept"))
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "beta"))
+		assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "zeta"))
+	})
+
 	// A panic out of the flush — a storage layer's, here the hook's — must
 	// not leave the flush half written with the transaction usable.
 	t.Run("a panic in the flush undoes it", func(t *testing.T) {
@@ -388,6 +420,35 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 			assert.Empty(t, fx.DB.(*db).ftsDirty)
 		})
 	}
+
+	// The scope that buffered the transaction's only postings is rolled
+	// back, and the index leaves the list: the transaction had full-text
+	// state all the same, and a failed savepoint rollback after that, with
+	// no full-text write in between, still dooms it.
+	t.Run("a failed savepoint rollback after the list emptied fails the commit", func(t *testing.T) {
+		fx, coll := setup(t)
+		plain, err := fx.CreateCollection(ctx, "plain")
+		require.NoError(t, err)
+		require.NoError(t, plain.Insert(ctx, anyenc.MustParseJson(`{"id":1}`)))
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		inner, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(inner.Context(), ftsDoc(2, "alpha")))
+		require.NoError(t, inner.Rollback())
+		require.Empty(t, fx.DB.(*db).ftsDirty, "setup: the rollback emptied the list")
+
+		rollbackErr := errors.New("injected rollback failure")
+		testHookRollbackToSavepoint = func() error { return rollbackErr }
+		t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+		require.ErrorIs(t, plain.Insert(tx.Context(), anyenc.MustParseJson(`{"id":1}`)), ErrDocExists)
+		testHookRollbackToSavepoint = nil
+
+		_, err = coll.Find(`{"$text":{"$search":"alpha"}}`).Count(tx.Context())
+		require.ErrorIs(t, err, rollbackErr, "a full-text read")
+		require.ErrorIs(t, tx.Commit(), rollbackErr)
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"))
+	})
 
 	t.Run("a delete's flush fails, the term stays in the vocabulary", func(t *testing.T) {
 		fx, coll := setup(t)
@@ -1200,6 +1261,55 @@ func TestFtsPending_TermsAreOwned(t *testing.T) {
 		assert.True(t, owned(u.term), "journal term %q", u.term)
 	}
 	assert.Equal(t, 2, terms)
+	require.True(t, p.savepointRolledBack(1<<60))
+}
+
+// A removal from a chunk the buffer does not hold — a delete, in a fresh
+// transaction, of a committed document — creates the chunk and a first,
+// negative vocab delta: their terms are the buffer's own, and the
+// journal's, a term too long for a one-byte key-length prefix included.
+func TestFtsPending_FirstRemovalTermsAreOwned(t *testing.T) {
+	fx := newFixture(t)
+	coll := ftsPendingColl(t, fx, "docs")
+	idx := coll.loadFtsIndexes()[0]
+	p := &idx.pending
+	long := strings.Repeat("l", 200)
+	doc := ftsDoc(1, "remove"+strings.Repeat(" ", 1<<20)+long)
+	require.NoError(t, coll.Insert(ctx, doc))
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "seed")))
+
+	// The delete as a write over the seed: journaled.
+	p.savepointOpened(1 << 60)
+	require.True(t, p.journaled())
+	require.NoError(t, idx.deleteDoc(tx.btreeWriteTx(), item{val: doc}))
+
+	owned := func(term string) bool {
+		at := uintptr(unsafe.Pointer(unsafe.StringData(term)))
+		for key := range p.chunks {
+			base := uintptr(unsafe.Pointer(unsafe.StringData(key)))
+			if at >= base && at+uintptr(len(term)) <= base+uintptr(len(key)) {
+				return true
+			}
+		}
+		return false
+	}
+	require.Greater(t, len(postingsKey(nil, long, 0))-8-len(long), 1, "setup: a key-length prefix of two bytes")
+	require.Len(t, p.chunks, 3)
+	for _, pc := range p.chunks {
+		assert.True(t, owned(pc.term), "chunk term %q", pc.term)
+	}
+	assert.Equal(t, map[string]int64{"seed": 1, "remove": -1, long: -1}, p.vocab)
+	for term := range p.vocab {
+		assert.True(t, owned(term), "vocab key %q", term)
+	}
+	require.Len(t, p.vocabLog, 2)
+	for _, u := range p.vocabLog {
+		assert.False(t, u.had, "a first delta")
+		assert.True(t, owned(u.term), "journal term %q", u.term)
+	}
 	require.True(t, p.savepointRolledBack(1<<60))
 }
 
@@ -2215,9 +2325,15 @@ func TestFtsRead_LazyIterSeesLaterWrites(t *testing.T) {
 					return
 				}
 				require.Len(t, got, 1)
-				// Another read of the transaction between two yields.
+				// Another read of the transaction between two yields, and
+				// a write before it for it to flush: one that changes no
+				// statistic of the query — N, the term's df, the average
+				// length — and no row a plan scans.
+				require.NoError(t, coll.UpdateOne(c, ftsLazyDoc(7, "different")))
+				flushes := countFtsFlushes(t)
 				stats, err := coll.Stats(c)
 				require.NoError(t, err)
+				require.Equal(t, 1, *flushes, "the read flushed the write")
 				require.Equal(t, 7, stats.FtsIndexes[0].DocCount)
 				require.Equal(t, 4, ftsCount(t, c, coll, "quantum"))
 				got = ftsLazyRest(t, it, got)
@@ -2262,7 +2378,10 @@ func TestFtsRead_FirstStepFlushFailure(t *testing.T) {
 			require.ErrorIs(t, it.Err(), injected)
 			require.NoError(t, it.Close())
 			stop()
-			assert.Equal(t, 2, ftsDF(t, c, coll, "quantum"), "the failed flush is undone")
+			// "entanglement" sorts first: its delta was written before the
+			// flush failed on "quantum".
+			assert.Equal(t, 0, ftsDF(t, c, coll, "entanglement"), "the failed flush is undone")
+			assert.Equal(t, 2, ftsDF(t, c, coll, "quantum"))
 			assert.False(t, coll.loadFtsIndexes()[0].pending.empty())
 
 			require.NoError(t, wtx.Commit())
@@ -2336,19 +2455,24 @@ func TestFtsRead_OtherTransactionsDoNotFlush(t *testing.T) {
 
 	rtx, err := fx.ReadTx(ctx)
 	require.NoError(t, err)
+	// Released on a failed requirement too: the fixture's Close waits for
+	// every reader.
+	defer func() { _ = rtx.Commit() }()
 	for _, c := range []context.Context{rtx.Context(), ctx} {
 		for _, p := range ftsLazyPlans {
-			it, err := p.query(coll).Iter(c)
-			require.NoError(t, err)
-			rows := ftsLazyRest(t, it, nil)
-			require.NoError(t, it.Err())
-			require.NoError(t, it.Close())
-			ids := []int{}
-			for _, row := range rows {
-				ids = append(ids, row.id)
-			}
-			slices.Sort(ids)
-			assert.Equal(t, []int{2, 4}, ids, p.name)
+			func() {
+				it, err := p.query(coll).Iter(c)
+				require.NoError(t, err)
+				defer func() { _ = it.Close() }()
+				rows := ftsLazyRest(t, it, nil)
+				require.NoError(t, it.Err())
+				ids := []int{}
+				for _, row := range rows {
+					ids = append(ids, row.id)
+				}
+				slices.Sort(ids)
+				assert.Equal(t, []int{2, 4}, ids, p.name)
+			}()
 		}
 		stats, err := coll.Stats(c)
 		require.NoError(t, err)

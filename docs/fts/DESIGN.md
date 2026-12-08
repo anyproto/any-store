@@ -193,7 +193,9 @@ fitted to, and reproduces within 2%, the heap measured at 200k ops for two
 shapes: 29 MiB for 4 KiB documents, 54 MiB for documents of a few words. The
 byte cap sits just above the larger, so both shapes still spill at the op cap.
 The peak is two caps (one parked generation, one live) plus the document being
-written: 128 MiB by the estimate.
+written: 128 MiB by the estimate. Outside the bound are the savepoint marks
+(below): one per buffered index for every savepoint open, O(savepoint depth),
+dropped when oversized at the end of the transaction.
 
 Both caps are far above FTS5's 1 MiB because of the cost of a flush. FTS5's
 appends a segment; the flush here rewrites every touched chunk in place, so a
@@ -238,10 +240,12 @@ journal for this (`fulltext_pending.go`):
   that spills many times keeps one parked generation. A parked generation is
   under the caps: the caps are checked after a document, but a generation that
   a savepoint pins and that the next document could take past a cap is spilled
-  before that document (`ftsIndex.reserve`), so an oversized document is never
-  parked with it. The live generation can pass a cap by the document being
-  written. The peak is two caps and one document; FTS5, which parks nothing,
-  has one cap and one document.
+  before that document (`ftsIndex.reserve`, which takes the document at its
+  most, every term's bytes counted, and a delete's removals as an insert's
+  postings), so an oversized document is never parked with it. The live
+  generation can pass a cap by the document being written. The peak is two
+  caps and one document; FTS5, which parks nothing, has one cap and one
+  document.
 - A write nested in another (made by its modifier) can open over a buffer that
   already has a generation parked for the outer write; its mark would pin the
   live generation too, and a spill would park a second one. Before such a
@@ -255,11 +259,20 @@ journal for this (`fulltext_pending.go`):
   scope wrote while the buffers are put back. In a transaction that has
   buffered full-text postings (`db.ftsUsed`) the full-text state is doomed
   (`db.ftsFlushErr`) and the commit fails, whatever the transaction modified.
-  A transaction that has buffered none is not covered: it stays committable.
-  SQLite rolls the whole transaction back when it cannot close a statement
-  journal (`vdbeaux.c` `sqlite3VdbeHalt`).
-- A flush that panics is undone like one that returns an error, and the panic
-  goes on; if the undo fails or panics too, the state is doomed the same way.
+  A rollback that panics after it has claimed the savepoint is one that failed.
+  In a transaction that has buffered none the full-text layer adds no error:
+  the pager alone decides whether the commit can go on (a failed write can
+  leave it in its error state, which fails the commit). SQLite rolls the whole
+  transaction back when it cannot close a statement journal (`vdbeaux.c`
+  `sqlite3VdbeHalt`).
+- A flush inside an open transaction that panics — the atomic one before a
+  savepoint, a schema change or a read (`db.flushFtsPendingAtomic`) — is undone
+  like one that returns an error, and the panic goes on. If the undo fails or
+  panics too, or the panic is the undo's of a returned error, or the release's
+  after a flush that succeeded, the state is doomed the same way. A spill that
+  panics is a panic of the write it runs in, whose savepoint is rolled back.
+  The commit's own flush (`commitFtsPending`) has no such guard: a panic there
+  is a panic of the commit, before the B-tree commit.
 
 The indexes a transaction buffered into are listed on their collection
 (`collection.ftsTouched`), with the collection in `db.ftsDirty`. An index
@@ -337,7 +350,9 @@ bounds of a secondary-index scan a probe plan runs on are those of `Iter`'s
 time, and a streaming probe that goes on after its first step reads later
 postings with the statistics of the first step. Both hold for any iterator
 made in a write transaction and are documented as limits
-(`docs/full-text-search.md`, §5).
+(`docs/full-text-search.md`, §5). An iterator whose first step panics — its
+flush, say — and is recovered fails its later steps with an error; SQLite
+aborts a statement whose `xFilter` fails (`vdbe.c` `OP_VFilter`).
 
 **Strong cross-process consistency:** the buffer is purely a per-transaction,
 in-memory staging area, flushed into the **same atomic btree commit** as the

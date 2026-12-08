@@ -369,8 +369,11 @@ scores are computed from — the document count, the average document length and
 the document frequencies of the query's terms — at its first `Next`, as the
 transaction has them at that moment, including what was written after `Iter`
 returned. The postings and the length of each document are read when the
-document is scored: all at the first `Next` when the full-text index drives the
-query, one by one as rows are produced when another index does. Two limits:
+document is scored. Every document is scored at the first `Next` when the
+full-text index drives the query, and when another index does and its rows are
+ranked by score or sorted; each one is scored as its row is produced only when
+another index drives the query and its rows come in that index's order, with
+nothing sorting them. Two limits:
 
 - What else the plan uses is fixed when `Iter` returns: the index it scans
   beside the full-text index, and the bounds of that scan. A write between
@@ -444,11 +447,15 @@ every insert, update, and delete.
   comes first; ordinary text reaches the count at some 30–55 MiB), so neither
   a huge batch nor a long transaction can grow it without bound; while a
   single write that spills is in progress, up to twice the cap and one document can be
-  held. A flush before the commit — for a `$text` query, `Stats()`, a nested
+  held. Besides that, each index the transaction has written to keeps a small
+  record for every savepoint open, so nesting savepoints without end grows it.
+  A flush before the commit — for a `$text` query, `Stats()`, a nested
   `WriteTx`, a schema change, or a write that a modifier makes to a collection
   whose buffer was flushed earlier in the same modifier's operation — also
-  keeps a copy of every page it rewrites until it is done, or, inside a nested
-  `WriteTx`, until that one ends: about 21 MiB for a full buffer of 4 KiB documents going
+  keeps a copy of every page it rewrites until it is done, or, inside an
+  enclosing savepoint, until that one ends: a nested `WriteTx`, and also the
+  operation whose modifier made the call (`B.Stats()` from an `A.UpdateId`
+  modifier). That is about 21 MiB for a full buffer of 4 KiB documents going
   into an index that already holds a few thousand of them. At rest the index
   holds only small scratch buffers.
 
