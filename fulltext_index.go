@@ -461,6 +461,9 @@ func (fx *ftsIndex) insertDoc(tx *btree.WriteTx, it item) error {
 		return nil
 	}
 
+	if err := fx.reserve(tx, docLen); err != nil {
+		return err
+	}
 	stringID := fx.c.appendId(nil, it.Value())
 	docID, err := fx.allocDocID(tx)
 	if err != nil {
@@ -577,6 +580,9 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	if newLen == 0 {
 		// Doc lost all indexable text → drop it from the index entirely.
 		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, oldLen)
+	}
+	if err = fx.reserve(tx, newLen); err != nil {
+		return err
 	}
 
 	// fx.fieldStarts now reflects newIt (analyzed last), so fieldBreakdown below

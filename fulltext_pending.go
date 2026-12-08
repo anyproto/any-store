@@ -2,6 +2,7 @@ package anystore
 
 import (
 	"errors"
+	"math"
 	"slices"
 
 	"github.com/anyproto/any-store/v2/internal/btree"
@@ -77,6 +78,7 @@ type ftsPending struct {
 	chunks   map[string]*pendingChunk // key = string(postingsKey(term, chunkID))
 	vocab    map[string]int64         // term -> df delta
 	count    int                      // buffered posting ops (adds+dels), for the spill cap
+	bytes    int                      // estimated heap the generation holds, for the spill cap (ftsSpillBytes)
 	posArena []uint32                 // all buffered positions, addressed by posSpan
 	tfArena  []uint32                 // all buffered per-field TFs, addressed by posSpan
 	free     []*pendingChunk          // recycled pendingChunks (maps cleared, capacity kept)
@@ -106,6 +108,7 @@ type ftsMark struct {
 	sp       uint64
 	gen      uint64
 	pos      int
+	bytes    int
 	postLog  int
 	vocabLog int
 	posArena int
@@ -146,33 +149,67 @@ type ftsParked struct {
 	chunks   map[string]*pendingChunk
 	vocab    map[string]int64
 	count    int
+	bytes    int
 	posArena []uint32
 	tfArena  []uint32
 	postLog  []postUndo
 	vocabLog []vocabUndo
 }
 
-// ftsSpillPostings bounds the buffer's RAM: once this many posting ops are
-// buffered, the accumulator is flushed to the B-tree mid-tx (safe — same tx,
-// just written earlier) so a single huge batch can't grow the buffer without
-// bound. 200k posting ops measured 29 MiB of heap for 4 KiB documents and
-// 54 MiB for documents of a few words (150 and 285 bytes per op: the
-// per-chunk maps, not the positions, are most of it).
+// ftsSpillPostings and ftsSpillBytes bound the buffer's RAM: once a
+// generation holds this many posting ops, or is estimated to hold this many
+// bytes, it is flushed to the B-tree mid-tx (safe — same tx, just written
+// earlier), so neither a huge batch nor a long transaction can grow the
+// buffer without bound. The buffer lives across the writes of a
+// transaction, so these are what bounds a transaction's full-text memory,
+// as nHashSize (1 MiB by default) bounds FTS5's, by bytes, checked as a
+// document write begins (fts5_index.c sqlite3Fts5IndexBeginWrite).
 //
-// The buffer lives across the writes of a transaction, so this is what
-// bounds a transaction's full-text memory, as nHashSize (1 MiB by default)
-// bounds FTS5's (fts5_index.c sqlite3Fts5IndexBeginWrite). One generation
-// can be parked on top of it while a write is in progress (flushed), so
-// the peak is about twice the cap. The cap is far above FTS5's because a
-// flush costs more here: FTS5 appends a segment, this rewrites every
-// touched chunk in place, so the fewer flushes the better — a transaction
-// of 2,500 documents of 4 KiB measured 540 µs per document at this cap,
-// 600 at 60k ops, 770 at 20k and 1,000 at 7k (about 1 MiB).
-const ftsSpillPostings = 200_000
+// The op cap alone is no bound: an op is one (term, document) posting, and
+// its positions are as many as the term occurs in the document, so a few
+// ops can hold any number of positions. The byte cap covers that; it is an
+// estimate (ftsPending.bytes: the arenas, the journal, and a fixed cost per
+// op, chunk and vocab entry — ftsOpBytes, ftsChunkBytes, ftsVocabBytes),
+// fitted to the heap two shapes measured at 200k ops: 29 MiB for 4 KiB
+// documents, 54 MiB for documents of a few words (the per-chunk maps, not
+// the positions, are most of it). The byte cap sits just above the larger,
+// so both shapes spill at the op cap as before, and what the byte cap adds
+// is the bound for documents that repeat their terms.
+//
+// One generation can be parked on top of the live one while a write is in
+// progress (flushed), so the peak is about twice the cap: 128 MiB by the
+// estimate, plus the document being written — the caps are checked after
+// each document.
+//
+// The caps are far above FTS5's because a flush costs more here: FTS5
+// appends a segment, this rewrites every touched chunk in place, so the
+// fewer flushes the better — a transaction of 2,500 documents of 4 KiB
+// measured 540 µs per document at 200k ops, 600 at 60k ops, 770 at 20k and
+// 1,000 at 7k (about 1 MiB).
+const (
+	ftsSpillPostings = 200_000
+	ftsSpillBytes    = 64 << 20
+)
 
-// ftsSpillCap is the cap maybeSpill goes by: ftsSpillPostings, lowered by
-// tests.
-var ftsSpillCap = ftsSpillPostings
+// What the estimate charges beyond the arenas and the journal; see
+// ftsSpillPostings.
+const (
+	ftsOpBytes    = 40  // an entry of a chunk's adds or dels
+	ftsChunkBytes = 400 // a pendingChunk, its two maps, its key and entry in chunks
+	ftsVocabBytes = 80  // an entry of vocab
+	ftsPostUndo   = 48  // a postUndo
+	ftsVocabUndo  = 32  // a vocabUndo
+)
+
+// ftsSpillCap and ftsSpillBytesCap are the caps maybeSpill goes by:
+// ftsSpillPostings and ftsSpillBytes, lowered by tests. ftsArenaMax is the
+// most entries an arena may hold: a posSpan addresses it with 32 bits
+// (reserve); lowered by tests.
+var (
+	ftsSpillCap      = ftsSpillPostings
+	ftsSpillBytesCap = ftsSpillBytes
+	ftsArenaMax      = uint64(math.MaxUint32)
+)
 
 // ftsPendingShrink: if the chunks map grew past this after a big batch, drop it
 // on reset so a one-off bulk load doesn't pin large map capacity for the life of
@@ -214,10 +251,13 @@ func (p *ftsPending) reset() {
 	}
 	p.count = 0
 	p.dropJournal()
+	p.bytes = 0
 }
 
-// dropJournal empties the journal of the live generation.
+// dropJournal empties the journal of the live generation, and takes it off
+// the estimate.
 func (p *ftsPending) dropJournal() {
+	p.bytes -= ftsPostUndo*len(p.postLog) + ftsVocabUndo*len(p.vocabLog)
 	if cap(p.postLog) > ftsPendingShrink {
 		p.postLog = nil
 	} else {
@@ -260,6 +300,7 @@ func (p *ftsPending) savepointOpened(sp uint64) {
 		sp:       sp,
 		gen:      p.gen,
 		pos:      p.count,
+		bytes:    p.bytes,
 		postLog:  len(p.postLog),
 		vocabLog: len(p.vocabLog),
 		posArena: len(p.posArena),
@@ -359,7 +400,7 @@ func (p *ftsPending) savepointRolledBack(sp uint64) bool {
 			case g.gen < m.gen:
 				kept = append(kept, *g)
 			case g.gen == m.gen && m.pos > 0:
-				p.chunks, p.vocab, p.count = g.chunks, g.vocab, g.count
+				p.chunks, p.vocab, p.count, p.bytes = g.chunks, g.vocab, g.count, g.bytes
 				p.posArena, p.tfArena = g.posArena, g.tfArena
 				p.postLog, p.vocabLog = g.postLog, g.vocabLog
 				restored = true
@@ -421,6 +462,7 @@ func (p *ftsPending) undoTo(m ftsMark) {
 	p.posArena = p.posArena[:m.posArena]
 	p.tfArena = p.tfArena[:m.tfArena]
 	p.count = m.pos
+	p.bytes = m.bytes
 }
 
 // flushed ends the generation a flush has written into the B-tree, once
@@ -442,12 +484,13 @@ func (p *ftsPending) flushed() {
 			chunks:   p.chunks,
 			vocab:    p.vocab,
 			count:    p.count,
+			bytes:    p.bytes,
 			posArena: p.posArena,
 			tfArena:  p.tfArena,
 			postLog:  p.postLog,
 			vocabLog: p.vocabLog,
 		})
-		p.chunks, p.vocab, p.count = nil, nil, 0
+		p.chunks, p.vocab, p.count, p.bytes = nil, nil, 0, 0
 		p.posArena, p.tfArena = nil, nil
 		p.postLog, p.vocabLog = nil, nil
 	} else {
@@ -476,12 +519,38 @@ func (p *ftsPending) fieldTFs(s posSpan) []uint32 {
 	return p.tfArena[s.off : s.off+s.n : s.off+s.n]
 }
 
-// maybeSpill flushes the buffer mid-transaction if it has grown past the RAM cap.
+// maybeSpill flushes the buffer mid-transaction if it has grown past a RAM
+// cap, in ops or in bytes: after each document, as FTS5 checks nHashSize
+// between documents.
 func (fx *ftsIndex) maybeSpill(tx *btree.WriteTx) error {
-	if fx.pending.count >= ftsSpillCap {
+	if fx.pending.count >= ftsSpillCap || fx.pending.bytes >= ftsSpillBytesCap {
 		return fx.flushPending(tx)
 	}
 	return nil
+}
+
+// errFtsDocTooLong refuses a document with more tokens than an arena can
+// address.
+var errFtsDocTooLong = errors.New("any-store: document has too many tokens for a full-text index")
+
+// reserve makes room in the arenas for a document of docLen tokens, before
+// any of its postings is buffered: a posSpan addresses an arena with 32
+// bits, and an offset past that would wrap. A document adds at most docLen
+// entries to each arena — its positions, and no more per-field TFs than
+// that. The buffer is flushed if they would not fit, which leaves the live
+// arenas empty, parked or not; a document that does not fit an empty arena
+// is refused. The byte cap keeps the arenas far below this; the check is
+// what makes the spans safe whatever the caps are.
+func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32) error {
+	p := &fx.pending
+	n := uint64(max(len(p.posArena), len(p.tfArena)))
+	if n+uint64(docLen) <= ftsArenaMax {
+		return nil
+	}
+	if uint64(docLen) > ftsArenaMax {
+		return errFtsDocTooLong
+	}
+	return fx.flushPending(tx)
 }
 
 // addPosting buffers an insertion of (docID, positions, per-field TF) into the
@@ -516,6 +585,7 @@ func (fx *ftsIndex) addPostingPending(term string, docID uint64, positions, dens
 	}
 	delete(pc.dels, docID) // an add supersedes a same-tx delete
 	fx.pending.count++
+	fx.pending.bytes += ftsOpBytes + 4*(len(positions)+int(k))
 }
 
 // removePosting buffers a removal of docID from the term's chunk.
@@ -532,6 +602,7 @@ func (fx *ftsIndex) removePostingPending(term string, docID uint64) {
 	}
 	pc.dels[docID] = struct{}{}
 	fx.pending.count++
+	fx.pending.bytes += ftsOpBytes
 }
 
 // journalPosting logs what a posting op on (pc, docID) is about to replace.
@@ -543,6 +614,7 @@ func (p *ftsPending) journalPosting(pc *pendingChunk, docID uint64, created bool
 		u.state = prevDel
 	}
 	p.postLog = append(p.postLog, u)
+	p.bytes += ftsPostUndo
 }
 
 // markDirty lists the index among the ones this transaction has buffered
@@ -575,6 +647,7 @@ func (fx *ftsIndex) pendingChunkFor(term string, docID uint64) (pc *pendingChunk
 		pc = fx.pending.getChunk()
 		pc.term, pc.chunkID = term, chunkID
 		fx.pending.chunks[string(fx.keyBuf)] = pc
+		fx.pending.bytes += ftsChunkBytes + len(term)
 		created = true
 	}
 	return pc, created
@@ -586,11 +659,15 @@ func (fx *ftsIndex) vocabDeltaPending(term string, delta int64) {
 	if p.vocab == nil {
 		p.vocab = make(map[string]int64, 16)
 	}
+	prev, had := p.vocab[term]
 	if p.journaled() {
-		prev, had := p.vocab[term]
 		p.vocabLog = append(p.vocabLog, vocabUndo{term: term, prev: prev, had: had})
+		p.bytes += ftsVocabUndo
 	}
-	p.vocab[term] += delta
+	if !had {
+		p.bytes += ftsVocabBytes + len(term)
+	}
+	p.vocab[term] = prev + delta
 }
 
 // testHookFtsFlush, when set, runs as an index's non-empty buffer is about
