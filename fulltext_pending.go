@@ -296,7 +296,14 @@ func (p *ftsPending) dropJournal() {
 // with it, and so are their marks and the generations parked for them.
 func (p *ftsPending) resetAll() {
 	p.reset()
-	p.marks = p.marks[:0]
+	if cap(p.marks) > ftsPendingShrink {
+		p.marks = nil // a transaction of many nested savepoints
+	} else {
+		p.marks = p.marks[:0]
+	}
+	if cap(p.keyBuf) > ftsPendingShrink {
+		p.keyBuf = nil // the undo of a long term
+	}
 	clear(p.parked)
 	p.parked = p.parked[:0]
 	p.gen = 0
@@ -542,6 +549,7 @@ func (p *ftsPending) flushed() {
 func (p *ftsPending) getChunk() *pendingChunk {
 	if n := len(p.free); n > 0 {
 		pc := p.free[n-1]
+		p.free[n-1] = nil // the chunk may go away with a parked generation
 		p.free = p.free[:n-1]
 		return pc
 	}

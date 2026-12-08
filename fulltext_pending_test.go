@@ -1490,6 +1490,48 @@ func TestFtsPending_UndoPreImages(t *testing.T) {
 		assert.Len(t, p.free, 1)
 	})
 
+	// A chunk taken from the recycler must not stay reachable from the
+	// recycler's backing array: it may go away with a parked generation.
+	t.Run("the recycler forgets the chunks it hands out", func(t *testing.T) {
+		fx := newIndex()
+		p := &fx.pending
+		add(fx, "a", 1, 1)
+		add(fx, "b", 1, 1)
+		p.reset()
+		require.Len(t, p.free, 2)
+		add(fx, "c", 1, 1) // takes one back
+		p.savepointOpened(1)
+		add(fx, "d", 1, 1) // and the other
+		p.flushed()        // parks both
+		require.Len(t, p.parked, 1)
+		p.savepointReleased(1)
+		require.Empty(t, p.parked)
+		for _, pc := range p.free[:cap(p.free)] {
+			require.Nil(t, pc)
+		}
+	})
+
+	t.Run("a reset drops oversized mark storage and undo scratch", func(t *testing.T) {
+		fx := newIndex()
+		p := &fx.pending
+		for i := 0; i < ftsPendingShrink+1; i++ {
+			p.savepointOpened(uint64(i + 1))
+		}
+		add(fx, "a", 1, 1)
+		p.savepointOpened(1 << 40)
+		add(fx, strings.Repeat("x", 64<<10), 1, 1)
+		require.True(t, p.savepointRolledBack(1<<40))
+		require.Greater(t, cap(p.keyBuf), 64<<10)
+		p.resetAll()
+		assert.Zero(t, cap(p.marks))
+		assert.Zero(t, cap(p.keyBuf))
+
+		// Small ones are kept.
+		p.savepointOpened(1)
+		p.resetAll()
+		assert.NotZero(t, cap(p.marks))
+	})
+
 	t.Run("a mark over an empty buffer journals nothing and resets", func(t *testing.T) {
 		fx := newIndex()
 		fx.pending.savepointOpened(1)
