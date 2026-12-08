@@ -2225,6 +2225,12 @@ func (db *db) persistAllDirtySketches(tx *btree.WriteTx, t *commonTx) error {
 //
 // The flush is atomic (flushFtsPendingAtomic): a read that fails in it
 // leaves the transaction as it was.
+//
+// What it covers is the full-text state. The rest of a plan is compiled
+// when the iterator is made: a write between Iter and the first Next that
+// changes the bounds an index scan of the plan would have is not seen by
+// that scan, and an iterator that goes on scanning after its first step
+// scores what it meets with the statistics of that step.
 // Caveat (documented, same class as iterate-while-mutate being undefined):
 // the flush WRITES the full-text trees of the transaction, so a $text read
 // started — an iterator's first Next included — while another $text
@@ -2365,6 +2371,12 @@ func (db *db) flushFtsBeforeStmt(tx *btree.WriteTx) error {
 // is left to fail a retry for. Only if the undo itself fails is the error
 // kept as FTS5 keeps it (db.ftsFlushErr): every later flush and the commit
 // fail with it.
+//
+// The savepoint has a cost: until it is released the pager holds a copy of
+// every existing page the flush rewrites (pager.getWritablePage) — measured
+// for a near-cap buffer of 4 KiB documents at 618 pages (2.4 MiB) into an
+// empty index and 5,316 pages (20.8 MiB) into one holding 5,000 such
+// documents.
 func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
 	return db.flushFtsPendingAtomicOf(tx, false)
 }

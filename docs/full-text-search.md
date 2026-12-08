@@ -364,9 +364,20 @@ exp, _ := coll.Find(`{"$text":{"$search":"crash"}}`).Explain(ctx) // plan shows 
 ```
 
 Inside a write transaction a `$text` query and `Collection.Stats()` see the
-transaction's own uncommitted writes. An iterator runs its search at its first
-`Next`: it finds the documents the transaction held at that moment, including
-the ones written after `Iter` returned, and not the ones written later.
+transaction's own uncommitted writes. An iterator reads the full-text index —
+the postings, the document frequencies, the document count and lengths that
+scores are computed from — at its first `Next`, as the transaction has it at
+that moment, including what was written after `Iter` returned. Two limits:
+
+- What else the plan uses is fixed when `Iter` returns: the index it scans
+  beside the full-text index, and the bounds of that scan. A write between
+  `Iter` and the first `Next` that changes what those bounds would be — a
+  document that puts an array into an index that held none — can be missed, as
+  by any iterator made before a write.
+- A document written after the first `Next` may or may not appear, depending
+  on the plan, and every score the iterator reports uses the statistics it read
+  at the first `Next`. To read a transaction's writes reliably, make the query
+  after them.
 
 ## 6. Statistics
 
@@ -426,10 +437,15 @@ every insert, update, and delete.
   entropy-coded (delta-varint integers); general-purpose byte compression does
   not help and is intentionally not applied.
 - **Memory.** The write buffer is per-transaction and spills to the btree past a
-  cap (200,000 buffered postings per index, some 30–55 MiB), so a huge batch
-  can't grow it without bound; while a single write that spills is in
-  progress, up to about twice the cap can be held. At rest the index holds
-  only small scratch buffers.
+  cap (200,000 buffered postings per index or an estimated 64 MiB, whichever
+  comes first; ordinary text reaches the count at some 30–55 MiB), so neither
+  a huge batch nor a long transaction can grow it without bound; while a
+  single write that spills is in progress, up to about twice the cap can be
+  held. A flush before the commit — for a `$text` query, `Stats()`, a nested
+  `WriteTx` or a schema change — also keeps a copy of every page it rewrites
+  until it is done: about 21 MiB for a full buffer of 4 KiB documents going
+  into an index that already holds a few thousand of them. At rest the index
+  holds only small scratch buffers.
 
 ## 8. End-to-end example
 

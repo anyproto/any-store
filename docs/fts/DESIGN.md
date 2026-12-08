@@ -180,15 +180,31 @@ sketch.
 ops) it is flushed mid-tx (safe — same tx, just written earlier), so a single
 huge batch can't grow it without bound. Oversized buffer maps are released after
 a bulk load rather than retained. The buffer lives across the writes of a
-transaction, so this cap is what bounds a transaction's full-text memory. FTS5
+transaction, so the caps are what bounds a transaction's full-text memory. FTS5
 bounds its hash by bytes (`nHashSize`, 1 MiB by default, checked in
-`sqlite3Fts5IndexBeginWrite`); the cap here counts posting ops, and is far
-larger: 200k ops measured 29 MiB of heap for 4 KiB documents and 54 MiB for
-documents of a few words. The reason is the cost of a flush. FTS5's appends a
-segment; the flush here rewrites every touched chunk in place, so a
+`sqlite3Fts5IndexBeginWrite` as a document write begins). Here there are two
+caps, checked after each document: `ftsSpillPostings` (200k posting ops) and
+`ftsSpillBytes` (64 MiB of estimated heap). The op count alone is no bound — an
+op is one (term, document) posting with as many positions as the term occurs,
+so documents that repeat their terms hold any number of positions in few ops —
+and the byte cap is FTS5's shape. The estimate (`ftsPending.bytes`) charges the
+arenas, the journal and a fixed cost per op, chunk and vocab entry; it was
+fitted to, and reproduces within 2%, the heap measured at 200k ops for two
+shapes: 29 MiB for 4 KiB documents, 54 MiB for documents of a few words. The
+byte cap sits just above the larger, so both shapes still spill at the op cap.
+The peak is two caps (one parked generation, one live) plus the document being
+written: 128 MiB by the estimate.
+
+Both caps are far above FTS5's 1 MiB because of the cost of a flush. FTS5's
+appends a segment; the flush here rewrites every touched chunk in place, so a
 transaction is cheaper the fewer flushes it has: 2,500 documents of 4 KiB in
 one transaction measured 540 µs per document at the 200k cap, 600 at 60k, 770
 at 20k and 1,000 at 7k ops (about 1 MiB of buffer).
+
+A `posSpan` addresses an arena with 32 bits. Before a document's postings are
+buffered, `ftsIndex.reserve` checks that the arenas can take them, spills if
+not, and refuses a document that fits no arena; the byte cap keeps the arenas
+far below that, the check is what makes the spans safe.
 
 **Savepoints: the buffer is journaled.** Every write on an open transaction
 runs in a savepoint of its own (`db.enterWriteTx`), the analogue of SQLite's
@@ -221,6 +237,20 @@ journal for this (`fulltext_pending.go`):
   savepoint are never parked — they go whole with its rollback — so one write
   that spills many times keeps one parked generation and the peak is about
   twice the cap.
+- A write nested in another (made by its modifier) can open over a buffer that
+  already has a generation parked for the outer write; its mark would pin the
+  live generation too, and a spill would park a second one. Before such a
+  savepoint opens, the live generation of that buffer is flushed
+  (`db.flushFtsBeforeStmt`): it was buffered inside the outer write, whose
+  rollback un-writes the flush whole, so nothing has to keep it. This is
+  FTS5's flush in `xSavepoint`, kept for the one case where the journal alone
+  would not hold the bound. A buffer never has more than one parked
+  generation.
+- If the B-tree fails to roll a savepoint back, it may still hold what the
+  scope wrote while the buffers are put back: the transaction's full-text
+  state is doomed (`db.ftsFlushErr`) and its commit fails. SQLite rolls the
+  whole transaction back when it cannot close a statement journal
+  (`vdbeaux.c` `sqlite3VdbeHalt`).
 
 The indexes a transaction buffered into are listed on their collection
 (`collection.ftsTouched`) and stay listed, with the collection in
@@ -264,6 +294,13 @@ FTS5 way (`db.ftsFlushErr`). A spill needs no savepoint of its own: it runs
 inside the write that filled the buffer, and that write's savepoint (or its
 transaction) undoes it.
 
+The cost of the savepoint: the pager keeps a copy of every existing page the
+flush rewrites until the savepoint is released (`pager.getWritablePage`). A
+near-cap buffer of 4 KiB documents (199k ops) flushed this way copied 618
+pages (2.4 MiB) into an empty index and 5,316 pages (20.8 MiB) into one that
+already held 5,000 such documents — about one page per touched chunk and vocab
+leaf, held for the duration of the flush on top of the buffer.
+
 **Reads inside a write transaction flush.** FTS5 queries read the pending hash
 as one more segment (`fts5_index.c` `fts5MultiIterNew`, `fts5SegIterHashInit`),
 so they need no flush. The readers here — the search, the prefix walks, the
@@ -271,9 +308,15 @@ prober, the plan statistics, `Collection.Stats` — read the B-tree alone, and
 merging the buffer into each of them (and into every `df` they use) is a larger
 change than this buffer; instead each of them flushes as it starts reading
 (`db.flushFtsPendingFor`): when the plan is compiled (for the statistics), when
-the iterator first moves (the search, the probe), and in `Stats`. The visible
-result matches FTS5's: a statement prepared before a write and stepped after it
-sees the write.
+the iterator first moves (the search, the probe), and in `Stats`. For the
+full-text state the visible result matches FTS5's: a statement prepared before
+a write and stepped after it reads the postings, `df` and `N` of the write.
+What the flush does not cover is the rest of the plan, compiled at `Iter`: the
+bounds of a secondary-index scan a probe plan runs on are those of `Iter`'s
+time, and a streaming probe that goes on after its first step reads later
+postings with the statistics of the first step. Both hold for any iterator
+made in a write transaction and are documented as limits
+(`docs/full-text-search.md`, §5).
 
 **Strong cross-process consistency:** the buffer is purely a per-transaction,
 in-memory staging area, flushed into the **same atomic btree commit** as the
