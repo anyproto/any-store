@@ -529,6 +529,11 @@ type db struct {
 	// fails with it. Also errFtsPendingLost. Writer state, cleared as a
 	// write transaction begins.
 	ftsFlushErr error
+	// ftsUsed: the open write transaction has buffered full-text postings
+	// at some point (collection.markFtsDirty), whatever db.ftsDirty lists
+	// now — a rollback can empty the list. Writer state, cleared with
+	// ftsFlushErr.
+	ftsUsed bool
 
 	closed atomic.Bool
 
@@ -747,6 +752,7 @@ func (db *db) newWriteTx(ctx context.Context) (WriteTx, error) {
 	db.resetUncommittedSketches(&btWtx.ReadTx)
 	db.resetAllFtsPending()
 	db.ftsFlushErr = nil
+	db.ftsUsed = false
 
 	tx.version.Store(version)
 	wTx := writeTx{&txHandle{commonTx: tx, version: version}}
@@ -2271,11 +2277,12 @@ func (db *db) flushAllFtsPending(tx *btree.WriteTx) error {
 // that a savepoint opening now would pin a second generation of
 // (ftsPending.wouldPinSecond).
 func (db *db) flushFtsPending(tx *btree.WriteTx, pinned bool) error {
-	if len(db.ftsDirty) == 0 {
-		return nil
-	}
+	// The error first: an emptied list must not hide it.
 	if db.ftsFlushErr != nil {
 		return db.ftsFlushErr
+	}
+	if len(db.ftsDirty) == 0 {
+		return nil
 	}
 	for _, c := range db.ftsDirty {
 		for _, fx := range c.ftsTouched {
@@ -2384,13 +2391,10 @@ func (db *db) flushFtsPendingAtomic(tx *btree.WriteTx) error {
 // flushFtsPendingAtomicOf is flushFtsPendingAtomic of all the buffers, or
 // of the pinned ones (flushFtsPending).
 func (db *db) flushFtsPendingAtomicOf(tx *btree.WriteTx, pinned bool) error {
-	if len(db.ftsDirty) == 0 {
-		return nil
-	}
 	if db.ftsFlushErr != nil {
 		return db.ftsFlushErr
 	}
-	if !db.ftsPendingBuffered(pinned) {
+	if len(db.ftsDirty) == 0 || !db.ftsPendingBuffered(pinned) {
 		return nil
 	}
 	sp, err := tx.Savepoint()
@@ -2465,6 +2469,7 @@ func (db *db) ftsSavepointReleased(sp uint64) {
 }
 
 func (db *db) ftsSavepointRolledBack(sp uint64) {
+	listed := db.ftsDirty[:0]
 	for _, c := range db.ftsDirty {
 		kept := c.ftsTouched[:0]
 		for _, fx := range c.ftsTouched {
@@ -2486,7 +2491,18 @@ func (db *db) ftsSavepointRolledBack(sp uint64) {
 		}
 		clear(c.ftsTouched[len(kept):])
 		c.ftsTouched = kept
+		// A collection left with no index leaves db.ftsDirty: a handle
+		// first used inside the scope is unpinned by its rollback, may be
+		// closed and evicted, and the next open makes another — each
+		// would stay listed.
+		if len(kept) == 0 {
+			c.ftsDirty = false
+			continue
+		}
+		listed = append(listed, c)
 	}
+	clear(db.ftsDirty[len(listed):])
+	db.ftsDirty = listed
 }
 
 // ftsRollbackFailed dooms the transaction's full-text state after the
@@ -2499,7 +2515,7 @@ func (db *db) ftsSavepointRolledBack(sp uint64) {
 // vdbeCloseStatement); this refuses the commit, for the transactions that
 // have full-text state only.
 func (db *db) ftsRollbackFailed(err error) {
-	if len(db.ftsDirty) > 0 && db.ftsFlushErr == nil {
+	if db.ftsUsed && db.ftsFlushErr == nil {
 		db.ftsFlushErr = err
 	}
 }

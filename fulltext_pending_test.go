@@ -1109,6 +1109,41 @@ func TestFtsPending_OneBufferAcrossCloseAndReopen(t *testing.T) {
 	}
 }
 
+// A collection first used inside a savepoint that is rolled back loses its
+// pin with the rollback, so a Close() inside it evicts the handle and the
+// next open makes another. Each such handle must leave the transaction's
+// full-text list with the rollback that empties it.
+func TestFtsPending_RolledBackFirstUsesLeaveNothingListed(t *testing.T) {
+	fx := newFixture(t)
+	dbi := fx.DB.(*db)
+	ftsPendingColl(t, fx, "docs")
+	other := ftsPendingColl(t, fx, "other")
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	require.NoError(t, other.Insert(tx.Context(), ftsDoc(1, "kept")))
+	for i := 0; i < 5; i++ {
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		coll, err := fx.OpenCollection(sp.Context(), "docs")
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(sp.Context(), ftsDoc(i, "ghost")))
+		require.NoError(t, coll.Close())
+		require.NoError(t, sp.Rollback())
+		// "other" was flushed before the savepoint opened and holds
+		// nothing either.
+		require.Empty(t, dbi.ftsDirty, "no collection is left with a buffer")
+		assert.False(t, coll.(*collection).ftsDirty)
+	}
+	coll, err := fx.OpenCollection(tx.Context(), "docs")
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(tx.Context(), ftsDoc(7, "after")))
+	require.NoError(t, tx.Commit())
+	assert.Equal(t, []int{1}, ftsIDs(t, ctx, other, "kept"))
+	assert.Equal(t, []int{7}, ftsIDs(t, ctx, coll, "after"))
+	assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, "ghost"))
+	assert.Empty(t, dbi.ftsDirty)
+}
+
 // An index whose build fails inside a transaction is reachable from nothing
 // but the list of the indexes the transaction buffered into; it leaves the
 // list with the rollback of the failed call, and the list is emptied by a
