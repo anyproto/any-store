@@ -1031,6 +1031,48 @@ func TestFtsPending_ByteBound(t *testing.T) {
 		assert.Zero(t, p.bytes)
 	})
 
+	// A term's bytes are charged twice, to its chunk and to its vocab
+	// entry: the spill before a document that could take a pinned
+	// generation past the byte cap counts them, or a document of long
+	// words is parked with the generation it found.
+	t.Run("a document of long words over the byte cap is not parked with the generation it found", func(t *testing.T) {
+		fx := newFixture(t)
+		coll := ftsPendingColl(t, fx, "docs")
+		p := &coll.loadFtsIndexes()[0].pending
+		const byteCap, wordLen = 4 << 10, 4 << 10
+		ftsSpillBytesCap = byteCap
+		t.Cleanup(func() { ftsSpillBytesCap = ftsSpillBytes })
+		word := func(c byte) string { return strings.Repeat(string(c), wordLen) }
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		c := tx.Context()
+		require.NoError(t, coll.Insert(c, ftsDoc(1, "seed")))
+		seed := p.bytes
+
+		maxParked, maxBytes := 0, 0
+		testHookFtsFlush = func(fx *ftsIndex) {
+			parked := 0
+			for _, g := range fx.pending.parked {
+				parked += g.bytes
+			}
+			maxParked, maxBytes = max(maxParked, parked), max(maxBytes, parked+fx.pending.bytes)
+		}
+		t.Cleanup(func() { testHookFtsFlush = nil })
+		require.ErrorIs(t, coll.Insert(c, ftsDoc(2, word('a')), ftsDoc(3, word('b')), ftsDoc(1, "dup")), ErrDocExists)
+		// One posting of one position and one field TF, a new chunk and
+		// vocab entry, and their journal.
+		doc := ftsOpBytes + 8 + ftsChunkBytes + ftsVocabBytes + 2*wordLen + ftsPostUndo + ftsVocabUndo
+		assert.Equal(t, seed, maxParked, "the parked generation holds what the write found")
+		assert.LessOrEqual(t, maxBytes, 2*byteCap+doc, "two caps and one document at most")
+		assert.Empty(t, p.parked)
+
+		require.NoError(t, coll.Insert(c, ftsDoc(4, word('c'))))
+		require.NoError(t, tx.Commit())
+		assert.Equal(t, []int{1}, ftsIDs(t, ctx, coll, "seed"))
+		assert.Equal(t, []int{}, ftsIDs(t, ctx, coll, word('a')))
+		assert.Equal(t, []int{4}, ftsIDs(t, ctx, coll, word('c')))
+	})
+
 	t.Run("the estimate follows the buffer", func(t *testing.T) {
 		fx := newFixture(t)
 		coll := ftsPendingColl(t, fx, "docs")

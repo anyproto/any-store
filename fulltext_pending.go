@@ -580,10 +580,10 @@ func (fx *ftsIndex) maybeSpill(tx *btree.WriteTx) error {
 // address.
 var errFtsDocTooLong = errors.New("any-store: document has too many tokens for a full-text index")
 
-// reserve makes room for a document of docLen tokens in nTerms postings,
-// before any of them is buffered — or for the removal of a document's
-// nTerms postings, which adds nothing to the arenas (docLen 0). It flushes
-// the buffer in two cases.
+// reserve makes room for a document of docLen tokens in nTerms postings
+// of terms of termBytes bytes in all, before any of them is buffered — or
+// for the removal of a document's nTerms postings, which adds nothing to
+// the arenas (docLen 0). It flushes the buffer in two cases.
 //
 // The arenas: a posSpan addresses an arena with 32 bits, and an offset past
 // that would wrap. A document adds at most docLen entries to each arena —
@@ -604,10 +604,12 @@ var errFtsDocTooLong = errors.New("any-store: document has too many tokens for a
 // two caps and one document. FTS5 has the check in the same place, as a
 // row's write begins (fts5_index.c sqlite3Fts5IndexBeginWrite), for a
 // delete as for an insert, and parks nothing — its bound is one cap and
-// one document. The document's size is
-// taken at its most, every posting a new chunk and vocab entry: a spill a
-// little early, never one too late.
-func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32, nTerms int) error {
+// one document. The document's size is taken at its most, every posting a
+// new chunk and vocab entry, each with its copy of the term
+// (pendingChunkFor, vocabDeltaPending): a spill a little early, never one
+// too late. Counted in 64 bits: the charge of a long document passes a
+// 32-bit int.
+func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32, nTerms, termBytes int) error {
 	p := &fx.pending
 	n := uint64(max(len(p.posArena), len(p.tfArena)))
 	if n+uint64(docLen) > ftsArenaMax {
@@ -617,8 +619,9 @@ func (fx *ftsIndex) reserve(tx *btree.WriteTx, docLen uint32, nTerms int) error 
 		return fx.flushPending(tx)
 	}
 	if p.journaled() {
-		most := nTerms*(ftsOpBytes+ftsChunkBytes+ftsVocabBytes+ftsPostUndo+ftsVocabUndo) + 8*int(docLen)
-		if p.count+nTerms >= ftsSpillCap || p.bytes+most >= ftsSpillBytesCap {
+		most := uint64(nTerms)*(ftsOpBytes+ftsChunkBytes+ftsVocabBytes+ftsPostUndo+ftsVocabUndo) +
+			2*uint64(termBytes) + 8*uint64(docLen)
+		if p.count+nTerms >= ftsSpillCap || uint64(p.bytes)+most >= uint64(ftsSpillBytesCap) {
 			return fx.flushPending(tx)
 		}
 	}

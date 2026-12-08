@@ -350,10 +350,11 @@ func (fx *ftsIndex) appendText(dst []fts.Token, text string, base uint32) []fts.
 
 // termPostingsInto groups a token stream into per-term ascending position lists
 // for a single document, reusing the provided map (cleared first) to avoid a
-// per-document map allocation on the hot write path. Returns the (same) map and
-// the document length. Tokens arrive in ascending position order, so the lists
-// are already sorted.
-func (fx *ftsIndex) termPostingsInto(dst map[string][]uint32, tokens []fts.Token) (map[string][]uint32, uint32) {
+// per-document map allocation on the hot write path. Returns the (same) map,
+// the document length, and the bytes of its distinct terms — what the pending
+// buffer would keep a copy of (reserve). Tokens arrive in ascending position
+// order, so the lists are already sorted.
+func (fx *ftsIndex) termPostingsInto(dst map[string][]uint32, tokens []fts.Token) (map[string][]uint32, uint32, int) {
 	if dst == nil {
 		dst = make(map[string][]uint32, len(tokens))
 	} else {
@@ -366,9 +367,11 @@ func (fx *ftsIndex) termPostingsInto(dst map[string][]uint32, tokens []fts.Token
 		}
 		clear(dst)
 	}
+	termBytes := 0
 	for _, t := range tokens {
 		cur, ok := dst[t.Term]
 		if !ok {
+			termBytes += len(t.Term)
 			if n := len(fx.posFree); n > 0 {
 				cur = fx.posFree[n-1]
 				fx.posFree = fx.posFree[:n-1]
@@ -376,7 +379,7 @@ func (fx *ftsIndex) termPostingsInto(dst map[string][]uint32, tokens []fts.Token
 		}
 		dst[t.Term] = append(cur, t.Pos)
 	}
-	return dst, uint32(len(tokens))
+	return dst, uint32(len(tokens)), termBytes
 }
 
 // ---- IntDocID allocation & docmap -----------------------------------------
@@ -453,7 +456,8 @@ func postingsKey(dst []byte, term string, chunkID uint64) []byte {
 func (fx *ftsIndex) insertDoc(tx *btree.WriteTx, it item) error {
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, it)
 	var docLen uint32
-	fx.termBufA, docLen = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
+	var termBytes int
+	fx.termBufA, docLen, termBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
 	terms := fx.termBufA
 	if docLen == 0 {
 		// Nothing to index (no text / empty fields). The doc is simply absent
@@ -461,7 +465,7 @@ func (fx *ftsIndex) insertDoc(tx *btree.WriteTx, it item) error {
 		return nil
 	}
 
-	if err := fx.reserve(tx, docLen, len(terms)); err != nil {
+	if err := fx.reserve(tx, docLen, len(terms), termBytes); err != nil {
 		return err
 	}
 	stringID := fx.c.appendId(nil, it.Value())
@@ -512,14 +516,16 @@ func (fx *ftsIndex) deleteDoc(tx *btree.WriteTx, it item) error {
 	}
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, it)
 	var docLen uint32
-	fx.termBufA, docLen = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
-	return fx.removeIndexedDoc(tx, stringID, docID, fx.termBufA, docLen)
+	var termBytes int
+	fx.termBufA, docLen, termBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
+	return fx.removeIndexedDoc(tx, stringID, docID, fx.termBufA, docLen, termBytes)
 }
 
 // removeIndexedDoc buffers removal of all of a doc's postings/df and deletes its
 // docmap/docinfo + counters. Shared by deleteDoc and the "update to empty" path.
-func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, docLen uint32) error {
-	if err := fx.reserve(tx, 0, len(terms)); err != nil {
+// termBytes is the bytes of the terms (termPostingsInto).
+func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, docLen uint32, termBytes int) error {
+	if err := fx.reserve(tx, 0, len(terms), termBytes); err != nil {
 		return err
 	}
 	for term := range terms {
@@ -563,7 +569,8 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, oldIt)
 	var oldLen, newLen uint32
-	fx.termBufA, oldLen = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
+	var oldBytes, newBytes int
+	fx.termBufA, oldLen, oldBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
 	oldTerms := fx.termBufA
 	fx.fieldStartsOld = append(fx.fieldStartsOld[:0], fx.fieldStarts...)
 	// The old document's stored positions may follow an earlier build's layout
@@ -572,7 +579,7 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	// is rewritten whole.
 	rewriteAll := fx.leadingTokenless
 	fx.tokBufB = fx.analyzeInto(fx.tokBufB, newIt)
-	fx.termBufB, newLen = fx.termPostingsInto(fx.termBufB, fx.tokBufB)
+	fx.termBufB, newLen, newBytes = fx.termPostingsInto(fx.termBufB, fx.tokBufB)
 	newTerms := fx.termBufB
 	// Field ranges moved (e.g. an earlier field emptied, so a later field inherits
 	// its base): identical positions may now map to different fields, so every
@@ -581,9 +588,9 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 
 	if newLen == 0 {
 		// Doc lost all indexable text → drop it from the index entirely.
-		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, oldLen)
+		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, oldLen, oldBytes)
 	}
-	if err = fx.reserve(tx, newLen, len(oldTerms)+len(newTerms)); err != nil {
+	if err = fx.reserve(tx, newLen, len(oldTerms)+len(newTerms), oldBytes+newBytes); err != nil {
 		return err
 	}
 
