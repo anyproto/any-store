@@ -447,8 +447,8 @@ func TestWALIndexReset(t *testing.T) {
 // for round-trip tests. Production code must never bulk-write marks; see the
 // invariant note above shmWriteNBackfill.
 func shmWriteCkptInfoForTest(wi *walIndex) {
-	wi.shmWriteNBackfill()
-	wi.shmWriteNBackfillAttempted()
+	wi.shmWriteNBackfill(wi.nBackfill.Load())
+	wi.shmWriteNBackfillAttempted(wi.nBackfillAttempted.Load())
 	for i := range wi.aReadMark {
 		wi.shmWriteReadMark(i, wi.aReadMark[i].Load())
 	}
