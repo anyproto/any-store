@@ -968,7 +968,8 @@ type ftsContents struct {
 
 // ftsReadContents reads the index whole. It fails on what no index may hold: a
 // posting in the wrong chunk, out of order, twice, or of no document, an empty
-// chunk, and a document whose two mappings disagree.
+// chunk, a document whose two mappings disagree, and counters that do not add up
+// to what it read.
 func ftsReadContents(t *testing.T, c *collection) ftsContents {
 	fx := c.loadFtsIndexes()[0]
 	res := ftsContents{postings: map[string]fts.Posting{}, docLens: map[string]uint64{}, docFreqs: map[string]uint64{}}
@@ -1053,6 +1054,21 @@ func ftsReadContents(t *testing.T, c *collection) ftsContents {
 		})
 	}))
 	res.count, res.tokens = ftsReadMeta(t, c, ftsMetaCount), ftsReadMeta(t, c, ftsMetaTokens)
+
+	var lens, positions, freqs uint64
+	for _, n := range res.docLens {
+		lens += n
+	}
+	for _, p := range res.postings {
+		positions += uint64(len(p.Positions))
+	}
+	for _, n := range res.docFreqs {
+		freqs += n
+	}
+	require.Equal(t, uint64(len(res.docLens)), res.count, "the document count")
+	require.Equal(t, lens, res.tokens, "the token total against the document lengths")
+	require.Equal(t, positions, res.tokens, "the token total against the positions")
+	require.Equal(t, uint64(len(res.postings)), freqs, "the document frequencies against the postings")
 	return res
 }
 
@@ -1097,6 +1113,8 @@ func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
 			`{"id":1,"body":"alpha beta","n":1}`, `{"id":1,"body":"alpha beta","n":2}`, []string{}},
 		{"a shape earlier builds laid out otherwise is rewritten whole", []string{"tags"},
 			`{"id":1,"tags":["","red","blue"]}`, `{"id":1,"tags":["","red","blue","green"]}`, []string{"blue", "green", "red"}},
+		{"a document that takes that shape is not", []string{"tags"},
+			`{"id":1,"tags":["red","blue"]}`, `{"id":1,"tags":["","red","blue","green"]}`, []string{"green"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx, c := ftsTestColl(t, tc.fields...)
