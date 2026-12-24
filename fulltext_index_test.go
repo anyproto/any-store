@@ -1110,6 +1110,8 @@ func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
 			`{"id":1,"title":"alpha","body":"beta"}`, `{"id":1,"title":"alpha","tags":["beta"]}`, []string{"beta"}},
 		{"nothing indexed changed", []string{"body"},
 			`{"id":1,"body":"alpha beta","n":1}`, `{"id":1,"body":"alpha beta","n":2}`, []string{}},
+		{"the same words, one at another position", []string{"tags"},
+			`{"id":1,"tags":["alpha beta","gamma"]}`, `{"id":1,"tags":["alpha","beta gamma"]}`, []string{"beta"}},
 		{"a shape earlier builds laid out otherwise is rewritten whole", []string{"tags"},
 			`{"id":1,"tags":["","red","blue"]}`, `{"id":1,"tags":["","red","blue","green"]}`, []string{"blue", "green", "red"}},
 		{"and by an update of anything else", []string{"tags"},
@@ -1279,9 +1281,9 @@ func ftsDocState(t *testing.T, c *collection, docID uint64) (docLen, positions u
 // TestFtsUpdate_RepairsAnIndexOfAnotherText: an index can hold something else
 // for a document than the analysis of the stored document gives. A release
 // up to v2.5.0 could lose postings when a process was killed, and an analyzer
-// with newer Unicode tables finds words where the old one found none. The
-// stored length gives most of those away, and the next update of the text then
-// indexes the document whole.
+// with newer Unicode tables finds words where the old one found none. When the
+// stored length is another one too, the next update of the text indexes the
+// document whole. Lost postings alone, with the length intact, go unnoticed.
 func TestFtsUpdate_RepairsAnIndexOfAnotherText(t *testing.T) {
 	// indexAs stores doc, and indexes it as if it were indexed.
 	indexAs := func(t *testing.T, doc, indexed string) *collection {

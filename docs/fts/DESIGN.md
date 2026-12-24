@@ -384,18 +384,21 @@ always rewritten whole: a document whose first tokens follow a token-less elemen
 of the same array, which builds up to v2.3.0 laid out differently.
 
 The old stream comes from analyzing the old document again, so the diff relies on
-the analyzer giving the tokens it gave when the document was indexed. When the
-length in docinfo is not the old stream's, the index holds something else (another
-Unicode version split the text otherwise, or an earlier release lost a write), and
-the next update of the text rewrites the document whole. That repairs its postings
-and its length, and the token total stays the sum of the stored lengths, if it was
-that before. It does not repair:
+the analyzer giving the tokens it gave when the document was indexed, and on no
+write being lost. When the length in docinfo is not the old stream's, the index
+holds something else (another Unicode version split the text otherwise, or a
+release up to v2.5.0 lost the write of the length), and the next update of the
+text rewrites the document whole. That repairs its postings and its length, and
+the token total stays the sum of the stored lengths, if it was that before. It
+does not repair:
 
 - the document frequencies. Removing a word the index had lost still counts it
   down, and a term the vocabulary does not have is not looked up, so no document
   is found by it;
 - postings of terms that neither the old nor the new stream has;
-- a difference that leaves the length the same, which goes unnoticed.
+- a difference that leaves the length the same, which goes unnoticed: a release up
+  to v2.5.0 lost postings and not the length, or another Unicode version changed
+  words and not their number.
 
 Recreating the index repairs all of it. An update that leaves the indexed text as
 it was only looks up the document's id (except for that one shape, which any
