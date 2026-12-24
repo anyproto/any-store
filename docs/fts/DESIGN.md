@@ -382,7 +382,7 @@ up to v2.3.0 laid out differently. The `IntDocID` is reused, so chunks never
 accrete tombstones (no vacuum is ever needed) and `maxIntDocID` grows with
 documents indexed, not with edits. (A document that loses all its text leaves the
 index, and gets a new id if it gains text again.) This is also the
-write-throughput win: delete+insert would rewrite every term's chunk twice.
+write-throughput win: delete+insert would rewrite the chunks of every term.
 
 ## Public API (locked)
 
@@ -504,7 +504,8 @@ Lock these three; everything else can evolve in later versions:
    `fts:postings` namespace, forcing a full re-index. Pick 128 and never change.
 3. **Stable, per-document `IntDocID`.** An `IntDocID` is allocated once when a
    document is first indexed (`seq` is monotonic for *new* documents) and stays
-   bound to that document across all its edits — the delta-update reuses it. It
+   bound to that document across its edits, as long as it has indexed text — the
+   delta-update reuses it. It
    is never reused for a *different* document. A chunk's postings are
    delta-encoded ascending by `IntDocID`; keeping the id stable preserves a
    document's position in its chunk across edits and prevents tombstone

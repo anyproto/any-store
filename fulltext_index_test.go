@@ -884,7 +884,7 @@ func TestFtsUpdate_LegacyLeadingGapLayout(t *testing.T) {
 		`{"id":"u2","names":["","mario kart"],"body":"x"}`,
 		`{"id":"u5","names":["","k"],"body":"m"}`,
 		`{"id":"u6","names":["","a","b"],"body":"x"}`,
-		`{"id":"u7","names":["","peach"],"body":"x"}`,
+		`{"id":"u7","names":["","peach"],"body":"daisy"}`,
 		`{"id":"keep","names":["","mario kart"],"body":"x"}`,
 	)
 	fxi.legacyLeadingGap = false
@@ -901,7 +901,7 @@ func TestFtsUpdate_LegacyLeadingGapLayout(t *testing.T) {
 		`{"id":"u2","names":["","luigi kart"],"body":"x"}`,
 		`{"id":"u5","names":["","k"],"body":"n"}`,
 		`{"id":"u6","names":["","a","q"],"body":"x"}`,
-		`{"id":"u7","names":["peach"],"body":"x"}`,
+		`{"id":"u7","names":["peach"],"body":"daisy bowser"}`,
 	} {
 		require.NoError(t, c.UpsertOne(ctx, anyenc.MustParseJson(j)))
 	}
@@ -912,6 +912,7 @@ func TestFtsUpdate_LegacyLeadingGapLayout(t *testing.T) {
 	assert.Empty(t, find(`"a q"`), "no phrase across array elements")
 	assert.Equal(t, []string{"u6"}, find("^a"))
 	assert.Equal(t, []string{"u7"}, find("^peach"), "rewritten though the new version has no such array")
+	assert.Equal(t, []string{"u7"}, find(`"daisy bowser"`), "the other fields too")
 	assert.Equal(t, []string{"keep"}, find(`"mario kart"`))
 	assert.Empty(t, find("^mario"), "an untouched old-layout document still does not anchor")
 }
@@ -966,8 +967,8 @@ type ftsContents struct {
 }
 
 // ftsReadContents reads the index whole. It fails on what no index may hold: a
-// posting in the wrong chunk, twice, or of no document, and a document whose
-// two mappings disagree.
+// posting in the wrong chunk, out of order, twice, or of no document, an empty
+// chunk, and a document whose two mappings disagree.
 func ftsReadContents(t *testing.T, c *collection) ftsContents {
 	fx := c.loadFtsIndexes()[0]
 	res := ftsContents{postings: map[string]fts.Posting{}, docLens: map[string]uint64{}, docFreqs: map[string]uint64{}}
@@ -994,6 +995,9 @@ func ftsReadContents(t *testing.T, c *collection) ftsContents {
 		}
 		docs := map[uint64]string{}
 		if err := scan(fx.nsDocinfo, func(k, v []byte) error {
+			if len(k) != 8 {
+				return fmt.Errorf("document length under %x", k)
+			}
 			docID := binary.BigEndian.Uint64(k)
 			id, err := tx.Get(fx.nsMap, ftsMapReverseKey(nil, docID))
 			if err != nil {
@@ -1026,19 +1030,24 @@ func ftsReadContents(t *testing.T, c *collection) ftsContents {
 		}); err != nil {
 			return err
 		}
+		var last uint64
 		return scan(fx.nsPost, func(k, v []byte) error {
 			ps, err := fts.DecodeChunk(nil, v)
 			if err != nil {
 				return err
 			}
-			for _, p := range ps {
+			if len(k) <= 8 || len(ps) == 0 {
+				return fmt.Errorf("%d postings under %x", len(ps), k)
+			}
+			term, chunk := k[:len(k)-8], binary.BigEndian.Uint64(k[len(k)-8:])
+			for i, p := range ps {
 				id, ok := docs[p.DocID]
-				key := fmt.Sprintf("%q %x", k[:len(k)-8], id)
-				if _, twice := res.postings[key]; !ok || twice || binary.BigEndian.Uint64(k[len(k)-8:]) != p.DocID/fts.ChunkSize {
-					return fmt.Errorf("posting %s of document %d: known %v, twice %v, chunk %x", key, p.DocID, ok, twice, k[len(k)-8:])
+				if !ok || fts.ChunkID(p.DocID) != chunk || i > 0 && p.DocID <= last {
+					return fmt.Errorf("posting of %q in chunk %d: document %d after %d, known %v", term, chunk, p.DocID, last, ok)
 				}
+				last = p.DocID
 				p.DocID = 0
-				res.postings[key] = p
+				res.postings[fmt.Sprintf("%q %x", term, id)] = p
 			}
 			return nil
 		})
@@ -1050,7 +1059,8 @@ func ftsReadContents(t *testing.T, c *collection) ftsContents {
 // TestFtsUpdate_RewritesOnlyChangedTerms pins what an update costs: it rewrites
 // the postings of the terms that came, went, moved or changed field, and leaves
 // the others alone, whether or not the end of the text or the start of a later
-// field moves. Either way the index ends up as a fresh one.
+// field moves. The one exception is the shape earlier builds laid out otherwise.
+// Either way the index ends up as a fresh one.
 func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -1081,6 +1091,8 @@ func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
 			`{"id":1,"title":["alpha","alpha"]}`, `{"id":1,"title":"alpha","body":"alpha"}`, []string{"alpha"}},
 		{"the same positions and fields, other counts", []string{"title", "body"},
 			`{"id":1,"title":["alpha","alpha"],"body":"alpha"}`, `{"id":1,"title":"alpha","body":["alpha","alpha"]}`, []string{"alpha"}},
+		{"the same position two fields on", []string{"title", "body", "tags"},
+			`{"id":1,"title":"alpha","body":"beta"}`, `{"id":1,"title":"alpha","tags":["beta"]}`, []string{"beta"}},
 		{"nothing indexed changed", []string{"body"},
 			`{"id":1,"body":"alpha beta","n":1}`, `{"id":1,"body":"alpha beta","n":2}`, []string{}},
 		{"a shape earlier builds laid out otherwise is rewritten whole", []string{"tags"},

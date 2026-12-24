@@ -571,9 +571,9 @@ func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID u
 
 // updateDoc re-indexes a changed document by DIFFING its old and new token
 // streams, keeping the IntDocID STABLE and touching only the terms that came,
-// went, moved or changed field. Replacing a word in a long note, or appending
-// one, touches a couple of chunks, not all of them — and never accretes
-// tombstones (the IntDocID is reused).
+// went, moved or changed field (all of them for one shape, see rewriteAll).
+// Replacing a word in a long note, or appending one, touches a couple of chunks,
+// not all of them — and never accretes tombstones (the IntDocID is reused).
 func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	stringID := fx.c.appendId(nil, newIt.Value())
 	docID, ok, err := fx.lookupDocID(tx, stringID)

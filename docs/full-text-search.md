@@ -351,9 +351,10 @@ text; deleting removes it from results. An update **diffs the old and new text**
 and touches only the terms that changed or moved. Adding a word at the end of a
 long note rewrites a couple of postings chunks, not the whole document. Adding or
 removing one earlier moves the words behind it, those of later indexed fields
-included, and their postings are rewritten too. The document keeps its internal
-id, so the index never accumulates tombstones (no compaction or vacuum is ever
-needed).
+included, and their postings are rewritten too. (So are all of a document whose
+first indexed words follow an empty element of the same array.) The document
+keeps its internal id while it has indexed text, so the index never accumulates
+tombstones (no compaction or vacuum is ever needed).
 
 `$text` is a first-class query, so it works across every operation, not just
 `Iter`:
