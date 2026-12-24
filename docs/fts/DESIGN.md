@@ -256,23 +256,24 @@ journal for this (`fulltext_pending.go`):
   would not hold the bound. A buffer never has more than one parked
   generation.
 - If the B-tree fails to roll a savepoint back, it may still hold what the
-  scope wrote while the buffers are put back. In a transaction that has
-  buffered full-text postings (`db.ftsUsed`) the full-text state is doomed
-  (`db.ftsFlushErr`) and the commit fails, whatever the transaction modified.
-  A rollback that panics after it has claimed the savepoint is one that failed.
-  In a transaction that has buffered none the full-text layer adds no error:
-  the pager alone decides whether the commit can go on (a failed write can
-  leave it in its error state, which fails the commit). SQLite rolls the whole
-  transaction back when it cannot close a statement journal (`vdbeaux.c`
-  `sqlite3VdbeHalt`).
+  scope wrote while the buffers are put back. The transaction has failed then
+  (`txHandle.fail`), whether it has full-text state or not: every later
+  operation and the commit return the error, whatever the transaction
+  modified. A rollback that panics after it has claimed the savepoint is one
+  that failed. Only an operation whose modifier's write failed this way can
+  still flush a buffer, into a transaction that cannot commit. SQLite rolls
+  the whole transaction back at once when it cannot close a statement journal
+  (`vdbeaux.c` `sqlite3VdbeHalt`).
 - A flush inside an open transaction that panics — the atomic one before a
   savepoint, a schema change or a read (`db.flushFtsPendingAtomic`) — is undone
   like one that returns an error, and the panic goes on. If the undo fails or
   panics too, or the panic is the undo's of a returned error, or the release's
-  after a flush that succeeded, the state is doomed the same way. A spill that
-  panics is a panic of the write it runs in, whose savepoint is rolled back.
-  The commit's own flush (`commitFtsPending`) has no such guard: a panic there
-  is a panic of the commit, before the B-tree commit.
+  after a flush that succeeded, the full-text state is doomed
+  (`db.ftsFlushErr`): every later flush and the commit fail, whatever the
+  transaction modified. A spill that panics is a panic of the write it runs in,
+  whose savepoint is rolled back. The commit's own flush (`commitFtsPending`)
+  has no such guard: a panic there is a panic of the commit, before the B-tree
+  commit.
 
 The indexes a transaction buffered into are listed on their collection
 (`collection.ftsTouched`), with the collection in `db.ftsDirty`. An index

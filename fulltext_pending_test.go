@@ -459,12 +459,14 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 			_ = coll.Insert(tx.Context(), ftsDoc(2, "alpha beta"), ftsDoc(3, "alpha"), ftsDoc(1, "dup"))
 		})
 		testHookSavepointRolledBack = nil
-		_, err = coll.FindId(tx.Context(), 2)
-		require.ErrorIs(t, err, ErrDocNotFound, "setup: the B-tree was rolled back")
+		// Asked of the B-tree: the transaction refuses every operation now.
+		n, err := tx.btreeReadTx().Count(coll.cur().ns)
+		require.NoError(t, err)
+		require.Equal(t, 2, n, "setup: the B-tree was rolled back")
 
 		require.ErrorIs(t, tx.Commit(), errSavepointRollbackPanicked)
 		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
-		n, err := coll.Count(ctx)
+		n, err = coll.Count(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, 1, n)
 	})

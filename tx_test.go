@@ -1,9 +1,11 @@
 package anystore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -2507,4 +2509,218 @@ func TestTxFromContext_HeldCtx(t *testing.T) {
 	_, isWrite := got.(WriteTx)
 	require.True(t, isWrite)
 	require.False(t, got.Done())
+}
+
+// A write whose savepoint the B-tree fails to roll back leaves what it wrote
+// in the transaction: the documents before the one that failed, and that one
+// without its unique entry. SQLite rolls the whole transaction back when it
+// cannot close a statement's journal (vdbeaux.c sqlite3VdbeHalt); here the
+// transaction has failed, and only its rollback is left.
+func TestTx_FailedSavepointRollback(t *testing.T) {
+	for _, failure := range []string{"an error", "a panic"} {
+		t.Run(failure, func(t *testing.T) {
+			fx := newFixture(t)
+			coll, err := fx.CreateCollection(ctx, "c")
+			require.NoError(t, err)
+			require.NoError(t, coll.EnsureIndex(ctx, IndexInfo{Fields: []string{"u"}, Unique: true}))
+			require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"u":"x"}`), anyenc.MustParseJson(`{"id":5,"u":"v"}`)))
+
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			it, err := coll.Find(nil).Iter(tx.Context())
+			require.NoError(t, err)
+			require.True(t, it.Next())
+
+			rollbackErr := errors.New("injected rollback failure")
+			insert := func() error {
+				return coll.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2,"u":"y"}`), anyenc.MustParseJson(`{"id":3,"u":"x"}`))
+			}
+			t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+			if failure == "a panic" {
+				testHookRollbackToSavepoint = func() error { panic("injected rollback panic") }
+				rollbackErr = errSavepointRollbackPanicked
+				require.PanicsWithValue(t, "injected rollback panic", func() { _ = insert() })
+			} else {
+				testHookRollbackToSavepoint = func() error { return rollbackErr }
+				require.ErrorIs(t, insert(), ErrUniqueConstraint)
+			}
+			testHookRollbackToSavepoint = nil
+
+			assert.ErrorIs(t, coll.Insert(tx.Context(), anyenc.MustParseJson(`{"id":4,"u":"z"}`)), rollbackErr, "a later write")
+			_, err = coll.FindId(tx.Context(), 1)
+			assert.ErrorIs(t, err, rollbackErr, "a later read")
+			_, err = fx.WriteTx(tx.Context())
+			assert.ErrorIs(t, err, rollbackErr, "a savepoint")
+			backup := filepath.Join(t.TempDir(), "backup.db")
+			assert.ErrorIs(t, fx.Backup(tx.Context(), backup), ErrBusy, "the transaction still holds the writer lock")
+			assert.NoFileExists(t, backup, "refused at once")
+			assert.False(t, it.Next(), "an iterator opened before the write")
+			assert.ErrorIs(t, it.Err(), rollbackErr)
+			assert.NoError(t, it.Close())
+			assert.ErrorIs(t, tx.Commit(), rollbackErr)
+
+			for _, id := range []int{2, 3, 4} {
+				_, err = coll.FindId(ctx, id)
+				assert.ErrorIs(t, err, ErrDocNotFound, "document %d", id)
+			}
+			require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2,"u":"y"}`)), "the next transaction starts clean")
+			n, err := coll.Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 3, n)
+		})
+	}
+
+	t.Run("the savepoint's own rollback", func(t *testing.T) {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "c")
+		require.NoError(t, err)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(sp.Context(), anyenc.MustParseJson(`{"id":1}`)))
+		rollbackErr := errors.New("injected rollback failure")
+		testHookRollbackToSavepoint = func() error { return rollbackErr }
+		t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+		require.ErrorIs(t, sp.Rollback(), rollbackErr)
+		testHookRollbackToSavepoint = nil
+
+		require.ErrorIs(t, tx.Commit(), rollbackErr)
+		n, err := coll.Count(ctx)
+		require.NoError(t, err)
+		assert.Zero(t, n)
+	})
+
+	// failInsert is an Insert that stores document 2 and fails on document
+	// 1, in a savepoint whose rollback fails.
+	rollbackErr := errors.New("injected rollback failure")
+	failInsert := func(t *testing.T, ctx context.Context, coll Collection) {
+		t.Helper()
+		testHookRollbackToSavepoint = func() error { return rollbackErr }
+		defer func() { testHookRollbackToSavepoint = nil }()
+		err := coll.Insert(ctx, anyenc.MustParseJson(`{"id":2}`), anyenc.MustParseJson(`{"id":1}`))
+		require.ErrorIs(t, err, ErrDocExists)
+		require.ErrorIs(t, err, rollbackErr)
+	}
+	setup := func(t *testing.T) (*fixture, Collection, WriteTx) {
+		t.Helper()
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "c")
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1}`)))
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		return fx, coll, tx
+	}
+	holdsOne := func(t *testing.T, coll Collection) {
+		t.Helper()
+		n, err := coll.Count(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+	}
+
+	// The savepoints open around the failed write still end, innermost or
+	// not: a rollback undoes its scope, a commit reports that nothing of it
+	// will be committed. Neither brings the transaction back.
+	for _, end := range []string{"rolled back", "committed"} {
+		t.Run("the enclosing savepoints "+end, func(t *testing.T) {
+			fx, coll, tx := setup(t)
+			outer, err := fx.WriteTx(tx.Context())
+			require.NoError(t, err)
+			inner, err := fx.WriteTx(outer.Context())
+			require.NoError(t, err)
+			failInsert(t, inner.Context(), coll)
+			for _, sp := range []WriteTx{inner, outer} {
+				if end == "committed" {
+					assert.ErrorIs(t, sp.Commit(), rollbackErr)
+				}
+				assert.NoError(t, sp.Rollback())
+				assert.True(t, sp.Done())
+			}
+			_, err = coll.FindId(tx.Context(), 1)
+			assert.ErrorIs(t, err, rollbackErr)
+			require.ErrorIs(t, tx.Commit(), rollbackErr)
+			holdsOne(t, coll)
+		})
+	}
+
+	// The modifier drops the error of its write: the operation running it
+	// fails all the same.
+	for _, verb := range []string{"UpdateId", "Update"} {
+		t.Run("a write inside a modifier of "+verb, func(t *testing.T) {
+			fx, coll, tx := setup(t)
+			other, err := fx.CreateCollection(tx.Context(), "other")
+			require.NoError(t, err)
+			require.NoError(t, other.Insert(tx.Context(), anyenc.MustParseJson(`{"id":1}`), anyenc.MustParseJson(`{"id":7}`)))
+			it, err := other.Find(nil).Iter(tx.Context())
+			require.NoError(t, err)
+			require.True(t, it.Next())
+			mod := query.ModifyFunc(func(a *anyenc.Arena, v *anyenc.Value) (*anyenc.Value, bool, error) {
+				inside, err := other.Find(nil).Iter(tx.Context())
+				require.NoError(t, err)
+				require.True(t, inside.Next())
+				failInsert(t, tx.Context(), other)
+				assert.False(t, inside.Next())
+				assert.ErrorIs(t, inside.Err(), rollbackErr)
+				assert.NoError(t, inside.Close())
+				_, err = other.FindId(tx.Context(), 1)
+				assert.ErrorIs(t, err, rollbackErr)
+				v.Set("modified", a.NewTrue())
+				return v, true, nil
+			})
+			if verb == "UpdateId" {
+				_, err = coll.UpdateId(tx.Context(), 1, mod)
+			} else {
+				var res ModifyResult
+				res, err = coll.Find(nil).Update(tx.Context(), mod)
+				assert.Zero(t, res.Modified)
+			}
+			assert.ErrorIs(t, err, rollbackErr)
+			assert.False(t, it.Next())
+			assert.ErrorIs(t, it.Err(), rollbackErr)
+			assert.NoError(t, it.Close())
+			require.ErrorIs(t, tx.Commit(), rollbackErr)
+			holdsOne(t, coll)
+		})
+	}
+
+	// Their rows are in memory, or made of none: they end all the same.
+	t.Run("an aggregation", func(t *testing.T) {
+		_, coll, tx := setup(t)
+		var its []Iterator
+		for _, match := range []string{`{}`, `{"id":{"$in":[]}}`} {
+			it, err := coll.Aggregate(`[{"$match":` + match + `},{"$group":{"_id":null,"n":{"$sum":1}}},{"$count":"rows"}]`).Iter(tx.Context())
+			require.NoError(t, err)
+			its = append(its, it)
+		}
+		failInsert(t, tx.Context(), coll)
+		for _, it := range its {
+			assert.False(t, it.Next())
+			assert.ErrorIs(t, it.Err(), rollbackErr)
+			assert.NoError(t, it.Close())
+		}
+		require.NoError(t, tx.Rollback())
+		holdsOne(t, coll)
+	})
+
+	// The rollback a panic leaves to the deferred call of the caller.
+	t.Run("a deferred rollback after a panic", func(t *testing.T) {
+		_, coll, tx := setup(t)
+		testHookRollbackToSavepoint = func() error { panic("injected rollback panic") }
+		t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+		require.PanicsWithValue(t, "injected rollback panic", func() {
+			defer func() { assert.NoError(t, tx.Rollback()) }()
+			_ = coll.Insert(tx.Context(), anyenc.MustParseJson(`{"id":2}`), anyenc.MustParseJson(`{"id":1}`))
+		})
+		testHookRollbackToSavepoint = nil
+		holdsOne(t, coll)
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":2}`)), "the writer lock is free")
+	})
+
+	t.Run("the transaction's rollback", func(t *testing.T) {
+		_, coll, tx := setup(t)
+		failInsert(t, tx.Context(), coll)
+		require.NoError(t, tx.Rollback())
+		holdsOne(t, coll)
+	})
 }

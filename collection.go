@@ -434,7 +434,6 @@ func (c *collection) markFtsDirty() {
 	if !c.ftsDirty {
 		c.ftsDirty = true
 		c.db.ftsDirty = append(c.db.ftsDirty, c)
-		c.db.ftsUsed = true
 	}
 }
 

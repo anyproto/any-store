@@ -563,8 +563,9 @@ type aggIterator struct {
 
 // endedErr is why the rows' transaction can give no more: the inner
 // iterator was tripped — the transaction ended, or a savepoint it moved
-// inside was rolled back — or the transaction ended without a trip, or
-// DB.Close rolled it back under its owner. Nil while the rows keep coming.
+// inside was rolled back, or it failed — or the transaction ended or failed
+// without a trip, or DB.Close rolled it back under its owner. Nil while the
+// rows keep coming.
 // A blocking stage holds its rows in memory and ends all the same: what its
 // lookups and its stored rows came from is gone.
 func (it *aggIterator) endedErr() error {
@@ -582,7 +583,7 @@ func (it *aggIterator) endedErr() error {
 	if it.closeState.EndedByClose() {
 		return ErrDBIsClosed
 	}
-	return nil
+	return it.shared.failure()
 }
 
 func (it *aggIterator) Next() bool {
