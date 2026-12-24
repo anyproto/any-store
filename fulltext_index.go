@@ -228,14 +228,14 @@ func (fx *ftsIndex) sameRoots(o *ftsIndex) bool {
 
 // ---- analysis -------------------------------------------------------------
 
-// analyzeInto runs the analyzer over all indexed fields of the document,
-// appending the flat token stream to dst (positions are offset per field by
-// ftsPosGap so phrases cannot bridge fields) and returning the extended slice. It
-// also records fx.fieldStarts: the global position at which each field begins, so
-// fieldBreakdown can attribute every term position to its field for the per-field
-// TF of the v2 postings. The next field's base is the current field's max position
-// + 1 + gap, which keeps field position ranges contiguous and non-overlapping even
-// for multi-element array fields.
+// analyzeInto runs the analyzer over all indexed fields of the document and
+// returns the flat token stream, reusing dst (positions are offset per field by
+// ftsPosGap so phrases cannot bridge fields). It also records fx.fieldStarts: the
+// global position at which each field begins, so fieldBreakdown can attribute
+// every term position to its field for the per-field TF of the v2 postings. The
+// next field's base is the current field's max position + 1 + gap, which keeps
+// field position ranges contiguous and non-overlapping even for multi-element
+// array fields; a field without tokens leaves the base to the next one.
 func (fx *ftsIndex) analyzeInto(dst []fts.Token, it item) []fts.Token {
 	dst = dst[:0]
 	val := it.Value()
@@ -570,9 +570,10 @@ func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID u
 }
 
 // updateDoc re-indexes a changed document by DIFFING its old and new token
-// streams, keeping the IntDocID STABLE and touching only the chunks/terms that
-// actually changed. Editing one word in a long note touches a couple of chunks,
-// not all of them — and never accretes tombstones (the IntDocID is reused).
+// streams, keeping the IntDocID STABLE and touching only the terms that came,
+// went, moved or changed field. Replacing a word in a long note, or appending
+// one, touches a couple of chunks, not all of them — and never accretes
+// tombstones (the IntDocID is reused).
 func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	stringID := fx.c.appendId(nil, newIt.Value())
 	docID, ok, err := fx.lookupDocID(tx, stringID)
@@ -609,13 +610,14 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 
 	// fx.fieldStarts now reflects newIt (analyzed last), so fieldBreakdown below
 	// attributes new positions to the new document's fields.
-	// Terms gone or whose positions changed.
+	startsMoved := !slices.Equal(fx.fieldStartsOld, fx.fieldStarts)
+	// Terms gone or whose positions or fields changed.
 	for term, oldPos := range oldTerms {
 		newPos, inNew := newTerms[term]
 		switch {
 		case !inNew:
 			fx.vocabDeltaPending(fx.removePostingPending(term, docID), -1)
-		case rewriteAll || !slices.Equal(oldPos, newPos) || !fx.sameFields(newPos):
+		case rewriteAll || !slices.Equal(oldPos, newPos) || startsMoved && !fx.sameFields(newPos):
 			// term still present, but its posting differs: it moved, or the same
 			// positions belong to another field now (e.g. an earlier field emptied,
 			// so a later one inherits its base). Re-add (df unchanged).
