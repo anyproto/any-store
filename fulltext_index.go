@@ -101,14 +101,11 @@ type ftsIndex struct {
 	mergeBuf []fts.Posting // flushChunk merge scratch
 
 	// fieldStarts[f] is the global position at which indexed field f begins (after
-	// the per-field gap); fieldStarts[nFields] is the end. analyzeInto fills it so
-	// fieldBreakdown can attribute each term position to its field. fieldTFBuf is
-	// the reused dense per-field TF scratch.
+	// the per-field gap). analyzeInto fills it so fieldBreakdown can attribute each
+	// term position to its field. fieldTFBuf is the reused dense per-field TF scratch.
 	fieldStarts []uint32
 	// fieldStartsOld snapshots the OLD document's fieldStarts in updateDoc (analyzeInto
-	// overwrites fieldStarts with the new doc's). When old and new starts differ, the
-	// field ranges moved, so identical positions no longer imply identical field
-	// attribution and the unchanged-positions skip must be disabled.
+	// overwrites fieldStarts with the new doc's), for sameFields.
 	fieldStartsOld []uint32
 	fieldTFBuf     []uint32
 
@@ -234,15 +231,15 @@ func (fx *ftsIndex) sameRoots(o *ftsIndex) bool {
 // analyzeInto runs the analyzer over all indexed fields of the document,
 // appending the flat token stream to dst (positions are offset per field by
 // ftsPosGap so phrases cannot bridge fields) and returning the extended slice. It
-// also records fx.fieldStarts: the global position at which each field begins (and
-// fieldStarts[nFields] = the end), so fieldBreakdown can attribute every term
-// position to its field for the per-field TF of the v2 postings. The next field's
-// base is the current field's max position + 1 + gap, which keeps field position
-// ranges contiguous and non-overlapping even for multi-element array fields.
+// also records fx.fieldStarts: the global position at which each field begins, so
+// fieldBreakdown can attribute every term position to its field for the per-field
+// TF of the v2 postings. The next field's base is the current field's max position
+// + 1 + gap, which keeps field position ranges contiguous and non-overlapping even
+// for multi-element array fields.
 func (fx *ftsIndex) analyzeInto(dst []fts.Token, it item) []fts.Token {
 	dst = dst[:0]
 	val := it.Value()
-	fx.fieldStarts = append(fx.fieldStarts[:0], make([]uint32, fx.nFields+1)...)
+	fx.fieldStarts = append(fx.fieldStarts[:0], make([]uint32, fx.nFields)...)
 	fx.leadingTokenless = false
 	var base uint32
 	for fieldIdx, path := range fx.fieldPaths {
@@ -254,7 +251,6 @@ func (fx *ftsIndex) analyzeInto(dst []fts.Token, it item) []fts.Token {
 			base = dst[len(dst)-1].Pos + 1 + ftsPosGap
 		}
 	}
-	fx.fieldStarts[fx.nFields] = base
 	return dst
 }
 
@@ -269,9 +265,7 @@ func (fx *ftsIndex) fieldBreakdown(positions []uint32) (mask uint64, denseTF []u
 	}
 	f := 0
 	for _, p := range positions {
-		for f+1 < fx.nFields && p >= fx.fieldStarts[f+1] {
-			f++
-		}
+		f = fieldAt(fx.fieldStarts, f, p)
 		tf[f]++
 	}
 	for i, c := range tf {
@@ -281,6 +275,29 @@ func (fx *ftsIndex) fieldBreakdown(positions []uint32) (mask uint64, denseTF []u
 	}
 	fx.fieldTFBuf = tf
 	return mask, tf
+}
+
+// fieldAt is the field that position p falls into, given the fields' starts and
+// a field f at or before it.
+func fieldAt(starts []uint32, f int, p uint32) int {
+	for f+1 < len(starts) && p >= starts[f+1] {
+		f++
+	}
+	return f
+}
+
+// sameFields reports whether positions (ascending) fall into the same fields in
+// updateDoc's old document as in its new one.
+func (fx *ftsIndex) sameFields(positions []uint32) bool {
+	var oldField, newField int
+	for _, p := range positions {
+		oldField = fieldAt(fx.fieldStartsOld, oldField, p)
+		newField = fieldAt(fx.fieldStarts, newField, p)
+		if oldField != newField {
+			return false
+		}
+	}
+	return true
 }
 
 // appendFieldTokens analyzes a single field value (string, or array of strings)
@@ -581,10 +598,6 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	fx.tokBufB = fx.analyzeInto(fx.tokBufB, newIt)
 	fx.termBufB, newLen, newBytes = fx.termPostingsInto(fx.termBufB, fx.tokBufB)
 	newTerms := fx.termBufB
-	// Field ranges moved (e.g. an earlier field emptied, so a later field inherits
-	// its base): identical positions may now map to different fields, so every
-	// surviving term must be re-attributed even when its positions are unchanged.
-	startsChanged := rewriteAll || !slices.Equal(fx.fieldStartsOld, fx.fieldStarts)
 
 	if newLen == 0 {
 		// Doc lost all indexable text → drop it from the index entirely.
@@ -602,15 +615,16 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 		switch {
 		case !inNew:
 			fx.vocabDeltaPending(fx.removePostingPending(term, docID), -1)
-		case startsChanged || !slices.Equal(oldPos, newPos):
-			// term still present, positions changed (or the field ranges moved):
-			// re-add (df unchanged). With unchanged fieldStarts, identical positions
-			// imply identical field attribution, so the skip below is safe.
+		case rewriteAll || !slices.Equal(oldPos, newPos) || !fx.sameFields(newPos):
+			// term still present, but its posting differs: it moved, or the same
+			// positions belong to another field now (e.g. an earlier field emptied,
+			// so a later one inherits its base). Re-add (df unchanged).
 			fx.removePostingPending(term, docID)
 			_, denseTF := fx.fieldBreakdown(newPos)
 			fx.addPostingPending(term, docID, newPos, denseTF)
 		}
-		// identical positions with unchanged field ranges → nothing to do.
+		// identical positions in identical fields → nothing to do. A new length
+		// alone changes no posting: it is in docinfo, below.
 	}
 	// Newly added terms.
 	for term, newPos := range newTerms {

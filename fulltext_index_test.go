@@ -2,8 +2,13 @@ package anystore
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"math/rand"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -932,5 +937,182 @@ func TestFtsLeadingTokenlessFlag(t *testing.T) {
 	for _, tc := range cases {
 		fxi.analyzeInto(nil, item{val: anyenc.MustParseJson(tc.doc)})
 		assert.Equal(t, tc.want, fxi.leadingTokenless, tc.doc)
+	}
+}
+
+// ftsPendingTerms are the terms whose postings the open write transaction has
+// buffered: the ones its flush rewrites.
+func ftsPendingTerms(fx *ftsIndex) []string {
+	terms := []string{}
+	for _, pc := range fx.pending.chunks {
+		if len(pc.adds)+len(pc.dels) > 0 {
+			terms = append(terms, pc.term)
+		}
+	}
+	slices.Sort(terms)
+	return slices.Compact(terms)
+}
+
+// TestFtsUpdate_RewritesOnlyChangedTerms pins what an update costs: it rewrites
+// the postings of the terms that came, went, moved or changed field, and leaves
+// the others alone — also when the document's length changes, which moves the
+// end of the text and the start of every later field.
+func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fields   []string
+		old, new string
+		want     []string
+	}{
+		{"a word appended", []string{"body"},
+			`{"id":1,"body":"alpha beta gamma"}`, `{"id":1,"body":"alpha beta gamma delta"}`, []string{"delta"}},
+		{"the last word removed", []string{"body"},
+			`{"id":1,"body":"alpha beta gamma"}`, `{"id":1,"body":"alpha beta"}`, []string{"gamma"}},
+		{"a word replaced", []string{"body"},
+			`{"id":1,"body":"alpha beta gamma"}`, `{"id":1,"body":"alpha delta gamma"}`, []string{"beta", "delta"}},
+		{"a word inserted: the ones behind it move", []string{"body"},
+			`{"id":1,"body":"alpha beta gamma"}`, `{"id":1,"body":"alpha delta beta gamma"}`, []string{"beta", "delta", "gamma"}},
+		{"a later field the document does not have", []string{"body", "title"},
+			`{"id":1,"body":"alpha beta gamma"}`, `{"id":1,"body":"alpha beta gamma delta"}`, []string{"delta"}},
+		{"a middle field grows: only the later field moves", []string{"title", "body", "tags"},
+			`{"id":1,"title":"mario kart","body":"alpha beta","tags":["red","blue"]}`,
+			`{"id":1,"title":"mario kart","body":"alpha beta gamma","tags":["red","blue"]}`, []string{"blue", "gamma", "red"}},
+		{"an array grows", []string{"tags"},
+			`{"id":1,"tags":["red","blue"]}`, `{"id":1,"tags":["red","blue","green"]}`, []string{"green"}},
+		{"the same position in another field", []string{"title", "body"},
+			`{"id":1,"title":"alpha beta"}`, `{"id":1,"body":"alpha beta"}`, []string{"alpha", "beta"}},
+		{"nothing indexed changed", []string{"body"},
+			`{"id":1,"body":"alpha beta","n":1}`, `{"id":1,"body":"alpha beta","n":2}`, []string{}},
+		{"a layout of earlier builds is rewritten whole", []string{"tags"},
+			`{"id":1,"tags":["","red","blue"]}`, `{"id":1,"tags":["","red","blue","green"]}`, []string{"blue", "green", "red"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx, c := ftsTestColl(t, tc.fields...)
+			defer fx.finish()
+			insertJSON(t, c, tc.old)
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			require.NoError(t, c.UpsertOne(tx.Context(), anyenc.MustParseJson(tc.new)))
+			assert.Equal(t, tc.want, ftsPendingTerms(c.loadFtsIndexes()[0]))
+		})
+	}
+}
+
+// ftsPostingsByDoc reads the whole index: every posting by term and document id.
+func ftsPostingsByDoc(t *testing.T, c *collection, ids int) map[string]fts.Posting {
+	fx := c.loadFtsIndexes()[0]
+	all := map[string]fts.Posting{}
+	require.NoError(t, c.db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+		byDocID := map[uint64]int{}
+		for id := range ids {
+			v, err := tx.Get(fx.nsMap, ftsMapForwardKey(nil, anyenc.MustParseJson(fmt.Sprint(id)).MarshalTo(nil)))
+			if errors.Is(err, btree.ErrKeyNotFound) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			docID, _ := binary.Uvarint(v)
+			byDocID[docID] = id
+		}
+		cur := tx.NewCursor(fx.nsPost)
+		defer cur.Close()
+		for err := cur.First(); ; err = cur.Next() {
+			if err != nil {
+				return err
+			}
+			if !cur.Valid() {
+				return nil
+			}
+			k, err := cur.Key()
+			if err != nil {
+				return err
+			}
+			v, err := cur.Value()
+			if err != nil {
+				return err
+			}
+			ps, err := fts.DecodeChunk(nil, v)
+			if err != nil {
+				return err
+			}
+			for _, p := range ps {
+				id, ok := byDocID[p.DocID]
+				require.True(t, ok, "a posting of no document: %q %d", k, p.DocID)
+				p.DocID = 0
+				all[fmt.Sprintf("%q %d", k[:len(k)-8], id)] = p
+			}
+		}
+	}))
+	return all
+}
+
+// TestFtsUpdate_MatchesFreshIndex: after random updates of documents with
+// several indexed fields — words and array elements that come, go and move,
+// fields that empty, vanish, fill and trade their text — the postings, with their positions and
+// per-field counts, are the ones a fresh index of the same documents has.
+func TestFtsUpdate_MatchesFreshIndex(t *testing.T) {
+	const docs = 6
+	words := []string{"alpha", "beta", "gamma", "delta", "kart", "!!"}
+	fields := []string{"title", "body", "tags", "note"}
+	for seed := range int64(20) {
+		t.Run(fmt.Sprintf("seed %d", seed), func(t *testing.T) {
+			r := rand.New(rand.NewSource(seed))
+			text := func() string {
+				ws := make([]string, r.Intn(5))
+				for i := range ws {
+					ws[i] = words[r.Intn(len(words))]
+				}
+				return strings.Join(ws, " ")
+			}
+			setField := func(doc map[string]any, f string) {
+				switch n := r.Intn(8); {
+				case n == 0:
+					delete(doc, f)
+				case f == "tags":
+					tags := make([]any, r.Intn(4))
+					for i := range tags {
+						tags[i] = text()
+					}
+					doc[f] = tags
+				case n < 4 && doc[f] != nil:
+					doc[f] = doc[f].(string) + " " + words[r.Intn(len(words))]
+				default:
+					doc[f] = text()
+				}
+			}
+			fx, c := ftsTestColl(t, fields...)
+			defer fx.finish()
+			model := make([]map[string]any, docs)
+			put := func(c *collection, id int) {
+				doc, err := json.Marshal(model[id])
+				require.NoError(t, err)
+				require.NoError(t, c.UpsertOne(ctx, anyenc.MustParseJson(string(doc))))
+			}
+			for id := range model {
+				model[id] = map[string]any{"id": id}
+				for _, f := range fields {
+					setField(model[id], f)
+				}
+				put(c, id)
+			}
+			for range 60 {
+				id := r.Intn(docs)
+				if doc := model[id]; r.Intn(3) == 0 {
+					// Text that changes field may keep its positions.
+					doc["title"], doc["body"] = doc["body"], doc["title"]
+				} else {
+					setField(doc, fields[r.Intn(len(fields))])
+				}
+				put(c, id)
+			}
+			fresh, fc := ftsTestColl(t, fields...)
+			defer fresh.finish()
+			for id := range model {
+				put(fc, id)
+			}
+			require.Equal(t, ftsPostingsByDoc(t, fc, docs), ftsPostingsByDoc(t, c, docs))
+			assert.Equal(t, ftsReadMeta(t, fc, ftsMetaTokens), ftsReadMeta(t, c, ftsMetaTokens))
+		})
 	}
 }

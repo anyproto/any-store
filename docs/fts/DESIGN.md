@@ -369,8 +369,11 @@ cross-process WAL write lock), so two processes never collide. (Verified by
 
 **Stable `IntDocID` delta updates.** An update keeps the document's `IntDocID`
 and diffs old vs new token streams: removed terms drop the id from their chunk,
-added terms insert it, unchanged terms do nothing. Editing one word in a long
-note touches a couple of chunks, not all of them — and the `IntDocID` is reused,
+added terms insert it, unchanged terms do nothing. A term is unchanged when its
+positions are the same and lie in the same fields; the document's length is in
+docinfo, not in the postings. Replacing a word in a long note, or appending one,
+touches a couple of chunks, not all of them; inserting or removing one moves
+every term behind it, and those are rewritten. The `IntDocID` is reused,
 so chunks never accrete tombstones (no vacuum is ever needed) and `maxIntDocID`
 tracks the live-doc count, not the edit count. This is also the write-throughput
 win: delete+insert would rewrite every term's chunk twice.

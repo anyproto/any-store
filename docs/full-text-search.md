@@ -348,10 +348,11 @@ supported shape (it must be able to *drive* the query).
 
 Updates and deletes are automatic: re-inserting a document id reindexes its
 text; deleting removes it from results. An update **diffs the old and new text**
-and touches only the terms that actually changed — editing one word in a long
-note rewrites a couple of postings chunks, not the whole document — and the
-document keeps its internal id, so the index never accumulates tombstones (no
-compaction or vacuum is ever needed).
+and touches only the terms that actually changed: replacing a word in a long
+note, or adding one at its end, rewrites a couple of postings chunks, not the
+whole document. A word inserted or removed earlier moves the words behind it, and
+their postings are rewritten too. The document keeps its internal id, so the
+index never accumulates tombstones (no compaction or vacuum is ever needed).
 
 `$text` is a first-class query, so it works across every operation, not just
 `Iter`:
