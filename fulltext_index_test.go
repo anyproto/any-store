@@ -968,11 +968,12 @@ type ftsContents struct {
 
 // ftsReadContents reads the index whole. It fails on what no index may hold: a
 // posting in the wrong chunk, out of order, twice, or of no document, an empty
-// chunk, a document whose two mappings disagree, and counters that do not add up
-// to what it read.
+// chunk, a document whose two mappings disagree, and lengths, frequencies and
+// counters that are not what the postings add up to.
 func ftsReadContents(t *testing.T, c *collection) ftsContents {
 	fx := c.loadFtsIndexes()[0]
 	res := ftsContents{postings: map[string]fts.Posting{}, docLens: map[string]uint64{}, docFreqs: map[string]uint64{}}
+	docLens, docFreqs := map[string]uint64{}, map[string]uint64{} // counted in the postings
 	require.NoError(t, c.db.doReadTx(ctx, func(tx *btree.ReadTx) error {
 		scan := func(ns *btree.Namespace, f func(k, v []byte) error) error {
 			cur := tx.NewCursor(ns)
@@ -1049,33 +1050,31 @@ func ftsReadContents(t *testing.T, c *collection) ftsContents {
 				last = p.DocID
 				p.DocID = 0
 				res.postings[fmt.Sprintf("%q %x", term, id)] = p
+				docLens[string(id)] += uint64(len(p.Positions))
+				_, n := binary.Uvarint(term) // the key has the term's length first
+				docFreqs[string(term[n:])]++
 			}
 			return nil
 		})
 	}))
 	res.count, res.tokens = ftsReadMeta(t, c, ftsMetaCount), ftsReadMeta(t, c, ftsMetaTokens)
 
-	var lens, positions, freqs uint64
-	for _, n := range res.docLens {
-		lens += n
+	var tokens uint64
+	for _, n := range docLens {
+		tokens += n
 	}
-	for _, p := range res.postings {
-		positions += uint64(len(p.Positions))
-	}
-	for _, n := range res.docFreqs {
-		freqs += n
-	}
-	require.Equal(t, uint64(len(res.docLens)), res.count, "the document count")
-	require.Equal(t, lens, res.tokens, "the token total against the document lengths")
-	require.Equal(t, positions, res.tokens, "the token total against the positions")
-	require.Equal(t, uint64(len(res.postings)), freqs, "the document frequencies against the postings")
+	require.Equal(t, docLens, res.docLens, "the document lengths")
+	require.Equal(t, docFreqs, res.docFreqs, "the document frequencies")
+	require.Equal(t, uint64(len(docLens)), res.count, "the document count")
+	require.Equal(t, tokens, res.tokens, "the token total")
 	return res
 }
 
 // TestFtsUpdate_RewritesOnlyChangedTerms pins what an update costs: it rewrites
 // the postings of the terms that came, went, moved or changed field, and leaves
 // the others alone, whether or not the end of the text or the start of a later
-// field moves. The one exception is the shape earlier builds laid out otherwise.
+// field moves. The exception here is the shape earlier builds laid out otherwise;
+// TestFtsUpdate_RepairsAnIndexOfAnotherText has the other one.
 // Either way the index ends up as a fresh one.
 func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
 	for _, tc := range []struct {
@@ -1113,6 +1112,8 @@ func TestFtsUpdate_RewritesOnlyChangedTerms(t *testing.T) {
 			`{"id":1,"body":"alpha beta","n":1}`, `{"id":1,"body":"alpha beta","n":2}`, []string{}},
 		{"a shape earlier builds laid out otherwise is rewritten whole", []string{"tags"},
 			`{"id":1,"tags":["","red","blue"]}`, `{"id":1,"tags":["","red","blue","green"]}`, []string{"blue", "green", "red"}},
+		{"and by an update of anything else", []string{"tags"},
+			`{"id":1,"tags":["","red","blue"],"n":1}`, `{"id":1,"tags":["","red","blue"],"n":2}`, []string{"blue", "red"}},
 		{"a document that takes that shape is not", []string{"tags"},
 			`{"id":1,"tags":["red","blue"]}`, `{"id":1,"tags":["","red","blue","green"]}`, []string{"green"}},
 	} {
@@ -1241,4 +1242,122 @@ func TestFtsUpdate_MatchesFreshIndex(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ftsDocState returns the length the index holds for a document and the number of
+// positions in its postings, whatever the terms' frequencies say.
+func ftsDocState(t *testing.T, c *collection, docID uint64) (docLen, positions uint64) {
+	fx := c.loadFtsIndexes()[0]
+	require.NoError(t, c.db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+		n, _, err := ftsDocLenBuf(tx, fx.nsDocinfo, docID, nil)
+		if err != nil {
+			return err
+		}
+		docLen = uint64(n)
+		cur := tx.NewCursor(fx.nsPost)
+		defer cur.Close()
+		for err = cur.First(); err == nil && cur.Valid(); err = cur.Next() {
+			v, err := cur.Value()
+			if err != nil {
+				return err
+			}
+			ps, err := fts.DecodeChunk(nil, v)
+			if err != nil {
+				return err
+			}
+			for _, p := range ps {
+				if p.DocID == docID {
+					positions += uint64(len(p.Positions))
+				}
+			}
+		}
+		return err
+	}))
+	return docLen, positions
+}
+
+// TestFtsUpdate_RepairsAnIndexOfAnotherText: an index can hold something else
+// for a document than the analysis of the stored document gives. A release
+// up to v2.5.0 could lose postings when a process was killed, and an analyzer
+// with newer Unicode tables finds words where the old one found none. The
+// stored length gives most of those away, and the next update of the text then
+// indexes the document whole.
+func TestFtsUpdate_RepairsAnIndexOfAnotherText(t *testing.T) {
+	// indexAs stores doc, and indexes it as if it were indexed.
+	indexAs := func(t *testing.T, doc, indexed string) *collection {
+		fx, c := ftsTestColl(t, "title", "body")
+		t.Cleanup(fx.finish)
+		// Another document with the words: the repair does not correct the
+		// frequencies, and a term counted in no document is not looked up.
+		insertJSON(t, c, doc, `{"id":"2","body":"gamma beta new sea sky"}`)
+		wtx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		defer func() { _ = wtx.Rollback() }()
+		require.NoError(t, c.db.doWriteTx(wtx.Context(), func(tx *btree.WriteTx) error {
+			return c.loadFtsIndexes()[0].updateDoc(tx, item{val: anyenc.MustParseJson(doc)}, item{val: anyenc.MustParseJson(indexed)})
+		}))
+		require.NoError(t, wtx.Commit())
+		return c
+	}
+	for _, tc := range []struct {
+		name               string
+		indexed, doc, next string // next is "" for a delete
+		finds, misses      []string
+		tokens             uint64
+	}{
+		{"words the index lost, the length changes",
+			`{"id":"1","body":"alpha"}`, `{"id":"1","body":"alpha beta gamma"}`, `{"id":"1","body":"alpha beta gamma delta"}`,
+			[]string{"beta", `"alpha beta gamma delta"`}, nil, 4},
+		{"a word the index did not know, the length stays",
+			`{"id":"1","body":"blue sky"}`, `{"id":"1","title":"new","body":"blue sky"}`, `{"id":"1","title":"new","body":"blue sea"}`,
+			[]string{"^new", `"blue sea"`}, []string{"^blue", "sky"}, 3},
+		{"a lost word, the same tokens in other fields",
+			`{"id":"1","body":"blue sky"}`, `{"id":"1","title":"new","body":"blue sky"}`, `{"id":"1","title":["new","blue sky"]}`,
+			[]string{"^new", `"blue sky"`}, []string{"^blue"}, 3},
+		{"words the document does not have, the new length is the stored one",
+			`{"id":"1","body":"beta alpha beta"}`, `{"id":"1","body":"alpha beta"}`, `{"id":"1","body":"alpha beta beta"}`,
+			[]string{`"alpha beta beta"`, "^alpha"}, []string{"^beta"}, 3},
+		{"the document loses its text",
+			`{"id":"1","body":"alpha"}`, `{"id":"1","body":"alpha beta"}`, `{"id":"1"}`,
+			nil, []string{"alpha", "beta"}, 0},
+		{"the document is deleted",
+			`{"id":"1","body":"alpha"}`, `{"id":"1","body":"alpha beta"}`, "",
+			nil, []string{"alpha", "beta"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := indexAs(t, tc.doc, tc.indexed)
+
+			// An update that leaves the text alone does not hide the difference.
+			lenBefore, posBefore := ftsDocState(t, c, 1)
+			other := anyenc.MustParseJson(tc.doc)
+			other.Set("n", anyenc.MustParseJson("1"))
+			require.NoError(t, c.UpsertOne(ctx, other))
+			docLen, positions := ftsDocState(t, c, 1)
+			require.Equal(t, lenBefore, docLen)
+			require.Equal(t, posBefore, positions)
+
+			if tc.next == "" {
+				require.NoError(t, c.DeleteId(ctx, "1"))
+			} else {
+				require.NoError(t, c.UpsertOne(ctx, anyenc.MustParseJson(tc.next)))
+			}
+			for _, search := range tc.finds {
+				assert.Contains(t, ftsSearchIDs(t, c, search), "1", search)
+			}
+			for _, search := range tc.misses {
+				assert.NotContains(t, ftsSearchIDs(t, c, search), "1", search)
+			}
+			docLen, positions = ftsDocState(t, c, 1)
+			assert.Equal(t, tc.tokens, docLen, "the stored length")
+			assert.Equal(t, tc.tokens, positions, "the positions in the postings")
+			assert.Equal(t, tc.tokens+5, ftsReadMeta(t, c, ftsMetaTokens), "the token total")
+		})
+	}
+	t.Run("a document without words leaves the index on any update", func(t *testing.T) {
+		c := indexAs(t, `{"id":"1"}`, `{"id":"1","body":"alpha"}`)
+		require.Equal(t, uint64(2), ftsReadMeta(t, c, ftsMetaCount))
+		require.NoError(t, c.UpsertOne(ctx, anyenc.MustParseJson(`{"id":"1","n":1}`)))
+		assert.Equal(t, uint64(1), ftsReadMeta(t, c, ftsMetaCount))
+		assert.Equal(t, uint64(5), ftsReadMeta(t, c, ftsMetaTokens))
+	})
 }

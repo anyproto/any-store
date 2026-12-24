@@ -38,8 +38,9 @@ it names some with `$fields` (see § Query syntax). Multiple fields are
 concatenated with a position gap so a phrase can't match across a field
 boundary. Nested paths work (`Fields: ["meta.note"]`), and a field holding an
 array of strings is indexed element by element, each on its own position run.
-Field order matters for one operator: `^` anchors at the document's first
-token, so the field a search box anchors on (the title) goes first.
+In queries, field order matters for one operator: `^` anchors at the document's
+first token, so the field a search box anchors on (the title) goes first. It also
+decides what an update rewrites (§ 5).
 
 > **One text index per collection.** Like MongoDB, a collection is expected to
 > have a single full-text index; a `$text` query uses the first one. To change
@@ -352,9 +353,8 @@ and touches only the terms that changed or moved. Adding a word at the end of a
 long note rewrites a couple of postings chunks, not the whole document, when the
 note is the last indexed field that has text. Adding or removing one earlier
 moves the words behind it, those of later indexed fields included, and their
-postings are rewritten too: index the long, often edited field last. (A document
-whose first indexed words follow an element without words in the same array is
-always rewritten whole.) The document keeps its internal id while it has indexed
+postings are rewritten too. (A document whose first indexed words follow an
+element without words in the same array is always rewritten whole.) The document keeps its internal id while it has indexed
 text, so the index never accumulates tombstones (no compaction or vacuum is ever
 needed).
 

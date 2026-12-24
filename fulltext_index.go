@@ -531,17 +531,21 @@ func (fx *ftsIndex) deleteDoc(tx *btree.WriteTx, it item) error {
 	if err != nil || !ok {
 		return err
 	}
+	storedLen, err := fx.storedDocLen(tx, docID)
+	if err != nil {
+		return err
+	}
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, it)
-	var docLen uint32
 	var termBytes int
-	fx.termBufA, docLen, termBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
-	return fx.removeIndexedDoc(tx, stringID, docID, fx.termBufA, docLen, termBytes)
+	fx.termBufA, _, termBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
+	return fx.removeIndexedDoc(tx, stringID, docID, fx.termBufA, storedLen, termBytes)
 }
 
 // removeIndexedDoc buffers removal of all of a doc's postings/df and deletes its
 // docmap/docinfo + counters. Shared by deleteDoc and the "update to empty" path.
+// storedLen is the length docinfo holds, which is what the token total counts;
 // termBytes is the bytes of the terms (termPostingsInto).
-func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, docLen uint32, termBytes int) error {
+func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, storedLen uint32, termBytes int) error {
 	if err := fx.reserve(tx, 0, len(terms), termBytes); err != nil {
 		return err
 	}
@@ -563,7 +567,7 @@ func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID u
 	if err := fx.addMetaDelta(tx, ftsMetaCount, -1); err != nil {
 		return err
 	}
-	if err := fx.addMetaDelta(tx, ftsMetaTokens, -int64(docLen)); err != nil {
+	if err := fx.addMetaDelta(tx, ftsMetaTokens, -int64(storedLen)); err != nil {
 		return err
 	}
 	return fx.maybeSpill(tx)
@@ -571,7 +575,7 @@ func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID u
 
 // updateDoc re-indexes a changed document by DIFFING its old and new token
 // streams, keeping the IntDocID STABLE and touching only the terms that came,
-// went, moved or changed field (all of them for one shape, see rewriteAll).
+// went, moved or changed field (all of them in two cases, see rewriteAll).
 // Replacing a word in a long note, or adding one at the end of the last field
 // with text, touches a couple of chunks, not all of them — and never accretes
 // tombstones (the IntDocID is reused).
@@ -587,23 +591,36 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	}
 
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, oldIt)
+	fx.fieldStartsOld = append(fx.fieldStartsOld[:0], fx.fieldStarts...)
+	// The diff below keeps the postings it takes for unchanged, so it must know
+	// what the index holds. A document is rewritten whole when it may not:
+	//   - its stored positions may follow an earlier build's layout (a token-less
+	//     leading array element once shifted them);
+	//   - its stored length is not the old document's (below): the index was
+	//     written by an analyzer that split the text otherwise, or lost a write.
+	rewriteAll := fx.leadingTokenless
+	fx.tokBufB = fx.analyzeInto(fx.tokBufB, newIt)
+	startsMoved := !slices.Equal(fx.fieldStartsOld, fx.fieldStarts)
+	if !rewriteAll && !startsMoved && len(fx.tokBufB) > 0 && slices.Equal(fx.tokBuf, fx.tokBufB) {
+		// The indexed text is the same. A wrong stored length stays as it is,
+		// for the next update of the text to find.
+		return nil
+	}
+
 	var oldLen, newLen uint32
 	var oldBytes, newBytes int
 	fx.termBufA, oldLen, oldBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
-	oldTerms := fx.termBufA
-	fx.fieldStartsOld = append(fx.fieldStartsOld[:0], fx.fieldStarts...)
-	// The old document's stored positions may follow an earlier build's layout
-	// (a token-less leading array element once shifted them); the diff below
-	// would keep some of those and mix them with new ones, so such a document
-	// is rewritten whole.
-	rewriteAll := fx.leadingTokenless
-	fx.tokBufB = fx.analyzeInto(fx.tokBufB, newIt)
 	fx.termBufB, newLen, newBytes = fx.termPostingsInto(fx.termBufB, fx.tokBufB)
-	newTerms := fx.termBufB
+	oldTerms, newTerms := fx.termBufA, fx.termBufB
+	storedLen, err := fx.storedDocLen(tx, docID)
+	if err != nil {
+		return err
+	}
+	rewriteAll = rewriteAll || storedLen != oldLen
 
 	if newLen == 0 {
 		// Doc lost all indexable text → drop it from the index entirely.
-		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, oldLen, oldBytes)
+		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, storedLen, oldBytes)
 	}
 	if err = fx.reserve(tx, newLen, len(oldTerms)+len(newTerms), oldBytes+newBytes); err != nil {
 		return err
@@ -611,7 +628,6 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 
 	// fx.fieldStarts now reflects newIt (analyzed last), so fieldBreakdown below
 	// attributes new positions to the new document's fields.
-	startsMoved := !slices.Equal(fx.fieldStartsOld, fx.fieldStarts)
 	// Terms gone or whose positions or fields changed.
 	for term, oldPos := range oldTerms {
 		newPos, inNew := newTerms[term]
@@ -638,15 +654,21 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 		}
 	}
 
-	if newLen != oldLen {
+	if newLen != storedLen {
 		if err = fx.putDocLen(tx, docID, newLen); err != nil {
 			return err
 		}
-		if err = fx.addMetaDelta(tx, ftsMetaTokens, int64(newLen)-int64(oldLen)); err != nil {
+		if err = fx.addMetaDelta(tx, ftsMetaTokens, int64(newLen)-int64(storedLen)); err != nil {
 			return err
 		}
 	}
 	return fx.maybeSpill(tx)
+}
+
+// storedDocLen is the length docinfo holds for the document, 0 when it has none.
+func (fx *ftsIndex) storedDocLen(tx *btree.WriteTx, docID uint64) (docLen uint32, err error) {
+	docLen, fx.valBuf, err = ftsDocLenBuf(&tx.ReadTx, fx.nsDocinfo, docID, fx.valBuf)
+	return docLen, err
 }
 
 func (fx *ftsIndex) putDocLen(tx *btree.WriteTx, docID uint64, docLen uint32) error {
