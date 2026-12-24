@@ -369,11 +369,40 @@ cross-process WAL write lock), so two processes never collide. (Verified by
 
 **Stable `IntDocID` delta updates.** An update keeps the document's `IntDocID`
 and diffs old vs new token streams: removed terms drop the id from their chunk,
-added terms insert it, unchanged terms do nothing. Editing one word in a long
-note touches a couple of chunks, not all of them — and the `IntDocID` is reused,
-so chunks never accrete tombstones (no vacuum is ever needed) and `maxIntDocID`
-tracks the live-doc count, not the edit count. This is also the write-throughput
-win: delete+insert would rewrite every term's chunk twice.
+added terms insert it, unchanged terms do nothing. The `IntDocID` is reused, so
+chunks never accrete tombstones (no vacuum is ever needed) and `maxIntDocID` grows
+with documents indexed, not with edits. (A document that loses all its text leaves
+the index, and gets a new id if it gains text again.) The diff is also the
+write-throughput win: delete+insert would rewrite the chunks of every term.
+
+A term is unchanged when its positions are the same and lie in the same fields;
+the document's length is in docinfo, not in the postings. Positions run through
+all indexed fields, in their order in the index, so a change at the end of the
+last field with text touches a couple of chunks, not all of them, while one that
+adds or removes tokens earlier also rewrites the terms behind it. One shape is
+always rewritten whole: a document whose first tokens follow a token-less element
+of the same array, which builds up to v2.3.0 laid out differently.
+
+The old stream comes from analyzing the old document again, so the diff relies on
+the analyzer giving the tokens it gave when the document was indexed, and on no
+write being lost. When the length in docinfo is not the old stream's, the index
+holds something else (another Unicode version split the text otherwise, or a
+release up to v2.5.0 lost the write of the length), and the next update of the
+text rewrites the document whole. That repairs its postings and its length, and
+the token total stays the sum of the stored lengths, if it was that before. It
+does not repair:
+
+- the document frequencies. Removing a word the index had lost still counts it
+  down, and a term the vocabulary does not have is not looked up, so no document
+  is found by it;
+- postings of terms that neither the old nor the new stream has;
+- a difference that leaves the length the same, which goes unnoticed: a release up
+  to v2.5.0 lost postings and not the length, or another Unicode version changed
+  words and not their number.
+
+Recreating the index repairs all of it. An update that leaves the indexed text as
+it was only looks up the document's id (except for that one shape, which any
+update rewrites).
 
 ## Public API (locked)
 
@@ -495,7 +524,8 @@ Lock these three; everything else can evolve in later versions:
    `fts:postings` namespace, forcing a full re-index. Pick 128 and never change.
 3. **Stable, per-document `IntDocID`.** An `IntDocID` is allocated once when a
    document is first indexed (`seq` is monotonic for *new* documents) and stays
-   bound to that document across all its edits — the delta-update reuses it. It
+   bound to that document across its edits, as long as it has indexed text — the
+   delta-update reuses it. It
    is never reused for a *different* document. A chunk's postings are
    delta-encoded ascending by `IntDocID`; keeping the id stable preserves a
    document's position in its chunk across edits and prevents tombstone

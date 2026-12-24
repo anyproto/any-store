@@ -101,14 +101,11 @@ type ftsIndex struct {
 	mergeBuf []fts.Posting // flushChunk merge scratch
 
 	// fieldStarts[f] is the global position at which indexed field f begins (after
-	// the per-field gap); fieldStarts[nFields] is the end. analyzeInto fills it so
-	// fieldBreakdown can attribute each term position to its field. fieldTFBuf is
-	// the reused dense per-field TF scratch.
+	// the per-field gap). analyzeInto fills it so fieldBreakdown can attribute each
+	// term position to its field. fieldTFBuf is the reused dense per-field TF scratch.
 	fieldStarts []uint32
 	// fieldStartsOld snapshots the OLD document's fieldStarts in updateDoc (analyzeInto
-	// overwrites fieldStarts with the new doc's). When old and new starts differ, the
-	// field ranges moved, so identical positions no longer imply identical field
-	// attribution and the unchanged-positions skip must be disabled.
+	// overwrites fieldStarts with the new doc's), for sameFields.
 	fieldStartsOld []uint32
 	fieldTFBuf     []uint32
 
@@ -231,18 +228,18 @@ func (fx *ftsIndex) sameRoots(o *ftsIndex) bool {
 
 // ---- analysis -------------------------------------------------------------
 
-// analyzeInto runs the analyzer over all indexed fields of the document,
-// appending the flat token stream to dst (positions are offset per field by
-// ftsPosGap so phrases cannot bridge fields) and returning the extended slice. It
-// also records fx.fieldStarts: the global position at which each field begins (and
-// fieldStarts[nFields] = the end), so fieldBreakdown can attribute every term
-// position to its field for the per-field TF of the v2 postings. The next field's
-// base is the current field's max position + 1 + gap, which keeps field position
-// ranges contiguous and non-overlapping even for multi-element array fields.
+// analyzeInto runs the analyzer over all indexed fields of the document and
+// returns the flat token stream, reusing dst (positions are offset per field by
+// ftsPosGap so phrases cannot bridge fields). It also records fx.fieldStarts: the
+// global position at which each field begins, so fieldBreakdown can attribute
+// every term position to its field for the per-field TF of the v2 postings. The
+// next field's base is the current field's max position + 1 + gap, which keeps
+// field position ranges contiguous and non-overlapping even for multi-element
+// array fields; a field without tokens leaves the base to the next one.
 func (fx *ftsIndex) analyzeInto(dst []fts.Token, it item) []fts.Token {
 	dst = dst[:0]
 	val := it.Value()
-	fx.fieldStarts = append(fx.fieldStarts[:0], make([]uint32, fx.nFields+1)...)
+	fx.fieldStarts = append(fx.fieldStarts[:0], make([]uint32, fx.nFields)...)
 	fx.leadingTokenless = false
 	var base uint32
 	for fieldIdx, path := range fx.fieldPaths {
@@ -254,7 +251,6 @@ func (fx *ftsIndex) analyzeInto(dst []fts.Token, it item) []fts.Token {
 			base = dst[len(dst)-1].Pos + 1 + ftsPosGap
 		}
 	}
-	fx.fieldStarts[fx.nFields] = base
 	return dst
 }
 
@@ -269,9 +265,7 @@ func (fx *ftsIndex) fieldBreakdown(positions []uint32) (mask uint64, denseTF []u
 	}
 	f := 0
 	for _, p := range positions {
-		for f+1 < fx.nFields && p >= fx.fieldStarts[f+1] {
-			f++
-		}
+		f = fieldAt(fx.fieldStarts, f, p)
 		tf[f]++
 	}
 	for i, c := range tf {
@@ -281,6 +275,29 @@ func (fx *ftsIndex) fieldBreakdown(positions []uint32) (mask uint64, denseTF []u
 	}
 	fx.fieldTFBuf = tf
 	return mask, tf
+}
+
+// fieldAt is the field that position p falls into, given the fields' starts and
+// a field f at or before it.
+func fieldAt(starts []uint32, f int, p uint32) int {
+	for f+1 < len(starts) && p >= starts[f+1] {
+		f++
+	}
+	return f
+}
+
+// sameFields reports whether positions (ascending) fall into the same fields in
+// updateDoc's old document as in its new one.
+func (fx *ftsIndex) sameFields(positions []uint32) bool {
+	var oldField, newField int
+	for _, p := range positions {
+		oldField = fieldAt(fx.fieldStartsOld, oldField, p)
+		newField = fieldAt(fx.fieldStarts, newField, p)
+		if oldField != newField {
+			return false
+		}
+	}
+	return true
 }
 
 // appendFieldTokens analyzes a single field value (string, or array of strings)
@@ -514,17 +531,21 @@ func (fx *ftsIndex) deleteDoc(tx *btree.WriteTx, it item) error {
 	if err != nil || !ok {
 		return err
 	}
+	storedLen, err := fx.storedDocLen(tx, docID)
+	if err != nil {
+		return err
+	}
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, it)
-	var docLen uint32
 	var termBytes int
-	fx.termBufA, docLen, termBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
-	return fx.removeIndexedDoc(tx, stringID, docID, fx.termBufA, docLen, termBytes)
+	fx.termBufA, _, termBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
+	return fx.removeIndexedDoc(tx, stringID, docID, fx.termBufA, storedLen, termBytes)
 }
 
 // removeIndexedDoc buffers removal of all of a doc's postings/df and deletes its
 // docmap/docinfo + counters. Shared by deleteDoc and the "update to empty" path.
+// storedLen is the length docinfo holds, which is what the token total counts;
 // termBytes is the bytes of the terms (termPostingsInto).
-func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, docLen uint32, termBytes int) error {
+func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID uint64, terms map[string][]uint32, storedLen uint32, termBytes int) error {
 	if err := fx.reserve(tx, 0, len(terms), termBytes); err != nil {
 		return err
 	}
@@ -546,16 +567,18 @@ func (fx *ftsIndex) removeIndexedDoc(tx *btree.WriteTx, stringID []byte, docID u
 	if err := fx.addMetaDelta(tx, ftsMetaCount, -1); err != nil {
 		return err
 	}
-	if err := fx.addMetaDelta(tx, ftsMetaTokens, -int64(docLen)); err != nil {
+	if err := fx.addMetaDelta(tx, ftsMetaTokens, -int64(storedLen)); err != nil {
 		return err
 	}
 	return fx.maybeSpill(tx)
 }
 
 // updateDoc re-indexes a changed document by DIFFING its old and new token
-// streams, keeping the IntDocID STABLE and touching only the chunks/terms that
-// actually changed. Editing one word in a long note touches a couple of chunks,
-// not all of them — and never accretes tombstones (the IntDocID is reused).
+// streams, keeping the IntDocID STABLE and touching only the terms that came,
+// went, moved or changed field (all of them in two cases, see rewriteAll).
+// Replacing a word in a long note, or adding one at the end of the last field
+// with text, touches a couple of chunks, not all of them — and never accretes
+// tombstones (the IntDocID is reused).
 func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	stringID := fx.c.appendId(nil, newIt.Value())
 	docID, ok, err := fx.lookupDocID(tx, stringID)
@@ -568,27 +591,36 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 	}
 
 	fx.tokBuf = fx.analyzeInto(fx.tokBuf, oldIt)
+	fx.fieldStartsOld = append(fx.fieldStartsOld[:0], fx.fieldStarts...)
+	// The diff below keeps the postings it takes for unchanged, so it must know
+	// what the index holds. A document is rewritten whole when it may not:
+	//   - its stored positions may follow an earlier build's layout (a token-less
+	//     leading array element once shifted them);
+	//   - its stored length is not the old document's (below): the index was
+	//     written by an analyzer that split the text otherwise, or lost a write.
+	rewriteAll := fx.leadingTokenless
+	fx.tokBufB = fx.analyzeInto(fx.tokBufB, newIt)
+	startsMoved := !slices.Equal(fx.fieldStartsOld, fx.fieldStarts)
+	if !rewriteAll && !startsMoved && len(fx.tokBufB) > 0 && slices.Equal(fx.tokBuf, fx.tokBufB) {
+		// The indexed text is the same. A wrong stored length stays as it is,
+		// for the next update of the text to find.
+		return nil
+	}
+
 	var oldLen, newLen uint32
 	var oldBytes, newBytes int
 	fx.termBufA, oldLen, oldBytes = fx.termPostingsInto(fx.termBufA, fx.tokBuf)
-	oldTerms := fx.termBufA
-	fx.fieldStartsOld = append(fx.fieldStartsOld[:0], fx.fieldStarts...)
-	// The old document's stored positions may follow an earlier build's layout
-	// (a token-less leading array element once shifted them); the diff below
-	// would keep some of those and mix them with new ones, so such a document
-	// is rewritten whole.
-	rewriteAll := fx.leadingTokenless
-	fx.tokBufB = fx.analyzeInto(fx.tokBufB, newIt)
 	fx.termBufB, newLen, newBytes = fx.termPostingsInto(fx.termBufB, fx.tokBufB)
-	newTerms := fx.termBufB
-	// Field ranges moved (e.g. an earlier field emptied, so a later field inherits
-	// its base): identical positions may now map to different fields, so every
-	// surviving term must be re-attributed even when its positions are unchanged.
-	startsChanged := rewriteAll || !slices.Equal(fx.fieldStartsOld, fx.fieldStarts)
+	oldTerms, newTerms := fx.termBufA, fx.termBufB
+	storedLen, err := fx.storedDocLen(tx, docID)
+	if err != nil {
+		return err
+	}
+	rewriteAll = rewriteAll || storedLen != oldLen
 
 	if newLen == 0 {
 		// Doc lost all indexable text → drop it from the index entirely.
-		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, oldLen, oldBytes)
+		return fx.removeIndexedDoc(tx, stringID, docID, oldTerms, storedLen, oldBytes)
 	}
 	if err = fx.reserve(tx, newLen, len(oldTerms)+len(newTerms), oldBytes+newBytes); err != nil {
 		return err
@@ -596,21 +628,22 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 
 	// fx.fieldStarts now reflects newIt (analyzed last), so fieldBreakdown below
 	// attributes new positions to the new document's fields.
-	// Terms gone or whose positions changed.
+	// Terms gone or whose positions or fields changed.
 	for term, oldPos := range oldTerms {
 		newPos, inNew := newTerms[term]
 		switch {
 		case !inNew:
 			fx.vocabDeltaPending(fx.removePostingPending(term, docID), -1)
-		case startsChanged || !slices.Equal(oldPos, newPos):
-			// term still present, positions changed (or the field ranges moved):
-			// re-add (df unchanged). With unchanged fieldStarts, identical positions
-			// imply identical field attribution, so the skip below is safe.
+		case rewriteAll || !slices.Equal(oldPos, newPos) || startsMoved && !fx.sameFields(newPos):
+			// term still present, but its posting differs: it moved, or the same
+			// positions belong to another field now (e.g. an earlier field emptied,
+			// so a later one inherits its base). Re-add (df unchanged).
 			fx.removePostingPending(term, docID)
 			_, denseTF := fx.fieldBreakdown(newPos)
 			fx.addPostingPending(term, docID, newPos, denseTF)
 		}
-		// identical positions with unchanged field ranges → nothing to do.
+		// identical positions in identical fields → nothing to do. A new length
+		// alone changes no posting: it is in docinfo, below.
 	}
 	// Newly added terms.
 	for term, newPos := range newTerms {
@@ -621,15 +654,21 @@ func (fx *ftsIndex) updateDoc(tx *btree.WriteTx, oldIt, newIt item) error {
 		}
 	}
 
-	if newLen != oldLen {
+	if newLen != storedLen {
 		if err = fx.putDocLen(tx, docID, newLen); err != nil {
 			return err
 		}
-		if err = fx.addMetaDelta(tx, ftsMetaTokens, int64(newLen)-int64(oldLen)); err != nil {
+		if err = fx.addMetaDelta(tx, ftsMetaTokens, int64(newLen)-int64(storedLen)); err != nil {
 			return err
 		}
 	}
 	return fx.maybeSpill(tx)
+}
+
+// storedDocLen is the length docinfo holds for the document, 0 when it has none.
+func (fx *ftsIndex) storedDocLen(tx *btree.WriteTx, docID uint64) (docLen uint32, err error) {
+	docLen, fx.valBuf, err = ftsDocLenBuf(&tx.ReadTx, fx.nsDocinfo, docID, fx.valBuf)
+	return docLen, err
 }
 
 func (fx *ftsIndex) putDocLen(tx *btree.WriteTx, docID uint64, docLen uint32) error {

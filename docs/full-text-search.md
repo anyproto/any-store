@@ -38,8 +38,9 @@ it names some with `$fields` (see § Query syntax). Multiple fields are
 concatenated with a position gap so a phrase can't match across a field
 boundary. Nested paths work (`Fields: ["meta.note"]`), and a field holding an
 array of strings is indexed element by element, each on its own position run.
-Field order matters for one operator: `^` anchors at the document's first
-token, so the field a search box anchors on (the title) goes first.
+In queries, field order matters for one operator: `^` anchors at the document's
+first token, so the field a search box anchors on (the title) goes first. It also
+decides what an update rewrites (§ 5).
 
 > **One text index per collection.** Like MongoDB, a collection is expected to
 > have a single full-text index; a `$text` query uses the first one. To change
@@ -348,10 +349,14 @@ supported shape (it must be able to *drive* the query).
 
 Updates and deletes are automatic: re-inserting a document id reindexes its
 text; deleting removes it from results. An update **diffs the old and new text**
-and touches only the terms that actually changed — editing one word in a long
-note rewrites a couple of postings chunks, not the whole document — and the
-document keeps its internal id, so the index never accumulates tombstones (no
-compaction or vacuum is ever needed).
+and touches only the terms that changed or moved. Adding a word at the end of a
+long note rewrites a couple of postings chunks, not the whole document, when the
+note is the last indexed field that has text. Adding or removing one earlier
+moves the words behind it, those of later indexed fields included, and their
+postings are rewritten too. (A document whose first indexed words follow a string
+without words in the same array is always rewritten whole.) The document keeps its
+internal id while it has indexed text, so the index never accumulates tombstones
+(no compaction or vacuum is ever needed).
 
 `$text` is a first-class query, so it works across every operation, not just
 `Iter`:
@@ -441,8 +446,9 @@ every insert, update, and delete.
   Make such reads before the bulk write, or move the other collection's writes
   after it. Doing one of these between every two writes gives up the batching;
   doing them before or after a run of writes costs one flush.
-- **Interactive edits are cheap.** The diff-based update touches only changed
-  terms, so editing a small note runs at tens of thousands of edits/second.
+- **Interactive edits are cheap.** The diff-based update touches only the terms
+  that changed or moved, so editing a small note runs at tens of thousands of
+  edits/second.
 - **Queries are interactive.** BM25 ranking over the postings is sub-millisecond
   to low-milliseconds at local-first scale (10k–1M docs). Allocation is flat in
   corpus and match count (~65 allocs / a few KB per relevance-ordered query,
