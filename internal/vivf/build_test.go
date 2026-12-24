@@ -719,30 +719,39 @@ func TestSearchProbesTieGroup(t *testing.T) {
 	}
 }
 
-// TestProbeCellsTieGroupBounded: the cells added for a tie stop at
-// maxTieProbes, the lowest-index ones when more tie, however many centroids
-// coincide; a query with no exact tie at the boundary probes nprobe cells.
-func TestProbeCellsTieGroupBounded(t *testing.T) {
+// TestTiedCellsBounded: the cells added for a tie stop at maxTieProbes, the
+// lowest-index ones when more tie, however many centroids coincide; a query with
+// no exact tie at the boundary adds none.
+func TestTiedCellsBounded(t *testing.T) {
 	const nlist = 300
 	cents := make([]float32, nlist) // every centroid at 0 but the last
 	cents[nlist-1] = 5
 	ix := &StoreIndex{dim: 1, nlist: nlist, coarse: cents}
 	var scratch []cellDist
-	got := ix.probeCellsInto([]float32{0}, 2, &scratch, nil)
-	require.Len(t, got, 2+maxTieProbes)
-	first := map[int]bool{got[0]: true, got[1]: true}
+	probe := func(q float32, n int) (first, tied []int) {
+		first = ix.nearestCellsInto([]float32{q}, n, &scratch, nil)
+		for _, c := range tiedCells(scratch, n) {
+			tied = append(tied, c.idx)
+		}
+		return first, tied
+	}
+	first, tied := probe(0, 2)
+	require.Len(t, first, 2)
 	var want []int
 	for c := 0; len(want) < maxTieProbes; c++ {
-		if !first[c] {
+		if !slices.Contains(first, c) {
 			want = append(want, c)
 		}
 	}
-	require.Equal(t, want, got[2:], "the extra cells are the lowest-index rest of the tie")
+	require.Equal(t, want, tied, "the extra cells are the lowest-index rest of the tie")
 
-	got = ix.probeCellsInto([]float32{5}, 1, &scratch, nil)
-	require.Equal(t, []int{nlist - 1}, got, "no tie at the boundary: nprobe cells")
-	got = ix.probeCellsInto([]float32{4}, 2, &scratch, nil)
-	require.Len(t, got, 2+maxTieProbes, "a tie behind a unique nearest cell")
-	got = ix.probeCellsInto([]float32{float32(math.NaN())}, 3, &scratch, nil)
-	require.Len(t, got, 3, "NaN distances are no tie")
+	first, tied = probe(5, 1)
+	require.Equal(t, []int{nlist - 1}, first)
+	require.Empty(t, tied, "no tie at the boundary")
+	_, tied = probe(4, 2)
+	require.Len(t, tied, maxTieProbes, "a tie behind a unique nearest cell")
+	_, tied = probe(float32(math.NaN()), 3)
+	require.Empty(t, tied, "NaN distances are no tie")
+	_, tied = probe(0, nlist)
+	require.Empty(t, tied, "no cell is left")
 }

@@ -18,8 +18,9 @@ import (
 //
 //   - DRIVER (approximate): the ANN index returns ef candidates in distance
 //     order, the residual filters them, and the k-cut keeps the first K
-//     survivors. Recall degrades as the residual gets more selective — the ef
-//     candidates may contain few (or none) of the true filtered neighbours.
+//     survivors. A more selective residual needs more candidates for K
+//     survivors: the search widens for them (VectorIter), up to a bound past
+//     which it returns fewer.
 //   - PROBE (exact): a bounded access path (fixed pk bounds, a bounded
 //     secondary index) enumerates the filter candidates, each one's stored
 //     vector is scored directly (same kernel and vector source as the
@@ -73,36 +74,52 @@ func buildKnnPlan(params *PlanParams) *Plan {
 		if ef < 1 {
 			ef = 1
 		}
-		var searchCost, stream float64
+		k := float64(spec.K)
+		// The k-cut stops consumption after K residual survivors.
+		pass := 1.0
+		if needFilter {
+			pass = pResidual
+		}
+		need := k / max(pass, 0.0001)
+		var searchCost, consumed, est float64
 		if spec.BruteDriver {
 			// Brute-force scans and scores the whole collection; with a
 			// residual it returns every doc ranked (topK=0) and the k-cut
 			// consumes candidates until K survivors, without one exactly K.
 			searchCost = totalDocs * (CostSeqRead + CostKnnBruteDoc + scoreCost)
-			stream = totalDocs
-			if !needFilter {
-				stream = float64(spec.K)
+			consumed = need
+			if needFilter {
+				consumed = min(need, totalDocs)
 			}
+			est = min(consumed, k)
 		} else {
 			perCand := spec.SearchCostPerCand
 			if perCand <= 0 {
 				perCand = CostKnnSearchPerCand
 			}
-			searchCost = ef * perCand
-			stream = ef
-		}
-		// The k-cut stops consumption after K residual survivors.
-		consumed := stream
-		if needFilter {
-			if need := float64(spec.K) / max(pResidual, 0.0001); need < consumed {
-				consumed = need
+			if params.TotalDocs > 0 {
+				if idFixed {
+					pass = min(pass, float64(len(params.IDBounds))/totalDocs)
+					need = k / max(pass, 0.0001)
+				}
+				need = min(need, totalDocs)
 			}
-		} else if float64(spec.K) < consumed {
-			consumed = float64(spec.K)
+			// A search that comes up short of K widens (VectorIter), so it costs
+			// every depth it runs at. It is priced to the depth K survivors take
+			// even where MaxEf stops it before: leaving documents out does not
+			// make it the cheaper plan. Its estimate is what MaxEf lets through.
+			searched := ef
+			for depth := ef; depth < need; {
+				depth = min(depth*knnWiden, max(need, totalDocs))
+				searched += depth
+			}
+			searchCost = searched * perCand
+			consumed = need
+			est = min(k, min(need, max(ef, float64(spec.MaxEf)))*pass)
 		}
 		cands = append(cands, knnCandidate{
 			name: "KnnSearch", cost: searchCost + consumed*(CostDocFetch+CostFilter),
-			est: min(consumed, float64(spec.K)), kind: knnPlanDriver,
+			est: est, kind: knnPlanDriver,
 		})
 	}
 

@@ -1089,16 +1089,18 @@ func buildPlan(params *PlanParams) *Plan {
 
 // buildVectorPlan builds the iterator chain for a $knn query:
 //
-//	VectorIter(ef) -> [FilterIter(residual)] -> LimitIter{Limit:K} -> [SortIter] -> [LimitIter{Offset,Limit}]
+//	VectorIter(ef, residual) -> LimitIter{Limit:K} -> [SortIter] -> [LimitIter{Offset,Limit}]
 //
-// The ANN search is the only source. The semantics are filter → cut-to-k →
-// sort → page: the residual filter (everything except the $knn clause —
-// including any _distance threshold and additional field predicates) runs over
-// the _distance-decorated candidates in the source's (distance, docId) order,
-// the k-cut then bounds the denoted set to the K nearest survivors, and only
-// that set is sorted and paginated. The k-cut sits BEFORE the user sort by
-// design — "k selects, Sort orders, Limit paginates" — so the same K documents
-// are denoted regardless of presentation order, on every verb.
+// The ANN search is the only source, and it applies the residual itself: how
+// many candidates pass decides whether it searches wider (see VectorIter). The
+// semantics are filter → cut-to-k → sort → page: the residual filter
+// (everything except the $knn clause — including any _distance threshold and
+// additional field predicates) runs over the _distance-decorated candidates in
+// the source's (distance, docId) order, the k-cut then bounds the denoted set to
+// the K nearest survivors, and only that set is sorted and paginated. The k-cut
+// sits BEFORE the user sort by design — "k selects, Sort orders, Limit
+// paginates" — so the same K documents are denoted regardless of presentation
+// order, on every verb.
 //
 // (LimitIter is not an offsetSkipper, so no pushed-down skip can corrupt the
 // k-cut; Count's LimitIter.CountDistinct fast path computes correctly over the
@@ -1106,9 +1108,13 @@ func buildPlan(params *PlanParams) *Plan {
 func buildVectorPlan(params *PlanParams) *Plan {
 	dataCS := &CursorSource{Ctx: params.Ctx, Tx: params.Tx, Ns: params.DataNs}
 	source := &VectorIter{
-		Spec: params.Vector,
-		Data: dataCS,
-		Buf:  params.Buf,
+		Spec:     params.Vector,
+		Data:     dataCS,
+		Buf:      params.Buf,
+		NeedDocs: params.Vector.NeedDistances || params.Sorter != nil,
+	}
+	if params.Filter != nil && !isAllFilter(params.Filter) {
+		source.Filter = params.Filter
 	}
 	return buildSearchPlan(params, dataCS, source, params.Vector.K, "KnnSearch", params.Vector.IndexName)
 }
@@ -1125,11 +1131,14 @@ func buildVectorPlan(params *PlanParams) *Plan {
 // field inserts a SortIter that re-orders the candidates.
 func buildFtsPlan(params *PlanParams) *Plan {
 	dataCS := &CursorSource{Ctx: params.Ctx, Tx: params.Tx, Ns: params.DataNs}
-	source := &FtsIter{
+	var source Iterator = &FtsIter{
 		Spec:     params.Fts,
 		Data:     dataCS,
 		Buf:      params.Buf,
 		IDBounds: params.IDBounds,
+	}
+	if params.Filter != nil && !isAllFilter(params.Filter) {
+		source = &FilterIter{Source: source, Data: dataCS, Filter: params.Filter, Buf: params.Buf}
 	}
 	return buildSearchPlan(params, dataCS, source, 0, "FtsSearch", params.Fts.IndexName)
 }
@@ -1137,15 +1146,13 @@ func buildFtsPlan(params *PlanParams) *Plan {
 // buildSearchPlan assembles the shared downstream chain of the search-source
 // plans (vector/fts):
 //
-//	source -> [FilterIter(residual)] -> [LimitIter{Limit:kLimit}] -> [SortIter] -> [LimitIter{Offset,Limit}]
+//	source -> [LimitIter{Limit:kLimit}] -> [SortIter] -> [LimitIter{Offset,Limit}]
 //
-// kLimit > 0 inserts the vector k-cut between the residual filter and the user
-// sort; fts passes 0 (no cut — FtsIter's stream is already score-ordered).
+// source has the residual filter applied. kLimit > 0 inserts the vector k-cut
+// between it and the user sort; fts passes 0 (no cut — FtsIter's stream is
+// already score-ordered).
 func buildSearchPlan(params *PlanParams, dataCS *CursorSource, source Iterator, kLimit int, name, indexName string) *Plan {
 	root := source
-	if params.Filter != nil && !isAllFilter(params.Filter) {
-		root = &FilterIter{Source: root, Data: dataCS, Filter: params.Filter, Buf: params.Buf}
-	}
 	if kLimit > 0 {
 		root = &LimitIter{Source: root, Limit: kLimit}
 	}

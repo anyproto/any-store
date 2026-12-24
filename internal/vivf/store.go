@@ -75,6 +75,10 @@ type StoreIndex struct {
 	coarse []float32 // nlist·dim
 
 	searchers sync.Pool // *searcher — reusable per-query scratch (alloc-free search)
+	// wide is the scratch of widened searches (SearchWide), whose tables grow
+	// with the vectors they read: collecting a table costs its size, which an
+	// ordinary search handed one would pay on every query.
+	wide sync.Pool
 }
 
 // cand is one scanned candidate: a label and its exact distance.
@@ -94,7 +98,6 @@ type cellDist struct {
 type searcher struct {
 	normBuf []float32
 	cd      []cellDist
-	cells   []int
 	cands   []cand
 	dedup   u32fmap // label -> best distance, map-free with O(1) reset
 	docOff  [][2]int
@@ -121,7 +124,7 @@ func (ix *StoreIndex) coarseRow(c int) []float32 {
 // order this distance-only sort of this input leaves them. Every release has
 // placed vectors and probed cells in that order, so it must not change: a
 // vector placed in one cell of a tie by one release would be missed by another
-// release probing a different one (see probeCellsInto).
+// release probing a different one (see tiedCells).
 func (ix *StoreIndex) nearestCellsInto(q []float32, n int, scratch *[]cellDist, out []int) []int {
 	cd := *scratch
 	if cap(cd) < ix.nlist {
@@ -144,39 +147,32 @@ func (ix *StoreIndex) nearestCellsInto(q []float32, n int, scratch *[]cellDist, 
 	return out
 }
 
-// maxTieProbes bounds the cells probeCellsInto adds past nprobe, so a query
+// maxTieProbes bounds the cells a search adds for a tie (tiedCells), so a query
 // against many duplicated centroids stays a bounded number of cell seeks.
 const maxTieProbes = 64
 
-// probeCellsInto is the search's cell finder: the nprobe cells nearestCellsInto
-// ranks first, plus up to maxTieProbes more cells exactly as near as the
-// farthest of them. Which cell of such a tie a vector went in is down to the
-// sort that ranked the cells when it was written; a build whose sort ordered
-// equal elements differently (a release built with another Go version) put
-// tied vectors in other cells of the tie, and the extra cells give bounded
-// coverage of those. The extra cells come in the sort's order or, when more
-// than maxTieProbes tie, are the lowest-index ones, so a larger tie is covered
-// only in part. Without an exact tie at the boundary it is nearestCellsInto.
-func (ix *StoreIndex) probeCellsInto(q []float32, nprobe int, scratch *[]cellDist, out []int) []int {
-	out = ix.nearestCellsInto(q, nprobe, scratch, out)
-	cd := *scratch
-	n := len(out)
-	if n == 0 || n == len(cd) {
-		return out
+// tiedCells returns the cells a search reads past the first n of ranked (as
+// nearestCellsInto leaves it): up to maxTieProbes more, exactly as near as the
+// n-th. Which cell of such a tie a vector went in is down to the sort that
+// ranked the cells when it was written; a build whose sort ordered equal
+// elements differently (a release built with another Go version) put tied
+// vectors in other cells of the tie, and the extra cells give bounded coverage
+// of those. They come in the sort's order or, when more than maxTieProbes tie,
+// are the lowest-index ones, so a larger tie is covered only in part.
+func tiedCells(ranked []cellDist, n int) []cellDist {
+	if n == 0 {
+		return nil
 	}
 	end := n
-	for end < len(cd) && cd[end].dist == cd[n-1].dist {
+	for end < len(ranked) && ranked[end].dist == ranked[n-1].dist {
 		end++
 	}
-	tied := cd[n:end]
+	tied := ranked[n:end]
 	if len(tied) > maxTieProbes {
 		slices.SortFunc(tied, func(a, b cellDist) int { return a.idx - b.idx })
 		tied = tied[:maxTieProbes]
 	}
-	for _, c := range tied {
-		out = append(out, c.idx)
-	}
-	return out
+	return tied
 }
 
 // nearestCells is the allocating form of nearestCellsInto for the build/insert
@@ -186,14 +182,12 @@ func (ix *StoreIndex) nearestCells(q []float32, n int) []int {
 	return ix.nearestCellsInto(q, n, &cd, nil)
 }
 
-func (ix *StoreIndex) getSearcher() *searcher {
-	if v := ix.searchers.Get(); v != nil {
+func getSearcher(pool *sync.Pool) *searcher {
+	if v := pool.Get(); v != nil {
 		return v.(*searcher)
 	}
 	return &searcher{}
 }
-
-func (ix *StoreIndex) putSearcher(s *searcher) { ix.searchers.Put(s) }
 
 func storeNsNames(prefix string) [6]string {
 	return [6]string{prefix + nsMeta, prefix + nsCB, prefix + nsCell, prefix + nsVec, prefix + nsLbl, prefix + nsDoc}
@@ -738,19 +732,37 @@ func ivfRebuildNList(configured, n int) int {
 }
 
 // SearchCandidates returns up to ef nearest candidates, closest-first. It scans
-// nprobe cells, plus up to maxTieProbes more exactly tied with the farthest of
-// them (see probeCellsInto) — each a contiguous :cell range — scoring every
-// member by exact distance on its int8 record, keeps the ef best, and resolves
-// their docIDs. The cell scans are sequential — the btree-fit read pattern.
+// the nprobe nearest cells that hold vectors, plus up to maxTieProbes more
+// exactly tied with the farthest of them (see tiedCells) — each a contiguous
+// :cell range — scoring every member by exact distance on its int8 record, keeps
+// the ef best, and resolves their docIDs. The cell scans are sequential — the
+// btree-fit read pattern.
+//
+// A cell whose vectors were all deleted or moved does not count towards nprobe:
+// the centroids stay where the last build put them, so after deletes around the
+// query its nearest cells can all be empty.
 func (ix *StoreIndex) SearchCandidates(rtx *btree.ReadTx, q []float32, ef int) ([]Candidate, error) {
+	cands, _, err := ix.SearchWide(rtx, q, ef, 0)
+	return cands, err
+}
+
+// SearchWide is SearchCandidates that also goes on to further cells, nearest
+// first, while it has read fewer than atLeast vectors. more reports whether a
+// wider search can return candidates this one did not: false once it read every
+// cell and returned every vector in them.
+func (ix *StoreIndex) SearchWide(rtx *btree.ReadTx, q []float32, ef, atLeast int) (_ []Candidate, more bool, err error) {
 	if len(q) != ix.dim {
-		return nil, fmt.Errorf("vivf: dim mismatch: got %d want %d", len(q), ix.dim)
+		return nil, false, fmt.Errorf("vivf: dim mismatch: got %d want %d", len(q), ix.dim)
 	}
 	if ef < 1 {
 		ef = 1
 	}
-	s := ix.getSearcher()
-	defer ix.putSearcher(s)
+	pool := &ix.searchers
+	if atLeast > 0 {
+		pool = &ix.wide
+	}
+	s := getSearcher(pool)
+	defer pool.Put(s)
 
 	qn := q
 	if ix.normalize {
@@ -770,14 +782,13 @@ func (ix *StoreIndex) SearchCandidates(rtx *btree.ReadTx, q []float32, ef int) (
 			s.qnorm2 = simd.Dot(qn, qn)
 		}
 	}
-	s.cells = ix.probeCellsInto(qn, ix.nprobe, &s.cd, s.cells)
 
-	// Scan probed cells into s.dedup (label -> best distance).
+	// Scan cells into s.dedup (label -> best distance).
 	s.dedup.reset()
 	cur := rtx.NewCursor(ix.vcell)
 	defer cur.Close()
-	if err := ix.scanCells(s, cur, qn); err != nil {
-		return nil, err
+	if more, err = ix.scanCells(s, cur, qn, atLeast); err != nil {
+		return nil, false, err
 	}
 
 	// Keep the ef best by distance. Use quickselect to partition out the ef smallest
@@ -787,6 +798,7 @@ func (ix *StoreIndex) SearchCandidates(rtx *btree.ReadTx, q []float32, ef int) (
 	if len(s.cands) > ef {
 		selectSmallest(s.cands, ef)
 		s.cands = s.cands[:ef]
+		more = true
 	}
 	// Resolve docIDs reading :lbl in LABEL order rather than distance order: the
 	// records are keyed by label, so a label-sorted pass walks the btree in
@@ -814,7 +826,7 @@ func (ix *StoreIndex) SearchCandidates(rtx *btree.ReadTx, q []float32, ef int) (
 			if errors.Is(err, btree.ErrKeyNotFound) {
 				continue // defensive: the snapshot has the label's record whenever it has the cell entry
 			}
-			return nil, err
+			return nil, false, err
 		}
 		s.dbuf = docID
 		start := len(backing)
@@ -839,7 +851,7 @@ func (ix *StoreIndex) SearchCandidates(rtx *btree.ReadTx, q []float32, ef int) (
 		}
 		return bytes.Compare(a.DocID, b.DocID)
 	})
-	return out, nil
+	return out, more, nil
 }
 
 // candLess orders candidates by (dist, label). The label tie-break is what makes
@@ -935,49 +947,74 @@ func (ix *StoreIndex) distBytes(qn []float32, scale, sqnorm float32, comps []byt
 	return float32(math.Sqrt(float64(v)))
 }
 
-// scanCells scores every member of the probed cells by exact distance on its
-// int8 record: straight from the bytes with the byte kernel, else dequantized.
-func (ix *StoreIndex) scanCells(s *searcher, cur *btree.Cursor, qn []float32) error {
+// scanCells ranks the cells and scores the members of the nearest ones into
+// s.dedup: nprobe cells that hold vectors, further ones while fewer than atLeast
+// vectors are read, and the cells tied with the last (tiedCells). more reports
+// whether cells were left unread.
+func (ix *StoreIndex) scanCells(s *searcher, cur *btree.Cursor, qn []float32, atLeast int) (more bool, err error) {
+	ix.nearestCellsInto(qn, 0, &s.cd, nil)
 	s.vbufF32 = ensureF32(s.vbufF32, ix.dim)
-	var seek [8]byte
-	for _, c := range s.cells {
-		binary.BigEndian.PutUint32(seek[0:], uint32(c))
-		binary.BigEndian.PutUint32(seek[4:], 0)
-		if err := cur.Seek(seek[:]); err != nil {
-			if errors.Is(err, btree.ErrKeyNotFound) {
-				continue
-			}
-			return err
+	read, held := 0, 0 // cells read, and those of them that hold vectors
+	for read < len(s.cd) && (held < ix.nprobe || s.dedup.n < atLeast) {
+		found, err := ix.scanCell(s, cur, qn, s.cd[read].idx)
+		if err != nil {
+			return false, err
 		}
-		for cur.Valid() {
-			key, err := cur.Key()
-			if err != nil {
-				return err
-			}
-			if !bytes.Equal(key[:4], seek[:4]) {
-				break
-			}
-			val, err := cur.Value()
-			if err != nil {
-				return err
-			}
-			var d float32
-			if s.byteDist {
-				scale, sqnorm, comps, ok := int8Split(val, ix.dim, !ix.normalize)
-				if !ok {
-					return fmt.Errorf("vivf: bad int8 cell record len %d", len(val))
-				}
-				d = ix.distBytes(qn, scale, sqnorm, comps, s.qsum, s.qnorm2)
-			} else {
-				d = ix.exactDist(qn, decodeVecInt8(val, ix.dim, !ix.normalize, s.vbufF32))
-			}
-			s.dedup.putMin(cellKeyLabel(key), d)
-			if err := cur.Next(); err != nil {
-				return err
-			}
+		if found {
+			held++
+		}
+		read++
+	}
+	tied := tiedCells(s.cd, read)
+	for _, c := range tied {
+		if _, err := ix.scanCell(s, cur, qn, c.idx); err != nil {
+			return false, err
 		}
 	}
-	return nil
+	return read+len(tied) < len(s.cd), nil
+}
+
+// scanCell scores every member of cell c by exact distance on its int8 record:
+// straight from the bytes with the byte kernel, else dequantized. found reports
+// whether the cell holds any.
+func (ix *StoreIndex) scanCell(s *searcher, cur *btree.Cursor, qn []float32, c int) (found bool, err error) {
+	var seek [8]byte // the cell's first possible key: label 0
+	binary.BigEndian.PutUint32(seek[0:], uint32(c))
+	if err := cur.Seek(seek[:]); err != nil {
+		if errors.Is(err, btree.ErrKeyNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	for cur.Valid() {
+		key, err := cur.Key()
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(key[:4], seek[:4]) {
+			break
+		}
+		found = true
+		val, err := cur.Value()
+		if err != nil {
+			return false, err
+		}
+		var d float32
+		if s.byteDist {
+			scale, sqnorm, comps, ok := int8Split(val, ix.dim, !ix.normalize)
+			if !ok {
+				return false, fmt.Errorf("vivf: bad int8 cell record len %d", len(val))
+			}
+			d = ix.distBytes(qn, scale, sqnorm, comps, s.qsum, s.qnorm2)
+		} else {
+			d = ix.exactDist(qn, decodeVecInt8(val, ix.dim, !ix.normalize, s.vbufF32))
+		}
+		s.dedup.putMin(cellKeyLabel(key), d)
+		if err := cur.Next(); err != nil {
+			return false, err
+		}
+	}
+	return found, nil
 }
 
 // Insert adds (or replaces) docID's vector: assign to its Assign nearest cells and

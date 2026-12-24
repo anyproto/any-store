@@ -418,13 +418,13 @@ func TestStoreEfCutIsDeterministic(t *testing.T) {
 	// the slot-order permutation dedup.collect emits.
 	ixWarm, err := OpenTx(rtx, "ivf")
 	require.NoError(t, err)
-	s := ixWarm.getSearcher()
+	s := getSearcher(&ixWarm.searchers)
 	s.dedup.reset()
 	for i := uint32(0); i < 8192; i++ {
 		s.dedup.putMin(i, 0)
 	}
 	require.GreaterOrEqual(t, len(s.dedup.key), 8192, "pre-grow must actually grow the table")
-	ixWarm.putSearcher(s)
+	ixWarm.searchers.Put(s)
 	warm := search(ixWarm)
 
 	for i := range cold {
@@ -439,6 +439,99 @@ func TestStoreEfCutIsDeterministic(t *testing.T) {
 				"exact-distance ties must be docId-ascending")
 		} else {
 			require.Less(t, cold[i-1].Distance, cold[i].Distance)
+		}
+	}
+}
+
+// emptyCellsStore holds n vectors of dim 2 on a line, i at (i, 0), in nlist
+// cells of about n/nlist neighbours each.
+func emptyCellsStore(t *testing.T, db *btree.DB, n, nlist, nprobe int) {
+	t.Helper()
+	vecs := make([][]float32, n)
+	for i := range vecs {
+		vecs[i] = []float32{float32(i), 0}
+	}
+	buildStore(t, db, StoreParams{Dim: 2, NList: nlist, Assign: 1, NProbe: nprobe, KMeansPP: true, Seed: 1}, vecs)
+}
+
+func deleteRange(t *testing.T, db *btree.DB, from, to int) {
+	t.Helper()
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ix, err := OpenTx(&wtx.ReadTx, "ivf")
+	require.NoError(t, err)
+	for i := from; i < to; i++ {
+		ok, err := ix.Delete(wtx, bid(i))
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	require.NoError(t, wtx.Commit())
+}
+
+// A cell emptied by deletes does not count towards nprobe: the search goes on to
+// the nearest cells that hold vectors, however many are empty before them.
+func TestStoreEmptyCellsNotProbed(t *testing.T) {
+	const n, nlist, nprobe = 2000, 50, 3
+	db := openMem(t)
+	emptyCellsStore(t, db, n, nlist, nprobe)
+	search := func(q float32, ef int) []Candidate {
+		t.Helper()
+		rtx, err := db.BeginRead()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, rtx.Rollback()) }()
+		ix, err := OpenTx(rtx, "ivf")
+		require.NoError(t, err)
+		out, err := ix.SearchCandidates(rtx, []float32{q, 0}, ef)
+		require.NoError(t, err)
+		return out
+	}
+	before := len(search(0, n))
+	require.Less(t, before, n/2, "nprobe cells hold a part of the vectors")
+
+	deleteRange(t, db, 0, n/2)
+	got := search(0, 5)
+	require.Len(t, got, 5)
+	for i, c := range got {
+		require.Equal(t, bid(n/2+i), c.DocID, "the nearest vector left, rank %d", i)
+	}
+	require.Less(t, len(search(0, n)), n/2, "still nprobe cells, not every one")
+
+	deleteRange(t, db, n/2, n)
+	require.Empty(t, search(0, 5), "no vector is left")
+}
+
+// SearchWide reads further cells, nearest first, until it has read atLeast
+// vectors; more is false once there is no candidate left to return.
+func TestStoreSearchWide(t *testing.T) {
+	const n, nlist = 2000, 50
+	db := openMem(t)
+	emptyCellsStore(t, db, n, nlist, 1)
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rtx.Rollback()) }()
+	ix, err := OpenTx(rtx, "ivf")
+	require.NoError(t, err)
+	q := []float32{0, 0}
+	for _, tc := range []struct {
+		ef, atLeast int
+		held        int // candidates, at least
+		more        bool
+	}{
+		{10, 0, 10, true},     // the ef cut dropped vectors of the one cell
+		{n, 0, 1, true},       // every vector of the cell, further cells unread
+		{n, 500, 500, true},   // cells up to 500 vectors
+		{100, 500, 100, true}, // the 100 nearest of them
+		{n, n, n, false},      // the whole index
+		{n, 10 * n, n, false}, // and no more than it holds
+		{n - 1, n, n - 1, true},
+	} {
+		got, more, err := ix.SearchWide(rtx, q, tc.ef, tc.atLeast)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(got), tc.held, "%+v", tc)
+		require.LessOrEqual(t, len(got), tc.ef, "%+v", tc)
+		require.Equal(t, tc.more, more, "%+v", tc)
+		for i, c := range got {
+			require.Equal(t, bid(i), c.DocID, "%+v: closest first, each once", tc)
 		}
 	}
 }

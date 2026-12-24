@@ -67,7 +67,7 @@ Only `Field` and `Dim` are required. Other `VectorParams`:
 | `Mode` | `VectorModeBTree` | `VectorModeHybrid` (RAM layer-0 cache), `VectorModeBruteForce` (exact O(N) scan, no graph), `VectorModeIVFSQ` (inverted-file cells of int8 vectors; Cosine/L2 only, always int8) |
 | `HybridCacheVectors` | `false` | hybrid only: also cache vectors in RAM for faster search |
 | `CompactRatio` | `0` (off) | HNSW: auto-compact the graph when tombstones reach this ratio of live nodes; `IVFSQ`: auto-rebuild (re-train the centroids) when the drift score reaches it. A value not above 0 is off; NaN is refused |
-| `NList`, `NProbe`, `Closure` | `~4·√N`, `16`, `1` | `IVFSQ` only: coarse cells, at most the number of documents with a vector of the index's `Dim` at creation; cells scanned per query (the recall dial), plus up to 64 more whose centroid is exactly as near as the farthest of them; cells each vector is placed in, at most 255 |
+| `NList`, `NProbe`, `Closure` | `~4·√N`, `16`, `1` | `IVFSQ` only: coarse cells, at most the number of documents with a vector of the index's `Dim` at creation; cells scanned per query (the recall dial), empty ones not counted, plus up to 64 more whose centroid is exactly as near as the farthest of them; cells each vector is placed in, at most 255 |
 
 `CreateIndex` and `EnsureIndex` check a definition first, `EnsureIndex` of one
 identical to the catalog's included. It is refused with `ErrInvalidConfig` for
@@ -176,7 +176,7 @@ defer iter.Close()
 |---|---|---|
 | `$query` | **required** | the query vector: a plain number array or a packed `{"$vector":[...]}` value |
 | `$k` | **required** | how many neighbours to select, `1..10000` |
-| `$ef` | optional | ANN candidate/beam depth (`numCandidates`), `$k..65536`; default auto-sizes from the index and over-fetches ×10 when a residual filter is present |
+| `$ef` | optional | ANN candidate/beam depth (`numCandidates`), `$k..65536`: the most candidates the query considers. By default it is sized from the index, over-fetches ×10 when a residual filter is present, and grows while fewer than `$k` documents pass the filter ([below](#limit-offset-and-candidate-set-size)) |
 | `$index` | optional | vector index name — required only when the field has more than one vector index |
 
 Programmatic consumers build the clause with `query.NewKnn(vec, k, opts...)`
@@ -212,9 +212,11 @@ set, not of a document, so `$knn` does not behave like a predicate:
   match", because `$knn` has no match set.
 - **`Delete`/`Update` mutate exactly the k nearest** — the blast radius is `$k`,
   a number you typed. "Delete everything near X" is unrepresentable.
-- **The result is approximate** (recall < 1) except in brute-force mode. With a
-  selective residual filter you may get fewer than `$k` rows; the escape valve
-  is raising `$ef` (or `$k`).
+- **The result is approximate** (recall < 1) except in brute-force mode.
+- **Fewer than `$k` rows** mean that fewer documents match or, with a very
+  selective residual filter, that the search reached the most candidates it
+  considers ([below](#limit-offset-and-candidate-set-size)). An index on the
+  filter's field avoids that.
 - **The set is not stable across index churn** (compaction, tombstones, a
   different `$ef`). For exact determinism use brute-force mode, or collect ids
   from `Iter` and act by id.
@@ -260,18 +262,46 @@ filter or sort *without* a `$knn` clause is an error (`ErrDistanceWithoutVector`
 ### Limit, offset, and candidate set size
 
 `Limit`/`Offset` paginate over the (sorted) k-set — they never change *which*
-documents `$knn` denotes. The ANN candidate list (`ef`) is a pure function of
-the clause: the index default, raised to `$k` (over-fetched ×10 when a residual
-filter is present, capped at ~4096 but never below `$k`). An explicit `$ef` is
-used verbatim and never capped:
+documents `$knn` denotes.
+
+The search starts with `ef` candidates: the index default, raised to `$k`
+(over-fetched ×10 when a residual filter is present, capped at ~4096 but never
+below `$k`). If fewer than `$k` documents pass the filter, it searches again,
+four times as deep each time, until `$k` do, the index has no more candidates, or
+it has considered 10,000 of them (10 × `$k` when that is more). `Explain` shows
+both depths: `KnnSearch(k=10,ef=128..10000)`.
+
+So a selective filter costs latency first, and rows only past that bound:
+
+- About `10,000 × share of the documents that match` documents can be found. A
+  `$k` of 10 is filled when the filter matches one document in 300, nearly filled
+  at one in 1,000, and gets about one row at one in 10,000 — unless the collection
+  is small enough to be searched whole.
+- A filter that matches fewer than `$k` documents runs to the bound, also when it
+  matches none. With 100,000 documents of 768 dimensions that took 40–70 ms in
+  the `IVFSQ` and `Hybrid` modes and 100–200 ms in `BTree`, against 0.1–1.4 ms for
+  a query the first search answers. Only a `_distance` threshold ends the search
+  early: every further candidate is farther away.
+- The query does not report that it stopped at the bound.
+
+An index on the filter's field is the remedy: when few documents match, the
+planner reads those from it and ranks them by exact distance (`KnnProbeSeek` in
+`Explain`), with no bound and usually in less time.
+
+An explicit `$ef` is the budget of the query: it considers that many candidates
+and no more. Set it low to bound the latency, or above 10,000 to look further:
 
 ```go
 q := coll.Find(`{"embedding":{"$knn":{"$query":[...], "$k":20, "$ef":200}}, "lang":"en"}`)
 ```
 
-Because `ef` never depends on `Limit`/`Offset`/`Sort` or the verb, every verb
-walks the same beam and denotes the same set — `Count == len(Iter)` by
-construction.
+`$ef` also raises recall in the HNSW modes. In `IVFSQ` mode it can do so only
+among the documents in the `NProbe` nearest cells: neither `$ef` nor `$k` adds
+cells to a search that fills `$k`. There `NProbe` is the recall dial.
+
+How deep the search goes depends on the clause and the documents in the snapshot,
+never on `Limit`/`Offset`/`Sort` or the verb, so every verb denotes the same set —
+`Count == len(Iter)` by construction.
 
 ## 4. Errors for malformed queries
 
