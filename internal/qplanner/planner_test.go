@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -562,8 +563,7 @@ func TestCoverChecks_InexactBounds(t *testing.T) {
 			assert.False(t, indexCoversFilter(idx, cond), "count must keep the filter: %s reverse=%v", f, reverse)
 		}
 	}
-	// A whole anchored literal is exact ascending only: the reverse transform
-	// pads the prefix-derived bound past the group's neighbours.
+	// A whole anchored literal elides it ascending only.
 	literal := query.MustParseCondition(`{"z":1,"a":{"$regex":"^ab"}}`)
 	assert.True(t, indexScanCoversFilter(idxAZ(`{"z":1,"a":{"$regex":"^ab"}}`, false), zEq, literal))
 	assert.False(t, indexScanCoversFilter(idxAZ(`{"z":1,"a":{"$regex":"^ab"}}`, true), zEq, literal))
@@ -984,6 +984,78 @@ func TestTransformReverseBounds_PrefixStart(t *testing.T) {
 	wantEnd[len(wantEnd)-1]++
 	assert.Equal(t, anyenc.Tuple(wantEnd), bs[0].End)
 	assert.False(t, bs[0].EndInclude)
+}
+
+// The scan bounds of a descending field select each stored key whose value
+// matches once, and no other key, whatever mixture of prefixes, comparisons
+// and equalities the filter is, and their Starts ascend. The value next to a
+// prefix ("b" after ^a) and values that continue another across a NUL are
+// where an endpoint that is no whole value meets one that is. Bounds that read
+// as points hold the values they start at and nothing more.
+func TestTransformReverseBounds_SelectsEachKeyOnce(t *testing.T) {
+	a := &anyenc.Arena{}
+	for _, alphabet := range [][]string{
+		{"", "a", "b", "c", "aa", "ab", "ac", "ba", "bb", "\x7f", "é", "ê", "éa"},
+		{"", "a", "b", "aa", "a\x00", "a\x00a", "a\x00b", "a\x00\x00", "a\x01", "b\x00", "b\x00a", "\x00", "\x00a", "\x01"},
+	} {
+		r := rand.New(rand.NewSource(7))
+		leaf := func(ops ...query.CompOp) query.Filter {
+			val := a.NewString(alphabet[r.Intn(len(alphabet))])
+			return query.Key{Path: []string{"v"}, Filter: query.NewCompValue(ops[r.Intn(len(ops))], val)}
+		}
+		for range 5000 {
+			var or query.Or
+			for range 1 + r.Intn(3) {
+				if s := alphabet[r.Intn(len(alphabet))]; s != "" && r.Intn(2) == 0 {
+					pattern := strings.NewReplacer("\x00", `\\x00`, "\x01", `\\x01`, "\x7f", `\\x7f`).Replace(s)
+					or = append(or, query.MustParseCondition(`{"v":{"$regex":"^`+pattern+`"}}`))
+				} else {
+					or = append(or, leaf(query.CompOpEq, query.CompOpGt, query.CompOpGte, query.CompOpLt, query.CompOpLte))
+				}
+			}
+			filter := query.Filter(or)
+			if r.Intn(3) == 0 {
+				filter = query.And{or, leaf(query.CompOpGt, query.CompOpGte, query.CompOpLt, query.CompOpLte)}
+			}
+			bounds, empty := query.TightIndexBounds(filter, "v")
+			if empty || len(bounds) == 0 {
+				continue
+			}
+			idx := &CBOIndex{Info: &IndexInfo{FieldNames: []string{"v"}, Reverse: []bool{true}}, Reverse: []bool{true}, BoundFields: 1}
+			idx.Bounds = transformReverseBounds(bounds)
+			points := AllBoundsFixed(idx.Bounds)
+			var starts [][]byte
+			for _, b := range idx.Bounds {
+				starts = append(starts, slices.Clone(b.Start))
+			}
+			idx.Bounds = AdjustBoundsForNonUnique(idx.Bounds)
+			elect := finalizeIndexBounds(idx)
+			require.True(t, slices.IsSortedFunc(idx.Bounds, func(x, y query.Bound) int { return bytes.Compare(x.Start, y.Start) }),
+				"%s: Starts out of order: %x", filter, idx.Bounds)
+			for _, s := range alphabet {
+				doc := a.NewObject()
+				doc.Set("v", a.NewString(s))
+				field := anyenc.Tuple(nil).AppendInverted(a.NewString(s))
+				key := append(slices.Clone(field), 0x03, 'x', 0x00) // the docId "x"
+				reads := 0
+				for _, b := range idx.Bounds {
+					if (query.Bounds{b}).Contains(key) {
+						reads++
+					}
+				}
+				want := 0
+				if filter.Ok(doc, nil) {
+					want = 1
+				}
+				require.Equal(t, want, reads, "%s: scans the key of %q", filter, s)
+				require.Equal(t, want == 1, elect.Contains(append(slices.Clone(field), 0x01)), "%s: may elect %q", filter, s)
+				if points {
+					at := slices.ContainsFunc(starts, func(start []byte) bool { return bytes.Equal(start, field) })
+					require.Equal(t, want == 1, at, "%s: a point at %q", filter, s)
+				}
+			}
+		}
+	}
 }
 
 func TestPrefixSuccessor(t *testing.T) {

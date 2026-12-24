@@ -2951,6 +2951,8 @@ func selectConjuncts(filter query.Filter, field string, probe BoundsProbe, order
 // global MIN element only if no lower cut can hide it), descending none
 // above. A type-bracket edge is not a value cut — the query layer opens it
 // (widenSortEdges). See sortRunNeedsScalarProof (query.go) for the argument.
+// bs is in ascending value space: transformReverseBounds marks a prefix's
+// endpoints, which are value cuts, as edges too.
 //
 // A bound reaching into the array bracket ({$type:"array"}, an array
 // operand) never keeps the order: it selects whole-array entries, and a
@@ -3262,37 +3264,44 @@ func transformReverseBounds(bs query.Bounds) query.Bounds {
 		// tuple-boundary invariant, and the 0xFF pad both admits them and
 		// deliberately excludes ascending 0xFF escape tails.
 		//
-		// The transformed endpoints stay slightly OVER-approximate after the
-		// downstream pads (padReverseBounds widens both the exclusive-Start
-		// 0xFF pad and this exclusive End with 0x01): a handful of
-		// adjacent-value keys can enter the scan and are rejected by the
-		// residual FilterIter. Any future exactness-based residual elision
-		// must therefore treat prefix-derived bounds as INEXACT.
+		// The successor is exact as it stands and marked as an edge, whatever
+		// the prefix is: padReverseBounds' key-suffix pad belongs to the end
+		// of a value, and here it would admit keys of the value the successor
+		// begins.
 		startEdge, endEdge := false, false
 		if b.StartInclude && len(b.Start) > 0 && anyenc.ValidateRaw(b.Start) != nil {
 			nb.End = prefixSuccessor(nb.End)
 			nb.EndInclude = false
-			endEdge = len(b.Start) == 1 // a bare tag's successor is exact as-is
+			endEdge = true
 		}
-		// The mirror image for an EXCLUSIVE ascending End that is a bare type
-		// tag — a bracket edge (Comp.IndexBounds: $gt X ends at <next tag>) or
-		// TypeFilter's upper edge. As an exclusive inverted Start the bare
-		// inv(tag) admits every key extending it, i.e. the whole excluded
-		// type; the exclusive-Start 0xFF pad narrows the SCAN back, but the
-		// pre-pad bounds also feed CanonicalKeyDedupIter, which would then
-		// elect an element of that type as a doc's canonical entry and wait
-		// for a key the scan never yields — dropping the doc. The exact
-		// stored-space form is the successor of the inverted tag, inclusive:
-		// every key of the admitted types and nothing else. It is marked as a
-		// type edge: padReverseBounds must not append its key-suffix pad
-		// (a +0x01 would drop keys whose first inverted payload byte is 0x00,
-		// including after tuple concatenation) and compareInvertedStart must
-		// order it bytewise — it is a prefix of every key of the admitted
-		// type, not of an escape-continuation group.
-		if !b.EndInclude && len(b.End) == 1 {
+		// The mirror image for an EXCLUSIVE ascending End that is a prefix —
+		// a bare type tag, which is a bracket edge (Comp.IndexBounds: $gt X
+		// ends at <next tag>) or TypeFilter's upper edge, or the end of a
+		// $regex prefix's range (^a ends before "b"'s prefix). As an exclusive
+		// inverted Start the bare inv(prefix) admits every key extending it,
+		// i.e. everything excluded; the exclusive-Start 0xFF pad would still
+		// admit the key of the value the prefix spells whole ("b": its EOS
+		// inverts to 0xFF), a second time when another bound holds it. The
+		// exact stored-space form is the successor of the inverted prefix,
+		// inclusive: every key admitted and nothing else. It is marked as an
+		// edge: padReverseBounds must not append its key-suffix pad (a +0x01
+		// would drop keys whose next inverted byte is 0x00, including after
+		// tuple concatenation), and compareInvertedStart orders it where it
+		// stands. A one-byte End maps so even where it is a whole value
+		// (false, $ne:false): no value extends it.
+		if !b.EndInclude && (len(b.End) == 1 || len(b.End) > 0 && anyenc.ValidateRaw(b.End) != nil) {
 			nb.Start = prefixSuccessor(nb.Start)
 			nb.StartInclude = true
 			startEdge = true
+			// ["a", ^a\x00's End) starts and ends at inv("a"): the value and
+			// every continuation of it. Bounds that start where they end read
+			// as a point (AllBoundsFixed), which is the value alone, so this
+			// one ends at the successor. One byte has no continuations.
+			if nb.EndInclude && len(nb.End) > 1 && bytes.Equal(nb.Start, nb.End) {
+				nb.End = prefixSuccessor(nb.End)
+				nb.EndInclude = false
+				endEdge = true
+			}
 		}
 		out = append(out, nb.WithTypeEdges(startEdge, endEdge))
 	}
@@ -3301,13 +3310,12 @@ func transformReverseBounds(bs query.Bounds) query.Bounds {
 }
 
 // compareInvertedStart orders inverted-space bound Starts in stored-key order.
-// An empty Start is -inf. For prefix-related Starts the longer one selects the
-// smaller stored keys (the escape-continuation group sorts below the base
-// value's own entries in inverted space) and therefore comes first; diverging
-// Starts compare bytewise as usual.
-// A type-edge Start (the successor form transformReverseBounds emits) is a
-// prefix of every key of the admitted type and sits at that region's
-// beginning, so it compares bytewise like any other key.
+// An empty Start is -inf. A Start that is a whole value begins past the value's
+// escape continuations (value‖0x00…, below the value's own entries in inverted
+// space; padReverseBounds pads it there), so it follows every Start it is a
+// prefix of. An edge Start (the successor form transformReverseBounds emits)
+// begins where it stands: before the Starts it is a prefix of, and before a
+// value's Start of the same bytes. Diverging Starts compare bytewise.
 func compareInvertedStart(ab, bb query.Bound) int {
 	a, b := ab.Start, bb.Start
 	switch {
@@ -3318,13 +3326,11 @@ func compareInvertedStart(ab, bb query.Bound) int {
 	case len(b) == 0:
 		return 1
 	}
-	if len(a) != len(b) && !ab.StartIsTypeEdge() && !bb.StartIsTypeEdge() {
-		if bytes.HasPrefix(b, a) {
-			return 1 // a is the shorter prefix: its group starts above b's
-		}
-		if bytes.HasPrefix(a, b) {
-			return -1
-		}
+	if !ab.StartIsTypeEdge() && bytes.HasPrefix(b, a) && (len(a) < len(b) || bb.StartIsTypeEdge()) {
+		return 1
+	}
+	if !bb.StartIsTypeEdge() && bytes.HasPrefix(a, b) && (len(b) < len(a) || ab.StartIsTypeEdge()) {
+		return -1
 	}
 	return bytes.Compare(a, b)
 }
