@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -190,6 +191,22 @@ func TestCollection_UpdateId(t *testing.T) {
 		require.NoError(t, err)
 
 		res, err := coll.UpdateId(ctx, 1, query.MustParseModifier(`{"$set":{"key":"value"}}`))
+		require.NoError(t, err)
+		assert.Equal(t, 0, res.Modified)
+		assert.Equal(t, 1, res.Matched)
+	})
+	t.Run("not modified with nan", func(t *testing.T) {
+		fx := newFixture(t)
+		coll, err := fx.CreateCollection(ctx, "test")
+		require.NoError(t, err)
+
+		arena := &anyenc.Arena{}
+		doc := arena.NewObject()
+		doc.Set("id", arena.NewNumberInt(1))
+		doc.Set("n", arena.NewNumberFloat64(math.NaN()))
+		require.NoError(t, coll.Insert(ctx, doc))
+
+		res, err := coll.UpdateId(ctx, 1, query.MustParseModifier(`{"$set":{"tmp":1},"$unset":{"tmp":""}}`))
 		require.NoError(t, err)
 		assert.Equal(t, 0, res.Modified)
 		assert.Equal(t, 1, res.Matched)

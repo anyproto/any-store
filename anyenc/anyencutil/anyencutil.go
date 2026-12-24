@@ -44,7 +44,9 @@ func Equal(a, b *anyenc.Value) bool {
 	case anyenc.TypeString:
 		return bytes.Equal(a.GetStringBytes(), b.GetStringBytes())
 	case anyenc.TypeNumber:
-		return a.GetFloat64() == b.GetFloat64()
+		af, bf := a.GetFloat64(), b.GetFloat64()
+		// NaN never equals itself under ==; MongoDB compares NaN as equal to NaN.
+		return af == bf || (af != af && bf != bf)
 	case anyenc.TypeBinary:
 		return bytes.Equal(a.GetBytes(), b.GetBytes())
 	case anyenc.TypeVectorF32:
