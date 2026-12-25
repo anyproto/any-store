@@ -5274,8 +5274,12 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 // A nil low means unbounded-below (-inf, fraction 0); a nil high means
 // unbounded-above (+inf, fraction 1) — so one-sided ranges like {a:{$gt:v}} cost
 // only a single descent. The result is the difference of the two ranks, clamped
-// to [0,1]; bound inclusivity is ignored (an at-most-one-entry rounding the cost
-// model does not care about). It does not move the cursor.
+// to [0,1]. It does not move the cursor.
+//
+// The ends rank as bare keys. In an index tree a key continues the value with
+// the docId, so the bare value ranks before every entry that holds it: a caller
+// that takes the value in at the end, or leaves it out at the start, passes it
+// padded with 0xFF, past them all (the planner's rangeFraction).
 func (c *Cursor) RangeFraction(low, high []byte) (float64, error) {
 	if c.bt.writable && !c.gated {
 		return c.gatedRangeFraction(low, high)

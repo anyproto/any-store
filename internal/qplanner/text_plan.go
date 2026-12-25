@@ -77,35 +77,23 @@ func buildTextPlan(params *PlanParams) *Plan {
 		selText = 1
 	}
 
-	// pResidual: combined selectivity of the residual (non-text) predicates,
-	// from the same estimator the ordinary CBO uses.
-	pResidual := calculateSelectivity(params.Filter, params.Indexes, totalDocs, params.FieldBounds)
-
 	// Fixed primary-key bounds bound both the driver's gate and the pk probe.
 	idFixed := len(params.IDBounds) > 0 && AllBoundsFixed(params.IDBounds)
 
 	// idScope: fraction of the collection the pk bounds admit (1 when
-	// unbounded or non-fixed — the gate still applies at runtime, but the
-	// cost model has no estimate for a pk range here).
-	idScope := 1.0
-	if idFixed {
-		idScope = float64(len(params.IDBounds)) / totalDocs
-		if idScope > 1 {
-			idScope = 1
-		}
+	// unbounded or unmeasured — the gate still applies at runtime). A range is
+	// measured only where there is a plan to choose.
+	idDocs, idRated := totalDocs, false
+	if idFixed || canProbe {
+		idDocs, idRated = idBoundsDocs(params, totalDocs, idFixed)
 	}
-	// pOther: residual selectivity excluding the pk restriction (candidates
-	// that already satisfy the pk bounds still face the rest of the residual).
-	pOther := pResidual
-	if idScope > 0 && idScope < 1 {
-		pOther = pResidual / idScope
-	}
-	if pOther > 1 {
-		pOther = 1
-	}
-	if pOther <= 0 {
-		pOther = 0.0001
-	}
+	idScope := min(idDocs/totalDocs, 1)
+	// The residual (non-text) predicates have two rates, from the same
+	// estimator the ordinary CBO uses (rateFilter). pOther: among candidates
+	// that already satisfy the pk bounds. pResidual: over the collection, for
+	// a plan that does not seek by them.
+	rates := rateFilter(params, totalDocs, idDocs, idRated)
+	pOther, pResidual := rates.inside, rates.overall
 
 	limitN := float64(params.Limit + params.Offset)
 
@@ -143,10 +131,11 @@ func buildTextPlan(params *PlanParams) *Plan {
 	}
 
 	if canProbe {
-		// probeCost returns the cost of probing e candidates and finishing
-		// the query from the survivors. fetchAll forces charging a fetch for
-		// every match (no limit cut available).
-		finishCost := func(e float64, orderedOut bool) float64 {
+		// finishCost returns the cost of probing e candidates, of which pass
+		// is the share the residual admits, and finishing the query from the
+		// survivors. orderedOut says they arrive in the final order, so that
+		// a limit cuts the fetches.
+		finishCost := func(e, pass float64, orderedOut bool) float64 {
 			matches := e * selText
 			if matches < 1 {
 				matches = 1
@@ -159,13 +148,13 @@ func buildTextPlan(params *PlanParams) *Plan {
 				fetchN = 0
 			} else if orderedOut && params.Limit > 0 {
 				// Output already in final order: the limit stops the fetches.
-				if need := limitN / pOther; need < fetchN {
+				if need := limitN / pass; need < fetchN {
 					fetchN = need
 				}
 			}
 			cost := e*probeDocCost + fetchN*(CostDocFetch+CostFilter)
 			if needSort {
-				cost += inMemorySortCost(matches*pOther, float64(sortTopK(params)))
+				cost += inMemorySortCost(matches*pass, float64(sortTopK(params)))
 			}
 			return cost
 		}
@@ -174,7 +163,7 @@ func buildTextPlan(params *PlanParams) *Plan {
 		if idFixed {
 			e := float64(len(params.IDBounds))
 			cands = append(cands, textCandidate{
-				name: "FtsProbeIds", cost: finishCost(e, rankMode), estRows: e * selText,
+				name: "FtsProbeIds", cost: finishCost(e, pOther, rankMode), estRows: e * selText,
 				kind: textPlanProbeIds,
 			})
 		}
@@ -205,9 +194,11 @@ func buildTextPlan(params *PlanParams) *Plan {
 			// A cover lookup returns its point probes in bound order, never
 			// in a reverse sort's (the chain keeps its SortIter below).
 			orderedOut := rankMode || (needSort && idx.ExactSort && !idx.coverLookup())
+			// The index's own bounds are met by every candidate, the pk's are not.
+			pass := rates.withinBounds(idx, totalDocs)
 			cands = append(cands, textCandidate{
 				name: idx.candidateName("FtsProbeSeek"), idx: idx,
-				cost:    access + finishCost(e, orderedOut),
+				cost:    access + finishCost(e, pass, orderedOut),
 				estRows: e * selText, kind: textPlanProbeSeek,
 			})
 		}
@@ -227,13 +218,7 @@ func buildTextPlan(params *PlanParams) *Plan {
 					continue
 				}
 				idxSel := selectivityForIndex(idx, totalDocs)
-				scanSel := pResidual / idxSel
-				if scanSel > 1 {
-					scanSel = 1
-				}
-				if scanSel <= 0 {
-					scanSel = 0.0001
-				}
+				scanSel := rates.withinBounds(idx, totalDocs)
 				// Population to scan: idxSel is 1 for an unbounded index and
 				// the presence cut for a bound-less sparse one.
 				scanPop := totalDocs * idxSel
@@ -334,20 +319,26 @@ func buildTextPlan(params *PlanParams) *Plan {
 	return plan
 }
 
-// collectFieldSelectivity mirrors BuildPlan's per-field selectivity pass
-// (single-field point-lookup indexes with sketches).
+// collectFieldSelectivity appends to buf, while it has room, the selectivity of
+// each field whose points a single-field index rates.
 func collectFieldSelectivity(params *PlanParams, totalDocs float64, buf []fieldSelEntry) []fieldSelEntry {
 	for i := range params.Indexes {
 		idx := &params.Indexes[i]
 		if len(idx.Info.FieldNames) == 1 && idx.PointLookup && len(idx.Bounds) > 0 {
 			var est float64
 			if idx.Info.Unique && !idx.Info.Sparse {
+				// Each equality bound matches at most one document (see
+				// uniqueFullKeyDocs) — no sketch needed. Sparse is excluded:
+				// a sparse index drops docs missing the field, so eq-null
+				// bounds can match far more documents than the index has
+				// entries.
 				est = float64(len(idx.Bounds))
 			} else if idx.Sketch != nil {
-				est = float64(idx.Sketch.Estimate(0, idx.Bounds[0].Start))
+				// Bounds are in stored key space already.
+				est = idx.Sketch.pointEntries(0, idx.Bounds)
 			}
 			if est > 0 && len(buf) < cap(buf) {
-				buf = append(buf, fieldSelEntry{field: idx.Info.FieldNames[0], sel: est / totalDocs})
+				buf = append(buf, fieldSelEntry{field: idx.Info.FieldNames[0], sel: min(est/totalDocs, 1)})
 			}
 		}
 	}
