@@ -500,6 +500,31 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"))
 	})
 
+	// The flush of an update's $text source fails, its undo fails, and so
+	// does the rollback of the update: the commit reports all of it.
+	t.Run("a failed undo and a failed savepoint rollback fail the commit with both errors", func(t *testing.T) {
+		fx, coll := setup(t)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha beta gamma")))
+
+		injected, stop := failFtsVocab(t, "beta")
+		undoErr, rollbackErr := errors.New("injected undo failure"), errors.New("injected rollback failure")
+		testHookFtsFlushUndo = func() error { return undoErr }
+		testHookRollbackToSavepoint = func() error { return rollbackErr }
+		t.Cleanup(func() { testHookFtsFlushUndo, testHookRollbackToSavepoint = nil, nil })
+		_, err = coll.Find(`{"$text":{"$search":"alpha"}}`).Update(tx.Context(), `{"$set":{"x":1}}`)
+		require.ErrorIs(t, err, injected)
+		stop()
+		testHookFtsFlushUndo, testHookRollbackToSavepoint = nil, nil
+
+		err = tx.Commit()
+		for _, want := range []error{injected, undoErr, rollbackErr} {
+			assert.ErrorIs(t, err, want)
+		}
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
+	})
+
 	t.Run("a delete's flush fails, the term stays in the vocabulary", func(t *testing.T) {
 		fx, coll := setup(t)
 		require.NoError(t, coll.Insert(ctx, ftsDoc(2, "alpha beta")))

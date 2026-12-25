@@ -1,6 +1,7 @@
 package anystore
 
 import (
+	"cmp"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -54,7 +55,9 @@ import (
 // last moved is rolled back, they fail with ErrIterRolledBack; an iterator
 // that last moved before the savepoint opened goes on. A write that fails
 // rolls back a savepoint of its own: an iterator a query.Modifier moved
-// while the write ran ends with it.
+// while the write ran ends with it. If a savepoint can be neither rolled
+// back nor committed, the transaction has failed, and they fail with its
+// error.
 type Iterator interface {
 	// Next advances the iterator to the next document.
 	Next() bool
@@ -347,10 +350,13 @@ func (pi *planIterator) trip(err error) {
 }
 
 // trippedErr is the error a tripped iterator reports, nil while it is not
-// tripped. Reads the flag atomically: for a caller outside a call.
+// tripped. The transaction's failure comes first: the rollback that tripped
+// the iterator can be the one it failed in, and ErrIterRolledBack would say
+// that the transaction goes on. Reads the flag atomically: for a caller
+// outside a call.
 func (pi *planIterator) trippedErr() error {
 	if pi.tripped.Load() {
-		return pi.tripErr
+		return cmp.Or(pi.shared.failure(), pi.tripErr)
 	}
 	return nil
 }

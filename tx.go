@@ -3,6 +3,7 @@ package anystore
 import (
 	"cmp"
 	"context"
+	"errors"
 	"runtime"
 	"slices"
 	"sync"
@@ -627,7 +628,11 @@ func (w writeTx) commit() error {
 		// modified: the write whose rollback the btree failed may be its
 		// only one, which leaves it unmodified, with that write's documents
 		// still in the btree.
-		if err := cmp.Or(w.failure(), w.db.ftsFlushErr); err != nil {
+		failed, ftsErr := w.failure(), w.db.ftsFlushErr
+		if failed != nil && ftsErr != nil {
+			failed = errors.Join(failed, ftsErr)
+		}
+		if err := cmp.Or(failed, ftsErr); err != nil {
 			_ = w.unwind()
 			return err
 		}

@@ -2703,6 +2703,58 @@ func TestTx_FailedSavepointRollback(t *testing.T) {
 		holdsOne(t, coll)
 	})
 
+	// Their pages go before the B-tree tries the rollback. They report why
+	// the transaction ended, not a rollback the transaction goes on after
+	// (ErrIterRolledBack).
+	t.Run("iterators opened inside the savepoint", func(t *testing.T) {
+		fx, coll, tx := setup(t)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		plain, err := coll.Find(nil).Iter(sp.Context())
+		require.NoError(t, err)
+		agg, err := coll.Aggregate(`[{"$addFields":{"k":"$id"}},{"$sort":{"k":1}}]`).Iter(sp.Context())
+		require.NoError(t, err)
+		testHookRollbackToSavepoint = func() error { return rollbackErr }
+		t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+		require.ErrorIs(t, sp.Rollback(), rollbackErr)
+		testHookRollbackToSavepoint = nil
+		for _, it := range []Iterator{plain, agg} {
+			_, err = it.Doc()
+			assert.ErrorIs(t, err, rollbackErr)
+			assert.False(t, it.Next())
+			assert.ErrorIs(t, it.Err(), rollbackErr)
+			assert.NoError(t, it.Close())
+		}
+		require.ErrorIs(t, tx.Commit(), rollbackErr)
+		holdsOne(t, coll)
+	})
+
+	// The B-tree has no savepoint to release: the test ended it.
+	t.Run("a savepoint that cannot be released", func(t *testing.T) {
+		fx, coll, tx := setup(t)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(sp.Context(), anyenc.MustParseJson(`{"id":2}`)))
+		require.NoError(t, sp.btreeWriteTx().ReleaseSavepoint(sp.(savepointWrapper).sp.savepointId))
+		require.ErrorIs(t, sp.Commit(), btree.ErrInvalidSavepoint)
+
+		_, err = coll.FindId(tx.Context(), 1)
+		assert.ErrorIs(t, err, btree.ErrInvalidSavepoint)
+		require.ErrorIs(t, tx.Commit(), btree.ErrInvalidSavepoint)
+		holdsOne(t, coll)
+	})
+
+	// The commit returns the one error there is as it is, not wrapped.
+	t.Run("a savepoint rolled back after the database closed", func(t *testing.T) {
+		fx, coll, tx := setup(t)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(sp.Context(), anyenc.MustParseJson(`{"id":2}`)))
+		require.NoError(t, fx.Close())
+		require.ErrorIs(t, sp.Rollback(), ErrDBIsClosed)
+		assert.Equal(t, ErrDBIsClosed, tx.Commit())
+	})
+
 	// The rollback a panic leaves to the deferred call of the caller.
 	t.Run("a deferred rollback after a panic", func(t *testing.T) {
 		_, coll, tx := setup(t)
