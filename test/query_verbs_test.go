@@ -1086,7 +1086,7 @@ func TestReversePrefixBounds_NulPrefixArray(t *testing.T) {
 			})
 			trpbInsert(t, coll, 2, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString("a\x00c")) })
 			trpbInsert(t, coll, 3, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString("a")) })
-			hint := anystore.IndexHint{IndexName: strings.TrimPrefix(field, "-"), Boost: 100}
+			hint := anystore.IndexHint{IndexName: field, Boost: 100}
 			assert.Equal(t, []int{1, 2}, trpbFindIds(t, ctx, coll, hint, `{"v":{"$regex":"^a\\x00"}}`))
 		})
 	}

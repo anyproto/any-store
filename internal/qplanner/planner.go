@@ -3290,9 +3290,12 @@ func transformReverseBounds(bs query.Bounds) query.Bounds {
 		// stands. A one-byte End maps so even where it is a whole value
 		// (false, $ne:false): no value extends it.
 		if !b.EndInclude && (len(b.End) == 1 || len(b.End) > 0 && anyenc.ValidateRaw(b.End) != nil) {
-			nb.Start = prefixSuccessor(nb.Start)
-			nb.StartInclude = true
-			startEdge = true
+			// An End of zero bytes, with no value below it, has no successor
+			// inverted: left exclusive, it selects nothing, where a nil Start
+			// would select all.
+			if succ := prefixSuccessor(nb.Start); succ != nil {
+				nb.Start, nb.StartInclude, startEdge = succ, true, true
+			}
 			// ["a", ^a\x00's End) starts and ends at inv("a"): the value and
 			// every continuation of it. Bounds that start where they end read
 			// as a point (AllBoundsFixed), which is the value alone, so this

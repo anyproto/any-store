@@ -986,14 +986,33 @@ func TestTransformReverseBounds_PrefixStart(t *testing.T) {
 	assert.False(t, bs[0].EndInclude)
 }
 
+// No value sorts below an End of zero bytes, which only a custom filter gives.
+// Inverted, it has no successor to start at, and the bound still selects
+// nothing.
+func TestTransformReverseBounds_EndBelowEveryValue(t *testing.T) {
+	a := &anyenc.Arena{}
+	for _, end := range []anyenc.Tuple{{0x00}, {0x00, 0x00}} {
+		bs := padReverseBounds(transformReverseBounds(query.Bounds{{End: end}}))
+		require.NotEmpty(t, bs, "no bounds are no restriction")
+		for _, v := range []*anyenc.Value{a.NewNull(), a.NewNumberInt(1), a.NewString("a")} {
+			key := append(anyenc.Tuple(nil).AppendInverted(v), 0x03, 'x', 0x00) // the docId "x"
+			assert.False(t, bs.Contains(key), "End %x selects the key of %s", []byte(end), v)
+		}
+	}
+}
+
 // The scan bounds of a descending field select each stored key whose value
 // matches once, and no other key, whatever mixture of prefixes, comparisons
 // and equalities the filter is, and their Starts ascend. The value next to a
 // prefix ("b" after ^a) and values that continue another across a NUL are
 // where an endpoint that is no whole value meets one that is. Bounds that read
-// as points hold the values they start at and nothing more.
+// as points hold the values they start at and nothing more. The field stands
+// alone in the index or follows one that is pinned to a value.
 func TestTransformReverseBounds_SelectsEachKeyOnce(t *testing.T) {
 	a := &anyenc.Arena{}
+	single := &IndexInfo{FieldNames: []string{"v"}, Reverse: []bool{true}}
+	compound := &IndexInfo{FieldNames: []string{"n", "v"}, Reverse: []bool{false, true}}
+	pinned := anyenc.Tuple(anyenc.AppendAnyValue(nil, 1))
 	for _, alphabet := range [][]string{
 		{"", "a", "b", "c", "aa", "ab", "ac", "ba", "bb", "\x7f", "é", "ê", "éa"},
 		{"", "a", "b", "aa", "a\x00", "a\x00a", "a\x00b", "a\x00\x00", "a\x01", "b\x00", "b\x00a", "\x00", "\x00a", "\x01"},
@@ -1003,7 +1022,7 @@ func TestTransformReverseBounds_SelectsEachKeyOnce(t *testing.T) {
 			val := a.NewString(alphabet[r.Intn(len(alphabet))])
 			return query.Key{Path: []string{"v"}, Filter: query.NewCompValue(ops[r.Intn(len(ops))], val)}
 		}
-		for range 5000 {
+		for i := range 5000 {
 			var or query.Or
 			for range 1 + r.Intn(3) {
 				if s := alphabet[r.Intn(len(alphabet))]; s != "" && r.Intn(2) == 0 {
@@ -1021,8 +1040,17 @@ func TestTransformReverseBounds_SelectsEachKeyOnce(t *testing.T) {
 			if empty || len(bounds) == 0 {
 				continue
 			}
-			idx := &CBOIndex{Info: &IndexInfo{FieldNames: []string{"v"}, Reverse: []bool{true}}, Reverse: []bool{true}, BoundFields: 1}
-			idx.Bounds = transformReverseBounds(bounds)
+			info, lead := single, anyenc.Tuple(nil)
+			if i%2 == 1 {
+				info, lead = compound, pinned
+			}
+			idx := &CBOIndex{Info: info, Reverse: info.Reverse, BoundFields: len(info.FieldNames)}
+			idx.Bounds, _ = ComputeIndexBoundsFrom(info, func(field string) (query.Bounds, bool, bool) {
+				if field == "n" {
+					return query.Bounds{{Start: lead, End: lead, StartInclude: true, EndInclude: true}}, true, true
+				}
+				return bounds, AllBoundsFixed(bounds), true
+			}, len(info.FieldNames))
 			points := AllBoundsFixed(idx.Bounds)
 			var starts [][]byte
 			for _, b := range idx.Bounds {
@@ -1035,7 +1063,7 @@ func TestTransformReverseBounds_SelectsEachKeyOnce(t *testing.T) {
 			for _, s := range alphabet {
 				doc := a.NewObject()
 				doc.Set("v", a.NewString(s))
-				field := anyenc.Tuple(nil).AppendInverted(a.NewString(s))
+				field := slices.Clone(lead).AppendInverted(a.NewString(s))
 				key := append(slices.Clone(field), 0x03, 'x', 0x00) // the docId "x"
 				reads := 0
 				for _, b := range idx.Bounds {
