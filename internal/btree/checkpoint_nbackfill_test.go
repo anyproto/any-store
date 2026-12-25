@@ -27,20 +27,22 @@ func (s *regionHookShm) region(i int, create bool) ([]byte, error) {
 	return s.shm.region(i, create)
 }
 
-// A checkpoint publishes the frontier it copied to, as walCheckpoint stores
-// its local mxSafeFrame (wal.c:2331), whatever begins beside it: until the
-// store the shared counter has its old value, and a transaction that begins
-// there reads that one. The hook runs the begin where the checkpoint is about
-// to store.
+// A checkpoint publishes the frontier it copies to, as walCheckpoint stores
+// its local mxSafeFrame (wal.c:2268, 2331), whatever begins beside it: until
+// the store the shared counter has its old value, and a transaction that
+// begins there reads that one. The hook runs the begin where the checkpoint is
+// about to store, in the function named by store.
 func TestCheckpoint_PublishesItsOwnNBackfill(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		mode  CheckpointMode
+		store string
 		begin func(db *DB) (interface{ Rollback() error }, error)
 	}{
-		{"read begin", CheckpointFull, func(db *DB) (interface{ Rollback() error }, error) { return db.BeginRead() }},
+		{"read begin", CheckpointFull, "shmWriteNBackfill", func(db *DB) (interface{ Rollback() error }, error) { return db.BeginRead() }},
 		// PASSIVE: the modes above it hold the write lock.
-		{"write begin", CheckpointPassive, func(db *DB) (interface{ Rollback() error }, error) { return db.BeginWrite() }},
+		{"write begin", CheckpointPassive, "shmWriteNBackfill", func(db *DB) (interface{ Rollback() error }, error) { return db.BeginWrite() }},
+		{"write begin, attempted", CheckpointPassive, "shmWriteNBackfillAttempted", func(db *DB) (interface{ Rollback() error }, error) { return db.BeginWrite() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, _ := openRestartDB(t, restartModes[0])
@@ -53,11 +55,14 @@ func TestCheckpoint_PublishesItsOwnNBackfill(t *testing.T) {
 			wi.shm = s
 			began := false
 			s.hook = func(caller string) {
-				if caller != "shmWriteNBackfill" {
+				if caller != tc.store {
 					return
 				}
 				s.hook = nil
 				require.Zero(t, wi.shmNBackfill(), "setup: the counter is not stored yet")
+				if tc.store == "shmWriteNBackfillAttempted" {
+					require.Zero(t, shmNBackfillAttemptedForTest(wi), "setup: the counter is not stored yet")
+				}
 				tx, err := tc.begin(db)
 				require.NoError(t, err)
 				require.NoError(t, tx.Rollback())
@@ -67,6 +72,7 @@ func TestCheckpoint_PublishesItsOwnNBackfill(t *testing.T) {
 			require.True(t, began, "setup: a transaction began before the store")
 			require.NoError(t, err, "every frame was copied")
 			require.Equal(t, mxFrame, wi.shmNBackfill())
+			require.Equal(t, mxFrame, shmNBackfillAttemptedForTest(wi))
 			restartCheck(t, db, 0, 60, 1)
 		})
 	}

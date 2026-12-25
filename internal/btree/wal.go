@@ -572,7 +572,9 @@ type walIndex struct {
 	// nBackfillAttempted is the highest frame that a checkpoint has attempted
 	// to copy back to the database. It is set BEFORE backfilling begins, so
 	// that after a crash during checkpoint, recovery knows which frames may
-	// have been partially written. nBackfillAttempted >= nBackfill always.
+	// have been partially written. A checkpoint, a recovery and a reset keep
+	// nBackfillAttempted >= nBackfill in shared memory; the process-local
+	// copies of the two are refreshed separately and need not agree.
 	// Matches SQLite's WalCkptInfo.nBackfillAttempted (issue 7.7).
 	nBackfillAttempted atomic.Uint32
 
@@ -1666,7 +1668,9 @@ func (wi *walIndex) shmPublishReadMarks(readMarksLocked bool) error {
 // It must NOT be called from concurrent reader goroutines — multiple goroutines
 // calling this concurrently will clobber each other's values, causing stale
 // snapshot reads. Use shmNBackfill/shmReadMark for per-call SHM reads instead.
-// This function is retained for use in tests and single-goroutine contexts only.
+// Outside the tests only a write begin calls it, under the write lock. A PASSIVE
+// checkpoint of this process may run beside it, so the counters it stores can be
+// older than that checkpoint's, which publishes its own values (shmWriteNBackfill).
 // See docs/btree/NOTES.md §20, drift 6.
 func (wi *walIndex) shmReadCkptInfo() {
 	region, err := wi.shm.region(0, false)
@@ -2708,7 +2712,7 @@ func (w *wal) recoverLocked() error {
 		w.cksum2 = lastCommitCksum2
 		w.index.maxFrame.Store(lastCommitFrame)
 		w.index.mxCommitFrame.StorePos(lastCommitFrame, lastCommitDbSize)
-		// SQLite wal.c:1598: nBackfillAttempted = mxFrame after recovery.
+		// SQLite wal.c:1574: nBackfillAttempted = mxFrame after recovery.
 		w.index.nBackfillAttempted.Store(lastCommitFrame)
 	} else {
 		w.nFrame.Store(0)
@@ -3871,9 +3875,9 @@ func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame ui
 //     Matches SQLite wal.c:3239-3249 (memcmp + AtomicLoad re-check).
 //  5. Capture the snapshot minFrame (nBackfill+1) under the validated reader
 //     lock and return it to the caller — the read tx threads this fixed value
-//     into every WAL lookup, matching SQLite's pWal->minFrame (wal.c:3239).
+//     into every WAL lookup, matching SQLite's pWal->minFrame (wal.c:3253).
 //     The slot-0 path returns maxFrame+1 instead (C: readLock==0 short-circuit
-//     in walFindFrame, wal.c:3567).
+//     in walFindFrame, wal.c:3538).
 //
 // DRIFT: reader-slot tie-break selects lowest slot; SQLite selects highest on equal marks See docs/btree/NOTES.md#drift-102-reader-slot-tie-break-selects-lowest-not-highest
 func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame uint32, slot int, err error) {
@@ -3998,7 +4002,7 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 	}
 
 	// Snapshot minFrame, captured under the validated reader lock exactly
-	// like SQLite's pWal->minFrame = nBackfill+1 (wal.c:3239). The read tx
+	// like SQLite's pWal->minFrame = nBackfill+1 (wal.c:3253). The read tx
 	// carries this fixed value for all its WAL lookups.
 	return hdr, mxFrame, nBackfill + 1, bestSlot, nil
 }
@@ -4132,13 +4136,11 @@ func (w *wal) beginWriteWithSnapshot(readSnap WalIndexHdr) (stateChanged bool, e
 		// actually written, producing ghost frame references for peer
 		// readers and the "row count mismatch: got 606/602/320" signatures.
 		w.index.maxFrame.Store(hdr.mxFrame)
-		// Re-sync nBackfill + nBackfillAttempted + aReadMark[] from SHM so
-		// the process-local ckpt snapshot mirrors a peer's RESTART or
-		// checkpoint. Same rationale as adoptSHMState (wal.go:1488) —
-		// without this, walIndex.get's minFrame filter (uses nBackfill)
-		// and any future checkpoint-path reads that consult the local
-		// atomics instead of shmNBackfill()/shmReadCkptInfo() would see
-		// stale pre-reset values.
+		// Refresh the process-local copies of nBackfill, nBackfillAttempted
+		// and aReadMark[], which a peer's checkpoint or restart leaves
+		// behind. No decision of the multi-process mode is taken on them:
+		// the lookups' minFrame, the checkpoints and the restart of the log
+		// read shared memory (liveNBackfill, shmReadMark).
 		w.index.shmReadCkptInfo()
 		// Snapshot the re-synced header so future beginWrite calls can
 		// detect external changes relative to this baseline. With pageMap
