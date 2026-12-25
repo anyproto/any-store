@@ -76,8 +76,8 @@ shadow in-memory structure that can diverge from disk.
   centroids) → score every member → keep the `ef` best → resolve docIDs; results
   stream back distance-ordered (the planner then skips the sort). Centroids stay
   where the last build put them, so deletes leave empty cells; those are passed
-  over. A query short of `$k` documents reads further cells (`docs/vector-search.md`,
-  "Limit, offset, and candidate set size").
+  over. A query short of `$k` documents, or one that filters by `_distance`, reads
+  further cells (`docs/vector-search.md`, "Limit, offset, and candidate set size").
 
 ---
 

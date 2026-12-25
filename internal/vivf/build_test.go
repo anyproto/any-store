@@ -700,20 +700,33 @@ func TestPlaceRejectsWrongLengthRecord(t *testing.T) {
 // TestSearchProbesTieGroup: a vector placed under another tie order — by a
 // sort that ranks equal cells lowest index first, say — is still found at
 // nprobe 1, as the search also probes the cells exactly as near as its
-// farthest probed one.
+// farthest probed one. So is one of two builds that ordered the tie differently:
+// more than one of its cells then holds vectors.
 func TestSearchProbesTieGroup(t *testing.T) {
 	cents := [][]float32{{10}, {0}, {0}, {10}, {10}, {10}, {10}, {10}, {10}, {10}, {10}, {10}, {10}}
 	vecs := make([][]float32, 20)
 	for i := range vecs {
 		vecs[i] = []float32{float32(10 * (i % 2))}
 	}
-	db := openMem(t)
-	serialWrite(t, db, StoreParams{Dim: 1, Assign: 1, NProbe: 1}, cents, seqIDs(20), vecs, lowestFirstCells)
-	for _, q := range [][]float32{{0}, {10}} {
-		got := searchIDs(t, db, q, len(vecs))
-		for i, v := range vecs {
-			if slices.Equal(v, q) {
-				require.True(t, got[string(bid(i))], "query %v misses doc %d", q, i)
+	placed := 0
+	for name, cellsOf := range map[string]func(*StoreIndex, []float32, int) []int{
+		"one order": lowestFirstCells,
+		"two orders": func(ix *StoreIndex, q []float32, n int) []int {
+			placed++
+			if placed%4 < 2 {
+				return lowestFirstCells(ix, q, n)
+			}
+			return mainNearestCells(ix, q, n)
+		},
+	} {
+		db := openMem(t)
+		serialWrite(t, db, StoreParams{Dim: 1, Assign: 1, NProbe: 1}, cents, seqIDs(20), vecs, cellsOf)
+		for _, q := range [][]float32{{0}, {10}} {
+			got := searchIDs(t, db, q, len(vecs))
+			for i, v := range vecs {
+				if slices.Equal(v, q) {
+					require.True(t, got[string(bid(i))], "%s: query %v misses doc %d", name, q, i)
+				}
 			}
 		}
 	}

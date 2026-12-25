@@ -3,6 +3,7 @@ package qplanner
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/anyproto/any-store/v2/anyenc"
@@ -108,14 +109,20 @@ func buildKnnPlan(params *PlanParams) *Plan {
 			// every depth it runs at. It is priced to the depth K survivors take
 			// even where MaxEf stops it before: leaving documents out does not
 			// make it the cheaper plan. Its estimate is what MaxEf lets through.
+			// The estimate is rounded down: its division can leave a hair above a
+			// depth that suffices.
 			searched := ef
-			for depth := ef; depth < need; {
+			for depth := ef; depth < math.Floor(need); {
 				depth = min(depth*knnWiden, max(need, totalDocs))
 				searched += depth
 			}
 			searchCost = searched * perCand
 			consumed = need
-			est = min(k, min(need, max(ef, float64(spec.MaxEf)))*pass)
+			maxEf := max(ef, float64(spec.MaxEf))
+			if params.TotalDocs > 0 {
+				maxEf = min(maxEf, totalDocs)
+			}
+			est = min(k, maxEf*pass)
 		}
 		cands = append(cands, knnCandidate{
 			name: "KnnSearch", cost: searchCost + consumed*(CostDocFetch+CostFilter),

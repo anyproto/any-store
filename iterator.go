@@ -27,9 +27,11 @@ import (
 // it — a sort the planner runs in memory, a $knn probe — yields what it
 // collected: a document inserted since is not visited, one deleted since
 // makes its Doc fail with ErrDocNotFound. The $knn search over the vector
-// index collects its candidates the same way and skips one deleted since:
-// it yields the first k that remain, fewer once they run out. Doc returns
-// the document as Next read it. To mutate every matched document once,
+// index collects its candidates the same way and skips one deleted since,
+// or changed so that the rest of the filter rejects it: it yields the first
+// k that remain, fewer once they run out. Their order and _distance stay
+// those the search found, also when a vector changes. Doc returns the
+// document as Next read it. To mutate every matched document once,
 // collect the ids during iteration and mutate after Close — any-store's
 // own Query.Update/Delete do exactly that internally — or use those verbs
 // directly. Through the same transaction, Drop, DropIndex and

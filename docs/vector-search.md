@@ -281,12 +281,17 @@ So a selective filter costs latency first, and rows only past that bound:
   matches none. With 100,000 documents of 768 dimensions that took 40–70 ms in
   the `IVFSQ` and `Hybrid` modes and 100–200 ms in `BTree`, against 0.1–1.4 ms for
   a query the first search answers. Only a `_distance` threshold ends the search
-  early: every further candidate is farther away.
+  early, at the first candidate past it, though a nearer document can be one the
+  search has not come to. In `IVFSQ` mode it can be in a cell farther away, so with
+  a threshold the search reads on past the `NProbe` cells until it has 4 vectors
+  per candidate. It can still end before the cell of one: where none may be
+  missed, use `BruteForce` mode.
 - The query does not report that it stopped at the bound.
 
-An index on the filter's field is the remedy: when few documents match, the
-planner reads those from it and ranks them by exact distance (`KnnProbeSeek` in
-`Explain`), with no bound and usually in less time.
+An index on the filter's field is the remedy, for a condition that gives a range
+of it (an equality, `$in`, a comparison; not `$exists`): when few documents match,
+the planner reads those from it and ranks them by exact distance (`KnnProbeSeek`
+in `Explain`), with no bound and usually in less time.
 
 An explicit `$ef` is the budget of the query: it considers that many candidates
 and no more. Set it low to bound the latency, or above 10,000 to look further:
@@ -297,7 +302,8 @@ q := coll.Find(`{"embedding":{"$knn":{"$query":[...], "$k":20, "$ef":200}}, "lan
 
 `$ef` also raises recall in the HNSW modes. In `IVFSQ` mode it can do so only
 among the documents in the `NProbe` nearest cells: neither `$ef` nor `$k` adds
-cells to a search that fills `$k`. There `NProbe` is the recall dial.
+cells to a search that fills `$k`, unless it filters by `_distance`. There
+`NProbe` is the recall dial.
 
 How deep the search goes depends on the clause and the documents in the snapshot,
 never on `Limit`/`Offset`/`Sort` or the verb, so every verb denotes the same set —

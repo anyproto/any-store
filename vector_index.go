@@ -812,9 +812,18 @@ func (q *collQuery) detectKnnQuery(s *collSchema) (*qplanner.VectorQuerySpec, qu
 		// ~2.2 cost units per ef candidate measured on the vector_restrict
 		// benchmark (cell scans, amortized).
 		spec.SearchCostPerCand = 2.5
+		// The NProbe nearest cells hold vectors far from the query, and other
+		// cells nearer ones: a filter on the distance takes a wide search. In one
+		// of the caller's own type only its bounds tell, which VectorIter ends the
+		// search on as well.
+		byDistance := filterRefsField(residual, qplanner.DistanceField)
+		if hasResidual && !byDistance {
+			bounds, _ := query.TightIndexBounds(residual, qplanner.DistanceField)
+			byDistance = len(bounds) > 0
+		}
 		spec.Search = func(tx *btree.ReadTx, qv []float32, ef int, wide bool) ([]qplanner.VectorCandidate, bool, error) {
 			atLeast := 0
-			if wide {
+			if wide || byDistance {
 				atLeast = ef * vectorWideScan
 			}
 			cands, more, err := captured.ivf.SearchWide(tx, qv, ef, atLeast)
@@ -1421,12 +1430,15 @@ const vectorEfCap = 4096
 // when fewer than $k documents pass its filter; a $k past a tenth of it takes
 // vectorOverFetch per document instead (knnMaxEf). Each candidate costs a search
 // step and a document read in every ANN mode, so a count of them bounds the
-// query's latency whatever the collection's size.
+// query's latency whatever the collection's size. (An IVF search also reads its
+// NProbe cells each time, which hold ever more vectors in a collection that grows
+// without a rebuild of the index.)
 const vectorWidenCap = 10000
 
 // vectorWideScan is how many vectors a widened IVF search reads per candidate it
-// keeps. Scoring a stored vector costs a fraction of reading its document, so
-// the search picks its candidates from more cells than would just hold them.
+// keeps, and one under a filter on _distance from the start. Scoring a stored
+// vector costs a fraction of reading its document, so the search picks its
+// candidates from more cells than would just hold them.
 const vectorWideScan = 4
 
 // CompactVectorIndex rebuilds the named vector index from its live vectors,

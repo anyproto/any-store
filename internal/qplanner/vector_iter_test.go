@@ -3,6 +3,7 @@ package qplanner
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 
@@ -342,6 +343,88 @@ func TestVectorIter_WidenedRowDocs(t *testing.T) {
 	}
 }
 
+// countOk counts the documents the filter it wraps runs on.
+type countOk struct {
+	query.Filter
+	n int
+}
+
+func (f *countOk) Ok(v *anyenc.Value, buf *syncpool.DocBuffer) bool {
+	f.n++
+	return f.Filter.Ok(v, buf)
+}
+
+// listSearch returns the lists in turn, each search the documents of one, as far
+// from the query as their number says. It records the depth of every search.
+func listSearch(idOf func(int) []byte, depths *[]int, lists ...[]int) VectorSearchFunc {
+	return func(_ *btree.ReadTx, _ []float32, ef int, _ bool) (out []VectorCandidate, more bool, err error) {
+		for _, i := range lists[len(*depths)] {
+			out = append(out, VectorCandidate{DocId: idOf(i), Distance: float32(i)})
+		}
+		*depths = append(*depths, ef)
+		return out[:min(len(out), ef)], true, nil
+	}
+}
+
+// MaxEf bounds the candidates all searches together judge, the nearest first and
+// each once: a wider search need not return those of the one before, and a still
+// wider one can return them again.
+func TestVectorIter_WidenBudget(t *testing.T) {
+	rtx, ns, idOf := vectorTestDB(t, 300)
+	buf := syncpool.NewSyncPool(0).GetDocBuf()
+	far, near := []int{200, 201, 202}, seq(0, 10)
+	for _, tc := range []struct {
+		name          string
+		lists         [][]int
+		filter        string
+		k, maxEf      int
+		judged        int
+		depths, wants []int
+	}{
+		{"nothing passes", [][]int{far, near}, `{"id":-1}`, 3, 10, 10, []int{10, 10}, nil},
+		{"found before and after", [][]int{far, near}, `{"id":{"$in":[5,6,7,200]}}`, 3, 10, 10, []int{10, 10}, []int{5, 6, 200}},
+		{"past the budget", [][]int{far, near}, `{"id":{"$in":[8,202]}}`, 3, 10, 10, []int{10, 10}, []int{202}},
+		{"found again", [][]int{{0, 201, 202}, near}, `{"id":{"$in":[7,8]}}`, 3, 10, 10, []int{10, 10}, []int{7}},
+		{"k in the budget", [][]int{far, near}, `{"id":{"$in":[3,4,5]}}`, 3, 10, 9, []int{10, 10}, []int{3, 4, 5}},
+		{"found again by the third search", [][]int{{10}, {2, 3, 4, 5}, {2, 3, 4, 5, 10, 12}},
+			`{"id":12}`, 1, 6, 6, []int{6, 4, 6}, []int{12}},
+		{"missed by the second search", [][]int{{5}, {2, 3, 6, 7}, {2, 3, 5, 6, 7, 12}},
+			`{"id":12}`, 1, 6, 6, []int{6, 4, 6}, []int{12}},
+		{"no search past the budget", [][]int{{100, 101}, seq(0, 8), near}, `{"id":9}`, 1, 10, 10, []int{10, 8}, nil},
+	} {
+		f := &countOk{Filter: query.MustParseCondition(tc.filter)}
+		var depths []int
+		plan := BuildPlan(&PlanParams{Tx: rtx, DataNs: ns, Buf: buf, Filter: f, Vector: &VectorQuerySpec{
+			Query: []float32{1}, K: tc.k, Ef: tc.maxEf, MaxEf: tc.maxEf, IndexName: "emb", TotallyOrdered: true,
+			Search: listSearch(idOf, &depths, tc.lists...)}})
+		assert.Equal(t, tc.wants, planIds(t, plan), tc.name)
+		assert.Equal(t, tc.judged, f.n, tc.name)
+		assert.Equal(t, tc.depths, depths, tc.name)
+	}
+}
+
+// A candidate found again is known by its id: a distance past the range of
+// float32 can be NaN, which the backends do not order as the merge does.
+func TestVectorIter_WidenedNaN(t *testing.T) {
+	rtx, ns, idOf := vectorTestDB(t, 3)
+	nan := float32(math.NaN())
+	lists := [][]VectorCandidate{
+		{{DocId: idOf(2), Distance: nan}},
+		{{DocId: idOf(1), Distance: 5}, {DocId: idOf(2), Distance: nan}},
+	}
+	for _, filter := range []query.Filter{nil, query.MustParseCondition(`{"id":{"$gt":0}}`)} {
+		searches := 0
+		plan := BuildPlan(&PlanParams{Tx: rtx, DataNs: ns, Buf: syncpool.NewSyncPool(0).GetDocBuf(), Filter: filter,
+			Vector: &VectorQuerySpec{Query: []float32{1}, K: 3, Ef: 3, MaxEf: 3, IndexName: "emb", TotallyOrdered: true,
+				Search: func(*btree.ReadTx, []float32, int, bool) ([]VectorCandidate, bool, error) {
+					searches++
+					return slices.Clone(lists[searches-1]), searches == 1, nil
+				}}})
+		assert.ElementsMatch(t, []int{1, 2}, planIds(t, plan), "filter %v", filter)
+		assert.Equal(t, 2, searches)
+	}
+}
+
 // A selected document deleted before its turn is replaced by the next that
 // passes, and none is yielded twice: the last one selected was found by both
 // searches.
@@ -372,6 +455,79 @@ func TestVectorIter_WidenedDeletedSince(t *testing.T) {
 	assert.Equal(t, []int{7, 28}, w.depths)
 }
 
+// A row deleted, or changed so that it no longer passes, before its turn is
+// replaced by the nearest found that does, by whichever search, within MaxEf.
+func TestVectorIter_WidenedChangedSince(t *testing.T) {
+	near := []int{0, 3, 6, 9, 12, 15, 30, 33}
+	for _, tc := range []struct {
+		name     string
+		lists    [][]int
+		k, maxEf int
+		filter   string
+		wants    []int // 3 is deleted and 6 changed once 0 is read
+	}{
+		{"by the last search", [][]int{{30, 33}, near}, 3, 1000, `{"p":0}`, []int{0, 9, 12}},
+		{"by both", [][]int{{9, 33}, near}, 3, 1000, `{"p":0}`, []int{0, 9, 12}},
+		{"by an earlier one", [][]int{{30, 33}, near[:3]}, 3, 1000, `{"p":0}`, []int{0, 30, 33}},
+		{"past the budget", [][]int{{30, 33}, near}, 3, 6, `{"p":0}`, []int{0, 9, 30}},
+		{"judged before the budget ran low", [][]int{{9, 12}, near[:6]}, 3, 6, `{"p":0}`, []int{0, 9, 12}},
+		{"one rejected before", [][]int{{9, 33}, near}, 3, 7, `{"p":0,"id":{"$ne":9}}`, []int{0, 12, 15}},
+		{"without a filter", [][]int{{30, 33}, near[:3]}, 3, 3, ``, []int{0, 6, 30}},
+	} {
+		db, err := btree.Open(":memory:", btree.Options{InMemory: true})
+		require.NoError(t, err)
+		defer db.Close()
+		wtx, err := db.BeginWrite()
+		require.NoError(t, err)
+		defer func() { _ = wtx.Rollback() }()
+		ns, err := wtx.CreateNamespace("data")
+		require.NoError(t, err)
+		idOf := func(i int) []byte { return anyenc.AppendAnyValue(nil, i) }
+		for i := range 40 {
+			doc := anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"p":%d}`, i, i%3))
+			require.NoError(t, wtx.Put(ns, idOf(i), doc.MarshalTo(nil)))
+		}
+		var depths []int
+		params := &PlanParams{Tx: &wtx.ReadTx, DataNs: ns, Buf: syncpool.NewSyncPool(0).GetDocBuf(),
+			Vector: &VectorQuerySpec{Query: []float32{1}, K: tc.k, Ef: 3, MaxEf: tc.maxEf, IndexName: "emb",
+				TotallyOrdered: true, NeedDistances: true, Search: listSearch(idOf, &depths, tc.lists...)}}
+		if tc.filter != "" {
+			params.Filter = query.MustParseCondition(tc.filter)
+		}
+		plan := BuildPlan(params)
+		_, docId, _, err := plan.Root.Next()
+		require.NoError(t, err)
+		require.Equal(t, idOf(0), docId)
+		require.NoError(t, wtx.Delete(ns, idOf(3)))
+		require.NoError(t, wtx.Put(ns, idOf(6), anyenc.MustParseJson(`{"id":6,"p":1}`).MarshalTo(nil)))
+		assert.Equal(t, tc.wants, append([]int{0}, planIds(t, plan)...), tc.name)
+	}
+}
+
+// The selected documents are read again as they are yielded: the cancel ends
+// that too.
+func TestVectorIter_WidenedReadCancelled(t *testing.T) {
+	const n = 3 * knnCtxCheckEvery
+	rtx, ns, idOf := vectorTestDB(t, n)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	spec := (&widenSearch{n: n}).spec(idOf, n, 4, 2*n)
+	spec.NeedDistances = true
+	plan := BuildPlan(&PlanParams{Ctx: ctx, Tx: rtx, DataNs: ns, Buf: syncpool.NewSyncPool(0).GetDocBuf(),
+		Filter: query.MustParseCondition(`{"id":{"$gte":0}}`), Vector: spec})
+	defer plan.Close()
+	_, docId, _, err := plan.Root.Next()
+	require.NoError(t, err)
+	require.NotNil(t, docId)
+	cancel()
+	rows := 1
+	for ; err == nil && docId != nil; rows++ {
+		_, docId, _, err = plan.Root.Next()
+	}
+	require.ErrorIs(t, err, context.Canceled)
+	assert.LessOrEqual(t, rows, knnCtxCheckEvery+1)
+}
+
 func TestVectorIter_WidenCancelled(t *testing.T) {
 	rtx, ns, idOf := vectorTestDB(t, 300)
 	buf := syncpool.NewSyncPool(0).GetDocBuf()
@@ -392,5 +548,7 @@ func TestVectorIter_String(t *testing.T) {
 	assert.Equal(t, "KnnSearch(k=10,ef=100)", it.String())
 	assert.Equal(t, "KnnSearch(k=10,ef=100)", fmt.Sprintf("%s", it))
 	it.Spec.MaxEf = 1000
-	assert.Equal(t, "KnnSearch(k=10,ef=100..1000)", it.String())
+	assert.Equal(t, "KnnSearch(k=10,ef=100)", it.String(), "nothing to widen for")
+	it.Filter = query.MustParseCondition(`{"a":1}`)
+	assert.Equal(t, "KnnSearch(k=10,ef=100..1000) -> Filter", it.String())
 }

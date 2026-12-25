@@ -2495,7 +2495,7 @@ func TestVectorIndex_IVFNProbeSurvivesReopen(t *testing.T) {
 	// 32-bit int.
 	exp, err := coll.Find(fmt.Sprintf(`{"v":%s}`, vknnJSON(vecs[17], 5, 0))).Explain(ctx)
 	require.NoError(t, err)
-	assert.Contains(t, exp.Sql, "KnnSearch(k=5,ef=4096..10000)", exp.Sql)
+	assert.Contains(t, exp.Sql, "KnnSearch(k=5,ef=4096)", exp.Sql)
 }
 
 // knnWidenColl holds n random vectors, "g" splitting them into groups of a
@@ -2682,6 +2682,79 @@ func TestKnn_IVFEmptyCells(t *testing.T) {
 	}
 }
 
+// The cells a first IVF search reads can hold a candidate past a _distance
+// threshold while a nearer one that meets it is in a cell not read: the search
+// goes on for it.
+func TestKnn_IVFDistanceThreshold(t *testing.T) {
+	const n = 3000
+	coll, qv, _ := knnWidenColl(t, n, anystore.VectorParams{Mode: anystore.VectorModeIVFSQ, NProbe: 2})
+	dists := func(cond string) (out []float64) {
+		iter, err := coll.Find(cond).Iter(ctx)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, iter.Close()) }()
+		for iter.Next() {
+			out = append(out, float64(iter.Distance()))
+		}
+		require.NoError(t, iter.Err())
+		return out
+	}
+	all := dists(fmt.Sprintf(`{"v":%s}`, vknnJSON(qv, n, 0)))
+	require.Len(t, all, n)
+	for _, tc := range []struct{ match, k, ef int }{{5, 10, 0}, {50, 100, 0}, {400, 500, 0}, {50, 100, 200}, {400, 500, 500}} {
+		cond := fmt.Sprintf(`{"v":%s,"_distance":{"$lt":%v}}`, vknnJSON(qv, tc.k, tc.ef), all[tc.match])
+		got := dists(cond)
+		assert.GreaterOrEqual(t, len(got), tc.match*9/10, "%+v", tc)
+		assert.LessOrEqual(t, len(got), tc.match, "%+v", tc)
+		count, err := coll.Find(cond).Count(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, len(got), count, "%+v", tc)
+	}
+}
+
+// The nearest cell holds only the farther document. A filter on the distance
+// reads the next one too, however it is spelled and in a filter of the caller's
+// own type; another filter does not.
+func TestKnn_IVFDistanceThresholdOtherCell(t *testing.T) {
+	coll, err := newFixture(t).CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"v":[0]}`), anyenc.MustParseJson(`{"id":2,"v":[10]}`)))
+	require.NoError(t, coll.CreateIndex(ctx, anystore.IndexInfo{Name: "emb", Kind: anystore.IndexKindVector, Vector: &anystore.VectorParams{
+		Field: "v", Dim: 1, Metric: anystore.VectorL2, Mode: anystore.VectorModeIVFSQ, NList: 2, NProbe: 1, CompactRatio: 1e9}}))
+	require.NoError(t, coll.UpdateOne(ctx, anyenc.MustParseJson(`{"id":2,"v":[9]}`)))
+	near := query.MustParseCondition(`{"_distance":{"$lt":4.5}}`)
+	for _, ef := range []int{0, 1} {
+		knn := query.MustParseCondition(fmt.Sprintf(`{"v":%s}`, vknnJSON([]float32{4.75}, 1, ef)))
+		assert.Equal(t, []int{1}, knnIds(t, ctx, coll.Find(knn)), "ef %d", ef)
+		for _, tc := range []struct {
+			filter query.Filter
+			want   int
+		}{
+			{near, 2},
+			{ownCond{near}, 2},
+			{query.MustParseCondition(`{"_distance":{"$not":{"$gte":4.5}}}`), 2},
+			{query.MustParseCondition(`{"$nor":[{"_distance":{"$gte":4.5}}]}`), 2},
+			{query.MustParseCondition(`{"_distance":{"$ne":0}}`), 2},
+			{query.MustParseCondition(`{"id":{"$gt":0}}`), 1},
+			{ownCond{query.MustParseCondition(`{"id":{"$gt":0}}`)}, 1},
+		} {
+			assert.Equal(t, []int{tc.want}, knnIds(t, ctx, coll.Find(query.And{knn, tc.filter})), "ef %d: %s", ef, tc.filter)
+		}
+	}
+}
+
+// Distances past the range of float32: a search that goes on for $k documents
+// has each once.
+func TestKnn_IVFHugeVectors(t *testing.T) {
+	coll, err := newFixture(t).CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1,"v":[3e18]}`), anyenc.MustParseJson(`{"id":2,"v":[2e19]}`)))
+	require.NoError(t, coll.CreateIndex(ctx, anystore.IndexInfo{Name: "emb", Kind: anystore.IndexKindVector, Vector: &anystore.VectorParams{
+		Field: "v", Dim: 1, Metric: anystore.VectorL2, Mode: anystore.VectorModeIVFSQ, NList: 2, NProbe: 1}}))
+	res, err := coll.Find(`{"v":{"$knn":{"$query":[1.8e19],"$k":2}}}`).Delete(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.Modified)
+}
+
 // An explicit $ef is the most candidates the query considers: it comes back with
 // the ones that pass. Explain shows the bound, wider than the first search
 // without one.
@@ -2721,7 +2794,7 @@ func TestKnn_SelectiveFilterTakesIndex(t *testing.T) {
 		cond := fmt.Sprintf(`{"v":%s,"g":{"$lt":%d}}`, vknnJSON(qv, 10, 0), tc.below)
 		exp, err := coll.Find(cond).Explain(ctx)
 		require.NoError(t, err)
-		assert.Contains(t, exp.Plan, tc.plan, "%d%%: %s", tc.below, exp.Plan)
+		assert.True(t, strings.HasPrefix(exp.Plan, "Plan: "+tc.plan), "%d%%: %s", tc.below, exp.Plan)
 		ids := knnIds(t, ctx, coll.Find(cond))
 		if tc.plan == "KnnSearch" {
 			assert.Len(t, ids, 10)

@@ -75,9 +75,10 @@ type StoreIndex struct {
 	coarse []float32 // nlist·dim
 
 	searchers sync.Pool // *searcher — reusable per-query scratch (alloc-free search)
-	// wide is the scratch of widened searches (SearchWide), whose tables grow
-	// with the vectors they read: collecting a table costs its size, which an
-	// ordinary search handed one would pay on every query.
+	// wide is the scratch of the searches told to read wideScratch vectors or more
+	// (SearchWide), whose tables grow with the vectors they read: collecting a
+	// table costs its size, which an ordinary search handed one would pay on every
+	// query.
 	wide sync.Pool
 }
 
@@ -146,6 +147,10 @@ func (ix *StoreIndex) nearestCellsInto(q []float32, n int, scratch *[]cellDist, 
 	*scratch = cd
 	return out
 }
+
+// wideScratch is how many vectors a search is told to read for it to take its
+// scratch from StoreIndex.wide: with fewer it grows no larger than others do.
+const wideScratch = 4096
 
 // maxTieProbes bounds the cells a search adds for a tie (tiedCells), so a query
 // against many duplicated centroids stays a bounded number of cell seeks.
@@ -758,7 +763,7 @@ func (ix *StoreIndex) SearchWide(rtx *btree.ReadTx, q []float32, ef, atLeast int
 		ef = 1
 	}
 	pool := &ix.searchers
-	if atLeast > 0 {
+	if atLeast >= wideScratch {
 		pool = &ix.wide
 	}
 	s := getSearcher(pool)
