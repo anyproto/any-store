@@ -1571,12 +1571,20 @@ func (q *collQuery) buildCBOIndexesInto(buf []qplanner.CBOIndex, br *qplanner.Bo
 // is the per-index memoized proof.
 func (q *collQuery) gateCandidate(cboIdx qplanner.CBOIndex, idx *index, br *qplanner.BoundsResult, lookup qplanner.BoundsLookup, sortFields []query.SortField, countOnly bool, totalDocs, maxFields int, scalarProven func() bool) qplanner.CBOIndex {
 	if br.TightDiffers(idx.cboInfo.FieldNames) {
+		rate := false
 		if scalarProven() {
 			cboIdx = q.buildCBOIndex(idx, br, sortFields, br.LookupTight, maxFields)
 			lookup = br.LookupTight
-		} else if !qplanner.FanOut(cboIdx.Sketch, totalDocs) {
-			// Estimation-only tight bounds; seeks keep the wide Bounds.
-			cboIdx.EstBounds, _ = qplanner.ComputeIndexBoundsFrom(idx.cboInfo, br.LookupTight, maxFields)
+			rate = cboIdx.BoundFields > 1
+		} else {
+			// The entries of a sparse index do not tell.
+			rate = !idx.cboInfo.Sparse && !qplanner.FanOut(cboIdx.Sketch, totalDocs)
+		}
+		if rate {
+			// Estimation-only tight bounds; seeks keep the wide Bounds. They
+			// rate the first field: one behind it can hold arrays, which the
+			// entries of the first do not show.
+			cboIdx.EstBounds, _ = qplanner.ComputeIndexBoundsFrom(idx.cboInfo, br.LookupTight, 1)
 		}
 	}
 	// A covering Count on a compound index needs the proof to keep

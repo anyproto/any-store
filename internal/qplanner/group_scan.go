@@ -75,10 +75,28 @@ func (p *PlanParams) groupProven(idx *CBOIndex) bool {
 	st := p.groupStat(idx)
 	if !st.proofRead {
 		st.proofRead = true
-		st.proven = boundsMeet(idx, p.Filter) &&
+		st.proven = boundsMeet(p, idx) &&
 			(idx.ScalarProven || (p.ScalarProof != nil && p.ScalarProof(idx.Info)))
 	}
 	return st.proven
+}
+
+// fieldApart reports whether no value satisfies all the predicates the filter
+// holds on the field. The bounds of the query know it, for a field of an index:
+// a long list is not intersected again for each of them.
+func (p *PlanParams) fieldApart(field string) bool {
+	if p.FieldBounds != nil {
+		for i := range p.FieldBounds.Fields {
+			if fb := &p.FieldBounds.Fields[i]; fb.Field == field {
+				return fb.Apart
+			}
+		}
+	}
+	if countFilterFieldPreds(p.Filter, field) < 2 {
+		return false
+	}
+	_, empty := query.TightIndexBounds(p.Filter, field)
+	return empty
 }
 
 // boundsMeet reports whether the predicates the filter holds on each bound
@@ -86,12 +104,10 @@ func (p *PlanParams) groupProven(idx *CBOIndex) bool {
 // intersection of their bounds, which a proven index is seeked with. An
 // empty one seeks nothing: the bounds are then one predicate's, the others
 // are a residual, and the entries the scan reads are not the filter's rows.
-func boundsMeet(idx *CBOIndex, filter query.Filter) bool {
+func boundsMeet(p *PlanParams, idx *CBOIndex) bool {
 	for _, field := range idx.Info.FieldNames[:min(idx.BoundFields, len(idx.Info.FieldNames))] {
-		if countFilterFieldPreds(filter, field) > 1 {
-			if _, empty := query.TightIndexBounds(filter, field); empty {
-				return false
-			}
+		if p.fieldApart(field) {
+			return false
 		}
 	}
 	return true
@@ -115,12 +131,10 @@ func GroupSortable(limit int, sorter query.Sort, filter query.Filter, idBounds q
 //   - each sort field of the run reads the document along the path of the
 //     index field it was matched to by name;
 //   - the candidate is the index's first, not its ordered second one;
-//   - its bounds are no lookup of points. Several points are rated by the
-//     first of them (selectivityForIndex), and a scan priced by where its
-//     limit's group ends would be priced over a range that small; a cover
-//     lookup yields them in bound order. One point that pins every grouping
-//     field leaves one group, and so do bounds that reach a field behind
-//     them: its sort is the whole sort;
+//   - its bounds are no lookup of points. A cover lookup yields several in
+//     bound order, and the others keep the plan that sorts them whole. One
+//     point that pins every grouping field leaves one group, and so do bounds
+//     that reach a field behind them: its sort is the whole sort;
 //   - its bounds are one range or two (the pieces of a $ne, a range under
 //     each of two $in values): a scan of more pays a seek for each, which
 //     the plan does not charge;
@@ -218,7 +232,14 @@ func boundedValue(f query.Filter, field string) bool {
 		return boundedValue(*ft, field)
 	case query.All, *query.All:
 		return true
-	case *query.Comp, query.In, *query.In, query.TypeFilter, *query.TypeFilter, query.Regexp, *query.Regexp:
+	case query.In:
+		return ft.HasBounds()
+	case *query.In:
+		return ft.HasBounds()
+	case *query.Comp:
+		// An equality has bounds, and long disjunctions are made of them.
+		return ft.CompOp == query.CompOpEq || len(ft.IndexBounds(field, nil)) > 0
+	case query.TypeFilter, *query.TypeFilter, query.Regexp, *query.Regexp:
 		return len(f.IndexBounds(field, nil)) > 0
 	}
 	return false

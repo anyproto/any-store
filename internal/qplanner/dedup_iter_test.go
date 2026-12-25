@@ -207,6 +207,41 @@ func TestCanonicalKeyDedupIter_RangeBounds(t *testing.T) {
 	assert.Equal(t, []string{"p1"}, got, "range bounds: emit only at canonical 'a'")
 }
 
+// The elected element can lie in any of the bounds, not in the first alone.
+func TestCanonicalKeyDedupIter_LaterBounds(t *testing.T) {
+	a := &anyenc.Arena{}
+	var bs query.Bounds
+	for _, v := range []string{"a", "b", "c", "d"} {
+		key := a.NewString(v).MarshalTo(nil)
+		bs = append(bs, query.Bound{Start: key, End: key, StartInclude: true, EndInclude: true})
+	}
+	arr := a.NewArray()
+	for i, v := range []string{"x", "d", "c"} {
+		arr.SetArrayItem(i, a.NewString(v))
+	}
+	doc := a.NewObject()
+	doc.Set("id", a.NewString("p1"))
+	doc.Set("tags", arr)
+	for _, reverse := range []bool{false, true} {
+		plan := &Plan{}
+		hits := []fakeHit{
+			{key: encodeKey(a.NewString("c"), "p1"), docId: []byte("p1"), doc: doc},
+			{key: encodeKey(a.NewString("d"), "p1"), docId: []byte("p1"), doc: doc},
+		}
+		if reverse {
+			slices.Reverse(hits)
+		}
+		it := &CanonicalKeyDedupIter{Source: &fakeIter{plan: plan, hits: hits}, Plan: plan, Bounds: scanPad(bs), FieldPath: []string{"tags"}, Reverse: reverse}
+		key, docId, _, err := it.Next()
+		require.NoError(t, err)
+		assert.Equal(t, hits[0].key, key, "reverse %t", reverse)
+		assert.Equal(t, "p1", string(docId), "reverse %t", reverse)
+		_, docId, _, err = it.Next()
+		require.NoError(t, err)
+		assert.Nil(t, docId, "reverse %t", reverse)
+	}
+}
+
 func TestCanonicalKeyDedupIter_NoBounds(t *testing.T) {
 	// A pure Sort("tags") with no filter produces an IndexScan with empty
 	// bounds. Every array element qualifies; canonical = min of the whole array.
