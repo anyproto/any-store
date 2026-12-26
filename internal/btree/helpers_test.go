@@ -1,7 +1,9 @@
 package btree
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -204,7 +206,148 @@ func requireNoPins(t testing.TB, p *pager) {
 	}
 }
 
+// treeShape lists the pages of a tree in path order, as SQLite's dbstat does:
+// page number, depth, kind, cell count, free bytes. The chains of a leaf come
+// after it.
+func treeShape(t testing.TB, bt *btree, pgno uint32, depth int, out []string) []string {
+	pg, err := bt.getPage(pgno)
+	require.NoError(t, err)
+	n := int(pg.header.cellCount)
+	off, err := pg.contentAreaOffset(bt.usablePageSize())
+	require.NoError(t, err)
+	kind := "leaf"
+	var children []uint32
+	var chains []string
+	if pg.header.isInterior() {
+		kind = "internal"
+		for i := range n + 1 {
+			c, err := pg.childAt(i)
+			require.NoError(t, err)
+			children = append(children, c)
+		}
+	} else {
+		perPage := bt.usablePageSize() - 4
+		for i := range n {
+			cell := pg.data[pg.getCellOffset(i):]
+			c, _, err := parseLeafCellWithSize(cell, 0, bt.leafLimits())
+			require.NoError(t, err)
+			key, k := getVarint(cell)
+			val, _ := getVarint(cell[k:])
+			left := int(key+val) - len(c.key) - len(c.value)
+			for next := c.overflowPg; next != 0; left -= perPage {
+				chains = append(chains, fmt.Sprintf("p%d %d overflow 0 %d", next, depth, max(perPage-left, 0)))
+				ovfl, err := bt.getPage(next)
+				require.NoError(t, err)
+				next = binary.BigEndian.Uint32(ovfl.data)
+				bt.pager.releasePage(ovfl)
+			}
+		}
+	}
+	free := off - pg.cellPointerOffset() - 2*n + int(pg.header.fragBytes)
+	out = append(out, fmt.Sprintf("p%d %d %s %d %d", pgno, depth, kind, n, free))
+	out = append(out, chains...)
+	bt.pager.releasePage(pg)
+	for _, c := range children {
+		out = treeShape(t, bt, c, depth+1, out)
+	}
+	return out
+}
+
 // writerBtree is the namespace's tree as the write transaction sees it.
 func writerBtree(tx *WriteTx, ns *Namespace) *btree {
 	return &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
+}
+
+// collectInteriorCells reads the cells of an interior page with their whole
+// keys and frees the keys' chains: rebuildInteriorPage writes new ones.
+func (bt *btree) collectInteriorCells(pg *page) ([]cellData, error) {
+	usable := bt.usablePageSize()
+	cells := make([]cellData, pg.header.cellCount)
+	for i := range cells {
+		off := int(pg.getCellOffset(i))
+		c, _, err := parseInteriorCell(pg.data, off, usable)
+		if err != nil {
+			return nil, err
+		}
+		key, _, err := bt.interiorCellFullKey(pg.data, off, usable)
+		if err != nil {
+			return nil, err
+		}
+		if c.overflowPg != 0 {
+			if err := bt.pager.freeOverflowChain(c.overflowPg); err != nil {
+				return nil, err
+			}
+		}
+		cells[i] = cellData{leftChild: c.leftChild, key: bytes.Clone(key)}
+	}
+	return cells, nil
+}
+
+// rebuildInteriorPage rewrites an interior page from cells and a right child.
+// Keys that exceed maxLocal are written with overflow chains.
+func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint32) error {
+	if hook := rebuildPageFaultHook.Load(); hook != nil {
+		if err := (*hook)(pg); err != nil {
+			return err
+		}
+	}
+	pageUsable := bt.usablePageSize()
+	hdrOff := 0
+	if pg.pgno == 1 {
+		hdrOff = dbHeaderSize
+	}
+
+	if pg.pgno == 1 {
+		clear(pg.data[dbHeaderSize:])
+	} else {
+		clear(pg.data)
+	}
+
+	pg.header.pageType = pageTypeIntIdx
+	pg.header.cellCount = uint16(len(cells))
+	pg.header.firstFreeBlk = 0
+	pg.header.fragBytes = 0
+	pg.header.rightChild = rightChild
+
+	maxLocal := maxLocalPayload(pageUsable)
+	contentOff := pageUsable
+	for i, c := range cells {
+		// pCellptr after writing this cell's pointer (C: pCellptr += 2).
+		ptrOff := hdrOff + pg.header.headerSize() + i*2
+		keyLen := len(c.key)
+		if keyLen > maxLocal {
+			localSize := interiorLocalPayloadSize(keyLen, pageUsable)
+			overflowData := c.key[localSize:]
+			overflowPgno, err := bt.pager.writeOverflowChain(overflowData)
+			if err != nil {
+				return err
+			}
+			size := 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
+			// Mirror C btree.c:7675: reject if content area would collide
+			// with the cell-pointer array (pData < pCellptr). Check before
+			// writing so we never emit content we cannot fit.
+			if contentOff-size < ptrOff+2 {
+				return ErrCorrupt
+			}
+			contentOff -= size
+			writeInteriorCellOverflow(pg.data[contentOff:], c.leftChild, keyLen, c.key[:localSize], overflowPgno)
+		} else {
+			size := interiorCellSize(c.key)
+			if contentOff-size < ptrOff+2 {
+				return ErrCorrupt
+			}
+			contentOff -= size
+			writeInteriorCell(pg.data[contentOff:], c.leftChild, c.key)
+		}
+		binary.BigEndian.PutUint16(pg.data[ptrOff:], uint16(contentOff))
+	}
+
+	if contentOff < pageUsable {
+		pg.header.cellContentOff = uint16(contentOff)
+	} else {
+		pg.header.cellContentOff = uint16(pageUsable)
+	}
+
+	pg.header.serialize(pg.data[hdrOff:])
+	return nil
 }

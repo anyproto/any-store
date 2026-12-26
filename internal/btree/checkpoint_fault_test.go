@@ -849,7 +849,7 @@ func TestCheckpointBackfill_CrashAfterPartialCheckpoint(t *testing.T) {
 		db.pager.wal.index.maxFrame.Load())
 
 	// Phase 2: Write MORE data — creates new WAL frames
-	writeDocuments(t, db, "data", 30, 30)
+	writeDocuments(t, db, "data", 30, 60)
 
 	t.Logf("After more writes: nBackfill=%d maxFrame=%d nFrame=%d",
 		db.pager.wal.index.nBackfill.Load(),
@@ -891,7 +891,7 @@ func TestCheckpointBackfill_CrashAfterPartialCheckpoint(t *testing.T) {
 		db2.pager.wal.index.nBackfill.Load(),
 		db2.pager.wal.index.maxFrame.Load())
 
-	verifyDocuments(t, db2, "data", 60)
+	verifyDocuments(t, db2, "data", 90)
 }
 
 // TestCheckpointBackfill_CrashDuringFdatasync simulates a crash DURING a

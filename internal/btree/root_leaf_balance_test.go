@@ -233,6 +233,40 @@ func TestRootLeaf_Page1ChildDoesNotFitBack(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
+// Page 1 takes over its last child when the child's cells fill page 1 to the
+// last byte, and not when they need a byte more (btree.c:8942).
+func TestRootLeaf_Page1ChildFitsExactly(t *testing.T) {
+	for last, leaf := range map[int]bool{60: true, 61: false} { // a cell and its pointer take 8 bytes more
+		t.Run(fmt.Sprint(last), func(t *testing.T) {
+			db := tempDBWithPageSize(t, 512)
+			names := append(longNames(8, 76), "z"+strings.Repeat("n", last-1))
+			createNamespaces(t, db, names...)
+			root := pageHeaderOf(t, db, 1)
+			require.EqualValues(t, 1, root.cellCount)
+			second := int(pageHeaderOf(t, db, root.rightChild).cellCount)
+			first := len(names) - second
+
+			// Leave one cell on the first leaf and four, with the last one, on the
+			// second.
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			for _, name := range append(names[first:first+second-4:first+second-4], names[:first-1]...) {
+				require.NoError(t, tx.DeleteNamespace(name))
+			}
+			require.NoError(t, tx.Commit())
+
+			root = pageHeaderOf(t, db, 1)
+			require.Equal(t, leaf, root.isLeaf())
+			if leaf {
+				require.EqualValues(t, dbHeaderSize+8+2*5, root.cellContentOff)
+			} else {
+				require.Zero(t, root.cellCount)
+			}
+			require.NoError(t, db.IntegrityCheck())
+		})
+	}
+}
+
 // An update that grows a cell past its page, on a leaf that has siblings, is
 // balanced with them rather than split in two.
 func TestUpdateLeafCell_GrowOnNonRootLeafBalances(t *testing.T) {
@@ -307,11 +341,12 @@ func TestUpdateLeafCell_FragmentLimit(t *testing.T) {
 func TestRootLeafPaths_RebuildFailureRollsBack(t *testing.T) {
 	errInjected := errors.New("injected rebuild failure")
 	for _, tc := range []struct {
-		name string
-		key  uint32 // 29 is new, 14 exists
+		name     string
+		key      uint32 // 29 is new, 14 exists
+		rebuilds int
 	}{
-		{name: "insert into a full root leaf", key: 29},
-		{name: "update that grows a cell", key: 14},
+		{name: "insert into a full root leaf", key: 29, rebuilds: 1}, // the new sibling, balance_quick
+		{name: "update that grows a cell", key: 14, rebuilds: 3},     // the old leaf without the cell, then both siblings
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given: a root leaf of 28 cells that a 200-byte value overflows
@@ -355,7 +390,7 @@ func TestRootLeafPaths_RebuildFailureRollsBack(t *testing.T) {
 				hdr := pageHeaderOf(t, db, ns.rootPage)
 				require.True(t, hdr.isLeaf(), "after failing rebuild %d", nth)
 			}
-			require.GreaterOrEqual(t, failures, 4, "the root, the child twice and the sibling are each rebuilt")
+			require.Equal(t, tc.rebuilds, failures)
 			require.NoError(t, db.IntegrityCheck())
 			rtx, err := db.BeginRead()
 			require.NoError(t, err)

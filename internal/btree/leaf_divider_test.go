@@ -93,9 +93,6 @@ func writeOldDividers(t testing.TB, bt *btree, pgno uint32, r *rand.Rand) (first
 	right := pg.header.rightChild
 	cells, err := bt.collectInteriorCells(pg)
 	require.NoError(t, err)
-	for i := range cells { // they alias a buffer that the next call reuses
-		cells[i].key = bytes.Clone(cells[i].key)
-	}
 	u := bt.usablePageSize()
 	size := func() (n int) {
 		for _, c := range cells {

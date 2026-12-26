@@ -1,0 +1,465 @@
+package btree
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// smallTree is a tree of three levels on pages of 512 bytes, open for writing.
+type smallTree struct {
+	db *DB
+	tx *WriteTx
+	ns *Namespace
+	bt *btree
+	n  int // keys 0, 10, ... 10*(n-1)
+}
+
+func smallTreeKey(i int) []byte {
+	return append(binary.BigEndian.AppendUint16(nil, uint16(i)), bytes.Repeat([]byte{'k'}, 30)...)
+}
+
+func newSmallTree(t *testing.T) *smallTree {
+	s := &smallTree{db: tempDBWithPageSize(t, 512), n: 150}
+	createNamespaces(t, s.db, "a", "t", "u")
+	var err error
+	s.ns, err = s.db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	s.tx, err = s.db.BeginWrite()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.tx.Rollback() })
+	for i := range s.n {
+		require.NoError(t, s.tx.Put(s.ns, smallTreeKey(i*10), make([]byte, 60)))
+	}
+	require.NoError(t, s.tx.Commit())
+	s.tx, err = s.db.BeginWrite()
+	require.NoError(t, err)
+	s.bt = writerBtree(s.tx, s.ns)
+	require.Equal(t, 3, treeDepth(t, s.bt))
+	return s
+}
+
+func (s *smallTree) child(t *testing.T, pgno uint32, i int) (child uint32, n int) {
+	pg, err := s.db.pager.getPage(pgno)
+	require.NoError(t, err)
+	defer s.db.pager.releasePage(pg)
+	n = int(pg.header.cellCount)
+	if i < 0 {
+		i = n
+	}
+	child, err = pg.childAt(i)
+	require.NoError(t, err)
+	return child, n
+}
+
+func (s *smallTree) setChild(t *testing.T, pgno uint32, i int, child uint32) {
+	pg, err := s.db.pager.getWritablePage(pgno)
+	require.NoError(t, err)
+	pg.setChild(i, child)
+	s.db.pager.releasePage(pg)
+}
+
+// firstKey is the number of the first key on a leaf.
+func (s *smallTree) firstKey(t *testing.T, pgno uint32) int {
+	pg, err := s.db.pager.getPage(pgno)
+	require.NoError(t, err)
+	defer s.db.pager.releasePage(pg)
+	k, err := leafKeyAt(pg, 0, s.db.pager.leafLimits())
+	require.NoError(t, err)
+	return int(binary.BigEndian.Uint16(k))
+}
+
+// TestBalance_RefusesChildPointer: a child slot beside the leaf to balance
+// names a page that cannot be there. The balance reads it and ends with
+// ErrCorrupt before it changes a page; SQLite counts the references on the
+// page (btree.c:8658, 9155).
+func TestBalance_RefusesChildPointer(t *testing.T) {
+	for _, bad := range []string{"0", "page 1", "past the end", "parent", "root", "the leaf itself", "the other sibling", "an interior page"} {
+		for _, op := range []string{"insert", "delete"} {
+			t.Run(bad+"/"+op, func(t *testing.T) {
+				s := newSmallTree(t)
+				parent, _ := s.child(t, s.ns.rootPage, 1)
+				leaf, _ := s.child(t, parent, 1)
+				other, _ := s.child(t, parent, 2)
+				uncle, _ := s.child(t, s.ns.rootPage, 0)
+				first := s.firstKey(t, leaf)
+				s.setChild(t, parent, 0, map[string]uint32{
+					"0": 0, "page 1": 1, "past the end": s.db.pager.dbSize.Load() + 1, "parent": parent, "root": s.ns.rootPage,
+					"the leaf itself": leaf, "the other sibling": other, "an interior page": uncle,
+				}[bad])
+				pages := s.db.pager.dbSize.Load()
+				var err error
+				for i := 0; i < 9 && err == nil; i++ {
+					if op == "insert" {
+						err = s.tx.Put(s.ns, smallTreeKey(first+i+1), make([]byte, 60))
+					} else {
+						err = s.tx.Delete(s.ns, smallTreeKey(first+10*i))
+					}
+				}
+				require.ErrorIs(t, err, ErrCorrupt)
+				require.Equal(t, pages, s.db.pager.dbSize.Load())
+				requireNoPins(t, s.db.pager)
+				require.NoError(t, s.tx.Rollback())
+				require.NoError(t, s.db.IntegrityCheck())
+			})
+		}
+	}
+}
+
+// TestBalance_ChildIsPage1: the slot of the leaf an insert goes to names page
+// 1, the namespaces' root. Entries that fit go there, as in SQLite; the
+// balance refuses it.
+func TestBalance_ChildIsPage1(t *testing.T) {
+	for _, last := range []bool{false, true} {
+		t.Run(fmt.Sprintf("last=%v", last), func(t *testing.T) {
+			s := newSmallTree(t)
+			slot, key := 1, 0
+			if last {
+				slot, key = -1, 40000 // after the names: balance_quick
+			}
+			parent, n := s.child(t, s.ns.rootPage, slot)
+			if last {
+				_, n = s.child(t, parent, 0)
+				slot = n
+			} else {
+				leaf, _ := s.child(t, parent, slot)
+				key = s.firstKey(t, leaf) + 1
+			}
+			s.setChild(t, parent, slot, 1)
+			var err error
+			for i := 0; i < 9 && err == nil; i++ {
+				err = s.tx.Put(s.ns, smallTreeKey(key+i), make([]byte, 60))
+			}
+			require.ErrorIs(t, err, ErrCorrupt)
+			requireNoPins(t, s.db.pager)
+			pg, err := s.db.pager.getPage(1)
+			require.NoError(t, err)
+			require.True(t, pg.header.isLeaf())
+			names := 0
+			for i := range int(pg.header.cellCount) {
+				k, err := leafKeyAt(pg, i, s.db.pager.leafLimits())
+				require.NoError(t, err)
+				if len(k) == 1 {
+					names++
+				}
+			}
+			s.db.pager.releasePage(pg)
+			require.Equal(t, 3, names)
+		})
+	}
+}
+
+// TestBalance_PagePinnedTwice: a page to balance that someone else holds is
+// refused, the root too (btree.c:9155).
+func TestBalance_PagePinnedTwice(t *testing.T) {
+	for _, root := range []bool{false, true} {
+		t.Run(fmt.Sprintf("root=%v", root), func(t *testing.T) {
+			s := newSmallTree(t)
+			ns := s.ns
+			if root {
+				var err error
+				ns, err = s.db.getNamespaceLocked("u")
+				require.NoError(t, err)
+			}
+			pgno := ns.rootPage
+			if !root {
+				parent, _ := s.child(t, pgno, 0)
+				pgno, _ = s.child(t, parent, 0)
+			}
+			pg, err := s.db.pager.getPage(pgno)
+			require.NoError(t, err)
+			for i := 1; i < 9 && err == nil; i++ {
+				err = s.tx.Put(ns, smallTreeKey(i), make([]byte, 60))
+			}
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.EqualValues(t, 1, pg.pinCount)
+			s.db.pager.releasePage(pg)
+			requireNoPins(t, s.db.pager)
+		})
+	}
+}
+
+// TestBalance_CellOutsideContentArea: a cell begins in the gap before the content
+// area or runs over the end of the page. The delete of that cell and a balance
+// that reads it end with ErrCorrupt (btree.c:2001, 7273, 7664).
+func TestBalance_CellOutsideContentArea(t *testing.T) {
+	for _, op := range []string{"delete", "balance"} {
+		for _, where := range []string{"gap", "end"} {
+			t.Run(op+"/"+where, func(t *testing.T) {
+				s := newSmallTree(t)
+				p := s.db.pager
+				parent, _ := s.child(t, s.ns.rootPage, 1)
+				leaf, _ := s.child(t, parent, 1)
+				first := s.firstKey(t, leaf)
+				damaged := leaf
+				if op == "balance" {
+					damaged, _ = s.child(t, parent, 0)
+				}
+				pg, err := p.getWritablePage(damaged)
+				require.NoError(t, err)
+				last := int(pg.header.cellCount) - 1
+				key := s.firstKey(t, damaged) // of the damaged cell
+				if where == "gap" {
+					require.Equal(t, pg.header.cellContentOff, pg.getCellOffset(last))
+					pg.header.cellContentOff++
+					pg.header.serialize(pg.data)
+					key += 10 * last
+				} else {
+					c, err := pg.cellAt(0, p.leafLimits())
+					require.NoError(t, err)
+					require.EqualValues(t, p.usableSize(), c.off+c.size)
+					copy(pg.data[c.off+1:], bytes.Clone(c.in(pg.data)))
+					pg.setCellOffset(0, uint16(c.off+1))
+				}
+				p.releasePage(pg)
+
+				if op == "delete" {
+					err = s.tx.Delete(s.ns, smallTreeKey(key))
+				}
+				for i := 1; i < 9 && err == nil; i++ {
+					err = s.tx.Put(s.ns, smallTreeKey(first+i), make([]byte, 60))
+				}
+				require.ErrorIs(t, err, ErrCorrupt)
+				requireNoPins(t, p)
+				require.NoError(t, s.tx.Rollback())
+				require.NoError(t, s.db.IntegrityCheck())
+			})
+		}
+	}
+}
+
+// TestBalance_StrayDivider: a divider that stays on the parent begins in the gap
+// before the content area, because the header has the area begin too late, or
+// inside a divider that the balance drops. Its bytes would not move with it, and
+// the keys below it would be lost.
+func TestBalance_StrayDivider(t *testing.T) {
+	const n = 40
+	for _, where := range []string{"gap", "start of the dropped divider", "inside the dropped divider"} {
+		t.Run(where, func(t *testing.T) {
+			db := tempDBWithPageSize(t, 512)
+			createNamespaces(t, db, "t")
+			putN(t, db, "t", n, 60)
+			ns, err := db.getNamespaceLocked("t")
+			require.NoError(t, err)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+
+			root, err := db.pager.getWritablePage(ns.rootPage)
+			require.NoError(t, err)
+			last := int(root.header.cellCount) - 1
+			require.Greater(t, last, 3)
+			switch where {
+			case "gap":
+				require.Equal(t, root.header.cellContentOff, root.getCellOffset(last))
+				root.header.cellContentOff = root.getCellOffset(last - 1)
+				root.header.serialize(root.data)
+			case "start of the dropped divider":
+				root.setCellOffset(last, root.getCellOffset(2))
+			default:
+				root.setCellOffset(last, root.getCellOffset(2)+1)
+			}
+			db.pager.releasePage(root)
+
+			// Inserts on the third leaf until it is balanced with the ones beside it.
+			// That drops dividers 1 and 2. Divider 0 stays at the end of the page: a
+			// stray one that moved would lead there, and nothing else would refuse it.
+			before := db.pager.balanceNonrootDispatchCount.Load()
+			for i := byte(0); err == nil && db.pager.balanceNonrootDispatchCount.Load() == before; i++ {
+				err = tx.Put(ns, []byte{0, 0, 0, 16, i}, make([]byte, 60))
+			}
+			require.ErrorIs(t, err, ErrCorrupt)
+			requireNoPins(t, db.pager)
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, db.IntegrityCheck())
+			require.Equal(t, n, countKeys(t, db, "t"))
+		})
+	}
+}
+
+// TestBalance_OverlappingDividers: two dividers of the parent overlap, both
+// within its bounds: at the end of the page, where closing the hole of one
+// moves the other past the end, or at the start of the content area, where the
+// other one then begins above it.
+func TestBalance_OverlappingDividers(t *testing.T) {
+	for _, atStart := range []bool{false, true} {
+		for _, swap := range []bool{false, true} {
+			t.Run(fmt.Sprintf("start=%v/swap=%v", atStart, swap), func(t *testing.T) {
+				db := tempDBWithPageSize(t, 512)
+				createNamespaces(t, db, "t")
+				ns, err := db.getNamespaceLocked("t")
+				require.NoError(t, err)
+				tx, err := db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				for i := range 36 {
+					require.NoError(t, tx.Put(ns, smallTreeKey(i*10), make([]byte, 60)))
+				}
+				bt := writerBtree(tx, ns)
+				root, err := db.pager.getWritablePage(ns.rootPage)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, int(root.header.cellCount), 3)
+				c0, err := root.childAt(0)
+				require.NoError(t, err)
+				c1, err := root.childAt(1)
+				require.NoError(t, err)
+				ref, err := root.cellAt(0, bt.leafLimits())
+				require.NoError(t, err)
+				cell := bytes.Clone(ref.in(root.data))
+				hi := int(root.getCellOffset(0)) // the cell at the end of the page
+				if atStart {
+					hi, err = root.contentAreaOffset(512)
+					require.NoError(t, err)
+					hi += 10
+				}
+				lo := hi - 10
+				if atStart {
+					copy(root.data[hi:], cell)
+				} else {
+					require.Equal(t, 512, hi+len(cell))
+				}
+				copy(root.data[lo:], cell[:5])
+				a, b := hi, lo
+				if swap {
+					a, b = lo, hi
+				}
+				binary.BigEndian.PutUint32(root.data[a:], c0)
+				binary.BigEndian.PutUint32(root.data[b:], c1)
+				root.setCellOffset(0, uint16(a))
+				root.setCellOffset(1, uint16(b))
+				pg, err := db.pager.getPage(c1)
+				require.NoError(t, err)
+				ov, err := bt.leafOverflow(int(pg.header.cellCount)/2, []byte("x"), make([]byte, 390))
+				require.NoError(t, err)
+				err = bt.balance(pg, []pathEntry{{root, 1}}, ov)
+				require.ErrorIs(t, err, ErrCorrupt)
+				requireNoPins(t, db.pager)
+			})
+		}
+	}
+}
+
+// TestBalance_DividerOverlapsDropped: the divider right of the two that a
+// balance drops begins three bytes before the one at the end of the page. As
+// that hole closes, the divider would move past the end.
+func TestBalance_DividerOverlapsDropped(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	for i := range 36 {
+		require.NoError(t, tx.Put(ns, smallTreeKey(i*10), make([]byte, 60)))
+	}
+	bt := writerBtree(tx, ns)
+	root, err := db.pager.getWritablePage(ns.rootPage)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, int(root.header.cellCount), 4)
+	// Dividers 1 and 3 change places on the page, so that the one before divider 0
+	// stays: inside a dropped one the damage is found without a look at the end.
+	d1, err := root.cellAt(1, bt.leafLimits())
+	require.NoError(t, err)
+	d3, err := root.cellAt(3, bt.leafLimits())
+	require.NoError(t, err)
+	require.Equal(t, d1.size, d3.size)
+	cell := bytes.Clone(d1.in(root.data))
+	copy(d1.in(root.data), d3.in(root.data))
+	copy(d3.in(root.data), cell)
+	root.setCellOffset(1, uint16(d3.off))
+	root.setCellOffset(3, uint16(d1.off))
+	c1, err := root.childAt(1)
+	require.NoError(t, err)
+	c2, err := root.childAt(2)
+	require.NoError(t, err)
+	// The last byte of the child is the first one of the cell at the end, 0:
+	// page 256 takes the place of child 2.
+	for pgno := uint32(0); pgno != 256; {
+		pg, err := db.pager.allocatePage()
+		require.NoError(t, err)
+		if pgno = pg.pgno; pgno == 256 {
+			src, err := db.pager.getPage(c2)
+			require.NoError(t, err)
+			require.NoError(t, bt.copyNodeContent(src, pg))
+			db.pager.releasePage(src)
+		}
+		db.pager.releasePage(pg)
+	}
+	off := int(root.getCellOffset(0)) - 3
+	binary.BigEndian.PutUint32(root.data[off:], 256)
+	root.setCellOffset(2, uint16(off))
+	for i := range 4 {
+		_, err := root.cellAt(i, bt.leafLimits())
+		require.NoError(t, err)
+	}
+	pg, err := db.pager.getPage(c1)
+	require.NoError(t, err)
+	ov, err := bt.leafOverflow(int(pg.header.cellCount)/2, []byte("x"), make([]byte, 390))
+	require.NoError(t, err)
+	require.ErrorIs(t, bt.balance(pg, []pathEntry{{root, 1}}, ov), ErrCorrupt)
+	requireNoPins(t, db.pager)
+}
+
+// TestRebuildLeafPage_CellsDoNotFit: cells read from a damaged leaf can be longer
+// than the page. They are refused before one is written over the cell pointers
+// (btree.c:7675).
+func TestRebuildLeafPage_CellsDoNotFit(t *testing.T) {
+	bt := initLeafBtree(t, tempPager(t))
+	pg, err := bt.pager.getWritablePage(bt.rootPage)
+	require.NoError(t, err)
+	defer bt.pager.releasePage(pg)
+	key := []byte("key")
+	for name, cell := range map[string]cellData{
+		"raw":        {rawCell: make([]byte, 71)},
+		"new":        {key: key, value: make([]byte, 66)},
+		"with chain": {key: key, value: make([]byte, 4591)},
+	} {
+		size := len(cell.rawCell)
+		if size == 0 {
+			size = leafCellSizeWithOverflow(cell.key, cell.value, bt.leafLimits())
+		}
+		fit := (bt.usablePageSize() - 8) / (size + 2)
+		require.Zero(t, (bt.usablePageSize()-8)%(size+2), "%s: the cells fill the page to the last byte", name)
+		cells := slices.Repeat([]cellData{cell}, fit)
+		require.NoError(t, bt.rebuildLeafPage(pg, cells), name)
+		if cell.rawCell != nil {
+			cells[fit-1].rawCell = make([]byte, size+1)
+		} else {
+			cells[fit-1].value = make([]byte, len(cell.value)+1)
+		}
+		require.ErrorIs(t, bt.rebuildLeafPage(pg, cells), ErrCorrupt, "%s: a byte too many", name)
+		require.ErrorIs(t, bt.rebuildLeafPage(pg, slices.Repeat([]cellData{cell}, fit+1)), ErrCorrupt, name)
+	}
+}
+
+// TestRebuildLeafPage_DamagedCell: a cell that cannot be read stops an operation
+// on another cell that has to rebuild their page. Without the error the page
+// would lose the cells after it.
+func TestRebuildLeafPage_DamagedCell(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	putN(t, db, "t", 6, 60) // cells of 66 bytes, the first one at the end of the page
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	first := binary.BigEndian.AppendUint32(nil, 1)
+	for name, op := range map[string]func(tx *WriteTx) error{
+		"update": func(tx *WriteTx) error { return tx.Put(ns, first, make([]byte, 61)) },
+		"delete": func(tx *WriteTx) error { return tx.Delete(ns, first) },
+	} {
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		pg, err := db.pager.getWritablePage(ns.rootPage)
+		require.NoError(t, err)
+		pg.setCellOffset(5, uint16(db.pager.usableSize()-1)) // no room for two lengths
+		db.pager.releasePage(pg)
+		require.ErrorIs(t, op(tx), ErrCorrupt, name)
+		requireNoPins(t, db.pager)
+		require.NoError(t, tx.Rollback())
+		require.Equal(t, 6, countKeys(t, db, "t"))
+	}
+}

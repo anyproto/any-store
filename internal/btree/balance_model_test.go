@@ -52,7 +52,7 @@ func modelKey(r *rand.Rand, kind string, u int) []byte {
 		}
 	case "chain":
 		n = 1 + r.Intn(3*u)
-	case "mixed":
+	case "mixed", "names":
 		switch r.Intn(4) {
 		case 0:
 			n = maxLocal - r.Intn(3)
@@ -348,7 +348,8 @@ var errSweep = errors.New("injected")
 // TestBalance_FaultSweep repeats each operation on the same state, failing
 // its n-th page read, rebuild or allocation for n = 1, 2, ... until it
 // succeeds. After each failure nothing stays pinned and the savepoint brings
-// the tree back.
+// the tree back. The operations are inserts, updates and deletes. The tree of
+// "names" is that of the namespaces, whose root is page 1; it has no updates.
 func TestBalance_FaultSweep(t *testing.T) {
 	clearHooks := func() {
 		setWalReadFrameFaultHook(nil)
@@ -356,10 +357,16 @@ func TestBalance_FaultSweep(t *testing.T) {
 		setAllocPageFaultHook(nil)
 	}
 	t.Cleanup(clearHooks)
-	for _, kind := range []string{"short", "maxlocal", "maxdiv", "mixed"} {
+	for _, kind := range []string{"short", "maxlocal", "maxdiv", "mixed", "names"} {
 		t.Run(kind, func(t *testing.T) {
 			db := openModelDB(t, Options{PageSize: 512, DisableAutoCheckpoint: true})
 			m := newModel(t, db, kind, 5)
+			put := func(tx *WriteTx, k, v []byte) error { return tx.Put(m.ns, k, v) }
+			remove := func(tx *WriteTx, k []byte) error { return tx.Delete(m.ns, k) }
+			if kind == "names" {
+				put = func(tx *WriteTx, k, _ []byte) error { _, err := tx.CreateNamespace(string(k)); return err }
+				remove = func(tx *WriteTx, k []byte) error { return tx.DeleteNamespace(string(k)) }
+			}
 			r, ops := m.r, modelOps()/3
 			failures := map[string]int{}
 			for i := range ops {
@@ -369,6 +376,9 @@ func TestBalance_FaultSweep(t *testing.T) {
 					k = []byte(m.keys[r.Intn(len(m.keys))])
 				} else {
 					k = modelKey(r, kind, m.u)
+					if kind != "names" && len(m.keys) > 0 && r.Intn(3) == 0 {
+						k = []byte(m.keys[r.Intn(len(m.keys))])
+					}
 					v = modelValue(r, len(k), m.u, m.lim)
 				}
 				tx, err := db.BeginWrite()
@@ -394,9 +404,9 @@ func TestBalance_FaultSweep(t *testing.T) {
 					setRebuildPageFaultHook(func(*page) error { return fail("rebuild") })
 					setAllocPageFaultHook(func() error { return fail("allocation") })
 					if del {
-						err = tx.Delete(m.ns, k)
+						err = remove(tx, k)
 					} else {
-						err = tx.Put(m.ns, k, v)
+						err = put(tx, k, v)
 					}
 					clearHooks()
 					requireNoPins(t, db.pager)
@@ -419,16 +429,22 @@ func TestBalance_FaultSweep(t *testing.T) {
 			rtx, err := db.BeginRead()
 			require.NoError(t, err)
 			defer func() { _ = rtx.Rollback() }()
-			requireModel(t, rtx, m.ns, m.ref)
+			if kind == "names" {
+				names, err := db.ListNamespaces()
+				require.NoError(t, err)
+				require.ElementsMatch(t, append(m.keys, "t"), names)
+			} else {
+				requireModel(t, rtx, m.ns, m.ref)
+			}
 			t.Logf("failures %v", failures)
 		})
 	}
 }
 
-// TestBalance_CorruptInterior writes random damage into the interior pages of
-// a small file and runs inserts and deletes on it. Any error is fine; a panic,
-// a hang or a page left pinned is not.
-func TestBalance_CorruptInterior(t *testing.T) {
+// TestBalance_CorruptPages writes random damage into the interior pages and the
+// leaves of a small file and runs inserts, updates and deletes on it. Any error
+// is fine; a panic, a hang or a page left pinned is not.
+func TestBalance_CorruptPages(t *testing.T) {
 	const ps = 512
 	dir := t.TempDir()
 	path := filepath.Join(dir, "seed.db")
@@ -449,10 +465,13 @@ func TestBalance_CorruptInterior(t *testing.T) {
 	require.NoError(t, db.Close())
 	image, err := os.ReadFile(path)
 	require.NoError(t, err)
-	var interior []int
+	var interior, leaves []int
 	for off := ps; off < len(image); off += ps {
-		if image[off] == pageTypeIntIdx {
+		switch image[off] {
+		case pageTypeIntIdx:
 			interior = append(interior, off)
+		case pageTypeLeafIdx:
+			leaves = append(leaves, off)
 		}
 	}
 	require.Greater(t, len(interior), 5)
@@ -460,9 +479,13 @@ func TestBalance_CorruptInterior(t *testing.T) {
 	damage := func() []byte {
 		img := slices.Clone(image)
 		for range 1 + r.Intn(3) {
-			pg := img[interior[r.Intn(len(interior))]:][:ps]
+			pages, hdr := interior, 12
+			if r.Intn(2) == 0 {
+				pages, hdr = leaves, 8
+			}
+			pg := img[pages[r.Intn(len(pages))]:][:ps]
 			cells := min(max(int(binary.BigEndian.Uint16(pg[3:])), 1), ps/8) // may be damaged already
-			ptr := pg[12+2*r.Intn(cells):]
+			ptr := pg[hdr+2*r.Intn(cells):]
 			anyPage := uint32(1 + r.Intn(len(img)/ps)) // maybe an ancestor or a sibling's child
 			switch r.Intn(5) {
 			case 0:
@@ -474,7 +497,7 @@ func TestBalance_CorruptInterior(t *testing.T) {
 			case 2:
 				binary.BigEndian.PutUint32(pg[8:], anyPage)
 			case 3:
-				pg[r.Intn(12)] = byte(r.Intn(256))
+				pg[r.Intn(hdr)] = byte(r.Intn(256))
 			case 4:
 				pg[r.Intn(ps)] = byte(r.Intn(256))
 			}
@@ -499,6 +522,9 @@ func TestBalance_CorruptInterior(t *testing.T) {
 				err = tx.Delete(ns, []byte(m.keys[r.Intn(len(m.keys))]))
 			} else {
 				k := modelKey(r, "mixed", m.u)
+				if r.Intn(3) == 0 {
+					k = []byte(m.keys[r.Intn(len(m.keys))])
+				}
 				err = tx.Put(ns, k, modelValue(r, len(k), m.u, m.lim))
 			}
 			if err != nil && !errors.Is(err, ErrKeyNotFound) {

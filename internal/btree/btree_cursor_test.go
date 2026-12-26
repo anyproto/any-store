@@ -257,12 +257,12 @@ func TestDelCurCov_DeleteInteriorDescentGetPageError(t *testing.T) {
 }
 
 // =============================================================================
-// tryMergeLeaf coverage (L2137-2276)
+// Balance of an underfull last leaf
 // =============================================================================
 
-// TestDelCurCov_TryMergeLeafDirectExercise empties the last leaf, a right
+// TestDelCurCov_BalanceLastLeaf empties the last leaf, a right
 // child, so that it is balanced with the leaves to its left.
-func TestDelCurCov_TryMergeLeafDirectExercise(t *testing.T) {
+func TestDelCurCov_BalanceLastLeaf(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -430,7 +430,7 @@ func TestDelCurCov_NonRootEmptyInterior(t *testing.T) {
 
 // TestCursorEmptyInteriorRootInvariant pins the 0-cell-interior-root contract,
 // mirroring SQLite's moveToRoot (btree.c:5606-5613): the shape is a legal
-// "virtual root" ONLY on page 1 (where collapseSingleChild may skip the
+// "virtual root" ONLY on page 1 (where balanceNonroot may skip the
 // balance-shallower collapse because the child cannot absorb the 100-byte
 // header offset); on any other page a 0-cell interior root is corruption
 // (`if( pRoot->pgno!=1 ) return SQLITE_CORRUPT_BKPT`, btree.c:5610). The test
@@ -448,7 +448,7 @@ func TestDelCurCov_NonRootEmptyInterior(t *testing.T) {
 //     path, First/Next would error or under-report here and the test would fail.
 //
 // The page-1 half of the contract (degenerate master root routed via
-// rightChild) is exercised by TestDeleteNamespaceMasterRootCollapse.
+// rightChild) is exercised by TestBalance_Page1Model.
 func TestCursorEmptyInteriorRootInvariant(t *testing.T) {
 	// ---- Part 1: synthetic 0-cell interior NON-page-1 root over data ----
 	func() {

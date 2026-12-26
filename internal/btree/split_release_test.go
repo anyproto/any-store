@@ -115,7 +115,6 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
 		failed int
 	}{
 		{name: "ok", failed: -2},
-		{name: "root-rebuild-fails", failed: -1},
 		{name: "child-rebuild-fails", failed: 0},
 		{name: "sibling-rebuild-fails", failed: 1},
 	} {
@@ -129,8 +128,6 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
 			p.releasePage(pg)
 			firstNew := nextAllocPgno(t, p)
 			switch {
-			case tc.failed == -1:
-				failRebuildOf(t, p, pg.pgno)
 			case tc.failed >= 0:
 				failRebuildOf(t, p, firstNew+uint32(tc.failed))
 			}

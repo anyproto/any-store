@@ -1256,7 +1256,7 @@ func TestDeepCov_UpdateLeafCell_ParseCellError(t *testing.T) {
 	pg.data[cellOff+1] = 0x00 // terminated, value = 0x200 = 512
 	// Now keyLen = 512, which is > page size, should trigger parse error
 
-	err = bt.updateLeafCell(pg, 0, []byte("key2"), []byte("val2"), nil)
+	_, err = bt.updateLeafCell(pg, 0, []byte("key2"), []byte("val2"))
 	assert.Error(t, err)
 	p.releasePage(pg)
 }
@@ -1287,7 +1287,7 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 	// Update with shorter value — should trigger waste > 0, newFrag <= 255
 	pg, err = p.getWritablePage(1)
 	require.NoError(t, err)
-	err = bt.updateLeafCell(pg, 0, []byte("testkey"), []byte("s"), nil)
+	_, err = bt.updateLeafCell(pg, 0, []byte("testkey"), []byte("s"))
 	require.NoError(t, err)
 	p.releasePage(pg)
 
@@ -1297,10 +1297,6 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 	assert.True(t, pg.header.fragBytes > 0) // should have fragmentation
 	p.releasePage(pg)
 }
-
-// =============================================================================
-// btree.go L1755-1758: contentAreaOffset error in insertSepIntoInterior
-// =============================================================================
 
 // =============================================================================
 // btree.go L1765-1768: newContentStart bounds check in insertSepIntoInterior
@@ -1594,7 +1590,7 @@ func TestDeepCov_UpdateLeafCell_HdrOff_NonPage1(t *testing.T) {
 	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 	// Update with shorter value — waste > 0, newFrag <= 255
-	err = bt.updateLeafCell(pg, 0, []byte("k1"), []byte("x"), nil)
+	_, err = bt.updateLeafCell(pg, 0, []byte("k1"), []byte("x"))
 	require.NoError(t, err)
 	assert.True(t, pg.header.fragBytes > 0)
 	p.releasePage(pg)
@@ -1932,32 +1928,10 @@ func TestDeepCov_Init_BTREETrace(t *testing.T) {
 // =============================================================================
 
 // =============================================================================
-// btree.go L287-292: leafSplitPoint bestIdx clamping
-// CONFIRMED UNREACHABLE: For len(cells) <= 2, function returns 1 at L258.
-// For len(cells) >= 3, bestIdx starts at len/2 >= 1 and is only set to i >= 1
-// in the loop (i==0 continues, break only for i>0). So bestIdx is always
-// in [1, len-1] after the loop, making both clamps dead code.
-// =============================================================================
-
-// =============================================================================
-// btree.go L329-331: interiorSplitPoint bestIdx < 1 clamping
-// CONFIRMED UNREACHABLE: Same logic as leafSplitPoint. For len <= 2, early
-// return. For len >= 3, bestIdx starts at len/2 >= 1 and loop only sets it
-// to i >= 1. The clamp cannot fire.
-// =============================================================================
-
-// =============================================================================
 // btree.go L1430-1432: collectLeafCells contentSize < 0
 // CONFIRMED UNREACHABLE: contentAreaOffset returns valid offset <= usableSize
 // (non-error) or error (fallback contentOff = usableSize, contentSize = 0).
 // contentSize = usableSize - contentOff is always >= 0.
-// =============================================================================
-
-// =============================================================================
-// btree.go L1765-1768: insertSepIntoInterior newContentStart bounds check
-// CONFIRMED UNREACHABLE: We enter the block only when cellSize+2 <= freeSpace
-// (L1761), and freeSpace = contentStart - hdrSize. So newContentStart =
-// contentStart - cellSize >= hdrSize + 2 > 0, and < len(parentPg.data).
 // =============================================================================
 
 // =============================================================================

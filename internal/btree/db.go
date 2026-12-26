@@ -1753,10 +1753,11 @@ func (db *DB) RenameNamespace(tx *WriteTx, oldName, newName string) error {
 
 // maxTreeDepth bounds freeTreePages recursion. It is a conservative cap far
 // above any real B-tree height for this page size; exceeding it implies a
-// cyclic/self-referencing child pointer and is treated as corruption. This is
-// the practical stand-in for clearDatabasePage's pager-refcount guard
-// (btree.c:10233-10238), which any-store does not port verbatim (its single
-// writer goroutine has a different ref/pin model than SQLite's shared cache).
+// cyclic/self-referencing child pointer and is treated as corruption.
+// clearDatabasePage finds such a page by its reference count
+// (btree.c:10215-10220), because it holds each page while it clears the children.
+// freeTreePagesDepth lets go of the page first, which is simpler and pins one
+// page at a time, so the pins show no cycle. The depth limit ends it instead.
 const maxTreeDepth = 64
 
 // freeTreePages recursively frees all pages in a B-tree, including the root
@@ -1772,7 +1773,7 @@ func (db *DB) freeTreePages(pgno uint32) error {
 // parameter bounds recursion against a cyclic child pointer.
 func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 	// Up-front page-count guard, mirroring clearDatabasePage's
-	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10228).
+	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10210).
 	// Catching an out-of-range child up front matches C and avoids touching a
 	// zero-filled buffer (getPageWriter zero-fills pages within dbSize).
 	if pgno == 0 || pgno > db.pager.dbSize.Load() {
@@ -1780,7 +1781,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 	}
 	// Bound recursion to prevent infinite recursion / stack overflow on a
 	// cyclic child pointer (stand-in for the C refcount guard at
-	// btree.c:10233-10238).
+	// btree.c:10215-10220).
 	if depth > maxTreeDepth {
 		return ErrCorrupt
 	}

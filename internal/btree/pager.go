@@ -114,33 +114,27 @@ type pager struct {
 	// snapshot header carries no committed size. See effectiveReaderDbSize.
 	noWalCommitSize atomic.Pointer[noWalCommitSize]
 
-	// balanceQuickDispatchCount counts dispatches into splitLeafRightmostAppend.
-	// Test-only: production code never reads it (atomic load is ~ns). Used to
-	// verify the dispatch guard exercises both branches in the test matrix.
+	// The balance counters are for tests; nothing depends on them.
+	//
+	// balanceQuickDispatchCount counts the calls of balanceQuick that wrote the
+	// new page.
 	balanceQuickDispatchCount atomic.Int64
 
-	// balanceNonrootDispatchCount counts dispatches into balanceNonroot (the
-	// general 3-sibling redistribution path, ported from SQLite balance_nonroot
-	// at btree.c:8248-9030). Test-only, mirrors balanceQuickDispatchCount: lets
-	// the fill-factor test prove the new path actually fired and was not
-	// silently swallowed by balance_quick.
-	balanceNonrootDispatchCount atomic.Int64
+	// balanceNonrootDispatchCount counts the calls of balanceNonroot,
+	// deleteRebalanceDispatchCount those for an underfull page, that is, without
+	// an overflow cell.
+	balanceNonrootDispatchCount  atomic.Int64
+	deleteRebalanceDispatchCount atomic.Int64
 
-	// lastBalanceNOld / lastBalanceNNew record the nOld / nNew of the most
-	// recent balanceNonroot call. Test-only (TestBalanceNonroot_SiblingGather):
-	// they pin the NB=3 sibling gather and the k ∈ {nOld-1, nOld, nOld+1}
-	// invariant. Production code never reads them.
+	// lastBalanceNOld and lastBalanceNNew are the number of pages before and
+	// after the most recent balanceNonroot. After a cascade that is the topmost
+	// level.
 	lastBalanceNOld atomic.Int64
 	lastBalanceNNew atomic.Int64
 
-	// deleteRebalanceDispatchCount counts dispatches into the delete-side merge
-	// driver (deleteRebalanceLeaf / deleteRebalanceInterior): the underfull page
-	// is funnelled through the same balanceNonroot port as the insert path but
-	// with inject.active==false — SQLite drives delete-merge through balance() →
-	// balance_nonroot() the same way (btree.c:10005-10010). Mirrors
-	// balanceNonrootDispatchCount; lets the fill-factor test prove the
-	// delete-rebalance path actually fired.
-	deleteRebalanceDispatchCount atomic.Int64
+	// maxBalanceNUp is the largest number of cells one balance handed to a
+	// parent without room for them.
+	maxBalanceNUp atomic.Int64
 
 	// Savepoint support: snapshots of dirty pages at savepoint boundaries
 	savepoints []savepointState
@@ -279,6 +273,7 @@ type pager struct {
 	szScratch   scratchPool[int]
 	keyScratch  scratchPool[[]byte]
 	pgnoScratch scratchPool[uint32]
+	balScratch  *balanceScratch // see takeBalanceScratch
 
 	// backups is the list of in-flight online backups reading from this
 	// pager. ~ Pager.pBackup (singly-linked list head in SQLite). Go slice
@@ -605,6 +600,7 @@ func (p *pager) initCellScratch() {
 	p.szScratch.reset()
 	p.keyScratch.reset()
 	p.pgnoScratch.reset()
+	p.balScratch = nil
 	for i := 0; i < nbSiblings; i++ {
 		p.cellBufScratch.put(make([]byte, 0, p.usableSize_))
 	}
@@ -2524,22 +2520,9 @@ func (p *pager) getWritablePage(pgno uint32) (*page, error) {
 		return nil, p.writeStateErr()
 	}
 
-	// Check writer cache first. Spilled pages (clean but still cached)
-	// are re-dirtied here. Evicted pages fall through to getPage().
+	// Check writer cache first. Evicted pages fall through to getPage().
 	if pg := p.writerCache.fetch(pgno); pg != nil {
-		// Re-dirty pages that were made clean by pagerStress (spill).
-		if !pg.dirty {
-			p.writerCache.makeDirty(pg)
-		}
-		// Save copy for savepoint rollback if needed (lazy copy-on-write)
-		if len(p.savepoints) > 0 {
-			sp := &p.savepoints[len(p.savepoints)-1]
-			if _, exists := sp.pages[pgno]; !exists {
-				dataCopy := allocPageBuffer(int(p.pageSize), false)
-				copy(dataCopy, pg.data)
-				sp.pages[pgno] = dataCopy
-			}
-		}
+		p.dirtyForWrite(pg)
 		return pg, nil
 	}
 
@@ -2572,36 +2555,40 @@ func (p *pager) getWritablePage(pgno uint32) (*page, error) {
 		p.writerCache.hashInsert(pg)
 	}
 
-	// Save copy for savepoint rollback if we have active savepoints
-	if len(p.savepoints) > 0 && !pg.dirty {
-		sp := &p.savepoints[len(p.savepoints)-1]
-		if _, exists := sp.pages[pgno]; !exists {
-			dataCopy := allocPageBuffer(int(p.pageSize), false)
-			copy(dataCopy, pg.data)
-			sp.pages[pgno] = dataCopy
-		}
-	}
-
-	p.writerCache.makeDirty(pg)
+	p.dirtyForWrite(pg)
 	return pg, nil
 }
 
 // makeWritable is sqlite3PagerWrite for a page of the writer's cache that the
-// caller has pinned: getWritablePage finds the same page, so pg.data and pg.header
-// can be changed after it, and the caller still has its one pin.
+// caller has pinned. After it pg.data and pg.header can be changed.
 func (p *pager) makeWritable(pg *page) error {
-	w, err := p.getWritablePage(pg.pgno)
-	if err != nil {
-		return err
+	if pagerState(p.state.Load()) != pagerWriter {
+		return p.writeStateErr()
 	}
-	p.releasePage(w)
+	p.dirtyForWrite(pg)
 	return nil
+}
+
+// dirtyForWrite puts a page on the dirty list, also one that pagerStress has
+// written to the log and left clean, and saves a copy for the rollback of the
+// innermost savepoint if that has none.
+func (p *pager) dirtyForWrite(pg *page) {
+	if !pg.dirty {
+		p.writerCache.makeDirty(pg)
+	}
+	if len(p.savepoints) > 0 {
+		sp := &p.savepoints[len(p.savepoints)-1]
+		if _, exists := sp.pages[pg.pgno]; !exists {
+			dataCopy := allocPageBuffer(int(p.pageSize), false)
+			copy(dataCopy, pg.data)
+			sp.pages[pg.pgno] = dataCopy
+		}
+	}
 }
 
 // allocatePage allocates a new page and returns it. Equivalent to
 // allocatePageNear(0) — no locality hint, as in balance_quick
-// (btree.c:8010). balance_deeper and balance_nonroot allocate near the root
-// and near the page before (btree.c:9049, 8666); the splits here do not.
+// (btree.c:8010).
 func (p *pager) allocatePage() (*page, error) {
 	return p.allocatePageNear(0)
 }
@@ -2622,8 +2609,9 @@ func setAllocPageFaultHook(fn func() error) {
 // given pgno when possible. Nearby == 0 disables the hint (same as
 // allocatePage). Matches SQLite's `allocateBtreePage(pBt, ..., nearby,
 // BTALLOC_ANY)` at btree.c:6499-6505 — used for overflow chains to
-// keep the chain pages contiguous on disk (btree.c:7197 fillInCell), and
-// for the root of a new tree (btree.c:10168).
+// keep the chain pages contiguous on disk (btree.c:7197 fillInCell), for
+// the child of a root (btree.c:9049) and the new siblings of a balance
+// (btree.c:8666), and for the root of a new tree (btree.c:10168).
 //
 // Hint semantics: within the freelist trunk selected, the leaf with
 // minimum |leafPgno - nearby| is popped. If the freelist is empty we

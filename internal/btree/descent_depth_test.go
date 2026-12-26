@@ -216,12 +216,6 @@ func TestDescentDepthBound_Cycle(t *testing.T) {
 		{"WriteTx.Delete", write(func(tx *WriteTx, ns *Namespace) error {
 			return tx.Delete(ns, key)
 		})},
-		{"btree.pathToChild", write(func(tx *WriteTx, ns *Namespace) error {
-			bt := &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
-			// No page has child 0, so the descent never meets its target.
-			_, err := bt.pathToChild(key, 0)
-			return err
-		})},
 		// The cursor and the counting walks were bounded before the point
 		// descents were; they stay in the table as the reference behaviour.
 		{"Cursor.First", read(func(tx *ReadTx, ns *Namespace) error {

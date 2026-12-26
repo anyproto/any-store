@@ -15,9 +15,9 @@ import (
 // are all to its left
 // =============================================================================
 
-// TestMergeCursor_TryMergeLeafLeftDirection deletes entries from the rightmost
+// TestMergeCursor_BalanceRightChild deletes entries from the rightmost
 // leaf until it is balanced with its siblings.
-func TestMergeCursor_TryMergeLeafLeftDirection(t *testing.T) {
+func TestMergeCursor_BalanceRightChild(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -49,10 +49,9 @@ func TestMergeCursor_TryMergeLeafLeftDirection(t *testing.T) {
 	assert.Equal(t, 44, remaining)
 }
 
-// TestMergeCursor_TryMergeLeafLeftDirectionSmallPage uses an even smaller
-// dataset to ensure the left-merge path works when the rightChild has very
-// few cells remaining.
-func TestMergeCursor_TryMergeLeafLeftDirectionSmallPage(t *testing.T) {
+// TestMergeCursor_BalanceRightChildSmallTree does the same on a smaller tree,
+// where the right child has very few cells left.
+func TestMergeCursor_BalanceRightChildSmallTree(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()

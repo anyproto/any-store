@@ -588,6 +588,14 @@ func (p *page) usableSize(reservedSpace uint8) int {
 	return len(p.data) - int(reservedSpace)
 }
 
+// hdrOffset is where the page header starts: on page 1 after the file header.
+func (p *page) hdrOffset() int {
+	if p.pgno == 1 {
+		return dbHeaderSize
+	}
+	return 0
+}
+
 // cellPointerOffset returns the offset of the cell pointer array.
 func (p *page) cellPointerOffset() int {
 	off := p.header.headerSize()
@@ -628,6 +636,17 @@ func (p *page) childAt(i int) (uint32, error) {
 	return binary.BigEndian.Uint32(p.data[off:]), nil
 }
 
+// setChild points slot i of an interior page at child. The slot has a cell that
+// childAt or cellAt has checked, or is the right child's.
+func (p *page) setChild(i int, child uint32) {
+	if i == int(p.header.cellCount) {
+		p.header.rightChild = child
+		p.header.serialize(p.data[p.hdrOffset():])
+		return
+	}
+	binary.BigEndian.PutUint32(p.data[p.getCellOffset(i):], child)
+}
+
 // contentAreaOffset returns the resolved cell content area offset, validating
 // it against the usable page size. Matches SQLite's allocateSpace() validation
 // (btree.c lines 1843-1853): if cellContentOff is 0 and usableSize is 65536,
@@ -647,6 +666,20 @@ func (p *page) contentAreaOffset(usableSize int) (int, error) {
 		return 0, ErrCorrupt
 	}
 	return top, nil
+}
+
+// nFree is MemPage.nFree: the gap between the cell pointers and the content area,
+// and the fragment bytes (btreeComputeFreeSpace, btree.c:2117-2165).
+func (p *page) nFree(usableSize int) (int, error) {
+	top, err := p.contentAreaOffset(usableSize)
+	if err != nil {
+		return 0, err
+	}
+	top += int(p.header.fragBytes)
+	if top > usableSize {
+		return 0, ErrCorrupt
+	}
+	return top - p.cellPointerOffset() - 2*int(p.header.cellCount), nil
 }
 
 // setCellOffset sets the offset of the i-th cell in the cell pointer array.

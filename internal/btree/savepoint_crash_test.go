@@ -335,6 +335,12 @@ func TestSavepointPartialCheckpointBackfill(t *testing.T) {
 		_ = tx.Delete(ns, []byte(key))
 	}
 
+	// Rewrite the keys that stay: every page of the table is in the WAL then,
+	// so the truncations below lose nothing that is not there.
+	for i := 200; i < 500; i++ {
+		require.NoError(t, tx.Put(ns, []byte(fmt.Sprintf("key-%06d", i)), []byte(fmt.Sprintf("rewritten-val-%d-padding-to-increase-page-usage", i))))
+	}
+
 	// Insert new keys (may reuse freed pages from freelist)
 	for i := 500; i < 700; i++ {
 		key := fmt.Sprintf("key-%06d", i)

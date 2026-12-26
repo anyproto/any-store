@@ -301,7 +301,7 @@ func (ic *integrityChecker) checkPageCoverage(pg *page, context string, h []uint
 //   - upper (exclusive, nil = +inf): the divider to the child's right.
 //
 // A divider need not be a key of the tree. A leaf balance writes the last key
-// on the left plus a zero byte (leafDivider); up to v2.7.0 it wrote the first
+// on the left plus a zero byte (dividerFor); up to v2.7.0 it wrote the first
 // key on the right. Both satisfy this.
 //
 // This is SQLite checkTreePage's keyCanBeEqual / maxKey test

@@ -73,7 +73,7 @@ func wantKeys(from, to int) []string {
 }
 
 // A cursor on a single-leaf root survives the insert that splits the root
-// in place (splitRoot turns the pinned leaf into an interior page): the
+// in place (balanceDeeper turns the pinned leaf into an interior page): the
 // scan goes on with every key, the inserted ones included.
 func TestCursorSave_RootLeafSplitUnderCursor(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)

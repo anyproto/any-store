@@ -24,29 +24,26 @@ func TestLeafCodeTakesLimitsFromPager(t *testing.T) {
 	// The index rule: its constructor, the one place the leaf rule is chosen,
 	// and the interior-cell code, which always uses it.
 	indexRule := map[string]bool{
-		"indexLimits":                       true,
-		"interiorLocalPayloadSize":          true,
-		"pager.leafLimitsFor":               true,
-		"tableLeafLimits":                   true,
-		"leafLimitsOf":                      true,
-		"parseInteriorCell":                 true,
-		"interiorCellSizeWithOverflow":      true,
-		"interiorFullKey":                   true,
-		"btree.collectInteriorCellsKeepBuf": true,
-		"btree.rebuildInteriorPage":         true,
-		"btree.insertSepIntoInterior":       true,
+		"indexLimits":                  true,
+		"interiorLocalPayloadSize":     true,
+		"pager.leafLimitsFor":          true,
+		"tableLeafLimits":              true,
+		"leafLimitsOf":                 true,
+		"parseInteriorCell":            true,
+		"interiorCellSizeWithOverflow": true,
+		"interiorFullKey":              true,
+		"maxInteriorCell":              true,
+		"btree.dividerFor":             true,
 	}
 	// interiorLocalPayloadSize is the index rule too: only interior-cell code
 	// may call it. checkTreePage walks both kinds of page and uses it in its
 	// interior branch.
 	interiorSize := map[string]bool{
-		"parseInteriorCell":                 true,
-		"interiorCellSizeWithOverflow":      true,
-		"interiorFullKey":                   true,
-		"btree.collectInteriorCellsKeepBuf": true,
-		"btree.rebuildInteriorPage":         true,
-		"btree.insertSepIntoInterior":       true,
-		"integrityChecker.checkTreePage":    true,
+		"parseInteriorCell":              true,
+		"interiorCellSizeWithOverflow":   true,
+		"interiorFullKey":                true,
+		"integrityChecker.checkTreePage": true,
+		"btree.dividerFor":               true,
 	}
 	guarded := map[string]map[string]bool{
 		"maxLocalPayload":          indexRule,
