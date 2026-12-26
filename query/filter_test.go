@@ -811,6 +811,15 @@ func TestIn_IndexBounds(t *testing.T) {
 		bs := in.IndexBounds("a", input)
 		assert.Equal(t, input, bs)
 	})
+	t.Run("has bounds", func(t *testing.T) {
+		for _, n := range []int{0, 1, 2, orExpressionLimit - 1, orExpressionLimit, orExpressionLimit + 1} {
+			in := In{Values: make(map[string]struct{}, n)}
+			for i := range n {
+				in.Values[string(anyenc.AppendAnyValue(nil, i))] = struct{}{}
+			}
+			assert.Equal(t, len(in.IndexBounds("a", nil)) > 0, in.HasBounds(), n)
+		}
+	})
 	t.Run("duplicates are merged", func(t *testing.T) {
 		in := NewInValue(
 			anyenc.MustParseJson(`1`),

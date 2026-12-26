@@ -9,6 +9,8 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/klauspost/compress/s2"
+
+	"github.com/anyproto/any-store/v2/query"
 )
 
 // IndexSketch is a multi-level frequency sketch for cardinality estimation.
@@ -173,6 +175,55 @@ func (s *IndexSketch) Estimate(level int, value []byte) uint64 {
 		return 0
 	}
 	return atomic.LoadUint64(&s.Buckets[s.bucket(level, value)])
+}
+
+// pointEntries estimates the entries a set of points ($in) holds at the given
+// level, one encoded prefix value a point: the sum of their counts, no more
+// than the level's entries, as SQLite rates an IN list (whereInScanEst).
+//
+// A count is its bucket's, other values of the bucket included. One point is
+// over-rated by that share of the entries, about 1/Size, and a set by as many
+// of them as it has points: 512 points of a level of distinct values would pass
+// for half of it whatever its size, and eight of 50,000 values for 400 entries.
+// So what a bucket holds without any of the points (sharedFloor) is counted
+// once, not for each point.
+func (s *IndexSketch) pointEntries(level int, points query.Bounds) float64 {
+	var floor float64
+	if len(points) > 1 {
+		floor = s.sharedFloor(level)
+	}
+	sum := floor
+	for i := range points {
+		sum += max(float64(s.Estimate(level, points[i].Start))-floor, 0)
+	}
+	if total := s.EntryCount(level); total > 0 {
+		sum = min(sum, float64(total))
+	}
+	return sum
+}
+
+// floorSample is how many buckets sharedFloor reads. Values are hashed into
+// them, so any will do, and this many place the floor within a tenth or so for a
+// small part of what reading a level takes.
+const floorSample = 128
+
+// sharedFloor is the count of an ordinary bucket of the level: the mean of the
+// sampled buckets that hold no more than about twice the overall mean. Heavy
+// values pull the overall mean far above what the buckets of the others hold.
+func (s *IndexSketch) sharedFloor(level int) float64 {
+	if !s.validLevel(level) {
+		return 0
+	}
+	most := 2*s.EntryCount(level)/uint64(s.Size) + 1
+	var sum, n uint64
+	first := level * s.Size
+	for i := range min(s.Size, floorSample) {
+		if b := atomic.LoadUint64(&s.Buckets[first+i]); b <= most {
+			sum += b
+			n++
+		}
+	}
+	return float64(sum) / float64(max(n, 1))
 }
 
 // EntryCount returns the total live entry count at the given level — the honest

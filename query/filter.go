@@ -799,6 +799,11 @@ func inBoundBytes(val string) []byte {
 	return unsafe.Slice(unsafe.StringData(val), len(val))
 }
 
+// HasBounds reports whether IndexBounds yields bounds, without building them.
+func (e In) HasBounds() bool {
+	return len(e.Values) > 0 && len(e.Values) < orExpressionLimit
+}
+
 func (e In) String() string {
 	subS := make([]string, len(e.Values))
 	i := 0

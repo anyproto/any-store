@@ -12,6 +12,9 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 )
 
 // TestIndexSketch_Increment_DecrementEstimate covers Increment, Decrement,
@@ -897,4 +900,60 @@ func BenchmarkIndexSketch_GroupProfile(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s.GroupProfile(0)
 	}
+}
+
+// A set of points holds the sum of its points' counts, never more than the
+// level, and what its buckets hold of other values is not taken once more for
+// each point of a long set.
+func TestIndexSketch_PointEntries(t *testing.T) {
+	points := func(vals ...int) (bs query.Bounds) {
+		for _, v := range vals {
+			k := anyenc.AppendAnyValue(nil, v)
+			bs = append(bs, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+		}
+		return bs
+	}
+	seq := func(from, n int) (vals []int) {
+		for i := range n {
+			vals = append(vals, from+i)
+		}
+		return vals
+	}
+	fill := func(n int, val func(i int) int) *IndexSketch {
+		s := NewIndexSketch(DefaultSketchSize, 1)
+		for i := range n {
+			s.Increment(0, points(val(i))[0].Start)
+		}
+		return s
+	}
+
+	skewed := fill(10000, func(i int) int { // 0 in nine of ten, 1..100 ten times each
+		if i%10 != 0 {
+			return 0
+		}
+		return 1 + i/10%100
+	})
+	assert.InDelta(t, 10, skewed.pointEntries(0, points(7)), 30)
+	assert.InDelta(t, 9010, skewed.pointEntries(0, points(7, 0)), 60)
+	assert.InDelta(t, 9300, skewed.pointEntries(0, points(append(seq(1, 30), 0)...)), 100, "a heavy value in a long set")
+	assert.Equal(t, 10000.0, skewed.pointEntries(0, points(0, 0, 0)), "no more than there are")
+	assert.Equal(t, 10000.0, skewed.pointEntries(0, points(seq(0, 5000)...)))
+
+	const n = 100_000
+	distinct := fill(n, func(i int) int { return i })
+	for _, k := range []int{100, 1000, 2400} {
+		got := distinct.pointEntries(0, points(seq(0, k)...))
+		assert.GreaterOrEqual(t, got, float64(k), "%d points", k)
+		assert.LessOrEqual(t, got, n/20+10*float64(k), "%d points of %d distinct values", k, n)
+	}
+	// Two buckets hold some 200 entries already, eight some 800.
+	for _, k := range []int{2, 4, 8} {
+		got := distinct.pointEntries(0, points(seq(0, k)...))
+		assert.GreaterOrEqual(t, got, float64(k), "%d points", k)
+		assert.LessOrEqual(t, got, n/1024+20*float64(k), "%d points of %d distinct values", k, n)
+	}
+
+	assert.Zero(t, NewIndexSketch(DefaultSketchSize, 1).pointEntries(0, points(seq(0, 100)...)), "an empty sketch")
+	assert.Zero(t, distinct.pointEntries(1, points(seq(0, 100)...)), "a level it does not have")
+	assert.Zero(t, distinct.pointEntries(0, nil))
 }
