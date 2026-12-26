@@ -26,7 +26,7 @@ func pageHeaderOf(t *testing.T, db *DB, pgno uint32) pageHeader {
 }
 
 // createNamespaces creates the named namespaces in one transaction.
-func createNamespaces(t *testing.T, db *DB, names ...string) {
+func createNamespaces(t testing.TB, db *DB, names ...string) {
 	t.Helper()
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)

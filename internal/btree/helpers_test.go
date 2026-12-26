@@ -203,3 +203,8 @@ func requireNoPins(t testing.TB, p *pager) {
 		}
 	}
 }
+
+// writerBtree is the namespace's tree as the write transaction sees it.
+func writerBtree(tx *WriteTx, ns *Namespace) *btree {
+	return &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
+}

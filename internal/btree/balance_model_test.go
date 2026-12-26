@@ -1,0 +1,640 @@
+package btree
+
+// Randomized tests of the balancer against a map. They hold for any balancer
+// that keeps the tree right; the shapes it builds are tested elsewhere.
+// MODEL_OPS and MODEL_SEEDS make them longer.
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"maps"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"runtime/debug"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func modelEnv(name string, def int) int {
+	if n, _ := strconv.Atoi(os.Getenv(name)); n > 0 {
+		return n
+	}
+	return def
+}
+
+func modelOps() int { return modelEnv("MODEL_OPS", 1000) }
+
+func modelSeeds() int64 { return int64(modelEnv("MODEL_SEEDS", 1)) }
+
+var modelKinds = []string{"short", "maxlocal", "maxdiv", "chain", "mixed"}
+
+// modelKey returns a random key whose divider is of the given kind.
+func modelKey(r *rand.Rand, kind string, u int) []byte {
+	maxLocal := maxLocalPayload(u)
+	var n int
+	switch kind {
+	case "short":
+		n = 4 + r.Intn(12)
+	case "maxlocal": // the largest divider without a chain, and around it
+		n = maxLocal - r.Intn(3)
+	case "maxdiv": // dividers whose local part is as large as it gets
+		n = maxLocal - 1 + r.Intn(6)
+		if r.Intn(3) == 0 {
+			n = maxLocal + (u-4)*(1+r.Intn(2)) - r.Intn(3)
+		}
+	case "chain":
+		n = 1 + r.Intn(3*u)
+	case "mixed":
+		switch r.Intn(4) {
+		case 0:
+			n = maxLocal - r.Intn(3)
+		case 1:
+			n = 1 + r.Intn(2*u)
+		default:
+			n = 4 + r.Intn(maxLocal)
+		}
+	}
+	k := make([]byte, max(n, 4))
+	r.Read(k[:4])
+	for i := 4; i < len(k); i++ {
+		k[i] = byte('a' + i%26)
+	}
+	return k
+}
+
+func modelValue(r *rand.Rand, keyLen, u int, lim payloadLimits) []byte {
+	var n int
+	switch r.Intn(6) {
+	case 0: // the leaf cell fills a page
+		n = lim.maxLocal - keyLen - r.Intn(3)
+	case 1: // half a page
+		n = u/2 - keyLen - 8 + r.Intn(8)
+	case 2:
+		n = r.Intn(2 * u)
+	case 3:
+		n = 0
+	default:
+		n = r.Intn(u / 6)
+	}
+	v := make([]byte, max(n, 0))
+	r.Read(v)
+	return v
+}
+
+// model is a tree and what it should hold.
+type model struct {
+	r    *rand.Rand
+	kind string
+	u    int
+	lim  payloadLimits
+	ns   *Namespace
+	ref  map[string][]byte
+	keys []string
+}
+
+func newModel(t testing.TB, db *DB, kind string, seed int64) *model {
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	return &model{
+		r: rand.New(rand.NewSource(seed)), kind: kind, ns: ns, ref: map[string][]byte{},
+		u: db.pager.usableSize(), lim: db.pager.leafLimits(),
+	}
+}
+
+func (m *model) set(k, v []byte) {
+	if _, ok := m.ref[string(k)]; !ok {
+		m.keys = append(m.keys, string(k))
+	}
+	m.ref[string(k)] = v
+}
+
+func (m *model) unset(k []byte) {
+	delete(m.ref, string(k))
+	i := slices.Index(m.keys, string(k))
+	m.keys = slices.Delete(m.keys, i, i+1)
+}
+
+// step makes one random change. The tree grows to about 200 entries and stays
+// there.
+func (m *model) step(t testing.TB, tx *WriteTx) {
+	r := m.r
+	grow := (len(m.keys) < 40 || r.Intn(1000) > 2*len(m.keys)) == (r.Intn(5) > 0)
+	switch p := r.Intn(10); {
+	case len(m.keys) == 0 || grow && p < 7:
+		k := modelKey(r, m.kind, m.u)
+		v := modelValue(r, len(k), m.u, m.lim)
+		require.NoError(t, tx.Put(m.ns, k, v))
+		m.set(k, v)
+	case p < 3 || grow:
+		k := []byte(m.keys[r.Intn(len(m.keys))])
+		v := modelValue(r, len(k), m.u, m.lim)
+		require.NoError(t, tx.Put(m.ns, k, v))
+		m.set(k, v)
+	default:
+		k := []byte(m.keys[r.Intn(len(m.keys))])
+		require.NoError(t, tx.Delete(m.ns, k))
+		m.unset(k)
+	}
+}
+
+// requireModel reads the whole tree and compares it with ref.
+func requireModel(t testing.TB, rtx *ReadTx, ns *Namespace, ref map[string][]byte) {
+	keys := slices.Sorted(maps.Keys(ref))
+	cur := rtx.NewCursor(ns)
+	defer cur.Close()
+	i := 0
+	for err := cur.First(); cur.Valid() || err != nil; err = cur.Next() {
+		require.NoError(t, err)
+		k, err := cur.Key()
+		require.NoError(t, err)
+		require.Less(t, i, len(keys))
+		require.True(t, string(k) == keys[i], "key %d", i)
+		v, err := cur.Value()
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(v, ref[keys[i]]), "value %d", i)
+		i++
+	}
+	require.Equal(t, len(keys), i)
+}
+
+// treeDepth is the number of pages from the root to a leaf.
+func treeDepth(t testing.TB, bt *btree) int {
+	for pgno, d := bt.rootPage, 1; ; d++ {
+		pg, err := bt.getPage(pgno)
+		require.NoError(t, err)
+		leaf, right := pg.header.isLeaf(), pg.header.rightChild
+		bt.pager.releasePage(pg)
+		if leaf {
+			return d
+		}
+		pgno = right
+	}
+}
+
+func openModelDB(t testing.TB, opts Options) *DB {
+	freshPageBufferPool(t)
+	opts.NoCommitSync = true
+	db, err := Open(filepath.Join(t.TempDir(), "test.db"), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if !t.Failed() { // a failure can leave a transaction open
+			require.NoError(t, db.Close())
+		}
+	})
+	return db
+}
+
+func runModel(t *testing.T, opts Options, kind string, ops int, seed int64) {
+	db := openModelDB(t, opts)
+	m := newModel(t, db, kind, seed)
+	var oldTx *ReadTx
+	var oldRef map[string][]byte
+	defer func() {
+		if oldTx != nil {
+			_ = oldTx.Rollback()
+		}
+	}()
+	depth := 0
+	for i := 0; i < ops; {
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		for n := m.r.Intn(4); n >= 0; n-- {
+			if m.r.Intn(5) == 0 { // a savepoint that is rolled back
+				ref, keys := maps.Clone(m.ref), slices.Clone(m.keys)
+				sp, err := tx.Savepoint()
+				require.NoError(t, err)
+				for k := m.r.Intn(8); k >= 0; k-- {
+					m.step(t, tx)
+				}
+				require.NoError(t, tx.RollbackToSavepoint(sp))
+				m.ref, m.keys = ref, keys
+			}
+			m.step(t, tx)
+			i++
+		}
+		depth = max(depth, treeDepth(t, writerBtree(tx, m.ns)))
+		requireNoPins(t, db.pager)
+		require.NoError(t, tx.Commit())
+		require.NoError(t, db.IntegrityCheck(), "after op %d", i)
+		if i%50 < 4 {
+			rtx, err := db.BeginRead()
+			require.NoError(t, err)
+			requireModel(t, rtx, m.ns, m.ref)
+			if oldTx != nil {
+				requireModel(t, oldTx, m.ns, oldRef)
+				require.NoError(t, oldTx.Rollback())
+			}
+			oldTx, oldRef = rtx, maps.Clone(m.ref)
+		}
+	}
+	t.Logf("%d keys left, depth up to %d", len(m.ref), depth)
+	if kind != "short" && opts.PageSize <= 4096 && ops >= 1000 {
+		require.GreaterOrEqual(t, depth, 3, "there was no interior page beside the root")
+	}
+}
+
+// TestBalance_RandomModel puts, updates and deletes random entries and rolls
+// savepoints back. IntegrityCheck, which reports leaked pages too, runs after
+// every commit, and a reader keeps an older snapshot meanwhile.
+func TestBalance_RandomModel(t *testing.T) {
+	aes, err := NewAESCodec(append(make([]byte, 31), 1))
+	require.NoError(t, err)
+	for _, legacy := range []bool{false, true} {
+		run := func(name string, opts Options, kind string) {
+			for seed := int64(1); seed <= modelSeeds(); seed++ {
+				t.Run(fmt.Sprintf("legacy=%v/%s/%d/%s/%d", legacy, name, opts.PageSize, kind, seed), func(t *testing.T) {
+					if legacy {
+						useLegacyFormat(t)
+					} else {
+						useCurrentFormat(t)
+					}
+					ops := modelOps()
+					if opts.PageSize == 65536 {
+						ops /= 5
+					}
+					runModel(t, opts, kind, ops, seed)
+				})
+			}
+		}
+		for _, kind := range modelKinds {
+			for _, ps := range []uint32{512, 1024, 4096, 65536} {
+				run("plain", Options{PageSize: ps}, kind)
+			}
+		}
+		for _, ps := range []uint32{512, 4096} {
+			run("codec", Options{PageSize: ps, Codec: aes}, "mixed") // reserves bytes on every page
+			run("cache of 10", Options{PageSize: ps, CacheSize: 10}, "mixed")
+		}
+	}
+}
+
+// TestBalance_Page1Model grows and drains the namespace tree, whose root is
+// page 1: 100 bytes smaller than its children, excluded from balance_quick,
+// and left with no cells when its only child does not fit back. For that it
+// first keeps short names at about the number that page 1 holds.
+func TestBalance_Page1Model(t *testing.T) {
+	for _, ps := range []uint32{512, 1024, 4096} {
+		for seed := int64(1); seed <= modelSeeds(); seed++ {
+			t.Run(fmt.Sprintf("%d/%d", ps, seed), func(t *testing.T) {
+				db := openModelDB(t, Options{PageSize: ps})
+				r := rand.New(rand.NewSource(seed))
+				var names []string
+				noCells, depth := 0, 0
+				interior, empty := false, false // page 1 after the last commit
+				for i := range 1100 {
+					tx, err := db.BeginWrite()
+					require.NoError(t, err)
+					defer func() { _ = tx.Rollback() }()
+					drop, longs := 2, []int{0, 20, maxLocalPayload(int(ps)) - 8, int(ps) / 2}
+					switch {
+					case i < 200:
+						longs = []int{int(ps) / 40, int(ps) / 20}
+						if interior {
+							drop = 8
+						}
+					case i >= 500 && i < 800:
+						drop = 9
+					}
+					for range 1 + r.Intn(3) {
+						if len(names) > 0 && r.Intn(10) < drop {
+							k := r.Intn(len(names))
+							require.NoError(t, tx.DeleteNamespace(names[k]))
+							names = slices.Delete(names, k, k+1)
+							continue
+						}
+						name := fmt.Sprintf("%08x", r.Uint32()) + strings.Repeat("n", longs[r.Intn(len(longs))])
+						_, err := tx.CreateNamespace(name)
+						require.NoError(t, err)
+						names = append(names, name)
+					}
+					depth = max(depth, treeDepth(t, writerBtree(tx, &Namespace{rootPage: 1})))
+					pg, err := db.pager.getPage(1)
+					require.NoError(t, err)
+					was := empty
+					interior = pg.header.isInterior()
+					empty = interior && pg.header.cellCount == 0
+					if empty && !was {
+						noCells++
+					}
+					db.pager.releasePage(pg)
+					requireNoPins(t, db.pager)
+					require.NoError(t, tx.Commit())
+					require.NoError(t, db.IntegrityCheck(), "step %d", i)
+				}
+				got, err := db.ListNamespaces()
+				require.NoError(t, err)
+				slices.Sort(names)
+				slices.Sort(got)
+				require.Equal(t, names, got)
+				t.Logf("%d names left, depth up to %d, page 1 lost its last cell %d times", len(names), depth, noCells)
+				require.Positive(t, noCells, "page 1 never lost its last cell")
+			})
+		}
+	}
+}
+
+var errSweep = errors.New("injected")
+
+// TestBalance_FaultSweep repeats each operation on the same state, failing
+// its n-th page read, rebuild or allocation for n = 1, 2, ... until it
+// succeeds. After each failure nothing stays pinned and the savepoint brings
+// the tree back.
+func TestBalance_FaultSweep(t *testing.T) {
+	clearHooks := func() {
+		setWalReadFrameFaultHook(nil)
+		setRebuildPageFaultHook(nil)
+		setAllocPageFaultHook(nil)
+	}
+	t.Cleanup(clearHooks)
+	for _, kind := range []string{"short", "maxlocal", "maxdiv", "mixed"} {
+		t.Run(kind, func(t *testing.T) {
+			db := openModelDB(t, Options{PageSize: 512, DisableAutoCheckpoint: true})
+			m := newModel(t, db, kind, 5)
+			r, ops := m.r, modelOps()/3
+			failures := map[string]int{}
+			for i := range ops {
+				var k, v []byte
+				del := len(m.keys) > 60 && r.Intn(100) < 55 || len(m.keys) > 0 && i > ops*2/3 && r.Intn(3) > 0
+				if del {
+					k = []byte(m.keys[r.Intn(len(m.keys))])
+				} else {
+					k = modelKey(r, kind, m.u)
+					v = modelValue(r, len(k), m.u, m.lim)
+				}
+				tx, err := db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				for n := 1; ; n++ {
+					for pgno := uint32(2); pgno <= db.pager.dbSize.Load(); pgno++ {
+						if pg := db.pager.writerCache.hashFind(pgno); pg != nil && !pg.dirty && pg.pinCount == 0 {
+							db.pager.writerCache.discard(pgno)
+						}
+					}
+					sp, err := tx.Savepoint()
+					require.NoError(t, err)
+					left := n
+					fail := func(what string) error {
+						if left--; left == 0 {
+							failures[what]++
+							return errSweep
+						}
+						return nil
+					}
+					setWalReadFrameFaultHook(func(uint32) error { return fail("read") })
+					setRebuildPageFaultHook(func(*page) error { return fail("rebuild") })
+					setAllocPageFaultHook(func() error { return fail("allocation") })
+					if del {
+						err = tx.Delete(m.ns, k)
+					} else {
+						err = tx.Put(m.ns, k, v)
+					}
+					clearHooks()
+					requireNoPins(t, db.pager)
+					if err == nil {
+						require.Positive(t, left, "a failure was swallowed")
+						require.NoError(t, tx.ReleaseSavepoint(sp))
+						break
+					}
+					require.ErrorIs(t, err, errSweep)
+					require.NoError(t, tx.RollbackToSavepoint(sp))
+				}
+				require.NoError(t, tx.Commit())
+				require.NoError(t, db.IntegrityCheck(), "op %d", i)
+				if del {
+					m.unset(k)
+				} else {
+					m.set(k, v)
+				}
+			}
+			rtx, err := db.BeginRead()
+			require.NoError(t, err)
+			defer func() { _ = rtx.Rollback() }()
+			requireModel(t, rtx, m.ns, m.ref)
+			t.Logf("failures %v", failures)
+		})
+	}
+}
+
+// TestBalance_CorruptInterior writes random damage into the interior pages of
+// a small file and runs inserts and deletes on it. Any error is fine; a panic,
+// a hang or a page left pinned is not.
+func TestBalance_CorruptInterior(t *testing.T) {
+	const ps = 512
+	dir := t.TempDir()
+	path := filepath.Join(dir, "seed.db")
+	freshPageBufferPool(t)
+	db, err := Open(path, Options{PageSize: ps, NoCommitSync: true})
+	require.NoError(t, err)
+	m := newModel(t, db, "mixed", 1)
+	r := m.r
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	for range 500 {
+		k := modelKey(r, []string{"short", "mixed"}[r.Intn(2)], m.u)
+		v := modelValue(r, len(k), m.u, m.lim)
+		require.NoError(t, tx.Put(m.ns, k, v))
+		m.set(k, v)
+	}
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.Close())
+	image, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var interior []int
+	for off := ps; off < len(image); off += ps {
+		if image[off] == pageTypeIntIdx {
+			interior = append(interior, off)
+		}
+	}
+	require.Greater(t, len(interior), 5)
+
+	damage := func() []byte {
+		img := slices.Clone(image)
+		for range 1 + r.Intn(3) {
+			pg := img[interior[r.Intn(len(interior))]:][:ps]
+			cells := min(max(int(binary.BigEndian.Uint16(pg[3:])), 1), ps/8) // may be damaged already
+			ptr := pg[12+2*r.Intn(cells):]
+			anyPage := uint32(1 + r.Intn(len(img)/ps)) // maybe an ancestor or a sibling's child
+			switch r.Intn(5) {
+			case 0:
+				binary.BigEndian.PutUint16(ptr, uint16(r.Intn(ps)))
+			case 1:
+				if c := int(binary.BigEndian.Uint16(ptr)); c+4 <= ps {
+					binary.BigEndian.PutUint32(pg[c:], anyPage)
+				}
+			case 2:
+				binary.BigEndian.PutUint32(pg[8:], anyPage)
+			case 3:
+				pg[r.Intn(12)] = byte(r.Intn(256))
+			case 4:
+				pg[r.Intn(ps)] = byte(r.Intn(256))
+			}
+		}
+		return img
+	}
+	use := func(p string) (errs int) {
+		db, err := Open(p, Options{PageSize: ps, NoCommitSync: true})
+		if err != nil {
+			return 1
+		}
+		defer func() { _ = db.Close() }()
+		ns, err := db.getNamespaceLocked("t")
+		if err != nil {
+			return 1
+		}
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		for range 60 {
+			if r.Intn(2) == 0 {
+				err = tx.Delete(ns, []byte(m.keys[r.Intn(len(m.keys))]))
+			} else {
+				k := modelKey(r, "mixed", m.u)
+				err = tx.Put(ns, k, modelValue(r, len(k), m.u, m.lim))
+			}
+			if err != nil && !errors.Is(err, ErrKeyNotFound) {
+				errs++
+			}
+			requireNoPins(t, db.pager)
+		}
+		return errs
+	}
+
+	files, errs := modelOps(), 0
+	for i := range files {
+		p := filepath.Join(dir, fmt.Sprintf("c%d.db", i))
+		require.NoError(t, os.WriteFile(p, damage(), 0o600))
+		start := time.Now()
+		func() {
+			defer func() {
+				if v := recover(); v != nil {
+					t.Fatalf("file %d: panic: %v\n%s", i, v, debug.Stack())
+				}
+			}()
+			errs += use(p)
+		}()
+		require.Less(t, time.Since(start), 10*time.Second, "file %d", i)
+		for _, suffix := range []string{"", "-wal", "-shm", ".lock"} {
+			_ = os.Remove(p + suffix)
+		}
+	}
+	require.Positive(t, errs)
+	t.Logf("%d files, %d errors", files, errs)
+}
+
+// modelCursor is an open cursor and the key it should stand on.
+type modelCursor struct {
+	c   *Cursor
+	key string
+}
+
+// move steps the cursor and compares it with the sorted keys of the model.
+func (c *modelCursor) move(t testing.TB, m *model, sorted []string) {
+	at, found := slices.BinarySearch(sorted, c.key)
+	want := ""
+	if m.r.Intn(2) == 0 {
+		if found {
+			at++
+		}
+		if at < len(sorted) {
+			want = sorted[at]
+		}
+		require.NoError(t, c.c.Next())
+	} else {
+		if at > 0 {
+			want = sorted[at-1]
+		}
+		require.NoError(t, c.c.Previous())
+	}
+	c.key = want
+	require.Equal(t, want != "", c.c.Valid())
+	if want == "" {
+		return
+	}
+	k, err := c.c.Key()
+	require.NoError(t, err)
+	require.True(t, string(k) == want)
+	v, err := c.c.Value()
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(v, m.ref[want]))
+}
+
+// TestCursor_AcrossBalances keeps up to six cursors of the write transaction
+// open on the tree it changes. Every move yields the neighbour of the key the
+// cursor stood on, be that key still there or not. Some writes take their key
+// from a cursor, as a slice of the page it pins.
+func TestCursor_AcrossBalances(t *testing.T) {
+	for _, ps := range []uint32{512, 1024, 4096} {
+		for _, kind := range modelKinds {
+			for seed := int64(1); seed <= modelSeeds(); seed++ {
+				t.Run(fmt.Sprintf("%d/%s/%d", ps, kind, seed), func(t *testing.T) {
+					db := openModelDB(t, Options{PageSize: ps})
+					m := newModel(t, db, kind, seed)
+					r := m.r
+					var curs []*modelCursor
+					closeAll := func() {
+						for _, c := range curs {
+							c.c.Close()
+						}
+						curs = curs[:0]
+					}
+					tx, err := db.BeginWrite()
+					require.NoError(t, err)
+					defer func() { _ = tx.Rollback() }()
+					for i := range modelOps() {
+						if own := i % 7; own < 2 && len(curs) > 0 && curs[0].c.state == cursorValid {
+							k, err := curs[0].c.Key()
+							require.NoError(t, err)
+							if key := bytes.Clone(k); own == 0 {
+								v := modelValue(r, len(k), m.u, m.lim)
+								require.NoError(t, tx.Put(m.ns, k, v))
+								m.set(key, v)
+							} else {
+								require.NoError(t, tx.Delete(m.ns, k))
+								m.unset(key)
+							}
+						} else {
+							m.step(t, tx)
+						}
+						sorted := slices.Sorted(maps.Keys(m.ref))
+						if len(curs) < 6 && r.Intn(4) == 0 && len(sorted) > 0 {
+							c := &modelCursor{tx.NewCursor(m.ns), sorted[r.Intn(len(sorted))]}
+							require.NoError(t, c.c.Seek([]byte(c.key)))
+							curs = append(curs, c)
+						}
+						r.Shuffle(len(curs), func(a, b int) { curs[a], curs[b] = curs[b], curs[a] })
+						curs = slices.DeleteFunc(curs, func(c *modelCursor) bool {
+							if r.Intn(3) == 0 {
+								c.move(t, m, sorted)
+							}
+							if c.key == "" || r.Intn(40) == 0 {
+								c.c.Close()
+								return true
+							}
+							return false
+						})
+						if i%100 == 99 {
+							closeAll()
+							requireNoPins(t, db.pager)
+							require.NoError(t, tx.Commit())
+							require.NoError(t, db.IntegrityCheck())
+							tx, err = db.BeginWrite()
+							require.NoError(t, err)
+						}
+					}
+					closeAll()
+					requireModel(t, &tx.ReadTx, m.ns, m.ref)
+				})
+			}
+		}
+	}
+}
