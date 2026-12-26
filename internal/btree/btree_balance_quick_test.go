@@ -784,7 +784,7 @@ func TestBalanceQuick_AllocFreelistCorruptResilience(t *testing.T) {
 
 // TestBalanceQuick_ZeroCellCorruptGuard exercises the corruption guard at the
 // top of splitLeafRightmostAppend, a port of balance_quick's first statement
-// (btree.c:8020 `if( pPage->nCell==0 ) return SQLITE_CORRUPT_BKPT;`, added for
+// (btree.c:8002 `if( pPage->nCell==0 ) return SQLITE_CORRUPT_BKPT;`, added for
 // dbfuzz001.test). An over-full page that reports zero cells is corrupt and
 // must be rejected BEFORE any allocation or parent mutation.
 func TestBalanceQuick_ZeroCellCorruptGuard(t *testing.T) {

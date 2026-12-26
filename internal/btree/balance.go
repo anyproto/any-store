@@ -35,14 +35,10 @@ import (
 //       - leaf siblings      ->  SQLite "table-leaf" (leafData==1) for the SIZE
 //         accounting: no divider cell is pooled between leaves, no +1 skip, and
 //         the boundary cell at cntNew[i] STAYS as the first cell of the right
-//         page. The divider promoted to the parent is a key-only COPY of that
-//         boundary cell (any-store's existing sepKey = rightCells[0].key). This
-//         is the only mechanically-correct choice given any-store's <,>= search
-//         invariant (searchInterior, btree.go:907): a key equal to the divider
-//         routes to the RIGHT child and must be findable in a leaf there, so a
-//         divider is routing-only and the entry stays in the leaf. This is the
-//         plan's deviation (2). Concretely the per-balance leafData flag is the
-//         negation of "siblings are interior": leafDataLike := b.leaf.
+//         page. The divider is made from the last key left of the cut, as in
+//         btree.c:8830-8842 (see leafDivider). Concretely the per-balance
+//         leafData flag is the negation of "siblings are interior":
+//         leafDataLike := b.leaf.
 //     Leaf cells are sized under the file's leaf rule (cellArray.leafLim).
 //     From schema format 6 that is SQLite's table-leaf rule, so a leaf cell
 //     can take nearly a page and a balance of three leaves can write up to
@@ -248,8 +244,8 @@ func (bt *btree) balanceNonroot(parentPg *page, parentIdx int, isRoot bool, pare
 	apOld := apOldArr[:nOld]
 	// dividerKey[g] is the parent divider key separating gathered child g and
 	// g+1 (g in 0..nOld-2). For interior siblings it is folded into a pooled
-	// divider cell; for leaf siblings it is unused (the divider is re-derived
-	// from the boundary cell — deviation 1).
+	// divider cell; for leaf siblings it is unused (leafDivider makes the new
+	// ones).
 	var dividerKeyArr [nbSiblings - 1][]byte
 	dividerKey := dividerKeyArr[:nOld-1]
 
@@ -637,7 +633,7 @@ func (bt *btree) balanceNonroot(parentPg *page, parentIdx int, isRoot bool, pare
 	// the rightmost output page (btree.c:8764-8772); the intermediate output
 	// pages take their rightChild from the promoted boundary cell's leftChild
 	// (btree.c:8846-8847). For leaf pools the boundary cell stays on the right
-	// page and the divider is a key-copy (deviation 1).
+	// page (deviation 1).
 	//
 	// Because all source cells were materialised into b.cells before this loop,
 	// rebuilding apNew[g] (which may alias apOld[g]) can never clobber an
@@ -658,14 +654,9 @@ func (bt *btree) balanceNonroot(parentPg *page, parentIdx int, isRoot bool, pare
 			// next page) stays — no +1 skip.
 			err = bt.rebuildLeafPage(apNew[g], b.cells[start:boundary])
 			if err == nil && g < nNew-1 {
-				// Divider = key-copy of the first cell of the next page
-				// (b.cells[boundary]) — any-store's <,>= invariant.
-				dk, kerr := bt.cellFullKey(&b.cells[boundary])
-				if kerr != nil {
-					err = kerr
-				} else {
-					newDivKey[g] = bytes.Clone(dk)
-				}
+				// Page g has a cell: the packing above ends in ErrCorrupt
+				// otherwise.
+				newDivKey[g], err = bt.leafDivider(&b.cells[boundary-1], &b.cells[boundary])
 			}
 			start = boundary
 		} else {
@@ -763,6 +754,26 @@ func (bt *btree) balanceNonroot(parentPg *page, parentIdx int, isRoot bool, pare
 	// at slot nxDiv+i (btree.c:8888) are subsumed by the wholesale splice.
 	return bt.rewriteParentAfterBalance(parentPg, nxDiv, nOld, rightmostChildSlot,
 		newPgno, newDivKey, isRoot, parentPath)
+}
+
+// leafDivider makes the divider between two leaves: the last key left of the
+// cut and a zero byte. SQLite takes the last key left as it is
+// (btree.c:8830-8842); there an equal key goes left, here it goes right, and
+// key+0x00 is the smallest key above key. A key at the record size limit takes
+// no more bytes, and then the divider is the first key right of the cut.
+// DRIFT: the divider is a copy of a key plus a zero byte, with a chain of its own; SQLite's is the last rowid on the left. See docs/btree/NOTES.md#old-drift-balance-quick-first-key-divider
+func (bt *btree) leafDivider(left, right *cellData) ([]byte, error) {
+	key, err := bt.cellFullKey(left)
+	if err != nil {
+		return nil, err
+	}
+	if payloadFits(uint64(len(key))+1, 0) {
+		div := make([]byte, len(key)+1)
+		copy(div, key)
+		return div, nil
+	}
+	key, err = bt.cellFullKey(right)
+	return bytes.Clone(key), err
 }
 
 // boundaryLeft returns cntNew[g-1] for g>0, else 0 — SQLite's

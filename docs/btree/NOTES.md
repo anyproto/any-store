@@ -947,8 +947,8 @@ Checks:
 - Key ordering (including full overflow key reads)
 - Cross-boundary divider key ranges: every key threaded against `[lower, upper)` bounds
   down the recursion (`keyInBounds`, commit 97e9236) — the any-store analogue of SQLite's
-  `piMinKey`/`maxKey` machinery (btree.c:10953-11029), transposed to the smallest-key-of-
-  right-subtree `<,>=` divider invariant
+  `piMinKey`/`maxKey` machinery (btree.c:10953-11029), transposed to a search that sends a
+  key equal to a divider right
 - Uniform child depth
 - Overflow chain page count
 - Fragmentation byte count
@@ -1934,13 +1934,15 @@ btree.c:8942). A root leaf goes through `balance_deeper` and then the same balan
 (`updateLeafCell`); no 2-way leaf split remains. `balance_quick` is retained as the rightmost-append fast path
 (below). See `balance.go`'s header for the enumerated index-btree deviations, and
 `any-store-tests:docs/any-store/btree/plans/2026-05-23-balance-nonroot-3sibling.md` /
-`2026-05-23-delete-time-rebalancing.md`. Deferred (optional): first-key divider advance on
-delete and retiring the now-dead `tryMergeLeaf`.
+`2026-05-23-delete-time-rebalancing.md`. Deferred (optional): retiring the now-dead
+`tryMergeLeaf`.
 
 <a id="old-drift-balance-quick-first-key-divider"></a>
 **Rightmost-Append Fast Path (balance_quick port)** -- Resolved 2026-04-23
 
-**Severity:** none (intentional, correctness-required semantic adaptation — not a gap)
+**Severity:** none  -  **Status:** RESOLVED 2026-12-26 for the divider: up to v2.7.0 it was the first
+key on the right, now it is made from the last key on the left, as in SQLite. What stays
+different is described under "The divider" below.
 
 SQLite's `balance_quick` (`btree.c:7992-8086`, dispatched at
 `btree.c:9169-9192`) handles the "rightmost append into the rightmost
@@ -1948,10 +1950,8 @@ leaf of a non-root parent" case without redistributing cells: it
 allocates a fresh right sibling, puts only the new cell there, leaves
 the old page 100% full, and adds a divider to the parent.
 
-Any-store's port lives in `splitLeafRightmostAppend` (btree.go:1969-2008;
-divider `:= bytes.Clone(key)` at btree.go:1998) with dispatch at the top of
-`splitLeafAndInsertWithPath` (btree.go:2016-2027; preconditions at
-btree.go:2022-2024). Four of SQLite's five preconditions
+Any-store's port lives in `splitLeafRightmostAppend`, with dispatch at the top
+of `splitLeafAndInsertWithPath`. Four of SQLite's five preconditions
 (`btree.c:9170-9174`) map directly:
 
     idx == pg.header.cellCount
@@ -1960,14 +1960,31 @@ btree.go:2022-2024). Four of SQLite's five preconditions
     path[len-1].pgno != bt.rootPage           (SQLite: pParent->pgno != 1)
 
 SQLite's fifth precondition `pPage->intKeyLeaf` is intkey-specific and
-does not apply to any-store's index-btree semantics. Any-store's interior
-search (`btree.go searchInterior`) invariant is "left child keys `<`
-separator, right child keys `>=` separator" whereas intkey tables use
-"left child keys `<=` separator". The consequence is that any-store's
-divider must be the *first* key of the new right sibling — the new key
-itself — rather than the largest key of pPage (which SQLite uses per
-`btree.c:8066-8070`). This semantic adaptation is documented in
-`splitLeafRightmostAppend`'s function comment.
+does not apply to any-store's index-btree semantics.
+
+**The divider.** SQLite's divider between two table leaves is the last rowid on
+the left (`btree.c:8066-8070`, `8830-8842`), and its search sends an equal key
+left. any-store's search (`searchInterior`) sends an equal key right, a rule of
+the file format. So `leafDivider`, which serves `splitLeafRightmostAppend` and
+`balanceNonroot`, stores the last key on the left plus one zero byte: nothing
+sorts between the two, and every key goes to the side it goes to in SQLite. The
+divider is a copy of variable length with an overflow chain of its own when it
+is long, where SQLite's takes at most 9 bytes. A key at the record size limit
+(1 GiB) takes no more bytes; for that one the divider is the first key on the
+right.
+
+The rule for reading is `left < divider <= right` either way. The dividers of
+older releases stay in a tree until a balance replaces them, and older releases
+read the new ones: a divider is only compared with, never returned, and did not
+have to be a key of the tree before either (a delete leaves it in place). Test:
+`TestBalance_LeafDivider` (`leaf_divider_test.go`).
+
+With the first key on the right, a key between the two leaves went left. After an
+append had filled a leaf and started the next one, a key that arrived a little
+late then split the full leaf. The last key left of a cut is longer than the
+average key when key sizes vary much, because the packing loop
+(`btree.c:8609-8623`) stops at a large cell more often than at a small one: such
+trees have more interior pages than with the first key on the right.
 
 Measured on 5000 monotonic appends at pageSize=1024, valSize=80:
 

@@ -2193,12 +2193,8 @@ func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint
 //   - path[len-1].pgno != bt.rootPage — parent is not the btree root
 //     (SQLite: pParent->pgno != 1)
 //
-// Semantic adaptation from SQLite (btree.c:8066-8070): SQLite's intkey
-// tables use the largest key of pPage as divider because their separator
-// invariant is "left child keys <= separator"; any-store's interior
-// search (btree.go searchInterior) uses "left child keys < separator,
-// right child keys >= separator", so the divider is the *first* key of
-// the new right sibling — the new key itself.
+// The divider is made from the largest key of pg, as in btree.c:8066-8070
+// (see leafDivider).
 //
 // Post-condition: pg retains all its pre-insert cells unchanged (no
 // write to pg happens on this path — the whole point of the
@@ -2208,14 +2204,24 @@ func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint
 // the standard path (insertIntoParentWithPath → insertSepIntoInterior),
 // matching SQLite's balance() do-loop (btree.c:9123).
 // Ports balance_quick's `nCell==0 -> CORRUPT` over-full-empty-page guard
-// (btree.c:8020).
-// DRIFT: the divider is the new key (first key of the right page), not the largest key of the left page. See docs/btree/NOTES.md#old-drift-balance-quick-first-key-divider
+// (btree.c:8002).
 func (bt *btree) splitLeafRightmostAppend(pg *page, key, value []byte, path []pathEntry) error {
-	// Corruption guard. Mirror balance_quick's first statement (btree.c:8020,
+	// Corruption guard. Mirror balance_quick's first statement (btree.c:8002,
 	// added for dbfuzz001.test): an over-full page reporting zero cells is
 	// corrupt and is rejected before any allocation or parent mutation.
 	if pg.header.cellCount == 0 {
 		return ErrCorrupt
+	}
+
+	// The largest key of pg (btree.c:8066-8070).
+	last, err := bt.lastLeafCell(pg)
+	if err != nil {
+		return err
+	}
+	newCell := cellData{key: key, value: value}
+	divider, err := bt.leafDivider(&last, &newCell)
+	if err != nil {
+		return err
 	}
 
 	// Allocate new right sibling. Equiv. btree.c:8010 (allocateBtreePage).
@@ -2229,17 +2235,12 @@ func (bt *btree) splitLeafRightmostAppend(pg *page, key, value []byte, path []pa
 	// handles overflow allocation for oversized payloads — equivalent
 	// to btree.c:8030's rebuildPage with nCell=1. any-store has no
 	// ptrmap so btree.c:8046-8050 has no counterpart.
-	newCell := cellData{key: key, value: value}
 	if err := bt.rebuildLeafPage(rightPg, []cellData{newCell}); err != nil {
 		bt.pager.releasePage(rightPg)
 		return err
 	}
 	rightPgno := rightPg.pgno
 	bt.pager.releasePage(rightPg)
-
-	// Divider = the new key itself. See function doc for the separator-
-	// invariant divergence from SQLite's btree.c:8066-8070.
-	divider := bytes.Clone(key)
 
 	// Delegate to the standard parent-insert path. Because cellIdx ==
 	// nCell (fast-path precondition), insertSepIntoInterior's existing
@@ -2249,6 +2250,20 @@ func (bt *btree) splitLeafRightmostAppend(pg *page, key, value []byte, path []pa
 	// (insertCell) + btree.c:8079 (put4byte rightChild).
 	bt.pager.balanceQuickDispatchCount.Add(1)
 	return bt.insertIntoParentWithPath(pg, divider, rightPgno, path)
+}
+
+// lastLeafCell parses the last cell of a leaf that has one.
+func (bt *btree) lastLeafCell(pg *page) (cellData, error) {
+	off, err := pg.getCellOffsetSafe(int(pg.header.cellCount) - 1)
+	if err != nil {
+		return cellData{}, err
+	}
+	c, size, err := parseLeafCellWithSize(pg.data, int(off), bt.leafLimits())
+	if err != nil {
+		return cellData{}, err
+	}
+	c.rawCell = pg.data[off:][:size]
+	return c, nil
 }
 
 // splitLeafAndInsertWithPath rebalances an over-full leaf using the path for
@@ -3240,10 +3255,8 @@ func (bt *btree) tryMergeLeaf(leafPgno uint32, path []pathEntry) error {
 	// SEPARATOR between the kept and freed children — divider D_childIdx —
 	// in both cases, but its position relative to the freed page differs.
 	//
-	// Divider semantics (searchInterior, btree.go:910; splitLeaf doc,
-	// btree.go:1780-1816): divider D_i is the smallest key of the subtree at
-	// child i+1; keys < D_i route to child i, keys >= D_i route to child i+1.
-	// Child i therefore covers [D_{i-1}, D_i).
+	// Divider semantics (searchInterior): keys < D_i route to child i, keys
+	// >= D_i route to child i+1. Child i therefore covers [D_{i-1}, D_i).
 	//
 	//   mergeRight: keep = leafPgno at slot childIdx, freed = sibling at slot
 	//     childIdx+1 (cells[childIdx+1].leftChild, or rightChild if

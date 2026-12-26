@@ -542,7 +542,7 @@ func TestOldPath_InsertIntoParent_RightChildBranch(t *testing.T) {
 	// With ascending keys:
 	// - Parent has cells like [child1 | sep1 | child2 | sep2 | ... | rightChild]
 	// - The rightChild leaf gets all new keys since they're > all separators
-	// - When rightChild leaf splits, separator = first key of new right page
+	// - When rightChild leaf splits, separator = last key of the left page + 0x00
 	// - searchInterior(parent, separator) returns rightChild (since separator > all seps)
 	// - So childPgno == leftPg.pgno matches at L1922, not L1929
 	//

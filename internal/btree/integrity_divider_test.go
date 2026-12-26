@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -124,89 +123,58 @@ func subtreeMaxKey(t *testing.T, bt *btree, pgno uint32) uint32 {
 	return maxKey
 }
 
-// TestIntegrityCheck_DividerRange_CatchesPlantedViolation is the NEGATIVE test:
-// it builds a valid multi-level tree, then clobbers a parent's divider key D_0
-// to the largest key in its left child subtree. Because any-store's divider
-// semantics route keys < D_0 to the left child, that child now holds a key
-// (== new D_0) that violates its EXCLUSIVE upper bound. The strengthened check
-// MUST report a divider-range violation. This proves the check actually detects
-// the misrouted-divider corruption it is designed to catch.
+// TestIntegrityCheck_DividerRange_CatchesPlantedViolation replaces the first
+// divider of a valid multi-level tree. Keys at or above a divider go right, so it
+// has to be larger than the largest key on its left and not larger than the first
+// one on its right; the check must report every other one, and none of these.
 //
-// The corruption keeps the parent page's own cell ordering intact (new D_0 is
-// still < D_1), so the failure is specifically the new bound check, not the
-// pre-existing "key out of order" check.
+// The dividers planted leave the parent page's own cells in order, so what is
+// reported is the bound check, not the "key out of order" check.
 func TestIntegrityCheck_DividerRange_CatchesPlantedViolation(t *testing.T) {
-	db := tempDBWithPageSize(t, 1024)
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
+	key := func(i uint32) []byte { return binary.BigEndian.AppendUint32(nil, i) }
+	for _, tc := range []struct {
+		name    string
+		divider func(leftMax uint32) []byte // the keys have no gaps: leftMax+1 is the first on the right
+		want    string                      // the bound violated, "" for none
+	}{
+		{"the last key on the left and a zero byte", func(m uint32) []byte { return append(key(m), 0) }, ""},
+		{"the first key on the right", func(m uint32) []byte { return key(m + 1) }, ""},
+		{"the last key on the left", key, "divider upper bound"},
+		{"the key before it and a zero byte", func(m uint32) []byte { return append(key(m-1), 0) }, "divider upper bound"},
+		{"the first key on the right and a zero byte", func(m uint32) []byte { return append(key(m+1), 0) }, "divider lower bound"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			db := tempDBWithPageSize(t, 1024)
+			createNamespaces(t, db, "t1")
+			putN(t, db, "t1", 200, 30)
+			require.NoError(t, db.IntegrityCheck())
+			ns, err := db.getNamespaceLocked("t1")
+			require.NoError(t, err)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			bt := writerBtree(tx, ns)
+			ip, ok := findFirstInterior(t, bt, bt.rootPage)
+			require.True(t, ok, "expected a multi-level tree with an interior page")
 
-	// Build a 2+ level tree.
-	putN(t, db, "t1", 200, 30)
+			// when
+			pg, err := db.pager.getWritablePage(ip)
+			require.NoError(t, err)
+			cells, err := bt.collectInteriorCells(pg)
+			require.NoError(t, err)
+			cells[0].key = tc.divider(subtreeMaxKey(t, bt, cells[0].leftChild))
+			require.NoError(t, bt.rebuildInteriorPage(pg, cells, pg.header.rightChild))
+			db.pager.releasePage(pg)
+			require.NoError(t, tx.Commit())
+			err = db.IntegrityCheck()
 
-	// Baseline: a healthy tree must pass.
-	require.NoError(t, db.IntegrityCheck())
-
-	ns, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-
-	// Locate an interior page with a cell, read its first divider's left child,
-	// and compute that child subtree's max key.
-	var planted struct {
-		interiorPgno uint32
-		cellOff      int
-		leftChild    uint32
-		newDivider   uint32
+			// then
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+		})
 	}
-	{
-		rtx, err := db.BeginRead()
-		require.NoError(t, err)
-		btr := &btree{pager: db.pager, rootPage: ns.rootPage, walMaxFrame: rtx.walMaxFrame}
-		ip, ok := findFirstInterior(t, btr, btr.rootPage)
-		require.True(t, ok, "expected a multi-level tree with an interior page")
-		pg, err := btr.getPage(ip)
-		require.NoError(t, err)
-		require.GreaterOrEqual(t, int(pg.header.cellCount), 1)
-		off := int(pg.getCellOffset(0))
-		k, lc, _ := btr.interiorCellFullKey(pg.data, off, btr.usablePageSize())
-		require.Equal(t, 4, len(k), "divider key must be a 4-byte uint32")
-		btr.pager.releasePage(pg)
-		childMax := subtreeMaxKey(t, btr, lc)
-		planted.interiorPgno = ip
-		planted.cellOff = off
-		planted.leftChild = lc
-		// Set divider == child's max key. Keys < divider go left, so the child
-		// now contains a key (childMax) that is NOT < divider => violation.
-		planted.newDivider = childMax
-		rtx.Rollback()
-	}
-
-	// Clobber the divider key in place.
-	tx2, err := db.BeginWrite()
-	require.NoError(t, err)
-	wpg, err := db.pager.getWritablePage(planted.interiorPgno)
-	require.NoError(t, err)
-	// Interior cell layout: [4-byte leftChild][varint keyLen][key]. For a
-	// 4-byte key, keyLen is a 1-byte varint (4), so the key bytes start at
-	// cellOff+5.
-	keyStart := planted.cellOff + 5
-	binary.BigEndian.PutUint32(wpg.data[keyStart:keyStart+4], planted.newDivider)
-	db.pager.releasePage(wpg)
-	require.NoError(t, tx2.Commit())
-
-	// The strengthened check MUST catch the planted divider-range violation.
-	err = db.IntegrityCheck()
-	require.Error(t, err, "expected divider-range violation to be detected")
-	ie, ok := err.(*IntegrityError)
-	require.True(t, ok)
-	found := false
-	for _, e := range ie.Errors {
-		if strings.Contains(e, "divider") && (strings.Contains(e, "upper bound") || strings.Contains(e, "lower bound")) {
-			found = true
-			break
-		}
-	}
-	require.True(t, found, "expected a divider bound violation, got: %v", ie.Errors)
 }

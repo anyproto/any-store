@@ -126,10 +126,9 @@ func indexNamed(t *testing.T, coll Collection, name string) *index {
 
 // The probe seeks the bare field value, the write the full key with the
 // document id, and at a divider the two take different paths: the divider
-// is the first key of its right child, so for a value whose entry is that
-// first key the probe goes left, overshoots the left leaf and reads the
-// entry from the right one, while the write of the same value under a
-// larger id goes right at once. With the left leaf unreadable the probe
+// is the last key of the leaf on its left and a zero byte, so for the value
+// of that last entry the probe goes left, while the write of the same value
+// under a larger id goes right. With the left leaf unreadable the probe
 // fails and the write does not; a probe that takes the failure for "no
 // duplicate" commits a second document with the unique value. SQLite's
 // OP_NoConflict aborts on a failed seek before it looks at the seek's
@@ -191,7 +190,7 @@ func TestReadFault_UniqueProbeDivider(t *testing.T) {
 	image, err = os.ReadFile(path)
 	require.NoError(t, err)
 
-	value := userEmail(start.entry)
+	value := userEmail(start.entry - 1) // the last entry of the left leaf
 	check := func(d DB) {
 		coll, err := d.OpenCollection(ctx, "users")
 		require.NoError(t, err)
