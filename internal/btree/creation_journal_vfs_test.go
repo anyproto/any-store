@@ -655,3 +655,44 @@ func TestOpen_FirstLookRacingARecoveryDoesNotFail(t *testing.T) {
 	createPutRow(t, db, "opener")
 	require.NoError(t, db.IntegrityCheck())
 }
+
+// growingFile is a journal whose creator writes the header right after the first
+// look at it.
+type growingFile struct {
+	File
+	write func()
+}
+
+func (f *growingFile) Stat() (os.FileInfo, error) {
+	defer f.write()
+	return f.File.Stat()
+}
+
+func (f *growingFile) ReadAt(b []byte, off int64) (int, error) {
+	defer f.write()
+	return f.File.ReadAt(b, off)
+}
+
+// A look without the lock can meet a journal whose header a live creator is about to
+// write: it is not hot, which is no error.
+func TestCreationJournal_HeaderWrittenDuringTheLook(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	journal := path + creationJournalSuffix
+	require.NoError(t, os.WriteFile(journal, nil, 0o644))
+	SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		return &growingFile{f, sync.OnceFunc(func() {
+			require.NoError(t, os.WriteFile(journal, creationJournalHdr(DefaultPageSize), 0o644))
+		})}, nil
+	}})
+	t.Cleanup(ResetVFS)
+	p := &pager{path: path}
+	for _, want := range []bool{false, true} {
+		hot, err := p.hasHotCreationJournal()
+		require.NoError(t, err)
+		require.Equal(t, want, hot)
+	}
+}

@@ -3302,10 +3302,11 @@ point. It differs from `pager.c` in these points.
    `F_FULLFSYNC` on Darwin, where SQLite's default is a plain `fsync`.
 5. *A short read of the header is judged by the journal's size.* `hasHotJournal` reads the
    journal's first byte and takes a short read for a zero byte, a journal that is not hot
-   (`pager.c:5198-5205`). `hasHotCreationJournal` reads the whole header, and when the read comes
-   up short it looks at the journal's size, and only then: a journal shorter than its header is
-   not hot, and one that holds it fails the open with the read's error (`io.ErrUnexpectedEOF`
-   when it gave none). A dead creator's journal taken for one that is not hot would stay beside
+   (`pager.c:5198-5205`). `hasHotCreationJournal` takes the journal's size and then reads the
+   whole header: a journal shorter than its header is not hot, and a short read of one that
+   holds it fails the open with the read's error (`io.ErrUnexpectedEOF` when it gave none). The
+   size comes first because the look without the lock can meet a live creator between its open of
+   the journal and its write of the header. A dead creator's journal taken for one that is not hot would stay beside
    the database the handle commits to, and the next open would play it back and truncate the
    database to nothing. `readJournalHdr` reads a header only within the journal's size
    (`pager.c:1597-1599`) and returns a failed read's code (`pager.c:1608-1611`).
@@ -3313,7 +3314,8 @@ point. It differs from `pager.c` in these points.
 Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_HotJournalRollsBackWhateverIsInTheFile`, `_JournalThatIsNotHotIsLeftAlone`,
 `_JournalBesideEmptyFileIsDeleted`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
-(`pager_short_read_vfs_test.go`), and the process-kill and power-loss tests listed under
+(`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`
+(`creation_journal_vfs_test.go`), and the process-kill and power-loss tests listed under
 drift-63.
 
 <a id="drift-68-pageslab-and-configpagecache-idempotent-versus-reconfigurabl"></a>
