@@ -2586,6 +2586,18 @@ func (p *pager) getWritablePage(pgno uint32) (*page, error) {
 	return pg, nil
 }
 
+// makeWritable is sqlite3PagerWrite for a page of the writer's cache that the
+// caller has pinned: getWritablePage finds the same page, so pg.data and pg.header
+// can be changed after it, and the caller still has its one pin.
+func (p *pager) makeWritable(pg *page) error {
+	w, err := p.getWritablePage(pg.pgno)
+	if err != nil {
+		return err
+	}
+	p.releasePage(w)
+	return nil
+}
+
 // allocatePage allocates a new page and returns it. Equivalent to
 // allocatePageNear(0) — no locality hint, as in balance_quick
 // (btree.c:8010). balance_deeper and balance_nonroot allocate near the root
@@ -2741,8 +2753,9 @@ func (p *pager) freePage(pgno uint32) error {
 		if trunkPgno > p.dbSize.Load() {
 			return ErrCorrupt
 		}
-		// Read the current trunk page
-		trunkPg, err := p.getWritablePage(trunkPgno)
+		// Read the current trunk page. It is made writable only if the page is
+		// appended to it (btree.c:6915).
+		trunkPg, err := p.getPage(trunkPgno)
 		if err != nil {
 			return err
 		}
@@ -2756,6 +2769,10 @@ func (p *pager) freePage(pgno uint32) error {
 
 		if leafCount < p.freelistFillLeaves() {
 			// Trunk has room — append as leaf entry
+			if err := p.makeWritable(trunkPg); err != nil {
+				p.releasePage(trunkPg)
+				return err
+			}
 			binary.BigEndian.PutUint32(trunkPg.data[8+leafCount*4:], pgno)
 			binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount+1))
 			p.releasePage(trunkPg)

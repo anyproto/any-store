@@ -219,6 +219,43 @@ func TestFreelist_TrunkWithReservedBytes(t *testing.T) {
 	require.ErrorIs(t, p.freePage(pages[fill+1]), ErrCorrupt)
 }
 
+// A trunk that takes no more leaves is not written when a page is freed
+// (btree.c:6915); one that takes the page is.
+func TestFreePage_FullTrunkNotWritten(t *testing.T) {
+	for _, room := range []int{0, 1} {
+		t.Run(fmt.Sprintf("room for %d", room), func(t *testing.T) {
+			db := tempDBWithPageSize(t, 512)
+			p := db.pager
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			var pages []uint32
+			for range 512/4 - 8 + 2 {
+				pg, err := p.allocatePage()
+				require.NoError(t, err)
+				pages = append(pages, pg.pgno)
+				p.releasePage(pg)
+			}
+			trunk, last := pages[0], len(pages)-1
+			for _, pgno := range pages[:last-room] {
+				require.NoError(t, p.freePage(pgno))
+			}
+			require.NoError(t, tx.Commit())
+			tx, err = db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+
+			// when
+			require.NoError(t, p.freePage(pages[last]))
+
+			// then
+			pg := p.writerCache.hashFind(trunk)
+			require.NotNil(t, pg)
+			require.Equal(t, room == 1, pg.dirty)
+			require.Zero(t, pg.pinCount)
+		})
+	}
+}
+
 func TestFreelistPersistence(t *testing.T) {
 	db := tempDB(t)
 
