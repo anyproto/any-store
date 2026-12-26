@@ -8033,10 +8033,9 @@ func TestAllocateFromFreelist_NearbyHint(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 }
 
-// TestAllocateFromFreelist_NearbyZeroIsLegacyBehavior asserts that
-// nearby == 0 preserves the original last-leaf pop — no regression
-// for callers that didn't opt in to the hint.
-func TestAllocateFromFreelist_NearbyZeroIsLegacyBehavior(t *testing.T) {
+// Without a hint the first leaf is taken and the last one moves into its
+// slot (closest = 0, btree.c:6701, 6721-6724).
+func TestAllocateFromFreelist_NearbyZeroTakesFirstLeaf(t *testing.T) {
 	dir := t.TempDir()
 	db, err := testOpen(t, filepath.Join(dir, "t.db"), DefaultOptions())
 	require.NoError(t, err)
@@ -8054,11 +8053,12 @@ func TestAllocateFromFreelist_NearbyZeroIsLegacyBehavior(t *testing.T) {
 
 	buildTrunkWithLeaves(t, p, []uint32{10, 22, 33, 45})
 
-	// nearby=0: must pick the LAST leaf (index 3 → pgno 45).
-	pg, err := p.allocateFromFreelist(0)
-	require.NoError(t, err)
-	assert.Equal(t, uint32(45), pg.pgno, "nearby=0 should pop last leaf, got %d", pg.pgno)
-	p.releasePage(pg)
+	for _, want := range []uint32{10, 45, 33, 22} {
+		pg, err := p.allocateFromFreelist(0)
+		require.NoError(t, err)
+		assert.Equal(t, want, pg.pgno)
+		p.releasePage(pg)
+	}
 
 	require.NoError(t, tx.Rollback())
 }

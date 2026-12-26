@@ -456,7 +456,7 @@ func TestOverflowConcurrentReaderStress(t *testing.T) {
 //  1. TX1 writes key K with overflow value V1 → overflow pages P at WAL frame F1
 //  2. Reader R1 opens (walMaxFrame = F1)
 //  3. TX2 updates K to V2 → frees V1's overflow pages, reallocates them from
-//     freelist (same page numbers, LIFO) → pages P at WAL frame F2 with V2 data
+//     the freelist, which holds no others → pages P at WAL frame F2 with V2 data
 //  4. Cache cleared (simulates LRU eviction under memory pressure)
 //  5. R1 reads K → readOverflowChainAt → getPageWriter (cache miss) → populates
 //     cache with V1 data from WAL frame F1
@@ -496,9 +496,9 @@ func TestGetPageAtCacheCoherencyBug(t *testing.T) {
 	nsR1, _ := db.getNamespaceLocked("data")
 
 	// TX2: Update key to V2 (different data, same size → same number of overflow pages).
-	// The update frees V1's overflow pages and reallocates from the freelist.
-	// Due to LIFO freelist ordering, the same physical page numbers are reused
-	// (in reverse chain order). After commit, those pages exist at two WAL frames:
+	// The update frees V1's overflow pages and reallocates from the freelist,
+	// which holds no others, so the same physical page numbers are reused.
+	// After commit, those pages exist at two WAL frames:
 	// F1 with V1 data and F2 with V2 data.
 	tx2, err := db.BeginWrite()
 	require.NoError(t, err)

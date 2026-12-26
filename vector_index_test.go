@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -935,12 +936,12 @@ func vsearchIn(tctx context.Context, coll Collection, field string, q []float32,
 }
 
 // A rebuild can put every namespace of a vector index back on the root
-// pages it had — two compactions of a small index do, the freed pages
-// coming back in order — so the roots alone do not tell a reader's
+// pages it had — a few compactions of a small index do, the freed pages
+// coming back in turn — so the roots alone do not tell a reader's
 // snapshot's index from the rebuilt one. The build identity does: a reader
 // older than the rebuilds is served an object of its own snapshot's build,
 // not the head's, whose RAM state belongs to the rebuilt graph.
-func TestVectorIndex_OlderReaderAfterTwoCompactions(t *testing.T) {
+func TestVectorIndex_OlderReaderAfterCompactionsOnSameRoots(t *testing.T) {
 	const dim = 8
 	for _, mode := range []VectorMode{VectorModeBTree, VectorModeHybrid, VectorModeIVFSQ} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
@@ -971,15 +972,19 @@ func TestVectorIndex_OlderReaderAfterTwoCompactions(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, string(idBytesOf(7)), string(hits[0].DocId))
 
-			for round := range 2 {
-				for i := range 3 {
-					require.NoError(t, coll.DeleteId(ctx, 10+round*3+i))
-				}
+			// A compaction builds the index anew on the pages the one before it
+			// left free: the roots change places, and are all back after a few.
+			head := first
+			for round, id := range []int{12, 13, 14, 15, 16, 17, 18, 19, 1, 2, 3, 4, 5, 6} {
+				require.NoError(t, coll.DeleteId(ctx, id))
 				require.NoError(t, coll.CompactVectorIndex(ctx, "emb"))
+				if head = c.cur().vindexes[0]; maps.Equal(roots(first), roots(head)) {
+					t.Logf("every root is back after %d compactions", round+1)
+					break
+				}
 			}
-			head := c.cur().vindexes[0]
 			require.False(t, first == head)
-			require.Equal(t, roots(first), roots(head), "the recipe no longer puts every root back; the test covers nothing")
+			require.Equal(t, roots(first), roots(head), "no compaction puts every root back; the test covers nothing")
 
 			s, err := c.resolve(rtx.btreeReadTx())
 			require.NoError(t, err)

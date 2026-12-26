@@ -2820,9 +2820,8 @@ func (p *pager) freePage(pgno uint32) error {
 }
 
 // allocateFromFreelist pops a page from the freelist and returns it.
-// If nearby > 0, the leaf with minimum |leafPgno - nearby| is selected
-// instead of the last leaf — matches SQLite btree.c:6678-6699 in
-// BTALLOC_ANY mode. Callers that don't care about locality pass 0.
+// The first leaf is taken, or with nearby > 0 the first of those with minimum
+// |leafPgno - nearby| (btree.c:6678-6702, BTALLOC_ANY).
 // DRIFT: only BTALLOC_ANY; EXACT/LE absent (any-store has no auto-vacuum, their sole consumer) See docs/btree/NOTES.md#old-drift-no-btalloc-exact-le-modes
 // DRIFT: a NOCONTENT freelist realloc under a savepoint is journaled; C skips the sub-journal via the savepoint bitvecs See docs/btree/NOTES.md#drift-nocontent-realloc-savepoint-copy
 func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
@@ -2856,14 +2855,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	}
 
 	if leafCount > 0 {
-		// Pick the leaf index to allocate. When nearby == 0, pop the
-		// last leaf (legacy behavior: O(1), cheap). When nearby > 0,
-		// walk the leaves and pick the one with minimum absolute
-		// distance to nearby — matches SQLite btree.c:6678-6699 in
-		// BTALLOC_ANY mode. O(leafCount) per allocation; for a 4 KiB
-		// page trunk holds ~1018 leaves → sub-µs scan on modern CPUs,
-		// dominated by page I/O anyway.
-		pickIdx := leafCount - 1
+		pickIdx := 0
 		if nearby > 0 {
 			bestDist := int64(-1)
 			for i := 0; i < leafCount; i++ {
@@ -2886,9 +2878,8 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 			return nil, ErrCorrupt
 		}
 
-		// Compact: move the last leaf into the picked slot, then shrink.
-		// When pickIdx == leafCount-1 (legacy last-leaf case), the copy is
-		// a self-copy and degenerates into just the decrement.
+		// Compact: move the last leaf into the picked slot, then shrink
+		// (btree.c:6721-6724).
 		if pickIdx != leafCount-1 {
 			lastLeaf := binary.BigEndian.Uint32(trunkPg.data[8+(leafCount-1)*4:])
 			binary.BigEndian.PutUint32(trunkPg.data[8+pickIdx*4:], lastLeaf)
