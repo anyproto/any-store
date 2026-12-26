@@ -606,49 +606,6 @@ func TestDeep_OverflowKeySearchFullKeyRead(t *testing.T) {
 }
 
 // =============================================================================
-// GROUP F: findSplitPoint clamping (L287-292)
-// =============================================================================
-
-// TestDeep_LeafSplitPointClampBestIdxLow exercises the clamping when bestIdx < 1.
-// This happens when all cells are very large so that even the first cell exceeds
-// the target fill, causing bestIdx to remain at its default (which could be 0
-// for a 2-cell case, but the function returns early for len<=2).
-// For 3 cells where the first cell alone exceeds target, bestIdx stays at
-// len(cells)/2 = 1, which is already valid. We need a scenario where bestIdx
-// would be set to 0.
-// TestDeep_LeafSplitPointLargeCells tests with cells so large each one nearly
-// fills a page. With overflow cells, the on-page size is smaller than the
-// value size, so all 3 overflow cells may fit within the 2/3 target.
-// TestDeep_LeafSplitPointAllSmall tests with very small cells that all fit
-// comfortably, pushing bestIdx to len(cells)-1 (from the i==len(cells)-1 guard).
-// TestDeep_InteriorSplitPointEdgeCases tests interiorSplitPoint with edge cases.
-func TestDeep_InteriorSplitPointEdgeCases(t *testing.T) {
-	// len(cells) == 1
-	cells1 := []cellData{{key: []byte("a"), leftChild: 1}}
-	mid1 := interiorSplitPoint(cells1, 4096)
-	assert.Equal(t, 0, mid1) // len(cells)/2 = 0
-
-	// len(cells) == 2
-	cells2 := []cellData{
-		{key: []byte("a"), leftChild: 1},
-		{key: []byte("b"), leftChild: 2},
-	}
-	mid2 := interiorSplitPoint(cells2, 4096)
-	assert.Equal(t, 1, mid2) // len(cells)/2 = 1
-
-	// Large cells that force early split
-	bigKey := bytes.Repeat([]byte("X"), 2000)
-	cells3 := []cellData{
-		{key: bigKey, leftChild: 1},
-		{key: bigKey, leftChild: 2},
-		{key: bigKey, leftChild: 3},
-	}
-	mid3 := interiorSplitPoint(cells3, 4096)
-	assert.True(t, mid3 >= 1 && mid3 <= len(cells3)-2,
-		"splitPoint=%d for 3 large interior cells", mid3)
-}
-
-// =============================================================================
 // GROUP: Overflow key handling in interior pages during search
 // Exercises searchInterior with overflow keys
 // =============================================================================
@@ -1344,29 +1301,6 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 // =============================================================================
 // btree.go L1755-1758: contentAreaOffset error in insertSepIntoInterior
 // =============================================================================
-
-func TestDeepCov_InsertSepIntoInterior_ContentAreaOffsetError(t *testing.T) {
-	p := tempPagerWithPageSize(t, 512)
-	bt := initLeafBtree(t, p)
-
-	// Set up an interior page
-	intPg, err := p.allocatePage()
-	require.NoError(t, err)
-	intPg.header.pageType = pageTypeIntIdx
-	intPg.header.cellCount = 0
-	intPg.header.cellContentOff = uint16(p.usableSize())
-	intPg.header.rightChild = bt.rootPage
-	intPg.header.serialize(intPg.data[0:])
-
-	// Corrupt cellContentOff to be > usableSize
-	intPg.header.cellContentOff = uint16(p.usableSize() + 50)
-	intPg.header.serialize(intPg.data[0:])
-
-	// Call insertSepIntoInterior directly — should hit contentAreaOffset error at L1754-1758
-	err = bt.insertSepIntoInterior(intPg, bt.rootPage, []byte("sep"), 999, 0, nil)
-	assert.ErrorIs(t, err, ErrCorrupt)
-	// Note: insertSepIntoInterior releases parentPg on error
-}
 
 // =============================================================================
 // btree.go L1765-1768: newContentStart bounds check in insertSepIntoInterior

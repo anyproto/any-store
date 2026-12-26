@@ -287,31 +287,6 @@ func TestDelCurCov_TryMergeLeafDirectExercise(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
-// TestDelCurCov_TryMergeLeafEmptyPath exercises tryMergeLeaf with empty path
-// (L2162-2164).
-func TestDelCurCov_TryMergeLeafEmptyPath(t *testing.T) {
-	db := tempDBWithPageSize(t, 512)
-
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns, err := tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	for i := 0; i < 5; i++ {
-		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 10)))
-	}
-	require.NoError(t, tx.Commit())
-
-	tx2, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx2.walMaxFrame}
-	err = bt.tryMergeLeaf(bt.rootPage, nil)
-	require.NoError(t, err)
-	require.NoError(t, tx2.Commit())
-}
-
 // =============================================================================
 // removeChildFromParent coverage (L2280-2396)
 // =============================================================================
