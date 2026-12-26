@@ -355,12 +355,18 @@ func (it *ScoreInjectIter) String() string {
 // Requires AllBoundsFixed(Bounds).
 type IdBoundsIter struct {
 	Bounds query.Bounds
+	Data   *CursorSource // its ctx is polled, for the lookups of the ids; nil polls nothing
 	i      int
 }
 
 func (it *IdBoundsIter) Next() (key []byte, docId []byte, multiKey bool, err error) {
 	if it.i >= len(it.Bounds) {
 		return nil, nil, false, nil
+	}
+	if it.Data != nil {
+		if err = it.Data.pollLookup(it.i); err != nil {
+			return nil, nil, false, err
+		}
 	}
 	id := it.Bounds[it.i].Start
 	it.i++

@@ -3,10 +3,12 @@ package qplanner
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/btree"
+	"github.com/anyproto/any-store/v2/internal/vecf"
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-store/v2/syncpool"
 )
@@ -18,8 +20,9 @@ import (
 //
 //   - DRIVER (approximate): the ANN index returns ef candidates in distance
 //     order, the residual filters them, and the k-cut keeps the first K
-//     survivors. Recall degrades as the residual gets more selective — the ef
-//     candidates may contain few (or none) of the true filtered neighbours.
+//     survivors. A more selective residual needs more candidates for K
+//     survivors: the search widens for them (VectorIter), up to a bound past
+//     which it returns fewer.
 //   - PROBE (exact): a bounded access path (fixed pk bounds, a bounded
 //     secondary index) enumerates the filter candidates, each one's stored
 //     vector is scored directly (same kernel and vector source as the
@@ -47,6 +50,10 @@ const (
 	knnPlanProbeSeek
 )
 
+// KnnBruteScanPerId is how many documents for each id listed settle, at the costs
+// below, that reading the ids is cheaper than the brute-force scan.
+const KnnBruteScanPerId = 4
+
 // buildKnnPlan enumerates the legal $knn plans, costs them, and builds the
 // cheapest. Without a probe form (no DistFromDoc) or without any bounded
 // access path it degenerates to the ANN driver plan.
@@ -73,36 +80,58 @@ func buildKnnPlan(params *PlanParams) *Plan {
 		if ef < 1 {
 			ef = 1
 		}
-		var searchCost, stream float64
+		k := float64(spec.K)
+		// The k-cut stops consumption after K residual survivors.
+		pass := 1.0
+		if needFilter {
+			pass = pResidual
+		}
+		need := k / max(pass, 0.0001)
+		var searchCost, consumed, est float64
 		if spec.BruteDriver {
 			// Brute-force scans and scores the whole collection; with a
 			// residual it returns every doc ranked (topK=0) and the k-cut
 			// consumes candidates until K survivors, without one exactly K.
 			searchCost = totalDocs * (CostSeqRead + CostKnnBruteDoc + scoreCost)
-			stream = totalDocs
-			if !needFilter {
-				stream = float64(spec.K)
+			consumed = need
+			if needFilter {
+				consumed = min(need, totalDocs)
 			}
+			est = min(consumed, k)
 		} else {
 			perCand := spec.SearchCostPerCand
 			if perCand <= 0 {
 				perCand = CostKnnSearchPerCand
 			}
-			searchCost = ef * perCand
-			stream = ef
-		}
-		// The k-cut stops consumption after K residual survivors.
-		consumed := stream
-		if needFilter {
-			if need := float64(spec.K) / max(pResidual, 0.0001); need < consumed {
-				consumed = need
+			if params.TotalDocs > 0 {
+				if idFixed {
+					pass = min(pass, float64(len(params.IDBounds))/totalDocs)
+					need = k / max(pass, 0.0001)
+				}
+				need = min(need, totalDocs)
 			}
-		} else if float64(spec.K) < consumed {
-			consumed = float64(spec.K)
+			// A search that comes up short of K widens (VectorIter), so it costs
+			// every depth it runs at. It is priced to the depth K survivors take
+			// even where MaxEf stops it before: leaving documents out does not
+			// make it the cheaper plan. Its estimate is what MaxEf lets through.
+			// The estimate is rounded down: its division can leave a hair above a
+			// depth that suffices.
+			searched := ef
+			for depth := ef; depth < math.Floor(need); {
+				depth = min(depth*knnWiden, max(need, totalDocs))
+				searched += depth
+			}
+			searchCost = searched * perCand
+			consumed = need
+			maxEf := max(ef, float64(spec.MaxEf))
+			if params.TotalDocs > 0 {
+				maxEf = min(maxEf, totalDocs)
+			}
+			est = min(k, maxEf*pass)
 		}
 		cands = append(cands, knnCandidate{
 			name: "KnnSearch", cost: searchCost + consumed*(CostDocFetch+CostFilter),
-			est: min(consumed, float64(spec.K)), kind: knnPlanDriver,
+			est: est, kind: knnPlanDriver,
 		})
 	}
 
@@ -216,14 +245,14 @@ func buildKnnPlan(params *PlanParams) *Plan {
 //	driver -> [dedup] -> Fetch -> VectorScore(residual, k-cut) -> [Sort] -> [Limit]
 //
 // VectorScoreIter owns the residual (it must run over _distance-decorated
-// documents, exactly like the driver plan's FilterIter) and the k-cut.
+// documents, exactly like VectorIter in the driver plan) and the k-cut.
 func buildKnnProbePlan(params *PlanParams, cand *knnCandidate) *Plan {
 	dataCS := &CursorSource{Ctx: params.Ctx, Tx: params.Tx, Ns: params.DataNs}
 	indexName := params.Vector.IndexName
 
 	var root Iterator
 	if cand.kind == knnPlanProbeIds {
-		root = &IdBoundsIter{Bounds: params.IDBounds}
+		root = &IdBoundsIter{Bounds: params.IDBounds, Data: dataCS}
 	} else {
 		idx := cand.idx
 		indexName = idx.Info.Name
@@ -332,8 +361,8 @@ type scoredVecCand struct {
 }
 
 func (it *VectorScoreIter) less(a, b scoredVecCand) bool {
-	if a.dist != b.dist {
-		return a.dist < b.dist
+	if c := vecf.CompareDistance(a.dist, b.dist); c != 0 {
+		return c < 0
 	}
 	return bytes.Compare(it.arena[a.off:a.off+a.ln], it.arena[b.off:b.off+b.ln]) < 0
 }
@@ -361,21 +390,25 @@ func (it *VectorScoreIter) init() error {
 		if !ok {
 			continue // no valid vector at the field — never an ANN candidate
 		}
-		// The residual runs over the decorated document, mirroring the driver
-		// chain's FilterIter position (before the k-cut).
+		full := k > 0 && len(it.kept) == k
+		if full {
+			// Compared against the worst kept BEFORE the residual, which can cost
+			// far more, and any arena append: on a tie the incumbent wins only
+			// when its docId is smaller — the total order decides, not arrival.
+			root := it.kept[0]
+			c := vecf.CompareDistance(dist, root.dist)
+			if c > 0 || (c == 0 && bytes.Compare(docId, it.arena[root.off:root.off+root.ln]) >= 0) {
+				continue
+			}
+		}
+		// The residual runs over the decorated document and before the k-cut, as
+		// in VectorIter.
 		injectDistance(&it.injArena, doc, dist)
 		if it.Filter != nil && !it.Filter.Ok(doc, it.Buf) {
 			continue
 		}
-		if k > 0 && len(it.kept) == k {
-			// Compared against the worst kept BEFORE any arena append: on a
-			// tie the incumbent wins only when its docId is smaller — the
-			// total order decides, not arrival.
+		if full {
 			root := &it.kept[0]
-			if dist > root.dist ||
-				(dist == root.dist && bytes.Compare(docId, it.arena[root.off:root.off+root.ln]) >= 0) {
-				continue
-			}
 			// An eviction strands the incumbent's id bytes; compact when the
 			// waste dominates (an enumeration order correlated with distance
 			// would otherwise grow the arena with every candidate).
@@ -467,6 +500,9 @@ func (it *VectorScoreIter) Next() (key []byte, docId []byte, multiKey bool, err 
 		}
 	}
 	for it.idx < len(it.kept) {
+		if err = it.Data.pollLookup(it.idx); err != nil {
+			return nil, nil, false, err
+		}
 		c := it.kept[it.idx]
 		it.idx++
 		id := it.arena[c.off : c.off+c.ln]
@@ -487,7 +523,7 @@ func (it *VectorScoreIter) Next() (key []byte, docId []byte, multiKey bool, err 
 						if it.Plan.Distances == nil {
 							it.Plan.Distances = &FloatSidecar{}
 						}
-						it.Plan.Distances.Set(id, float64(c.dist))
+						it.Plan.Distances.Set(id, distanceValue(c.dist))
 					}
 				}
 				return id, id, false, nil
@@ -503,7 +539,7 @@ func (it *VectorScoreIter) Next() (key []byte, docId []byte, multiKey bool, err 
 				if it.Plan.Distances == nil {
 					it.Plan.Distances = &FloatSidecar{}
 				}
-				it.Plan.Distances.Set(id, float64(c.dist))
+				it.Plan.Distances.Set(id, distanceValue(c.dist))
 			}
 			injectDistance(&it.injArena, doc, c.dist)
 			it.Plan.DocParsed = doc

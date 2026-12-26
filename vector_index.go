@@ -13,6 +13,7 @@ import (
 	"github.com/anyproto/any-store/v2/anyenc/anyencutil"
 	"github.com/anyproto/any-store/v2/internal/btree"
 	"github.com/anyproto/any-store/v2/internal/qplanner"
+	"github.com/anyproto/any-store/v2/internal/vecf"
 	"github.com/anyproto/any-store/v2/internal/vindex"
 	"github.com/anyproto/any-store/v2/internal/vivf"
 	"github.com/anyproto/any-store/v2/query"
@@ -779,7 +780,7 @@ func (q *collQuery) detectKnnQuery(s *collSchema) (*qplanner.VectorQuerySpec, qu
 
 	residual := knnResidualFilter(q.cond)
 	// HARD post-condition, not an optimization: a Knn leaking into the residual
-	// FilterIter fail-closes every candidate — Iter = 0 rows, Delete = no-op,
+	// filter fail-closes every candidate — Iter = 0 rows, Delete = no-op,
 	// err == nil, on all verbs. findKnnClause has already rejected every shape
 	// the strip cannot handle, so this is unreachable; keep it that way.
 	if query.ContainsKnn(residual) {
@@ -808,19 +809,34 @@ func (q *collQuery) detectKnnQuery(s *collSchema) (*qplanner.VectorQuerySpec, qu
 		// knnEf caps the default at vectorEfCap anyway, and a large NProbe
 		// (up to 2^32-1 is stored) times 8 overflows a 32-bit int.
 		spec.Ef = knnEf(knn.Ef, min(captured.ivf.NProbe(), vectorEfCap)*8, knn.K, hasResidual)
+		spec.MaxEf = knnMaxEf(knn.Ef, spec.Ef, knn.K)
 		// ~2.2 cost units per ef candidate measured on the vector_restrict
 		// benchmark (cell scans, amortized).
 		spec.SearchCostPerCand = 2.5
-		spec.Search = func(tx *btree.ReadTx, qv []float32, ef int) ([]qplanner.VectorCandidate, error) {
-			cands, err := captured.ivf.SearchCandidates(tx, qv, ef)
+		spec.Count = captured.ivf.Count
+		// The NProbe nearest cells hold vectors far from the query, and other
+		// cells nearer ones: a filter on the distance takes a wide search. In one
+		// of the caller's own type only its bounds tell, which VectorIter ends the
+		// search on as well.
+		byDistance := filterRefsField(residual, qplanner.DistanceField)
+		if hasResidual && !byDistance {
+			bounds, _ := query.TightIndexBounds(residual, qplanner.DistanceField)
+			byDistance = len(bounds) > 0
+		}
+		spec.Search = func(tx *btree.ReadTx, qv []float32, ef int, wide bool) ([]qplanner.VectorCandidate, bool, error) {
+			atLeast := 0
+			if wide || byDistance {
+				atLeast = ef * vectorWideScan
+			}
+			cands, more, err := captured.ivf.SearchWide(tx, qv, ef, atLeast)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			out := make([]qplanner.VectorCandidate, len(cands))
 			for i, c := range cands {
 				out[i] = qplanner.VectorCandidate{DocId: c.DocID, Distance: c.Distance}
 			}
-			return out, nil
+			return out, more, nil
 		}
 	case vi.ix == nil:
 		// Brute-force: the scan computes an exact distance for every document,
@@ -832,24 +848,31 @@ func (q *collQuery) detectKnnQuery(s *collSchema) (*qplanner.VectorQuerySpec, qu
 		if !hasResidual {
 			topK = knn.K
 		}
-		spec.Search = func(tx *btree.ReadTx, qv []float32, _ int) ([]qplanner.VectorCandidate, error) {
-			return q.c.bruteVectorCandidates(tx, s.ns, captured, qv, topK)
+		spec.Search = func(tx *btree.ReadTx, qv []float32, _ int, _ bool) ([]qplanner.VectorCandidate, bool, error) {
+			cands, err := q.c.bruteVectorCandidates(tx, s.ns, captured, qv, topK)
+			return cands, false, err
 		}
 	default:
 		// HNSW: ef is the beam width. Graph traversal touches ~M neighbours
 		// per accepted candidate, so it prices above IVF's linear cell scans.
 		spec.SearchCostPerCand = 4.0
+		spec.Count = func(tx *btree.ReadTx) (int, error) {
+			_, _, total, err := captured.ix.Counts(tx)
+			return total, err
+		}
 		spec.Ef = knnEf(knn.Ef, vi.ix.EfSearch(), knn.K, hasResidual)
-		spec.Search = func(tx *btree.ReadTx, qv []float32, ef int) ([]qplanner.VectorCandidate, error) {
+		spec.MaxEf = knnMaxEf(knn.Ef, spec.Ef, knn.K)
+		spec.Search = func(tx *btree.ReadTx, qv []float32, ef int, _ bool) ([]qplanner.VectorCandidate, bool, error) {
 			cands, err := captured.ix.SearchCandidates(tx, qv, ef)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			out := make([]qplanner.VectorCandidate, len(cands))
 			for i, c := range cands {
 				out[i] = qplanner.VectorCandidate{DocId: c.DocID, Distance: c.Distance}
 			}
-			return out, nil
+			// A beam short of ef ran out of nodes to visit.
+			return out, len(out) >= ef, nil
 		}
 	}
 	return spec, residual, nil
@@ -1113,7 +1136,9 @@ func rejectLegacyKey(ft query.Key, path string, vidxs []*vectorIndex) error {
 // whether a residual filter exists). q.limit / q.offset / q.sort are
 // deliberately NOT inputs, so every verb computes the same ef and walks the
 // same beam — that is what makes Count == len(Iter) a theorem instead of a
-// hope.
+// hope. It is the depth of the first search: how much deeper one that comes up
+// short of k goes (knnMaxEf) follows from the clause and the documents the
+// snapshot holds, never from how much of the result the verb reads.
 func knnEf(explicit, indexDefault, k int, hasResidual bool) int {
 	ef := explicit
 	if ef == 0 {
@@ -1133,6 +1158,17 @@ func knnEf(explicit, indexDefault, k int, hasResidual bool) int {
 		ef = k
 	}
 	return ef
+}
+
+// knnMaxEf is the most candidates a $knn short of k documents considers
+// (qplanner.VectorIter). An explicit $ef is the caller's budget: an HNSW search
+// spends it at once, an IVF one can have read cells that hold fewer candidates,
+// and goes on to $ef.
+func knnMaxEf(explicit, ef, k int) int {
+	if explicit > 0 {
+		return ef
+	}
+	return max(ef, vectorWidenCap, k*vectorOverFetch)
 }
 
 // filterRefsField reports whether the filter tree references the given field
@@ -1284,8 +1320,8 @@ func (c *collection) bruteVectorCandidates(tx *btree.ReadTx, dataNs *btree.Names
 	// less orders by distance ascending, ties by docId bytes ascending — the
 	// same deterministic order the previous _distance SortIter produced.
 	less := func(a, b cand) bool {
-		if a.d != b.d {
-			return a.d < b.d
+		if c := vecf.CompareDistance(a.d, b.d); c != 0 {
+			return c < 0
 		}
 		return bytes.Compare(idOf(a), idOf(b)) < 0
 	}
@@ -1307,7 +1343,7 @@ func (c *collection) bruteVectorCandidates(tx *btree.ReadTx, dataNs *btree.Names
 			continue
 		}
 		d := dist(qv, vec)
-		if topK > 0 && len(cands) == topK && !(d < cands[0].d) {
+		if topK > 0 && len(cands) == topK && vecf.CompareDistance(d, cands[0].d) >= 0 {
 			// Heap is full and this doc can't beat the current k-th best
 			// (on a distance tie the incumbent wins, matching stable order:
 			// the incumbent has the smaller docId — ids arrive in ascending
@@ -1395,6 +1431,22 @@ const vectorOverFetch = 10
 // filter can't trigger a pathologically wide search. Callers that genuinely need
 // more set VectorEf explicitly.
 const vectorEfCap = 4096
+
+// vectorWidenCap bounds the candidates a $knn without an explicit $ef considers
+// when fewer than $k documents pass its filter; a $k past a tenth of it takes
+// vectorOverFetch per document instead (knnMaxEf). Each candidate costs a search
+// step and a document read in every ANN mode, so a count of them bounds the
+// query's latency whatever the collection's size. (Two things it does not count: the
+// tombstones an HNSW search passes until compaction, and the vectors of the NProbe
+// cells an IVF search reads each time, ever more in a collection that grows without
+// a rebuild of the index.)
+const vectorWidenCap = 10000
+
+// vectorWideScan is how many vectors a widened IVF search reads per candidate it
+// keeps, and one under a filter on _distance from the start. Scoring a stored
+// vector costs a fraction of reading its document, so the search picks its
+// candidates from more cells than would just hold them.
+const vectorWideScan = 4
 
 // CompactVectorIndex rebuilds the named vector index from its live vectors,
 // reclaiming the storage and graph quality lost to tombstoned (deleted or

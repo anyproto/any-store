@@ -27,14 +27,18 @@ import (
 // it — a sort the planner runs in memory, a $knn probe — yields what it
 // collected: a document inserted since is not visited, one deleted since
 // makes its Doc fail with ErrDocNotFound. The $knn search over the vector
-// index collects its candidates the same way and skips one deleted since:
-// it yields the first k that remain, fewer once they run out. Doc returns
-// the document as Next read it. To mutate every matched document once,
-// collect the ids during iteration and mutate after Close — any-store's
-// own Query.Update/Delete do exactly that internally — or use those verbs
-// directly. Through the same transaction, Drop, DropIndex and
-// CompactVectorIndex of the collection fail with ErrIterOpen until the
-// iterator is closed, advanced or not: they free the trees it reads.
+// index collects its candidates the same way, but without a sort it skips
+// one deleted since, or changed so that the rest of the filter rejects it:
+// it yields the first k that remain, fewer once they run out. Their order
+// and _distance stay those the search found, also when a vector changes.
+// Doc returns the document as Next read it. Where Next had only its id, as
+// after a sort in memory, Doc reads the document when it is called. To
+// mutate every matched document once, collect the ids during iteration and
+// mutate after Close — any-store's own Query.Update/Delete do exactly that
+// internally — or use those verbs directly. Through the same transaction,
+// Drop, DropIndex and CompactVectorIndex of the collection fail with
+// ErrIterOpen until the iterator is closed, advanced or not: they free the
+// trees it reads.
 //
 // An Iterator must be closed. Opened with a context that carries no
 // transaction, it can hold a read transaction of its own until its Close,
@@ -145,6 +149,8 @@ func (pi *planIterator) Next() bool {
 			return false
 		}
 		if docId == nil {
+			// The last document read can be one the plan did not return.
+			pi.plan.DocParsed, pi.docId = nil, pi.docId[:0]
 			return false
 		}
 		// Skip duplicates emitted by multi-key sources (e.g. an
@@ -198,7 +204,7 @@ func (pi *planIterator) Doc() (Doc, error) {
 		return nil, pi.err
 	}
 	var doc *anyenc.Value
-	if pi.plan.DocParsed != nil {
+	if pi.plan.DocParsed != nil || len(pi.docId) == 0 {
 		// The document is the iterator's own memory; ended, the
 		// transaction has nothing more to give.
 		if pi.shared != nil {
@@ -212,6 +218,9 @@ func (pi *planIterator) Doc() (Doc, error) {
 			if pi.closeState.EndedByClose() {
 				return nil, ErrDBIsClosed
 			}
+		}
+		if pi.plan.DocParsed == nil {
+			return nil, ErrDocNotFound // before the first Next, or after the last
 		}
 		if perf {
 			pipeperf.DocParsedHits.Add(1)

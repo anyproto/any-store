@@ -204,9 +204,10 @@ type VectorParams struct {
 	// number of documents with a vector of the index's Dim when the index is
 	// created (none is a refusal too), and at most 2^32-1.
 	NList int `json:"nList,omitempty"`
-	// NProbe is how many cells a search scans (the recall/speed dial); 0 ⇒ 16.
-	// Higher = more recall, more cells scanned; at most 2^32-1, and past NList
-	// it scans every cell.
+	// NProbe is how many cells a search scans (the recall/speed dial), empty
+	// ones not counted; 0 ⇒ 16. Higher = more recall, more cells scanned; at
+	// most 2^32-1, and past NList it scans every cell. A search short of $k
+	// rows, or with a filter on _distance, goes on to further cells.
 	NProbe int `json:"nProbe,omitempty"`
 	// Closure is the multi-assignment factor: each vector is placed in its Closure
 	// nearest cells so boundary vectors are found at lower NProbe (SPANN closure).

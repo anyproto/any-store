@@ -2,12 +2,12 @@ package vindex
 
 import (
 	"bytes"
-	"cmp"
 	"fmt"
 	"math"
 	"slices"
 
 	"github.com/anyproto/any-store/v2/internal/btree"
+	"github.com/anyproto/any-store/v2/internal/vecf"
 )
 
 // Candidate is one ANN result: the document id and its distance to the query.
@@ -97,8 +97,8 @@ func (ix *Index) SearchCandidates(rtx *btree.ReadTx, query []float32, ef int) ([
 	// layer's TotallyOrdered contract promises (labels are insertion-ordered,
 	// docIds are not — the two tie orders differ).
 	slices.SortFunc(out, func(a, b Candidate) int {
-		if a.Distance != b.Distance {
-			return cmp.Compare(a.Distance, b.Distance)
+		if c := vecf.CompareDistance(a.Distance, b.Distance); c != 0 {
+			return c
 		}
 		return bytes.Compare(a.DocID, b.DocID)
 	})

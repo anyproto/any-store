@@ -700,49 +700,71 @@ func TestPlaceRejectsWrongLengthRecord(t *testing.T) {
 // TestSearchProbesTieGroup: a vector placed under another tie order — by a
 // sort that ranks equal cells lowest index first, say — is still found at
 // nprobe 1, as the search also probes the cells exactly as near as its
-// farthest probed one.
+// farthest probed one. So is one of two builds that ordered the tie differently:
+// more than one of its cells then holds vectors.
 func TestSearchProbesTieGroup(t *testing.T) {
 	cents := [][]float32{{10}, {0}, {0}, {10}, {10}, {10}, {10}, {10}, {10}, {10}, {10}, {10}, {10}}
 	vecs := make([][]float32, 20)
 	for i := range vecs {
 		vecs[i] = []float32{float32(10 * (i % 2))}
 	}
-	db := openMem(t)
-	serialWrite(t, db, StoreParams{Dim: 1, Assign: 1, NProbe: 1}, cents, seqIDs(20), vecs, lowestFirstCells)
-	for _, q := range [][]float32{{0}, {10}} {
-		got := searchIDs(t, db, q, len(vecs))
-		for i, v := range vecs {
-			if slices.Equal(v, q) {
-				require.True(t, got[string(bid(i))], "query %v misses doc %d", q, i)
+	placed := 0
+	for name, cellsOf := range map[string]func(*StoreIndex, []float32, int) []int{
+		"one order": lowestFirstCells,
+		"two orders": func(ix *StoreIndex, q []float32, n int) []int {
+			placed++
+			if placed%4 < 2 {
+				return lowestFirstCells(ix, q, n)
+			}
+			return mainNearestCells(ix, q, n)
+		},
+	} {
+		db := openMem(t)
+		serialWrite(t, db, StoreParams{Dim: 1, Assign: 1, NProbe: 1}, cents, seqIDs(20), vecs, cellsOf)
+		for _, q := range [][]float32{{0}, {10}} {
+			got := searchIDs(t, db, q, len(vecs))
+			for i, v := range vecs {
+				if slices.Equal(v, q) {
+					require.True(t, got[string(bid(i))], "%s: query %v misses doc %d", name, q, i)
+				}
 			}
 		}
 	}
 }
 
-// TestProbeCellsTieGroupBounded: the cells added for a tie stop at
-// maxTieProbes, the lowest-index ones when more tie, however many centroids
-// coincide; a query with no exact tie at the boundary probes nprobe cells.
-func TestProbeCellsTieGroupBounded(t *testing.T) {
+// TestTiedCellsBounded: the cells added for a tie stop at maxTieProbes, the
+// lowest-index ones when more tie, however many centroids coincide; a query with
+// no exact tie at the boundary adds none.
+func TestTiedCellsBounded(t *testing.T) {
 	const nlist = 300
 	cents := make([]float32, nlist) // every centroid at 0 but the last
 	cents[nlist-1] = 5
 	ix := &StoreIndex{dim: 1, nlist: nlist, coarse: cents}
 	var scratch []cellDist
-	got := ix.probeCellsInto([]float32{0}, 2, &scratch, nil)
-	require.Len(t, got, 2+maxTieProbes)
-	first := map[int]bool{got[0]: true, got[1]: true}
+	probe := func(q float32, n int) (first, tied []int) {
+		first = ix.nearestCellsInto([]float32{q}, n, &scratch, nil)
+		for _, c := range tiedCells(scratch, n) {
+			tied = append(tied, c.idx)
+		}
+		return first, tied
+	}
+	first, tied := probe(0, 2)
+	require.Len(t, first, 2)
 	var want []int
 	for c := 0; len(want) < maxTieProbes; c++ {
-		if !first[c] {
+		if !slices.Contains(first, c) {
 			want = append(want, c)
 		}
 	}
-	require.Equal(t, want, got[2:], "the extra cells are the lowest-index rest of the tie")
+	require.Equal(t, want, tied, "the extra cells are the lowest-index rest of the tie")
 
-	got = ix.probeCellsInto([]float32{5}, 1, &scratch, nil)
-	require.Equal(t, []int{nlist - 1}, got, "no tie at the boundary: nprobe cells")
-	got = ix.probeCellsInto([]float32{4}, 2, &scratch, nil)
-	require.Len(t, got, 2+maxTieProbes, "a tie behind a unique nearest cell")
-	got = ix.probeCellsInto([]float32{float32(math.NaN())}, 3, &scratch, nil)
-	require.Len(t, got, 3, "NaN distances are no tie")
+	first, tied = probe(5, 1)
+	require.Equal(t, []int{nlist - 1}, first)
+	require.Empty(t, tied, "no tie at the boundary")
+	_, tied = probe(4, 2)
+	require.Len(t, tied, maxTieProbes, "a tie behind a unique nearest cell")
+	_, tied = probe(float32(math.NaN()), 3)
+	require.Empty(t, tied, "NaN distances are no tie")
+	_, tied = probe(0, nlist)
+	require.Empty(t, tied, "no cell is left")
 }
