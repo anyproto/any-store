@@ -3058,8 +3058,8 @@ pending (`creationPending`): the file is empty, or it has content and a hot crea
 beside it. If so it calls `createIfEmpty`, which takes the exclusive lock (`lockDBForCreate`,
 multi-process mode), asks again under it, rolls a dead creator's file back to zero bytes
 (`playbackCreationJournal`) or deletes a journal it finds beside an empty file
-(`deleteJournalOfEmptyDatabase`, `pager.c:5178-5181`), deletes `<path>-wal`, creates page 1 in a
-journaled transaction
+(`deleteJournalOfEmptyDatabase`, `pager.c:5178-5181`), deletes `<path>-wal` and
+`<path>-wal-shm`, creates page 1 in a journaled transaction
 (`createPage1`, below), and goes back to the shared lock. The open then continues exactly as for
 an existing database: header read from the file, WAL open, page 1 and page count at one snapshot
 (`readPage1AtOpen`). An open that finds a database in the file under the exclusive lock, or sees
@@ -3174,8 +3174,12 @@ if this open is the one that writes page 1.
    `ErrInProcessLocked`.
 5. *The WAL is deleted under the exclusive lock*, where SQLite deletes it under SHARED and
    relies on an empty database not being in WAL mode (`pager.c:3330-3337`). The wal-index file
-   is not deleted, as in SQLite: the first attacher's election truncates a stale one
-   (`newPlatformShm`).
+   is deleted with it, where SQLite deletes the log only (`pager.c:3350-3356`). The first
+   attacher's election truncates a wal-index that no process holds (`newPlatformShm`), but one
+   beside an empty file can be held: the database was renamed or removed under a handle that is
+   attached. The new database would join that index and take its page count and its frames from
+   it. In the process of the old handle it is worse, because the election does not see the
+   process's own locks and truncates the index under the handle's mapping.
 6. *In-process mode* holds the exclusive DB-file lock for the handle's whole life (Windows,
    linux/386 and any other target without mmap shm), so the same sequence runs with no lock
    change. On wasm the lock functions are no-ops: nothing serializes two runtimes that share one
@@ -3203,10 +3207,11 @@ if this open is the one that writes page 1.
 
 - *A database file renamed or unlinked while a process is attached to it.* The `-wal` and
   `-wal-shm` names are derived from the path, here and in SQLite (`os_unix.c:4976`, `5005`). A
-  second process that creates a database at the old path deletes the `-wal` name, which was the
-  attached process's log, and attaches to the attached process's live `-wal-shm`. In SQLite this
-  corrupts too ("unlinking or renaming a database file while in use", howtocorrupt §2.4; SQLite
-  only logs `file unlinked while open`, `os_unix.c:1657`). An attach
+  database that is created at the old path has its own (point 5 above), and the attached process
+  goes on with the files it has open. Another database that is put at the old path attaches to
+  that process's live `-wal` and `-wal-shm`, and an open of the renamed file finds neither. In
+  SQLite this corrupts too ("unlinking or renaming a database file while in use", howtocorrupt
+  §2.4; SQLite only logs `file unlinked while open`, `os_unix.c:1657`). An attach
   that finds the index's header valid leaves it as it is, here as in SQLite (`walIndexReadHdr`
   recovers only `if( badHdr )`, `wal.c:2694-2723`); until 2026-12-06 every attach rebuilt or
   initialized the index
@@ -3237,7 +3242,8 @@ WAL beside a removed or truncated main file, whole database or its tail in the W
 passphrase, both wal-index modes), `TestCreationJournal_CreatorKilled` (a creator killed with
 SIGKILL at each step of its creation, plain and passphrase),
 `TestCreationJournal_WaitingOpenerRollsBack` (the creator is killed once the opener has been
-refused the lock); `TestInitNewDB_Page1_CrashRecoverable`,
+refused the lock), `TestOpen_CreatesBesideTheWALIndexOfAMovedDatabase` (the old handle in another
+process or in this one); `TestInitNewDB_Page1_CrashRecoverable`,
 `TestInitNewDB_Page1_CrossProcessSerialization` (`pager_test.go`); the single-process tests of
 the journal, and `TestOpen_FileMovedDuringTheWait`, in `creation_journal_test.go`; and, under the
 `vfs` tag, in `creation_journal_vfs_test.go`, on a VFS that keeps a file's content as of its last sync and a

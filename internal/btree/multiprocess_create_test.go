@@ -499,6 +499,79 @@ func TestStaleWALBesideEmptyDatabaseNotReplayed(t *testing.T) {
 	}
 }
 
+// A database file is renamed or removed under a handle that is attached to it, of
+// another process or of this one, and a database is created at its path. The names of
+// the log and of the wal-index are still those of the old one. The new database has
+// its own: it is empty, whole after a commit and a reopen, and the old handle reads
+// on, and leaves the new files alone when it closes.
+func TestOpen_CreatesBesideTheWALIndexOfAMovedDatabase(t *testing.T) {
+	attach := func(t *testing.T, path string) (end func()) {
+		db, err := testOpen(t, path, createOpts(""))
+		require.NoError(t, err)
+		for i := range 20 {
+			createPutRow(t, db, fmt.Sprint("old", i))
+		}
+		return func() {
+			for i := range 20 {
+				createRequireRow(t, db, fmt.Sprint("old", i))
+			}
+			require.NoError(t, db.IntegrityCheck())
+			require.NoError(t, db.Close())
+		}
+	}
+	if os.Getenv(createChildRoleEnv) != "" {
+		in := bufio.NewReader(os.Stdin)
+		end := attach(t, os.Getenv(createChildPathEnv))
+		childSay("ATTACHED")
+		childWait(t, in, "END")
+		end()
+		childSay("ENDED")
+		return
+	}
+	for _, handle := range []string{"another process", "this process"} {
+		for _, renamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/renamed=%v", handle, renamed), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "test.db")
+				var end func()
+				if handle == "this process" {
+					end = attach(t, path)
+				} else {
+					c := startCreateChild(t, "attached", path, "", "")
+					c.expect("ATTACHED")
+					end = func() {
+						c.send("END")
+						c.expect("ENDED")
+					}
+				}
+				if renamed {
+					require.NoError(t, os.Rename(path, path+".moved"))
+				} else {
+					require.NoError(t, os.Remove(path))
+				}
+				require.FileExists(t, path+"-wal-shm")
+
+				db, err := testOpen(t, path, createOpts(""))
+				require.NoError(t, err)
+				require.Equal(t, uint32(1), db.pager.dbSize.Load(), "a new database is one page")
+				createPutRow(t, db, "new")
+				require.NoError(t, db.IntegrityCheck())
+				end()
+				require.FileExists(t, path+"-wal-shm", "it is the new database's")
+				require.NoError(t, db.Close())
+
+				db, err = testOpen(t, path, createOpts(""))
+				require.NoError(t, err)
+				names, err := db.ListNamespaces()
+				require.NoError(t, err)
+				require.Equal(t, []string{"new"}, names)
+				createRequireRow(t, db, "new")
+				require.NoError(t, db.IntegrityCheck())
+				require.NoError(t, db.Close())
+			})
+		}
+	}
+}
+
 // creationStagesSeen records the creation stages the opens of this process
 // pass through until the returned function is called.
 func creationStagesSeen(t *testing.T) (seen *[]string, stop func()) {

@@ -1990,7 +1990,7 @@
       "pager.c:pagerOpenWalIfPresent",
       "pager.c:sqlite3PagerSharedLock"
     ],
-    "note": "a file whose creation is pending becomes a one-page database under the exclusive DB-file lock: a dead creator's file is rolled back, a WAL beside it is deleted, and page 1 is created in a journaled transaction"
+    "note": "a file whose creation is pending becomes a one-page database under the exclusive DB-file lock: a dead creator's file is rolled back, a WAL and a wal-index beside it are deleted, and page 1 is created in a journaled transaction"
   },
   "pager.go:*pager.createPage1": {
     "sqlite": [

@@ -24,8 +24,8 @@ import (
 //
 // Here the journal is <path>-journal, holds its header and nothing else, and
 // lives from createPage1's first step to its last. The steps, all under the
-// exclusive DB-file lock, after createIfEmpty has deleted a journal and a WAL
-// it found beside the empty file:
+// exclusive DB-file lock, after createIfEmpty has deleted a journal, a WAL and
+// a wal-index it found beside the empty file:
 //
 //  1. open the journal, with the create flag, and write its header;
 //  2. sync the journal; this first sync of its descriptor also syncs the

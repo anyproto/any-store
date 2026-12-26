@@ -1405,16 +1405,15 @@ func (p *pager) downgradeDBLock(f fileHandle) error {
 // A WAL found beside the empty file is deleted before page 1 is written, as
 // pagerOpenWalIfPresent deletes it when the database has no pages
 // (pager.c:3355-3356): recovery would otherwise apply its frames to the new
-// database. The removal, and that of a journal found there, is made durable
-// before page 1 exists by the directory sync that follows the creation
-// journal's first sync (createPage1). Neither is removed when the file this
-// open has is no longer the one at the path (unmovedAtCreate). The WAL is the
-// log of a database that is gone, or of a database file that was renamed or
-// unlinked under a process still attached to it; that process is not
-// protected, here or in SQLite
-// (docs/btree/NOTES.md, drift-63, known limitations). The wal-index is left
-// to the first attacher's election, which truncates one that no process
-// holds (newPlatformShm).
+// database. So is a wal-index, which SQLite leaves there. The election of the
+// first attacher resets one that no process holds (newPlatformShm). One that is
+// held belongs to a handle of a file that was renamed or unlinked: the new
+// database would take its page count and its frames from it. That handle keeps
+// what it has open and mapped, without the names. The removals, and that of a
+// journal found there, are made durable before page 1 exists by the directory
+// sync that follows the creation journal's first sync (createPage1). Nothing is
+// removed when the file this open has is no longer the one at the path
+// (unmovedAtCreate).
 // DRIFT: a database is created at open, under a flock, in a journaled transaction of any-store's own journal. See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
 func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err error) {
 	// BEGIN ENCRYPTION
@@ -1457,6 +1456,10 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	}
 	if err := osRemove(p.path + "-wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("btree: delete the WAL beside an empty database file: %w", err)
+	}
+	// No handle of this file is attached to it: each holds the shared lock.
+	if err := osRemove(p.path + "-wal-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("btree: delete the wal-index beside an empty database file: %w", err)
 	}
 	if err := p.createPage1(); err != nil {
 		return false, err

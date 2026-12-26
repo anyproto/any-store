@@ -150,8 +150,9 @@ func shmRegionsPerMap() int {
 // opening this file — the analog of SQLite's per-inode unixShmNode singleton,
 // which runs the election only for the first connection per inode
 // (unixOpenSharedMemory, os_unix.c:4973). The sidecar paths are lexical, so a
-// different inode at the live path (the DB renamed or replaced under its
-// handle) still attaches here, as in SQLite (howtocorrupt.html §2.4).
+// different database put at the live path (the DB replaced under its handle)
+// still attaches here, as in SQLite (howtocorrupt.html §2.4). One created there
+// does not: its creator has deleted the file (pager.createIfEmpty).
 // For the same reason, no code may open+close this *-shm path in a process
 // that has it attached: closing ANY fd for the inode drops all of the
 // process's record locks on it (the shm slot locks and the DMS byte).
