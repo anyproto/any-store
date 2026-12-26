@@ -545,10 +545,10 @@ type walIndex struct {
 	// alongside SHM because:
 	//   - In-process mode (heapShm) has no mmap'd region — process-local atomics
 	//     ARE the single source of truth.
-	//   - walIndex.get() reads nBackfill.Load()+1 as minFrame — this code path is
-	//     shared by in-process and multi-process modes.
-	//   - Multi-process tryBeginReadMultiProcess reads from SHM (shmNBackfill,
-	//     shmReadMark) then syncs nBackfill to process-local at the end for get().
+	//   - A reset or a recovery sets the marks here and publishes them slot by
+	//     slot (shmPublishReadMarks).
+	// A multi-process read begin takes nBackfill and the marks from SHM
+	// (shmNBackfill, shmReadMark) and leaves the nBackfill copy alone.
 	mu       sync.RWMutex
 	shm      shm                 // platform-specific shared memory
 	pageMap  map[uint32][]uint32 // pgno -> sorted list of frame indices (1-based)
@@ -572,7 +572,9 @@ type walIndex struct {
 	// nBackfillAttempted is the highest frame that a checkpoint has attempted
 	// to copy back to the database. It is set BEFORE backfilling begins, so
 	// that after a crash during checkpoint, recovery knows which frames may
-	// have been partially written. nBackfillAttempted >= nBackfill always.
+	// have been partially written. A checkpoint, a recovery and a reset keep
+	// nBackfillAttempted >= nBackfill in shared memory; the process-local
+	// copies of the two are refreshed separately and need not agree.
 	// Matches SQLite's WalCkptInfo.nBackfillAttempted (issue 7.7).
 	nBackfillAttempted atomic.Uint32
 
@@ -839,7 +841,7 @@ var testInTxRangeErrHook func() error
 // for WAL lookups. Valid only for callers that cannot race a WAL restart:
 // the writer (restart needs the write lock) and open/recovery paths. Reader
 // transactions must NOT use this — they capture minFrame once at beginRead
-// (like SQLite's pWal->minFrame, wal.c:3239) so a peer's restart cannot
+// (like SQLite's pWal->minFrame, wal.c:3253) so a peer's restart cannot
 // make recycled frame numbers of the NEW WAL generation pass their old
 // snapshot's maxFrame bound.
 func (wi *walIndex) liveMinFrame() uint32 {
@@ -849,10 +851,10 @@ func (wi *walIndex) liveMinFrame() uint32 {
 // liveNBackfill returns the current checkpoint frontier: the shared
 // WalCkptInfo.nBackfill in multi-process mode (SQLite reads pInfo->nBackfill
 // from shared memory every time), the process-local counter for heap shm.
-// The process-local wi.nBackfill mirror is refreshed only at some read and
-// write begins, so in multi-process mode it can be left over from an earlier
-// WAL generation and exceed the current log; no decision to reset or
-// truncate the WAL may be taken on it.
+// The process-local wi.nBackfill mirror is refreshed only when this process
+// opens, begins a write, recovers, resets or checkpoints, so in multi-process
+// mode it can be left over from an earlier WAL generation and exceed the
+// current log; no decision to reset or truncate the WAL may be taken on it.
 func (wi *walIndex) liveNBackfill() uint32 {
 	if wi.inProcess {
 		return wi.nBackfill.Load()
@@ -994,8 +996,8 @@ func (wi *walIndex) reset(readMarksLocked bool) {
 	// reaches an entry, every lookup being bounded by its snapshot's frames.
 	// A reset that dies before its header is published therefore leaves
 	// the old header over the index it describes.
-	wi.shmWriteNBackfill()
-	wi.shmWriteNBackfillAttempted()
+	wi.shmWriteNBackfill(0)
+	wi.shmWriteNBackfillAttempted(0)
 	// Best-effort here: with readMarksLocked no locking is performed (no error
 	// possible), and the fresh-init open paths follow the SHM layer's existing
 	// no-op-on-failure convention. recoverLocked's own publish propagates.
@@ -1593,26 +1595,29 @@ func htSlotStore(region []byte, h int, v uint16) {
 // published individually (shmWriteNBackfill / shmWriteNBackfillAttempted) and
 // the marks via shmPublishReadMarks.
 
-// shmWriteNBackfill publishes nBackfill alone to shm region 0. Matches
-// SQLite's AtomicStore(&pInfo->nBackfill, ...) (wal.c:2331): the counter is
-// published as a single word, never as part of a bulk WalCkptInfo copy that
-// would also rewrite aReadMark[] slots this process holds no locks on.
-func (wi *walIndex) shmWriteNBackfill() {
+// shmWriteNBackfill publishes n as nBackfill, alone, to shm region 0. Matches
+// SQLite's AtomicStore(&pInfo->nBackfill, mxSafeFrame) (wal.c:2331): the
+// counter is published as a single word, never as part of a bulk WalCkptInfo
+// copy that would also rewrite aReadMark[] slots this process holds no locks
+// on. n is the caller's own value, as SQLite's is a local of walCheckpoint,
+// never the process-local copy: a write begin beside a PASSIVE checkpoint
+// puts the count from before this store back there (shmReadCkptInfo).
+func (wi *walIndex) shmWriteNBackfill(n uint32) {
 	region, err := wi.shm.region(0, true)
 	if err != nil {
 		return
 	}
-	atomic.StoreUint32((*uint32)(unsafe.Pointer(&region[htCkptOff])), wi.nBackfill.Load())
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&region[htCkptOff])), n)
 }
 
-// shmWriteNBackfillAttempted publishes nBackfillAttempted alone to shm
+// shmWriteNBackfillAttempted publishes n as nBackfillAttempted, alone, to shm
 // region 0 (wal.c:2268 analog; see shmWriteNBackfill).
-func (wi *walIndex) shmWriteNBackfillAttempted() {
+func (wi *walIndex) shmWriteNBackfillAttempted(n uint32) {
 	region, err := wi.shm.region(0, true)
 	if err != nil {
 		return
 	}
-	atomic.StoreUint32((*uint32)(unsafe.Pointer(&region[htNBackfillAttemptedOff])), wi.nBackfillAttempted.Load())
+	atomic.StoreUint32((*uint32)(unsafe.Pointer(&region[htNBackfillAttemptedOff])), n)
 }
 
 // shmPublishReadMarks publishes this process's aReadMark[0..4] into SHM,
@@ -1663,8 +1668,9 @@ func (wi *walIndex) shmPublishReadMarks(readMarksLocked bool) error {
 // It must NOT be called from concurrent reader goroutines — multiple goroutines
 // calling this concurrently will clobber each other's values, causing stale
 // snapshot reads. Use shmNBackfill/shmReadMark for per-call SHM reads instead.
-// This function is retained for use in tests and single-goroutine contexts only.
-// See docs/btree/NOTES.md §20, drift 6.
+// Outside the tests only a write begin calls it, under the write lock. A PASSIVE
+// checkpoint of this process may run beside it, so the counters it stores can be
+// older than that checkpoint's, which publishes its own values (shmWriteNBackfill).
 func (wi *walIndex) shmReadCkptInfo() {
 	region, err := wi.shm.region(0, false)
 	if err != nil {
@@ -2705,7 +2711,7 @@ func (w *wal) recoverLocked() error {
 		w.cksum2 = lastCommitCksum2
 		w.index.maxFrame.Store(lastCommitFrame)
 		w.index.mxCommitFrame.StorePos(lastCommitFrame, lastCommitDbSize)
-		// SQLite wal.c:1598: nBackfillAttempted = mxFrame after recovery.
+		// SQLite wal.c:1574: nBackfillAttempted = mxFrame after recovery.
 		w.index.nBackfillAttempted.Store(lastCommitFrame)
 	} else {
 		w.nFrame.Store(0)
@@ -2733,8 +2739,8 @@ func (w *wal) recoverLocked() error {
 		[2]uint32{w.header.salt1, w.header.salt2}); err != nil {
 		return err
 	}
-	w.index.shmWriteNBackfill()
-	w.index.shmWriteNBackfillAttempted()
+	w.index.shmWriteNBackfill(0)
+	w.index.shmWriteNBackfillAttempted(lastCommitFrame)
 	// Recovery holds lockWrite/lockCheckpoint/lockRecover but NOT the reader
 	// slots, so the mark reset is published per-slot, skipping any slot a live
 	// peer reader holds — matching walIndexRecover (wal.c:1573-1588), which
@@ -3535,10 +3541,10 @@ func (w *wal) beginRead() (maxFrame uint32, slot int, err error) {
 //
 // minFrame is the snapshot's checkpoint-frontier floor for WAL lookups,
 // captured at slot-claim time exactly like SQLite's pWal->minFrame
-// (wal.c:3239). For slot-0 readers it is maxFrame+1 (an empty WAL range:
+// (wal.c:3253). For slot-0 readers it is maxFrame+1 (an empty WAL range:
 // the WAL is fully backfilled, so the reader serves everything from the DB
 // file — C expresses this as the readLock==0 short-circuit in walFindFrame,
-// wal.c:3567). This must stay fixed for the life of the read transaction: a
+// wal.c:3538). This must stay fixed for the life of the read transaction: a
 // peer's checkpoint-RESTART may recycle frame numbers, and a live
 // nBackfill-derived floor would let NEW-generation frames pass the OLD
 // snapshot's maxFrame bound (observed as torn overflow chains in the
@@ -3660,7 +3666,7 @@ func (w *wal) tryBeginReadHdr() (hdr WalIndexHdr, maxFrame, minFrame uint32, slo
 // branch re-validates mxCommitFrame, nBackfill, the restart count and — where
 // it holds a slot of its own — the slot's mark after taking the shared lock,
 // and returns errWALRetry if any moved (mirrors SQLite walTryBeginRead's
-// post-lock re-check of aReadMark[mxI], wal.c:3239-3249). On retry the
+// post-lock re-check of aReadMark[mxI], wal.c:3253-3259). On retry the
 // nBackfill==mxFrame slot-0 fast path stays safe.
 func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame uint32, slot int, err error) {
 	// The restart count before the frame numbers (reset zeroes them with the
@@ -3707,7 +3713,7 @@ func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame ui
 			// comes from the local mxFrame snapshot, and no reader/checkpointer scan
 			// consults slot 0 (all loops start at i=1), so no write is needed here.
 			// minFrame = mxFrame+1: a slot-0 reader reads nothing from the WAL
-			// (C's readLock==0 short-circuit, wal.c:3567), which keeps it immune
+			// (C's readLock==0 short-circuit, wal.c:3538), which keeps it immune
 			// to a concurrent WAL restart recycling frame numbers.
 			return hdr, mxFrame, mxFrame + 1, 0, nil
 		}
@@ -3731,7 +3737,7 @@ func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame ui
 	// claim takes a free slot for this snapshot's mark; ok reports that it
 	// returned a result (a begin, or a retry), false when every slot was
 	// held. The mark is claimed under the exclusive lock, before the slot is
-	// shared, as SQLite does (wal.c:3170-3185) and the multi-process path
+	// shared, as SQLite does (wal.c:3184-3199) and the multi-process path
 	// below: a checkpoint skips a slot whose mark is unused, and a mark
 	// stored once the slot is shared would let one backfill past this
 	// snapshot in between — and two readers sharing the slot would
@@ -3799,7 +3805,7 @@ func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame ui
 			// (endRead never resets a slot's mark), so a checkpointer that
 			// read that under-reported mark could backfill frames past the
 			// snapshot this slot still pins. Mirror SQLite walTryBeginRead's
-			// post-lock re-check (wal.c:3239-3249): the counters, and the
+			// post-lock re-check (wal.c:3253-3259): the counters, and the
 			// mark — a checkpoint may have reset a free slot to unused, or a
 			// reader of another generation's frame numbers stored its own,
 			// and a checkpoint respects a slot by its mark, not by its
@@ -3816,7 +3822,7 @@ func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame ui
 	if err := w.index.lock(lockRead0, lockShared); err != nil {
 		// Slot 0 fallback also busy: every slot 1..4 was busy AND slot 0
 		// is busy too. Convert to errWALRetry so beginReadHdr loops.
-		// Mirrors the multi-process site's SQLite wal.c:3186-3188
+		// Mirrors the multi-process site's SQLite wal.c:3200-3203
 		// conversion. In InProcess mode this is rare (process-local
 		// locks rarely race) but kept symmetric.
 		if errors.Is(err, ErrBusy) {
@@ -3853,25 +3859,24 @@ func (w *wal) tryBeginReadInProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame ui
 }
 
 // tryBeginReadMultiProcessHdr handles the multi-process path, matching SQLite's
-// walTryBeginRead() (wal.c:3000-3252) step by step:
+// walTryBeginRead() (wal.c:3014-3266) step by step:
 //
 //  1. Read SHM header into a local copy (SQLite: walIndexReadHdr → walIndexTryHdr
 //     copies SHM into pWal->hdr). We use a function-scoped local variable instead
-//     of a persistent per-connection field. (docs/btree/NOTES.md §20, drift 4)
+//     of a persistent per-connection field.
 //  2. Read nBackfill and aReadMark directly from SHM each time (SQLite: volatile
 //     WalCkptInfo *pInfo = walCkptInfo(pWal), then AtomicLoad). We use shmNBackfill()
-//     and shmReadMark() helper functions. (docs/btree/NOTES.md §20, drift 1)
+//     and shmReadMark() helper functions.
 //  3. Claim a reader slot using exclusive lock → write readmark → unlock → shared lock.
-//     Matches SQLite wal.c:3170-3185 exactly.
+//     Matches SQLite wal.c:3184-3199 exactly.
 //  4. Re-validate after acquiring shared lock: compare live SHM header against local
 //     copy AND live readmark against saved value. If either changed → WAL_RETRY.
-//     Matches SQLite wal.c:3239-3249 (memcmp + AtomicLoad re-check).
+//     Matches SQLite wal.c:3253-3259 (memcmp + AtomicLoad re-check).
 //  5. Capture the snapshot minFrame (nBackfill+1) under the validated reader
 //     lock and return it to the caller — the read tx threads this fixed value
-//     into every WAL lookup, matching SQLite's pWal->minFrame (wal.c:3239).
+//     into every WAL lookup, matching SQLite's pWal->minFrame (wal.c:3253).
 //     The slot-0 path returns maxFrame+1 instead (C: readLock==0 short-circuit
-//     in walFindFrame, wal.c:3567). nBackfill is also synced to the
-//     process-local atomic for live-frontier users (liveMinFrame).
+//     in walFindFrame, wal.c:3538).
 //
 // DRIFT: reader-slot tie-break selects lowest slot; SQLite selects highest on equal marks See docs/btree/NOTES.md#drift-102-reader-slot-tie-break-selects-lowest-not-highest
 func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame uint32, slot int, err error) {
@@ -3887,9 +3892,9 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 	// Step 2: Read nBackfill directly from SHM (SQLite: AtomicLoad(&pInfo->nBackfill))
 	nBackfill := w.index.shmNBackfill()
 
-	// Step 3: Slot 0 path — WAL fully checkpointed (SQLite wal.c:3114-3147).
+	// Step 3: Slot 0 path — WAL fully checkpointed (SQLite wal.c:3128-3161).
 	// On BUSY, fall through to the slot-1..4 selection path matching
-	// SQLite wal.c:3144-3146:
+	// SQLite wal.c:3158-3160:
 	//   }else if( rc!=SQLITE_BUSY ){
 	//     return rc;
 	//   }
@@ -3918,7 +3923,7 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 			// 0 (all loops start at i=1), so neither the SHM mark nor the
 			// process-local mirror needs updating.
 			// minFrame = mxFrame+1: a slot-0 reader reads nothing from the
-			// WAL (C's readLock==0 short-circuit in walFindFrame, wal.c:3567).
+			// WAL (C's readLock==0 short-circuit in walFindFrame, wal.c:3538).
 			// This keeps the snapshot immune to a peer's WAL restart recycling
 			// frame numbers mid-transaction: restart only locks slots 1-4, so
 			// it can run while we hold slot 0, and new-generation frames must
@@ -3931,7 +3936,7 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 		// BUSY: fall through to slot 1..4 selection below.
 	}
 
-	// Step 4: Find best reader slot 1-4 (SQLite wal.c:3154-3169)
+	// Step 4: Find best reader slot 1-4 (SQLite wal.c:3168-3183)
 	// Read aReadMark directly from SHM (SQLite: AtomicLoad(pInfo->aReadMark+i))
 	bestSlot := -1
 	bestMark := uint32(0)
@@ -3944,7 +3949,7 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 	}
 
 	// Step 5: If no good slot or bestMark < mxFrame, try to claim an unused slot
-	// and set its readmark to mxFrame (SQLite wal.c:3170-3185)
+	// and set its readmark to mxFrame (SQLite wal.c:3184-3199)
 	if bestSlot == -1 || bestMark < mxFrame {
 		for i := 1; i <= 4; i++ {
 			lockSlot := lockRead0 + i
@@ -3964,7 +3969,7 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 		// by a peer reader, so step 5's exclusive lock attempts all
 		// returned ErrBusy. Convert to errWALRetry so the outer
 		// beginReadHdr loop can spin until a slot frees up.
-		// Matches SQLite wal.c:3186-3188:
+		// Matches SQLite wal.c:3200-3203:
 		//   if( mxI==0 ){
 		//     assert( rc==SQLITE_BUSY || (pWal->readOnly & WAL_SHM_RDONLY)!=0 );
 		//     return rc==SQLITE_BUSY ? WAL_RETRY : SQLITE_READONLY_CANTINIT;
@@ -3974,13 +3979,13 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 		return WalIndexHdr{}, 0, 0, 0, errWALRetry
 	}
 
-	// Step 6: Acquire shared lock on the chosen slot (SQLite wal.c:3192)
+	// Step 6: Acquire shared lock on the chosen slot (SQLite wal.c:3206)
 	lockSlot := lockRead0 + bestSlot
 	if err := w.index.lock(lockSlot, lockShared); err != nil {
 		return WalIndexHdr{}, 0, 0, 0, errWALRetry
 	}
 
-	// Step 7: Re-validate after lock (SQLite wal.c:3239-3249)
+	// Step 7: Re-validate after lock (SQLite wal.c:3253-3259)
 	// Read minFrame (nBackfill+1) from SHM, then barrier, then check header + readmark
 	nBackfill = w.index.shmNBackfill()
 	walShmBarrier()
@@ -3995,11 +4000,8 @@ func (w *wal) tryBeginReadMultiProcessHdr() (hdr WalIndexHdr, maxFrame, minFrame
 		return WalIndexHdr{}, 0, 0, 0, errWALRetry
 	}
 
-	// Sync nBackfill to process-local (live-frontier users: liveMinFrame).
-	w.index.nBackfill.Store(nBackfill)
-
 	// Snapshot minFrame, captured under the validated reader lock exactly
-	// like SQLite's pWal->minFrame = nBackfill+1 (wal.c:3239). The read tx
+	// like SQLite's pWal->minFrame = nBackfill+1 (wal.c:3253). The read tx
 	// carries this fixed value for all its WAL lookups.
 	return hdr, mxFrame, nBackfill + 1, bestSlot, nil
 }
@@ -4133,13 +4135,11 @@ func (w *wal) beginWriteWithSnapshot(readSnap WalIndexHdr) (stateChanged bool, e
 		// actually written, producing ghost frame references for peer
 		// readers and the "row count mismatch: got 606/602/320" signatures.
 		w.index.maxFrame.Store(hdr.mxFrame)
-		// Re-sync nBackfill + nBackfillAttempted + aReadMark[] from SHM so
-		// the process-local ckpt snapshot mirrors a peer's RESTART or
-		// checkpoint. Same rationale as adoptSHMState (wal.go:1488) —
-		// without this, walIndex.get's minFrame filter (uses nBackfill)
-		// and any future checkpoint-path reads that consult the local
-		// atomics instead of shmNBackfill()/shmReadCkptInfo() would see
-		// stale pre-reset values.
+		// Refresh the process-local copies of nBackfill, nBackfillAttempted
+		// and aReadMark[], which a peer's checkpoint or restart leaves
+		// behind. No decision of the multi-process mode is taken on them:
+		// the lookups' minFrame, the checkpoints and the restart of the log
+		// read shared memory (liveNBackfill, shmReadMark).
 		w.index.shmReadCkptInfo()
 		// Snapshot the re-synced header so future beginWrite calls can
 		// detect external changes relative to this baseline. With pageMap
@@ -4682,8 +4682,10 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// a live peer reader's mark so the NEXT checkpoint treated its slot as
 	// unused and backfilled past its pinned snapshot. Read-marks are written
 	// only by the per-slot-locked reader loop above.
+	// The local copy is stored after the publish: publishing the copy in place
+	// of mxSafeFrame would then fail every time, not only in a race.
+	w.index.shmWriteNBackfillAttempted(mxSafeFrame)
 	w.index.nBackfillAttempted.Store(mxSafeFrame)
-	w.index.shmWriteNBackfillAttempted()
 
 	// Sync the WAL file before copying frames to the database, matching
 	// SQLite's walCheckpoint() (CKPT_SYNC_FLAGS). This ensures all WAL data
@@ -4771,9 +4773,10 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	}
 
 	// Update nBackfill; publish the counter alone (wal.c:2331) — never the
-	// read-marks (see the nBackfillAttempted publish above).
+	// read-marks, and before the local copy (see the nBackfillAttempted
+	// publish above).
+	w.index.shmWriteNBackfill(mxSafeFrame)
 	w.index.nBackfill.Store(mxSafeFrame)
-	w.index.shmWriteNBackfill()
 
 	// Release the reader lock held while backfilling (wal.c:2337), before the
 	// RESTART/TRUNCATE tail.
@@ -4920,7 +4923,7 @@ func (w *wal) waitReadersAndTruncate(xBusy BusyHandler, truncate bool) error {
 func (w *wal) doResetWAL(truncate bool) error {
 	if debugTrace {
 		trace("doResetWAL: truncate=%v nFrame=%d maxFrame=%d nBackfill=%d",
-			truncate, w.nFrame.Load(), w.index.maxFrame.Load(), w.index.nBackfill.Load())
+			truncate, w.nFrame.Load(), w.index.maxFrame.Load(), w.index.liveNBackfill())
 	}
 	// The database size of the last commit, which the reset header keeps
 	// (walRestartHdr leaves hdr.nPage alone, wal.c:2146-2160). The whole log

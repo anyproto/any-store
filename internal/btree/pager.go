@@ -3303,7 +3303,7 @@ func (p *pager) refreshHeaderFromPage1() error {
 	p.dbSize.Store(nPage)
 	if debugTrace {
 		trace("refreshHeaderFromPage1: nFrame=%d nBackfill=%d count=%d dbSize=%d headerSize=%d firstFree=%d totalFree=%d",
-			p.wal.nFrame.Load(), p.wal.index.nBackfill.Load(), nPageFile, nPage,
+			p.wal.nFrame.Load(), p.wal.index.liveNBackfill(), nPageFile, nPage,
 			p.header.DatabaseSize, p.header.FirstFreelistPg, p.header.TotalFreelistPgs)
 	}
 	return nil
@@ -4906,7 +4906,7 @@ func (p *pager) close() error {
 					if cpErr == nil && (lockedWrite || p.inProcess) {
 						if debugTrace {
 							trace("close: TRUNCATING WAL (cpErr=nil isLastClient=true) nBackfill=%d mxFrame=%d",
-								p.wal.index.nBackfill.Load(), p.wal.authoritativeMxFrame())
+								p.wal.index.liveNBackfill(), p.wal.authoritativeMxFrame())
 						}
 						// Forensic aid: BTREE_KEEP_WAL_ON_CLOSE=1 keeps the exact WAL
 						// bytes the close-time checkpoint consumed, so a post-mortem can

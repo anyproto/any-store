@@ -18,7 +18,7 @@ import (
 // (so slot-0 fast path is unavailable because nBackfill < mxFrame), a new
 // reader's tryBeginReadMultiProcessHdr returns errWALRetry, not ErrBusy.
 //
-// This mirrors SQLite walTryBeginRead's conversion at wal.c:3186-3188:
+// This mirrors SQLite walTryBeginRead's conversion at wal.c:3200-3203:
 //
 //	if( mxI==0 ){
 //	  assert( rc==SQLITE_BUSY || (pWal->readOnly & WAL_SHM_RDONLY)!=0 );

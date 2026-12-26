@@ -5736,7 +5736,7 @@ func TestWalBeginRead_AllSlotsBusy_Slot0AlsoLocked(t *testing.T) {
 
 	// tryBeginReadInProcessHdr should return errWALRetry (not ErrBusy):
 	// matches SQLite walTryBeginRead's BUSY→WAL_RETRY conversion at
-	// wal.c:3186-3188. The outer beginReadHdr loop would consume the
+	// wal.c:3200-3203. The outer beginReadHdr loop would consume the
 	// retry and eventually surface ErrProtocol after ~10s of back-off,
 	// but that's a retry-exhaustion contract, not a slot-lock contract —
 	// test the inner conversion directly to keep the test fast and focused.

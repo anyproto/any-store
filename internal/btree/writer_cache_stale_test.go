@@ -77,7 +77,7 @@ func TestWriterCacheStaleAfterWALReset(t *testing.T) {
 							time.Sleep(100 * time.Microsecond)
 							continue
 						}
-						// Just begin+rollback to trigger shmReadCkptInfo
+						// Just begin+rollback: takes and releases a reader slot
 						_ = rtx.Rollback()
 						time.Sleep(100 * time.Microsecond)
 					}
