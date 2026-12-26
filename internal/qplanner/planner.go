@@ -2053,11 +2053,10 @@ func buildIndexSeekChain(params *PlanParams, idx *CBOIndex, needFilter, needSort
 	}
 
 	// IndexIter consumes range bounds over FULL keys (field values + docId
-	// suffix), so make them escape-exact for a reverse tail field. Keep the
-	// pre-pad bounds for CanonicalKeyDedupIter below: it tests BARE field
-	// values, which the +0x01 Start pad would wrongly exclude. (CoverIter
-	// above does not take padded bounds either — it seeks the raw prefix and
-	// applies HasExactFieldPrefix instead.)
+	// suffix), so make them escape-exact. CanonicalKeyDedupIter below takes
+	// the same padded bounds: it may elect only an entry the scan emits.
+	// (CoverIter above does not take padded bounds — it seeks the raw prefix
+	// and applies HasExactFieldPrefix instead.)
 	dedupBounds := finalizeIndexBounds(idx)
 
 	// Use batched allocation for the common case: IndexIter + FetchIter + FilterIter.
@@ -2217,8 +2216,8 @@ func buildIndexScanChain(params *PlanParams, idx *CBOIndex, needFilter bool) Ite
 	if len(idx.Bounds) > 0 {
 		idx.Bounds = AdjustBoundsForNonUnique(idx.Bounds)
 	}
-	// Pre-pad bounds for CanonicalKeyDedupIter (bare field values); padded
-	// bounds for IndexIter (full keys) — see buildIndexSeekChain.
+	// Padded bounds for IndexIter and CanonicalKeyDedupIter alike — see
+	// buildIndexSeekChain.
 	dedupBounds := finalizeIndexBounds(idx)
 	reverse := shouldReverse(params.sortFields(), idx)
 
@@ -3226,9 +3225,10 @@ func prefixSuccessor(p []byte) []byte {
 // byte-prefix of enc(v+"\x00…")), and bitwise inversion preserves the prefix
 // relation without reversing it. The v+"\x00…" continuation group lives at
 // inv(enc(v))‖0x00…, BELOW every key of the v group (which continues with a
-// byte >= 0x01) — so the bound with the LONGER inverted Start selects the
-// SMALLER stored keys and must be walked first, the opposite of what a plain
-// byte compare on bare Starts yields. The input arrives merged (ascending
+// byte >= 0x01) — so of two Starts that are whole values, the LONGER inverted
+// one selects the SMALLER stored keys and must be walked first, the opposite
+// of what a plain byte compare on bare Starts yields. (An edge Start begins
+// where it stands.) The input arrives merged (ascending
 // SortAndMerge upstream) and inversion preserves disjointness, so no merge
 // pass is needed — and Bounds.SortAndMerge must not run here, since its
 // bytes.Compare ordering is exactly the wrong order for prefix-related
@@ -3266,8 +3266,9 @@ func transformReverseBounds(bs query.Bounds) query.Bounds {
 		//
 		// The successor is exact as it stands and marked as an edge, whatever
 		// the prefix is: padReverseBounds' key-suffix pad belongs to the end
-		// of a value, and here it would admit keys of the value the successor
-		// begins.
+		// of a value. Where the successor spells a value it would admit that
+		// value's continuations: ^a\x01 ends before inv("a"), and a pad there
+		// lets in "a\x00b".
 		startEdge, endEdge := false, false
 		if b.StartInclude && len(b.Start) > 0 && anyenc.ValidateRaw(b.Start) != nil {
 			nb.End = prefixSuccessor(nb.End)
@@ -3422,9 +3423,8 @@ func padForwardBounds(bs query.Bounds) query.Bounds {
 	if !padded {
 		return bs
 	}
-	// Fresh Bound structs: callers keep the unpadded slice for consumers that
-	// test bare field values (CanonicalKeyDedupIter). The append extends or
-	// reallocates, never rewriting the original Start bytes.
+	// Fresh Bound structs: the input is the caller's and stays unpadded. The
+	// append extends or reallocates, never rewriting the original Start bytes.
 	out := make(query.Bounds, len(bs))
 	for i, b := range bs {
 		if len(b.Start) > 0 && !b.StartInclude {
@@ -3436,10 +3436,9 @@ func padForwardBounds(bs query.Bounds) query.Bounds {
 }
 
 func padReverseBounds(bs query.Bounds) query.Bounds {
-	// Fresh Bound structs: callers keep the unpadded slice for consumers that
-	// test bare field values (CanonicalKeyDedupIter), so the originals must
-	// not be mutated. The byte appends below leave the original Start/End
-	// slices' contents untouched (they extend or reallocate).
+	// Fresh Bound structs: the input is the caller's and stays unpadded. The
+	// byte appends below leave the original Start/End slices' contents
+	// untouched (they extend or reallocate).
 	out := make(query.Bounds, len(bs))
 	copy(out, bs)
 	bs = out

@@ -1028,31 +1028,34 @@ func TestSort_LongKeyLimitDelete_RemovesMatchedDoc(t *testing.T) {
 // A prefix and the value right after its range share an endpoint; a
 // descending index must not scan that value for both.
 func TestReversePrefixBounds_NextValue(t *testing.T) {
-	for _, fields := range [][]string{nil, {"v"}, {"-v"}, {"-v", "n"}} {
+	for _, fields := range [][]string{{"v"}, {"-v"}, {"-v", "n"}} {
 		t.Run(strings.Join(fields, ","), func(t *testing.T) {
-			setup := func(t *testing.T) anystore.Collection {
+			setup := func(t *testing.T) (anystore.Collection, anystore.Query) {
 				fx := newFixture(t)
 				coll, err := fx.CreateCollection(ctx, "test")
 				require.NoError(t, err)
-				if fields != nil {
-					require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: fields}))
-				}
-				for i := range 300 {
-					trpbInsert(t, coll, i+10, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString(fmt.Sprintf("z%03d", i))) })
-				}
-				trpbInsert(t, coll, 1, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString("ab")) })
-				trpbInsert(t, coll, 2, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString("b")) })
-				return coll
+				require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx", Fields: fields}))
+				insertJSON(t, coll, `{"id":1,"v":"ab"}`, `{"id":2,"v":"b"}`)
+				q := coll.Find(`{"$or":[{"v":{"$regex":"^a"}},{"v":"b"}]}`).IndexHint(anystore.IndexHint{IndexName: "idx", Boost: 1 << 20})
+				ex, err := q.Explain(ctx)
+				require.NoError(t, err)
+				require.Contains(t, ex.Sql, "(idx)[bounds=")
+				return coll, q
 			}
-			const cond = `{"$or":[{"v":{"$regex":"^a"}},{"v":"b"}]}`
 
 			t.Run("find", func(t *testing.T) {
-				coll := setup(t)
-				assert.Equal(t, []int{1, 2}, trpbFindIds(t, ctx, coll, anystore.IndexHint{}, cond))
+				_, q := setup(t)
+				assert.ElementsMatch(t, []int{1, 2}, writeOrderIterIds(t, q))
+			})
+			t.Run("count", func(t *testing.T) {
+				_, q := setup(t)
+				n, err := q.Count(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, 2, n)
 			})
 			t.Run("update", func(t *testing.T) {
-				coll := setup(t)
-				res, err := coll.Find(cond).Update(ctx, `{"$inc":{"n":1}}`)
+				coll, q := setup(t)
+				res, err := q.Update(ctx, `{"$inc":{"n":1}}`)
 				require.NoError(t, err)
 				assert.Equal(t, 2, res.Modified)
 				doc, err := coll.FindId(ctx, 2)
@@ -1060,8 +1063,8 @@ func TestReversePrefixBounds_NextValue(t *testing.T) {
 				assert.Equal(t, 1, doc.Value().GetInt("n"), "the modifier ran once")
 			})
 			t.Run("delete", func(t *testing.T) {
-				coll := setup(t)
-				res, err := coll.Find(cond).Delete(ctx)
+				_, q := setup(t)
+				res, err := q.Delete(ctx)
 				require.NoError(t, err)
 				assert.Equal(t, 2, res.Modified)
 			})

@@ -450,7 +450,7 @@ Source (leaf) → Transform → Transform → ... → Root
 | `FilterIter` | Evaluates a `query.Filter` predicate on fetched documents. |
 | `SortIter` | Collects upstream results and sorts in memory. When `TopK > 0`, uses a max-heap of size K to keep only the smallest K entries — O(N log K) instead of O(N log N), with O(K) entry memory instead of O(N). With `GroupFields > 0` the source orders the leading sort fields: it sorts one group of equal leading fields at a time and stops reading once the groups it yielded hold `TopK` rows. |
 | `LimitIter` | Skips `Offset` results, returns at most `Limit` results. |
-| `CanonicalKeyDedupIter` | Removes duplicate hits from single-field multi-key indexes by emitting each doc only at its canonical (min/max) in-bound array value. O(1) memory, streaming. |
+| `CanonicalKeyDedupIter` | Removes duplicate hits from single-field multi-key indexes by emitting each doc only at its canonical in-bound array value, the one whose entry the scan meets first. O(1) memory, streaming. |
 | `SeenSetDedupIter` | Removes duplicate docId hits via a hash-set. O(distinct_results) memory. Used for compound multi-key indexes where canonical-key selection across compound tuples is non-trivial. |
 
 #### Multi-Key Index Deduplication
@@ -464,7 +464,7 @@ The planner picks a dedup strategy by index shape:
 
 | Index shape | Iterator | Memory | Notes |
 |---|---|---|---|
-| Single-field (`Fields[]` length 1) | `CanonicalKeyDedupIter` | O(1), streaming | Canonical = min/max of doc's in-bound array values. Reverse scan uses max. |
+| Single-field (`Fields[]` length 1) | `CanonicalKeyDedupIter` | O(1), streaming | Canonical = the doc's in-bound array value stored first in the index; a reverse scan uses the one stored last. |
 | Compound (`Fields[]` length ≥ 2) | `SeenSetDedupIter` | O(distinct results) | `map[string]struct{}` of emitted docIds. |
 | Scalar-only fields | no wrap | O(0) | No duplicates possible. |
 

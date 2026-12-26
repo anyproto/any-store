@@ -2701,7 +2701,8 @@ func TestMultiKeyDedup_NulContinuationOrder(t *testing.T) {
 				got := q(coll).IndexHint(anystore.IndexHint{IndexName: "idx", Boost: 1 << 20})
 				ex, err := got.Explain(ctx)
 				require.NoError(t, err)
-				require.Contains(t, ex.Sql, "Dedup(canonical)", "the index gives the order: %s", name)
+				require.Contains(t, ex.Sql, "Dedup(canonical)", name)
+				require.NotRegexp(t, "Sort|TopK", ex.Sql, "the index gives the order: %s", name)
 				assert.Equal(t, writeOrderIterIds(t, q(plain)), writeOrderIterIds(t, got), name)
 			}
 		}

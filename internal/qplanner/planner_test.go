@@ -987,6 +987,16 @@ func TestTransformReverseBounds_PrefixStart(t *testing.T) {
 	assert.False(t, bs[0].EndInclude)
 }
 
+// A value of one byte has no continuations: the range of a type that holds
+// nothing else is that value alone, and stays a point.
+func TestTransformReverseBounds_OneByteValueIsPoint(t *testing.T) {
+	for _, f := range []string{`{"v":{"$type":"null"}}`, `{"v":{"$type":"true"}}`, `{"v":null}`} {
+		bs := transformReverseBounds(query.MustParseCondition(f).IndexBounds("v", nil))
+		require.Len(t, bs, 1, f)
+		assert.True(t, AllBoundsFixed(bs), "%s: %x..%x", f, []byte(bs[0].Start), []byte(bs[0].End))
+	}
+}
+
 // No value sorts below an End of zero bytes, which only a custom filter gives.
 // Inverted, it has no successor to start at, and the bound still selects
 // nothing.
