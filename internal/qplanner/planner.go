@@ -3279,7 +3279,7 @@ func transformReverseBounds(bs query.Bounds) query.Bounds {
 		// ends at <next tag>) or TypeFilter's upper edge, or the end of a
 		// $regex prefix's range (^a ends before "b"'s prefix). As an exclusive
 		// inverted Start the bare inv(prefix) admits every key extending it,
-		// i.e. everything excluded; the exclusive-Start 0xFF pad would still
+		// all of them past the End; the exclusive-Start 0xFF pad would still
 		// admit the key of the value the prefix spells whole ("b": its EOS
 		// inverts to 0xFF), a second time when another bound holds it. The
 		// exact stored-space form is the successor of the inverted prefix,
@@ -3446,9 +3446,10 @@ func padReverseBounds(bs query.Bounds) query.Bounds {
 	for i := range bs {
 		b := &bs[i]
 		// A type-edge endpoint (transformReverseBounds' successor form) is
-		// exact as it stands: there is no escape continuation to separate
-		// from, and a +0x01 pad would drop keys whose first inverted payload
-		// byte is 0x00 — after tuple concatenation as much as on its own.
+		// exact as it stands: a +0x01 pad would drop keys whose next inverted
+		// byte is 0x00, a payload byte or the escape continuations a range
+		// holds without the value they continue (^a\x00 starts at inv("a")) —
+		// after tuple concatenation as much as on its own.
 		if len(b.Start) > 0 && !b.StartIsTypeEdge() {
 			if b.StartInclude {
 				b.Start = append(b.Start, 0x01)

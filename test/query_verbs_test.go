@@ -1134,9 +1134,10 @@ func TestReversePrefixBounds_SortedArrays(t *testing.T) {
 	}
 }
 
-// "a" and every string that continues it across a NUL are a range that starts
-// at the inverted "a" and ends there too on a descending index, and still no
-// lookup of "a" alone.
+// "a\x01" and every string that continues it across a NUL are a range that
+// starts at the inverted "a\x01" and ends there too on a descending index, and
+// still no lookup of "a\x01" alone. It stops before the value stored next,
+// "a\x00b", which another bound holds.
 func TestReversePrefixBounds_ValueAndItsNulContinuations(t *testing.T) {
 	for _, unique := range []bool{false, true} {
 		for _, fields := range [][]string{{"v"}, {"-v"}, {"n", "-v"}} {
@@ -1145,15 +1146,15 @@ func TestReversePrefixBounds_ValueAndItsNulContinuations(t *testing.T) {
 				coll, err := fx.CreateCollection(ctx, "test")
 				require.NoError(t, err)
 				require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx", Fields: fields, Unique: unique}))
-				for i, v := range []string{"a", "a\x00b", "a\x00c", "ab", "b"} {
+				for i, v := range []string{"a\x01", "a\x01\x00b", "a\x01\x00c", "a\x00b", "b"} {
 					trpbInsert(t, coll, i+1, func(a *anyenc.Arena, d *anyenc.Value) {
 						d.Set("n", a.NewNumberInt(1))
 						d.Set("v", a.NewString(v))
 					})
 				}
-				const cond = `{"n":1,"$or":[{"v":{"$elemMatch":{"$gte":"a","$lt":"a\u0000b"}}},{"v":{"$regex":"^a\\x00"}}]}`
+				const cond = `{"n":1,"$or":[{"v":{"$elemMatch":{"$gte":"a\u0001","$lt":"a\u0001\u0000b"}}},{"v":{"$regex":"^a\\x01\\x00"}},{"v":"a\u0000b"}]}`
 				hint := anystore.IndexHint{IndexName: "idx", Boost: 100}
-				assert.Equal(t, []int{2, 3}, trpbFindIds(t, ctx, coll, hint, cond))
+				assert.Equal(t, []int{2, 3, 4}, trpbFindIds(t, ctx, coll, hint, cond))
 			})
 		}
 	}

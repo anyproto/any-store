@@ -563,7 +563,8 @@ func TestCoverChecks_InexactBounds(t *testing.T) {
 			assert.False(t, indexCoversFilter(idx, cond), "count must keep the filter: %s reverse=%v", f, reverse)
 		}
 	}
-	// A whole anchored literal elides it ascending only.
+	// A whole anchored literal has exact bounds either way, and elides the
+	// residual ascending only (query.IndexBoundsExact).
 	literal := query.MustParseCondition(`{"z":1,"a":{"$regex":"^ab"}}`)
 	assert.True(t, indexScanCoversFilter(idxAZ(`{"z":1,"a":{"$regex":"^ab"}}`, false), zEq, literal))
 	assert.False(t, indexScanCoversFilter(idxAZ(`{"z":1,"a":{"$regex":"^ab"}}`, true), zEq, literal))
