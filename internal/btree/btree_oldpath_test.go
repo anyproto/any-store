@@ -368,45 +368,14 @@ func TestOldPath_InsertIntoParent_RightChildViaAppend(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoParent_RightChildBranch specifically tries to trigger
-// the rightChild check at L1929-1933. This happens when:
-// 1. The tree has 3+ levels (root -> interior -> leaves)
-// 2. A leaf that is the rightChild of a non-root interior page splits
-// 3. The separator key from the split routes to a different child via
-//    searchInterior (not the rightChild)
-//
-// We achieve this by building a tree with specific key patterns using
-// binary-format keys for precise control.
+// TestOldPath_InsertIntoParent_RightChildBranch builds a tree of 3 levels from
+// keys in a shuffled order, so that leaves are split everywhere in it.
 // =============================================================================
 
 func TestOldPath_InsertIntoParent_RightChildBranch(t *testing.T) {
 	p := tempPagerWithPageSize(t, 512)
 	bt := initLeafBtree(t, p)
 
-	// Insert enough entries in ascending order to build multiple levels.
-	// The rightmost leaf is always the rightChild of its parent.
-	// When it splits, the separator key should be less than the parent's
-	// rightChild pointer (since rightChild is just a pointer, not a key).
-	//
-	// With ascending keys:
-	// - Parent has cells like [child1 | sep1 | child2 | sep2 | ... | rightChild]
-	// - The rightChild leaf gets all new keys since they're > all separators
-	// - When rightChild leaf splits, separator = last key of the left page + 0x00
-	// - searchInterior(parent, separator) returns rightChild (since separator > all seps)
-	// - So childPgno == leftPg.pgno matches at L1922, not L1929
-	//
-	// To trigger L1929, we need a case where:
-	// - leftPg IS the rightChild of a non-root interior page
-	// - searchInterior returns a child that is NOT leftPg
-	//
-	// This happens when the tree has been restructured by earlier splits,
-	// and a non-root interior page has a rightChild that's being split with
-	// a separator key less than one of the parent's separator keys.
-	//
-	// Strategy: Use large keys that span boundaries, with non-monotonic inserts
-	// to create tree structures where rightChild != searchResult.
-	// Insert keys in a non-sequential pattern to create varied tree structures.
-	// Use unique keys based on a permutation to avoid duplicates.
 	n := 3000
 	// Simple permutation: bit-reversal of index
 	perm := make([]int, n)
@@ -426,6 +395,8 @@ func TestOldPath_InsertIntoParent_RightChildBranch(t *testing.T) {
 		err := bt.Put(k, v)
 		require.NoError(t, err)
 	}
+
+	require.Equal(t, 3, treeDepth(t, bt))
 
 	// Verify some keys exist
 	for i := 0; i < 50; i++ {

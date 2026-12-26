@@ -176,13 +176,10 @@ func TestMergeCursor_RootCollapseViaDirectBtree(t *testing.T) {
 	assert.Len(t, names, 2)
 }
 
-// TestMergeCursor_NonRootEmptyInteriorFree exercises the non-root empty interior
-// page free path (L2354-2360). This requires a 3-level tree where deleting enough
-// entries causes an interior page (that is NOT the root) to become empty.
+// TestMergeCursor_NonRootEmptyInteriorFree deletes most entries of a 3-level
+// tree, so that interior pages below the root are merged and freed.
 func TestMergeCursor_NonRootEmptyInteriorFree(t *testing.T) {
 	// Regression test for bulk-delete-orphan-pages (BUGS.md).
-	// Creates a 3-level tree with 512-byte pages, then deletes most entries
-	// to trigger non-root empty interior page handling.
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -191,10 +188,10 @@ func TestMergeCursor_NonRootEmptyInteriorFree(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 
-	// Insert 600 entries to create a 3-level tree.
-	putN(t, db, "t1", 600, 10)
+	putN(t, db, "t1", 600, 60)
+	requireDepth(t, db, "t1", 3)
 
-	// Delete 590 entries in batches to trigger interior page collapse.
+	// Delete 590 entries in batches.
 	for batch := 0; batch < 59; batch++ {
 		tx, err := db.BeginWrite()
 		require.NoError(t, err)
@@ -212,12 +209,9 @@ func TestMergeCursor_NonRootEmptyInteriorFree(t *testing.T) {
 }
 
 // TestMergeCursor_DeleteAllFromThreeLevelTree deletes every entry from a 3-level
-// tree. This should trigger the full cascade: leaf free -> removeChildFromParent
-// -> interior empty -> recursive removeChildFromParent -> root collapse.
+// tree: leaves and interior pages are merged and freed until the root is a leaf.
 func TestMergeCursor_DeleteAllFromThreeLevelTree(t *testing.T) {
 	// Regression test for bulk-delete-orphan-pages (BUGS.md).
-	// Deletes every entry from a 3-level tree. This triggers the full cascade:
-	// leaf free -> removeChildFromParent -> interior empty -> collapse -> root collapse.
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -227,7 +221,8 @@ func TestMergeCursor_DeleteAllFromThreeLevelTree(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	const total = 600
-	putN(t, db, "t1", total, 10)
+	putN(t, db, "t1", total, 60)
+	requireDepth(t, db, "t1", 3)
 
 	// Delete all entries in batches of 10.
 	for batch := 0; batch < total/10; batch++ {

@@ -427,10 +427,9 @@ func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
 
 	// With 512-byte pages, splits happen much more frequently.
 	// We need enough entries to create 3+ levels.
-	// ~15 entries/leaf, ~30 cells/interior page.
-	// 30 children * 15 entries = 450 entries fills level 1.
-	// After that, root splits into 2 interior pages under a new root.
-	for i := 0; i < 800; i++ {
+	// 28 entries/leaf, 31 cells/interior page: 32 leaves * 28 entries = 896
+	// entries fill the root. After that, it splits into 2 interior pages.
+	for i := 0; i < 1200; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "v-%04d", i)
 
@@ -438,8 +437,10 @@ func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
 		require.NoError(t, ierr)
 	}
 
+	require.Equal(t, 3, treeDepth(t, bt))
+
 	// Verify
-	for i := 0; i < 800; i++ {
+	for i := 0; i < 1200; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v, gerr := bt.Get(k)
 		require.NoError(t, gerr, "key %s not found", k)

@@ -281,7 +281,8 @@ func TestBalance_RandomModel(t *testing.T) {
 // TestBalance_Page1Model grows and drains the namespace tree, whose root is
 // page 1: 100 bytes smaller than its children, excluded from balance_quick,
 // and left with no cells when its only child does not fit back. For that it
-// first keeps short names at about the number that page 1 holds.
+// first keeps short names at about the number that page 1 holds. A cursor goes
+// through such a page to the first and the last name.
 func TestBalance_Page1Model(t *testing.T) {
 	for _, ps := range []uint32{512, 1024, 4096} {
 		for seed := int64(1); seed <= modelSeeds(); seed++ {
@@ -327,6 +328,18 @@ func TestBalance_Page1Model(t *testing.T) {
 						noCells++
 					}
 					db.pager.releasePage(pg)
+					if empty {
+						cur := tx.NewCursor(&Namespace{rootPage: 1})
+						require.NoError(t, cur.First())
+						k, err := cur.Key()
+						require.NoError(t, err)
+						require.Equal(t, slices.Min(names), string(k))
+						require.NoError(t, cur.Last())
+						k, err = cur.Key()
+						require.NoError(t, err)
+						require.Equal(t, slices.Max(names), string(k))
+						cur.Close()
+					}
 					requireNoPins(t, db.pager)
 					require.NoError(t, tx.Commit())
 					require.NoError(t, db.IntegrityCheck(), "step %d", i)

@@ -258,6 +258,17 @@ func writerBtree(tx *WriteTx, ns *Namespace) *btree {
 	return &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
 }
 
+// requireDepth fails if the namespace's tree has fewer than want levels.
+func requireDepth(t testing.TB, db *DB, name string, want int) {
+	t.Helper()
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	ns, err := db.getNamespaceLocked(name)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, treeDepth(t, writerBtree(tx, ns)), want)
+}
+
 // getVarint reads a varint from buf and returns the value and number of bytes consumed.
 func getVarint(buf []byte) (uint64, int) {
 	if buf[0] < 0x80 {
@@ -346,71 +357,25 @@ func writeInteriorCell(buf []byte, leftChild uint32, key []byte) int {
 	return pos
 }
 
-// rebuildInteriorPage rewrites an interior page from cells and a right child.
-// Keys that exceed maxLocal are written with overflow chains.
+// rebuildInteriorPage makes pg an interior page with these cells and right child.
 func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint32) error {
-	if hook := rebuildPageFaultHook.Load(); hook != nil {
-		if err := (*hook)(pg); err != nil {
+	var buf []byte
+	usable, refs := bt.usablePageSize(), make([]cellRef, len(cells))
+	for i, c := range cells {
+		size := interiorCellSizeWithOverflow(c.key, usable)
+		refs[i] = cellRef{uint32(len(buf)), uint32(size)}
+		buf = append(buf, make([]byte, size)...)
+		if len(c.key) <= maxLocalPayload(usable) {
+			writeInteriorCell(refs[i].in(buf), c.leftChild, c.key)
+			continue
+		}
+		local := interiorLocalPayloadSize(len(c.key), usable)
+		first, err := bt.pager.writeOverflowChainMulti(c.key[local:])
+		if err != nil {
 			return err
 		}
+		writeInteriorCellOverflow(refs[i].in(buf), c.leftChild, len(c.key), c.key[:local], first)
 	}
-	pageUsable := bt.usablePageSize()
-	hdrOff := 0
-	if pg.pgno == 1 {
-		hdrOff = dbHeaderSize
-	}
-
-	if pg.pgno == 1 {
-		clear(pg.data[dbHeaderSize:])
-	} else {
-		clear(pg.data)
-	}
-
-	pg.header.pageType = pageTypeIntIdx
-	pg.header.cellCount = uint16(len(cells))
-	pg.header.firstFreeBlk = 0
-	pg.header.fragBytes = 0
-	pg.header.rightChild = rightChild
-
-	maxLocal := maxLocalPayload(pageUsable)
-	contentOff := pageUsable
-	for i, c := range cells {
-		// pCellptr after writing this cell's pointer (C: pCellptr += 2).
-		ptrOff := hdrOff + pg.header.headerSize() + i*2
-		keyLen := len(c.key)
-		if keyLen > maxLocal {
-			localSize := interiorLocalPayloadSize(keyLen, pageUsable)
-			overflowData := c.key[localSize:]
-			overflowPgno, err := bt.pager.writeOverflowChainMulti(overflowData)
-			if err != nil {
-				return err
-			}
-			size := 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
-			// Mirror C btree.c:7675: reject if content area would collide
-			// with the cell-pointer array (pData < pCellptr). Check before
-			// writing so we never emit content we cannot fit.
-			if contentOff-size < ptrOff+2 {
-				return ErrCorrupt
-			}
-			contentOff -= size
-			writeInteriorCellOverflow(pg.data[contentOff:], c.leftChild, keyLen, c.key[:localSize], overflowPgno)
-		} else {
-			size := interiorCellSize(c.key)
-			if contentOff-size < ptrOff+2 {
-				return ErrCorrupt
-			}
-			contentOff -= size
-			writeInteriorCell(pg.data[contentOff:], c.leftChild, c.key)
-		}
-		binary.BigEndian.PutUint16(pg.data[ptrOff:], uint16(contentOff))
-	}
-
-	if contentOff < pageUsable {
-		pg.header.cellContentOff = uint16(contentOff)
-	} else {
-		pg.header.cellContentOff = uint16(pageUsable)
-	}
-
-	pg.header.serialize(pg.data[hdrOff:])
-	return nil
+	pg.header = pageHeader{pageType: pageTypeIntIdx, rightChild: rightChild}
+	return bt.writeCells(pg, buf, refs)
 }

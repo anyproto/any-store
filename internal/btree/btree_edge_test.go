@@ -151,9 +151,10 @@ func TestFinal_InteriorPageSplitViaInsert(t *testing.T) {
 	// multiple interior page splits. At least 3 levels required.
 	for i := 0; i < 800; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 4)))
+		require.NoError(t, tx.Put(ns, key, make([]byte, 60)))
 	}
 	require.NoError(t, tx.Commit())
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 
 	// Verify all keys readable
@@ -343,9 +344,10 @@ func TestFinal_RemoveChildRecursive(t *testing.T) {
 	// Insert enough for a deep tree (3+ levels)
 	for i := 0; i < 600; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 6)))
+		require.NoError(t, tx.Put(ns, key, make([]byte, 60)))
 	}
 	require.NoError(t, tx.Commit())
+	requireDepth(t, db, "t1", 3)
 
 	// Delete most keys, so that whole subtrees go
 	for batch := 0; batch < 12; batch++ {
@@ -665,9 +667,10 @@ func TestRemaining_CursorPreviousDeepTree(t *testing.T) {
 	// Insert enough keys for a 3-level tree with 512-byte pages
 	for i := 0; i < 500; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 8)))
+		require.NoError(t, tx.Put(ns, key, make([]byte, 60)))
 	}
 	require.NoError(t, tx.Commit())
+	requireDepth(t, db, "t1", 3)
 
 	rtx, err := db.BeginRead()
 	require.NoError(t, err)
@@ -1231,10 +1234,11 @@ func TestTargeted_CountPage_CellCountOverflow_NonRoot(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Create a 3-level tree with 512-byte pages by inserting many keys
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 600; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, bt.Put(key, make([]byte, 30)))
+		require.NoError(t, bt.Put(key, make([]byte, 60)))
 	}
+	require.Equal(t, 3, treeDepth(t, bt))
 
 	// Walk interior pages to find a non-root interior page
 	rootPg, err := bt.getPage(bt.rootPage)

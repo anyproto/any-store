@@ -393,9 +393,10 @@ func TestCorruptCov_RemoveChildFromParentNonRoot(t *testing.T) {
 	// Insert enough for 3+ levels
 	for i := 0; i < 500; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 8)))
+		require.NoError(t, tx.Put(ns, key, make([]byte, 60)))
 	}
 	require.NoError(t, tx.Commit())
+	requireDepth(t, db, "t1", 3)
 
 	// Delete in bulk to collapse tree levels: the interior pages below the
 	// root are balanced and freed too

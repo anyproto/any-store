@@ -713,22 +713,6 @@ func TestCollectInteriorCellsWithOverflow(t *testing.T) {
 }
 
 // =============================================================================
-// The root is split — interior root
-// =============================================================================
-
-func TestSplitInteriorRoot(t *testing.T) {
-	db := tempDBWithPageSize(t, 512)
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-	putN(t, db, "t1", 200, 10)
-	require.NoError(t, db.IntegrityCheck())
-	assert.Equal(t, 200, countKeys(t, db, "t1"))
-}
-
-// =============================================================================
 // updateLeafCell — branches
 // =============================================================================
 
@@ -1036,7 +1020,8 @@ func TestInsertSepIntoInteriorParentSplit(t *testing.T) {
 	_, err = tx.CreateNamespace("t1")
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
-	putN(t, db, "t1", 300, 10)
+	putN(t, db, "t1", 300, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 300, countKeys(t, db, "t1"))
 }
@@ -1048,7 +1033,8 @@ func TestInsertSepIntoAncestorRootSplit(t *testing.T) {
 	_, err = tx.CreateNamespace("t1")
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
-	putN(t, db, "t1", 500, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 500, countKeys(t, db, "t1"))
 }
@@ -2216,7 +2202,8 @@ func TestInsertSepIntoInteriorFullParent(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// Insert enough keys to fill interior pages and trigger interior splits
-	putN(t, db, "t1", 400, 10)
+	putN(t, db, "t1", 400, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 400, countKeys(t, db, "t1"))
 }
@@ -2298,7 +2285,7 @@ func TestRemoveChildFromParentRightChildRemoved(t *testing.T) {
 }
 
 // =============================================================================
-// Deletes that empty an interior page below the root
+// Deletes that merge and free the interior pages below the root
 // =============================================================================
 
 func TestRemoveChildFromParentNonRootEmpty(t *testing.T) {
@@ -2309,15 +2296,16 @@ func TestRemoveChildFromParentNonRootEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 
-	putN(t, db, "t1", 200, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 
-	// Delete large ranges to create empty interior pages
+	// Delete all rows
 	tx2, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	for i := 1; i <= 200; i++ {
-		_ = tx2.Delete(ns, binary.BigEndian.AppendUint32(nil, uint32(i)))
+	for i := 1; i <= 500; i++ {
+		require.NoError(t, tx2.Delete(ns, binary.BigEndian.AppendUint32(nil, uint32(i))))
 	}
 	require.NoError(t, tx2.Commit())
 	require.NoError(t, db.IntegrityCheck())
@@ -2436,7 +2424,8 @@ func TestSplitRootInteriorPath(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// Insert enough to create 3+ levels (interior root splits)
-	putN(t, db, "t1", 500, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 500, countKeys(t, db, "t1"))
 }
@@ -2760,7 +2749,8 @@ func TestCursorPreviousDeepTree(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// Create 3+ level tree
-	putN(t, db, "t1", 500, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 
 	rtx, err := db.BeginRead()
 	require.NoError(t, err)
@@ -4473,25 +4463,6 @@ func TestCov_SplitLeafViaOldPath(t *testing.T) {
 	count, cerr := bt.Count()
 	require.NoError(t, cerr)
 	assert.Equal(t, 800, count)
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — split of an interior root
-// =============================================================================
-
-func TestCov_SplitRootInterior(t *testing.T) {
-	// Force by creating enough keys with small page size to split the interior root
-	db := tempDBWithPageSize(t, 512)
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-
-	// Insert many keys to create deep tree with interior root splits
-	putN(t, db, "t1", 1000, 10)
-	require.NoError(t, db.IntegrityCheck())
-	assert.Equal(t, 1000, countKeys(t, db, "t1"))
 }
 
 // =============================================================================

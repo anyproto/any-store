@@ -446,7 +446,7 @@ func TestCollectLeafCells_Copy(t *testing.T) {
 	}
 }
 
-// TestCollectLeafCells_Damaged: cells that don't lie on the page, or slots.
+// TestCollectLeafCells_Damaged: a cell or a slot that is not on the page.
 func TestCollectLeafCells_Damaged(t *testing.T) {
 	bt := initLeafBtree(t, tempPager(t))
 	require.NoError(t, bt.Put([]byte("key"), make([]byte, 60)))
@@ -460,9 +460,82 @@ func TestCollectLeafCells_Damaged(t *testing.T) {
 	pg.setCellOffset(0, off)
 	_, _, err = bt.collectLeafCells(pg)
 	require.NoError(t, err)
-	pg.header.cellCount = uint16((bt.usablePageSize()-8)/2 + 1)
+	for i := 8; i < len(pg.data); i++ {
+		pg.data[i] = 2 // every slot holds 514, where a cell of 2+2 bytes begins
+	}
+	pg.header.cellCount = uint16((bt.usablePageSize() - 8) / 2)
+	_, _, err = bt.collectLeafCells(pg)
+	require.NoError(t, err)
+	pg.header.cellCount++
 	_, _, err = bt.collectLeafCells(pg)
 	require.ErrorIs(t, err, ErrCorrupt)
+}
+
+// TestInsertLeafCellAt_NoRoom: a cell that would reach the slots is refused
+// before anything is written (btree.c:1888).
+func TestInsertLeafCellAt_NoRoom(t *testing.T) {
+	bt := initLeafBtree(t, tempPager(t))
+	require.NoError(t, bt.Put([]byte("a"), nil))
+	pg, err := bt.pager.getWritablePage(bt.rootPage)
+	require.NoError(t, err)
+	defer bt.pager.releasePage(pg)
+	key, value := []byte("b"), make([]byte, 10)
+	size := leafCellSizeWithOverflow(key, value, bt.leafLimits())
+	room := pg.cellPointerOffset() + 2*2 + size
+	pg.header.cellContentOff = uint16(room - 1)
+	before := bytes.Clone(pg.data)
+	require.ErrorIs(t, bt.insertLeafCellAt(pg, 1, size, key, value), ErrCorrupt)
+	require.Equal(t, before, pg.data)
+	pg.header.cellContentOff++
+	require.NoError(t, bt.insertLeafCellAt(pg, 1, size, key, value))
+}
+
+// TestRebuildLeafPage_DamagedCellKeepsChain: the overflow chain of the changed row
+// is not freed when another cell of its page cannot be read.
+func TestRebuildLeafPage_DamagedCellKeepsChain(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	key := func(i uint32) []byte { return binary.BigEndian.AppendUint32(nil, i) }
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	require.NoError(t, tx.Put(ns, key(1), make([]byte, 1071))) // 59 bytes on the page, two overflow pages
+	require.NoError(t, tx.Put(ns, key(2), make([]byte, 20)))
+	require.NoError(t, tx.Put(ns, key(3), make([]byte, 20)))
+	require.NoError(t, tx.Commit())
+	for name, op := range map[string]func(tx *WriteTx) error{
+		"update": func(tx *WriteTx) error { return tx.Put(ns, key(1), make([]byte, 1072)) },
+		"delete": func(tx *WriteTx) error { return tx.Delete(ns, key(1)) },
+	} {
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		pg, err := db.pager.getWritablePage(ns.rootPage)
+		require.NoError(t, err)
+		pg.setCellOffset(2, uint16(db.pager.usableSize()-1)) // no room for two lengths
+		db.pager.releasePage(pg)
+		free := db.pager.header.TotalFreelistPgs
+		require.ErrorIs(t, op(tx), ErrCorrupt, name)
+		require.Equal(t, free, db.pager.header.TotalFreelistPgs, name)
+		require.NoError(t, tx.Rollback())
+	}
+}
+
+// TestUpdateLeafCell_Page1NoRoom: a larger value that page 1 has no room for, and
+// a page without the file header would have.
+func TestUpdateLeafCell_Page1NoRoom(t *testing.T) {
+	p := tempPagerWithPageSize(t, 512)
+	bt := &btree{pager: p, rootPage: 1, writable: true}
+	for i := range byte(6) {
+		require.NoError(t, bt.Put([]byte{i}, make([]byte, 60)))
+	}
+	require.Equal(t, 1, treeDepth(t, bt))
+	grown := bytes.Repeat([]byte{7}, 100)
+	require.NoError(t, bt.Put([]byte{2}, grown))
+	got, err := bt.Get([]byte{2})
+	require.NoError(t, err)
+	require.Equal(t, grown, got)
+	require.Equal(t, 2, treeDepth(t, bt))
 }
 
 // TestRebuildLeafPage_DamagedCell: a cell that cannot be read stops an operation

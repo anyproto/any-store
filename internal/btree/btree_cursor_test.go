@@ -513,19 +513,8 @@ func TestCursorEmptyInteriorRootInvariant(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	const total = 600
-	putN(t, db, "t1", total, 10)
-
-	// Confirm we actually built a multi-level tree (otherwise the invariant is
-	// vacuous for this run).
-	func() {
-		rtx, err := db.BeginRead()
-		require.NoError(t, err)
-		ns, _ := db.getNamespaceLocked("t1")
-		bt := &btree{pager: db.pager, rootPage: ns.rootPage, walMaxFrame: rtx.walMaxFrame}
-		depth := measureTreeDepth(t, bt, bt.rootPage)
-		require.NoError(t, rtx.Rollback())
-		require.GreaterOrEqual(t, depth, 2, "expected a multi-level tree")
-	}()
+	putN(t, db, "t1", total, 60)
+	requireDepth(t, db, "t1", 3)
 
 	remaining := total
 	for batch := 0; batch < total/10; batch++ {
