@@ -14,9 +14,9 @@ import (
 // whose key matches the canonical representative of the doc's in-bounds
 // values is emitted; all other hits for the same doc are skipped.
 //
-// "Canonical" = minimum encoded value in forward scans, maximum in
-// reverse scans. This is the first hit the cursor will encounter for
-// the doc, so we emit on the first hit and skip the rest.
+// "Canonical" = the value whose entries the index stores first in forward
+// scans, last in reverse scans (see elect). This is the first hit the cursor
+// will encounter for the doc, so we emit on the first hit and skip the rest.
 //
 // Memory: O(1). No per-doc state survives between Next() calls.
 //
