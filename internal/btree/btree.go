@@ -1426,6 +1426,11 @@ func (bt *btree) putIntoLeaf(pg *page, key, value []byte) (*overflowCells, error
 		if err != nil {
 			return nil, err
 		}
+		// Now the free bytes are those that the cells leave. They have to be as many
+		// as the header gave (defragmentPage, btree.c:1721).
+		if gap, err := pg.nFree(bt.usablePageSize()); err != nil || gap != free {
+			return nil, ErrCorrupt
+		}
 	}
 	return nil, bt.insertLeafCellAt(pg, idx, key, value)
 }

@@ -335,6 +335,59 @@ func TestUpdateLeafCell_FragmentLimit(t *testing.T) {
 	}
 }
 
+// An insert that has to rebuild its leaf refuses a page whose fragment count is
+// not that of its cells (defragmentPage, btree.c:1721). With a count that is too
+// high the page would seem to have room for the cell, which would then be written
+// over the cell pointers.
+func TestLeafInsert_WrongFragmentCount(t *testing.T) {
+	key := func(i int) []byte { return binary.BigEndian.AppendUint32(nil, uint32(i)) }
+	for _, tc := range []struct {
+		count, value int
+		want         error
+	}{
+		{count: 20, value: 64}, // the right count
+		{count: 19, value: 64, want: ErrCorrupt},
+		{count: 60, value: 64, want: ErrCorrupt},
+		{count: 60, value: 95, want: ErrCorrupt}, // more than the page has room for
+	} {
+		t.Run(fmt.Sprintf("%d/%d", tc.count, tc.value), func(t *testing.T) {
+			// given: 11 cells of 38 bytes, one of them made 20 bytes shorter, and a
+			// gap of 64 bytes
+			db := tempDBWithPageSize(t, 512)
+			createNamespaces(t, db, "t")
+			putN(t, db, "t", 11, 32)
+			ns, err := db.getNamespaceLocked("t")
+			require.NoError(t, err)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			require.NoError(t, tx.Put(ns, key(2), make([]byte, 12)))
+			pg, err := db.pager.getWritablePage(ns.rootPage)
+			require.NoError(t, err)
+			require.EqualValues(t, 20, pg.header.fragBytes)
+			pg.header.fragBytes = uint8(tc.count)
+			pg.header.serialize(pg.data)
+			db.pager.releasePage(pg)
+
+			// when
+			err = tx.Put(ns, key(100), make([]byte, tc.value))
+
+			// then
+			require.ErrorIs(t, err, tc.want)
+			requireNoPins(t, db.pager)
+			n := 11
+			if tc.want == nil {
+				require.NoError(t, tx.Commit())
+				n = 12
+			} else {
+				require.NoError(t, tx.Rollback())
+			}
+			require.NoError(t, db.IntegrityCheck())
+			require.Equal(t, n, countKeys(t, db, "t"))
+		})
+	}
+}
+
 // Every rebuild of the root-leaf split and of a growing update is failed in
 // turn. Each failure must leave a transaction that rolls back to the committed
 // state with a sound file.
