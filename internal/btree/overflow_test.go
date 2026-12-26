@@ -274,15 +274,6 @@ func TestOverflowNamespaceDelete(t *testing.T) {
 	assert.True(t, db.pager.header.TotalFreelistPgs > 0)
 }
 
-// TestOverflowUpdateInlinePageOverflow reproduces a panic in rebuildLeafPage when
-// updating an existing key's value to something much larger (but still inline).
-// With 4-byte keys and 100-byte values, a leaf page holds exactly 37 cells.
-// Updating one cell from val=100 to val=990 (still inline, 4+990 < maxLocal)
-// causes the total cell content to exceed usableSize. rebuildLeafPage subtracts
-// each cell size from contentOff, which goes negative, resulting in:
-//
-//	panic: runtime error: slice bounds out of range [-N:]
-//
 // TestOverflowConcurrentReaderCorruption reproduces a snapshot isolation bug
 // in ReadTx.AppendValue. When a reader holds a snapshot and a concurrent writer
 // deletes overflow documents and reuses those pages, the reader's overflow chain
@@ -547,16 +538,9 @@ func TestGetPageAtCacheCoherencyBug(t *testing.T) {
 	require.NoError(t, rtx2.Rollback())
 }
 
-// TestGetPageAtWriterCorruption demonstrates that the cache coherency bug
-// in getPageWriter causes the WRITER to commit corrupted data to WAL via
-// collectLeafCells during a page split, resulting in persistent on-disk
-// corruption.
-//
-// When a leaf page containing an overflow cell needs to be split, the writer
-// calls collectLeafCells which reads ALL cells' overflow data via
-// readOverflowChainAt → getPageWriter. If the cache was polluted by a reader
-// with stale overflow data, collectLeafCells reads the wrong values and
-// commits them to WAL.
+// TestGetPageAtWriterCorruption: a reader with an older snapshot must not leave
+// its version of an overflow page in the writer's cache. The writer then splits
+// the leaf that holds the row, and the row keeps its new value.
 func TestGetPageAtWriterCorruption(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -615,9 +599,7 @@ func TestGetPageAtWriterCorruption(t *testing.T) {
 	require.NoError(t, rtx1.Rollback())
 
 	// TX3: Insert more small keys to trigger a leaf page split.
-	// The split calls collectLeafCells which reads ALL cells including
-	// "key-big"'s overflow data via readOverflowChainAt → getPageWriter.
-	// With stale cache, it reads V1 data instead of V2 → corruption.
+	// The cell of "key-big" moves with its overflow pointer.
 	tx3, err := db.BeginWrite()
 	require.NoError(t, err)
 	nsW3, _ := db.getNamespaceLocked("data")
@@ -643,7 +625,7 @@ func TestGetPageAtWriterCorruption(t *testing.T) {
 				break
 			}
 		}
-		t.Fatalf("writer corruption via collectLeafCells:\n"+
+		t.Fatalf("the split lost the new value:\n"+
 			"  expected len=%d first byte=0x%02x (V2)\n"+
 			"  got      len=%d first byte=0x%02x\n"+
 			"  first diff at byte %d",
@@ -652,6 +634,8 @@ func TestGetPageAtWriterCorruption(t *testing.T) {
 	require.NoError(t, rtx2.Rollback())
 }
 
+// TestOverflowUpdateInlinePageOverflow updates one of the 37 rows that fill a
+// leaf to a value that still fits inline (4+990 < maxLocal), but not on the page.
 func TestOverflowUpdateInlinePageOverflow(t *testing.T) {
 	db := tempDB(t)
 	tx, err := db.BeginWrite()
@@ -664,7 +648,7 @@ func TestOverflowUpdateInlinePageOverflow(t *testing.T) {
 	putN(t, db, "t1", 37, 100)
 
 	// Update key 1 to a much larger value that still fits inline.
-	// This triggers updateLeafCell → rebuildLeafPage with overflow.
+	// updateLeafCell writes the page without the row, which goes to the balance.
 	updateOne(t, db, "t1", 1, 990)
 
 	require.NoError(t, db.IntegrityCheck())

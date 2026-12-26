@@ -479,7 +479,7 @@ func TestIO_AllocateFromFreelist_NextTrunkCorrupt(t *testing.T) {
 
 func TestIO_WriteOverflowChain_NotWriter(t *testing.T) {
 	db := tempDB(t)
-	_, err := db.pager.writeOverflowChain(make([]byte, 5000))
+	_, err := db.pager.writeOverflowChainMulti(make([]byte, 5000))
 	require.ErrorIs(t, err, ErrReadOnly)
 }
 

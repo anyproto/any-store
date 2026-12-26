@@ -339,7 +339,7 @@ func TestLeafCellParseWrite(t *testing.T) {
 	buf := make([]byte, 100)
 
 	n := writeLeafCell(buf, key, value)
-	assert.Equal(t, leafCellSize(key, value), n)
+	assert.Equal(t, leafCellSizeWithOverflow(key, value, indexLimits(4096)), n)
 
 	cell, m, err := parseLeafCell(buf, 0)
 	assert.NoError(t, err)

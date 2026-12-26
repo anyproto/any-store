@@ -4292,12 +4292,6 @@ func (p *pager) tryCheckpoint() error {
 	return p.wal.checkpointPassive(p.file, p.master)
 }
 
-// writeOverflowChain writes data to a chain of overflow pages and returns
-// the first page number in the chain.
-func (p *pager) writeOverflowChain(data []byte) (uint32, error) {
-	return p.writeOverflowChainMulti(data)
-}
-
 // writeOverflowChainMulti writes multiple data segments to a chain of overflow
 // pages without assembling them into a contiguous intermediate buffer.
 // This matches SQLite's fillInCell streaming pattern (btree.c:7158-7239).

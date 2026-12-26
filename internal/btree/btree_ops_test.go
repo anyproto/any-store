@@ -123,7 +123,7 @@ func TestCursorPreviousFromFirst(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoPage / insertIntoLeaf / insertIntoInterior — 0% -> 100%
+// Put into a leaf and into a tree
 // =============================================================================
 
 func TestInsertIntoPageAndInterior(t *testing.T) {
@@ -245,7 +245,7 @@ func TestDelete_BalanceRightChild(t *testing.T) {
 }
 
 // =============================================================================
-// removeChildFromParent — rightChild branch
+// A delete that takes the rightmost child
 // =============================================================================
 
 func TestRemoveChildFromParentRightChild(t *testing.T) {
@@ -684,7 +684,7 @@ func TestPutKeyTooLarge(t *testing.T) {
 }
 
 // =============================================================================
-// collectInteriorCells — overflow branch
+// Dividers whose keys overflow
 // =============================================================================
 
 func TestCollectInteriorCellsWithOverflow(t *testing.T) {
@@ -713,7 +713,7 @@ func TestCollectInteriorCellsWithOverflow(t *testing.T) {
 }
 
 // =============================================================================
-// splitRoot — interior root
+// The root is split — interior root
 // =============================================================================
 
 func TestSplitInteriorRoot(t *testing.T) {
@@ -808,7 +808,7 @@ func TestUpdateLeafCellFragOverflow(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoLeafWithPath defrag
+// Insert into a leaf after deletes from it
 // =============================================================================
 
 func TestInsertIntoLeafWithPathDefrag(t *testing.T) {
@@ -1026,7 +1026,7 @@ func TestCountMultiLevel(t *testing.T) {
 }
 
 // =============================================================================
-// insertSepIntoInterior — parent split + ancestor root split
+// Divider insert — parent split + root split
 // =============================================================================
 
 func TestInsertSepIntoInteriorParentSplit(t *testing.T) {
@@ -1461,11 +1461,10 @@ func TestInsertIntoParentWithPathRootSplit(t *testing.T) {
 }
 
 // =============================================================================
-// Additional coverage — old-path insertIntoPage/insertIntoLeaf with more splits
+// Additional coverage — more splits
 // =============================================================================
 
 func TestInsertIntoPageOldPathManyKeys(t *testing.T) {
-	// Use small page size to force many splits through the old (non-path) code
 	p := tempPager(t)
 
 	rootPg, err := p.allocatePage()
@@ -1499,7 +1498,6 @@ func TestInsertIntoPageOldPathManyKeys(t *testing.T) {
 }
 
 func TestInsertIntoPageOldPathUpdate(t *testing.T) {
-	// Exercise the "found" (update) path in insertIntoLeaf via old code path
 	p := tempPager(t)
 
 	rootPg, err := p.allocatePage()
@@ -1522,7 +1520,7 @@ func TestInsertIntoPageOldPathUpdate(t *testing.T) {
 		require.NoError(t, bt.Put(k, v))
 	}
 
-	// Update existing keys (triggers the "found" branch in insertIntoLeaf)
+	// Update existing keys
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "new-%04d", i)
@@ -2206,7 +2204,7 @@ func TestCollectLeafCellsOverflow(t *testing.T) {
 }
 
 // =============================================================================
-// insertSepIntoInterior — parent full, triggers split
+// Divider insert — parent full, triggers split
 // =============================================================================
 
 func TestInsertSepIntoInteriorFullParent(t *testing.T) {
@@ -2274,7 +2272,7 @@ func TestHasWithGet(t *testing.T) {
 }
 
 // =============================================================================
-// removeChildFromParent — rightChild removed
+// A delete that takes the rightmost child away
 // =============================================================================
 
 func TestRemoveChildFromParentRightChildRemoved(t *testing.T) {
@@ -2300,7 +2298,7 @@ func TestRemoveChildFromParentRightChildRemoved(t *testing.T) {
 }
 
 // =============================================================================
-// removeChildFromParent — non-root empty interior page
+// Deletes that empty an interior page below the root
 // =============================================================================
 
 func TestRemoveChildFromParentNonRootEmpty(t *testing.T) {
@@ -2426,7 +2424,7 @@ func TestNextOnInvalidCursor(t *testing.T) {
 }
 
 // =============================================================================
-// splitRoot — interior root path
+// The root is split — interior root
 // =============================================================================
 
 func TestSplitRootInteriorPath(t *testing.T) {
@@ -2566,7 +2564,7 @@ func TestCursorPreviousRightChildDescent(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoLeafWithPath — defrag branch with fragmented free space
+// Insert into a leaf after deletes from it, on a page of 4096 bytes
 // =============================================================================
 
 func TestInsertAfterDeleteCausesDefrag(t *testing.T) {
@@ -2588,7 +2586,7 @@ func TestInsertAfterDeleteCausesDefrag(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	// Delete scattered entries to create fragmentation
+	// Delete scattered entries
 	tx3, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns2, err := db.getNamespaceLocked("t1")
@@ -2598,7 +2596,7 @@ func TestInsertAfterDeleteCausesDefrag(t *testing.T) {
 	}
 	require.NoError(t, tx3.Commit())
 
-	// Insert new entries — should trigger defrag if contiguous space insufficient
+	// Insert new entries
 	tx4, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns3, err := db.getNamespaceLocked("t1")
@@ -3052,7 +3050,7 @@ func TestInteriorCellKeyVarintTruncated(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoLeaf — defrag path via old code path
+// Insert into a leaf after deletes from it, without a DB
 // =============================================================================
 
 func TestInsertIntoLeafDefragOldPath(t *testing.T) {
@@ -3078,14 +3076,14 @@ func TestInsertIntoLeafDefragOldPath(t *testing.T) {
 		require.NoError(t, bt.Put(k, v))
 	}
 
-	// Delete some to create fragmentation
+	// Delete some
 	for i := 0; i < 30; i += 3 {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		err := bt.Delete(k)
 		require.NoError(t, err)
 	}
 
-	// Insert new entries — should trigger defrag in insertIntoLeaf (old path)
+	// Insert new entries
 	for i := 100; i < 110; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
@@ -3717,11 +3715,6 @@ func TestCov_HasErrorPropagation(t *testing.T) {
 // =============================================================================
 
 func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
-	// Exercises insertIntoLeaf (L1172) code path including:
-	// - searchLeaf error (L1174)
-	// - contentAreaOffset error (L1191)
-	// - defrag path (L1202-1207)
-	// - split path (L1211)
 	p := tempPager(t)
 	rootPg, err := p.allocatePage()
 	require.NoError(t, err)
@@ -3736,7 +3729,7 @@ func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
 	rootPg.header.serialize(rootPg.data[hdr:])
 	p.releasePage(rootPg)
 
-	// Insert enough entries to eventually trigger a split through old path
+	// Insert enough entries to eventually trigger a split
 	for i := 0; i < 100; i++ {
 		k := fmt.Appendf(nil, "key-%05d", i)
 		v := fmt.Appendf(nil, "val-%05d", i)
@@ -3749,7 +3742,7 @@ func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
 		require.NoError(t, bt.Delete(k))
 	}
 
-	// Insert new keys that might trigger defrag in insertIntoLeaf
+	// Insert new keys that might defragment a leaf
 	for i := 200; i < 230; i++ {
 		k := fmt.Appendf(nil, "key-%05d", i)
 		v := fmt.Appendf(nil, "val-%05d", i)
@@ -4391,12 +4384,11 @@ func TestCov_CollectLeafCellsContentSizeNeg(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — collectLeafCells overflow read error
+// NEW COVERAGE TESTS — collectLeafCells on a cell with a damaged chain
 // =============================================================================
 
 func TestCov_CollectLeafCellsOverflowReadError(t *testing.T) {
 	useLegacyFormat(t)
-	// L1454-1459: readOverflowChainAt error in collectLeafCells
 	db := tempDBWithPageSize(t, 1024)
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)
@@ -4441,11 +4433,9 @@ func TestCov_CollectLeafCellsOverflowReadError(t *testing.T) {
 		binary.BigEndian.PutUint32(pg.data[pos:], 99999)
 	}
 
-	// collectLeafCells preserves overflow chains via raw passthrough and does not
-	// read the value overflow chain (only a key that overflows is read, via
-	// cellFullKey), so corrupting the value overflow pointer does not surface an
-	// error here — the raw cell is copied verbatim, matching C balance_nonroot
-	// (btree.c:8473-8489).
+	// collectLeafCells reads no overflow chain, so corrupting the overflow pointer
+	// does not surface an error here: the cell is copied as it is, as in
+	// defragmentPage (btree.c:1714).
 	cells, _, err := bt.collectLeafCells(pg)
 	require.NoError(t, err)
 	assert.Len(t, cells, 1)
@@ -4454,12 +4444,10 @@ func TestCov_CollectLeafCellsOverflowReadError(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — splitLeafAndInsert/splitLeafAndInsertWithPath error branches
+// NEW COVERAGE TESTS — leaf splits
 // =============================================================================
 
 func TestCov_SplitLeafViaOldPath(t *testing.T) {
-	// Exercise splitLeafAndInsert (L1865) and insertIntoParent (L1905)
-	// via the old insertIntoPage path with enough keys to cause splits
 	p := tempPager(t)
 	rootPg, err := p.allocatePage()
 	require.NoError(t, err)
@@ -4488,11 +4476,10 @@ func TestCov_SplitLeafViaOldPath(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — splitRoot with interior root
+// NEW COVERAGE TESTS — split of an interior root
 // =============================================================================
 
 func TestCov_SplitRootInterior(t *testing.T) {
-	// L1969-1976: interior root path in splitRoot
 	// Force by creating enough keys with small page size to split the interior root
 	db := tempDBWithPageSize(t, 512)
 	tx, err := db.BeginWrite()
@@ -4508,13 +4495,10 @@ func TestCov_SplitRootInterior(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — insertIntoInterior (L1989)
+// NEW COVERAGE TESTS — inserts below an interior root, without a DB
 // =============================================================================
 
 func TestCov_InsertIntoInteriorPath(t *testing.T) {
-	// L1989-2007: insertIntoInterior called via insertIntoPage
-	// Already covered by TestInsertIntoPageOldPathManyKeys but let's add
-	// a specific test that exercises the error propagation path
 	p := tempPager(t)
 	rootPg, err := p.allocatePage()
 	require.NoError(t, err)

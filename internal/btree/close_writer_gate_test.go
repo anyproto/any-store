@@ -68,7 +68,7 @@ func TestClose_WaitsForWriterCallInFlight(t *testing.T) {
 		arm func(t *testing.T, db *DB, fire func())
 	}{
 		{
-			// Inside rebuildLeafPage, before it writes the page: the point at
+			// Inside writeCells, before it writes the page: the point at
 			// which a torn-down cache made the resumed Put panic.
 			name: "in a page rebuild",
 			opts: Options{DisableAutoCheckpoint: true},

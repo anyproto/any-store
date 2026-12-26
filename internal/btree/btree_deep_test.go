@@ -354,14 +354,11 @@ func TestDeep_DeleteOverflowCellMultiLevel(t *testing.T) {
 }
 
 // =============================================================================
-// GROUP C: insertIntoParent traversal (L1905-1945)
-// Targets the OLD code path via insertIntoPage/insertIntoLeaf/splitLeafAndInsert
+// GROUP C: dividers go into the parent
 // =============================================================================
 
-// TestDeep_InsertIntoParentViaInsertIntoPage exercises the insertIntoParent
-// path by using insertIntoPage directly, which triggers the old non-path-tracked
-// code path. When splits occur at non-root levels, insertIntoParent traverses
-// from the root to find the parent.
+// TestDeep_InsertIntoParentViaInsertIntoPage inserts in ascending
+// order through a btree without a DB, so that leaves below the root are split.
 func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 	p := tempPager(t)
 
@@ -381,8 +378,6 @@ func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 
 	// Insert enough entries to trigger multiple levels of splits.
 	// With 4096-byte pages, we need ~200+ entries to get past a single root split.
-	// After the first root split, subsequent splits at non-root leaves will
-	// invoke insertIntoParent which traverses from root.
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
@@ -401,8 +396,8 @@ func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 	}
 }
 
-// TestDeep_InsertIntoParentSmallPage exercises insertIntoParent with a small
-// page size to force more frequent splits and deeper trees.
+// TestDeep_InsertIntoParentSmallPage is the same with a small
+// page size, for more splits and deeper trees.
 func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
 	freshPageBufferPool(t)
 	dir := t.TempDir()
@@ -431,12 +426,10 @@ func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
 	p.releasePage(rootPg)
 
 	// With 512-byte pages, splits happen much more frequently.
-	// We need enough entries to create 3+ levels so that non-root leaf
-	// splits trigger insertIntoParent's traversal path.
+	// We need enough entries to create 3+ levels.
 	// ~15 entries/leaf, ~30 cells/interior page.
 	// 30 children * 15 entries = 450 entries fills level 1.
 	// After that, root splits into 2 interior pages under a new root.
-	// Then leaf splits trigger insertIntoParent traversal.
 	for i := 0; i < 800; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "v-%04d", i)
@@ -763,12 +756,12 @@ func TestDeep_DeleteAndReinsert(t *testing.T) {
 }
 
 // =============================================================================
-// GROUP: insertIntoLeaf via insertIntoPage (exercising the old split path)
+// GROUP: updates to smaller values
 // =============================================================================
 
-// TestDeep_InsertIntoLeafDefragmentation exercises the defragmentation path in
-// insertIntoLeaf (L1200-1207): when gap space is insufficient but total free
-// space (gap + fragBytes) is enough, the page is rebuilt to defragment.
+// TestDeep_InsertIntoLeafDefragmentation fills leaves and updates some of their
+// rows to smaller values: the bytes left over become fragments, and the page is
+// written again when there are too many of them.
 func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 	p := tempPager(t)
 
@@ -785,10 +778,7 @@ func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 	rootPg.header.serialize(rootPg.data[hdr:])
 	p.releasePage(rootPg)
 
-	// Fill the page nearly full, then delete some entries (via insertIntoPage
-	// with updates) to create fragmentation, then insert a new entry that
-	// fits only after defragmentation.
-	// First, fill the page
+	// First, fill the leaves
 	for i := 0; i < 100; i++ {
 		k := fmt.Appendf(nil, "k%04d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
@@ -1299,7 +1289,7 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 }
 
 // =============================================================================
-// btree.go L1765-1768: newContentStart bounds check in insertSepIntoInterior
+// The content bound of a divider insert
 // =============================================================================
 
 func TestDeepCov_InsertSepIntoInterior_ContentStartBounds(t *testing.T) {
@@ -1329,7 +1319,7 @@ func TestDeepCov_InsertSepIntoInterior_ContentStartBounds(t *testing.T) {
 	intPg.header.cellContentOff = uint16(cpOff + 2 + 10) // small gap
 	intPg.header.serialize(intPg.data[0:])
 
-	// insertSepIntoInterior: cellSize = interiorCellSizeWithOverflow(key, 512)
+	// The cell of a divider:
 	// For a 1-byte key: 4 (leftChild) + 1 (varint) + 1 (key) = 6
 	// freeSpace = (cpOff+12) - (cpOff+2) = 10, cellSize+2=8 <= 10 → fits!
 	// newContentStart = (cpOff+12) - 6 = cpOff+6 ≥ 0, so doesn't trigger bounds check.
@@ -1347,10 +1337,10 @@ func TestDeepCov_InsertSepIntoInterior_ContentStartBounds(t *testing.T) {
 	// use a page with cellCount=200 (fake) so gap = cpOff + 201*2 = large.
 	// Then contentOff = gap, freeSpace = 0. No space. Falls to split.
 
-	// Actually L1765-1768 is a defensive check that's probably unreachable
+	// Actually the bound is a defensive check that's probably unreachable
 	// if contentAreaOffset already validated. Skip this test.
 	p.releasePage(intPg)
-	t.Skip("L1765-1768: newContentStart bounds check unreachable after contentAreaOffset validation")
+	t.Skip("newContentStart bounds check unreachable after contentAreaOffset validation")
 }
 
 // =============================================================================
@@ -1375,7 +1365,7 @@ func TestDeepCov_CursorNext_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf1 with one cell "aaa"
 	leaf1.header.pageType = pageTypeLeafIdx
 	leaf1.header.cellCount = 1
-	cs1 := leafCellSize([]byte("aaa"), []byte("v1"))
+	cs1 := leafCellSizeWithOverflow([]byte("aaa"), []byte("v1"), indexLimits(usable))
 	writeLeafCell(leaf1.data[usable-cs1:], []byte("aaa"), []byte("v1"))
 	leaf1.header.cellContentOff = uint16(usable - cs1)
 	binary.BigEndian.PutUint16(leaf1.data[8:], uint16(usable-cs1))
@@ -1385,7 +1375,7 @@ func TestDeepCov_CursorNext_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf2 with one cell "zzz"
 	leaf2.header.pageType = pageTypeLeafIdx
 	leaf2.header.cellCount = 1
-	cs2 := leafCellSize([]byte("zzz"), []byte("v2"))
+	cs2 := leafCellSizeWithOverflow([]byte("zzz"), []byte("v2"), indexLimits(usable))
 	writeLeafCell(leaf2.data[usable-cs2:], []byte("zzz"), []byte("v2"))
 	leaf2.header.cellContentOff = uint16(usable - cs2)
 	binary.BigEndian.PutUint16(leaf2.data[8:], uint16(usable-cs2))
@@ -1448,7 +1438,7 @@ func TestDeepCov_CursorPrevious_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf1 with one cell "aaa"
 	leaf1.header.pageType = pageTypeLeafIdx
 	leaf1.header.cellCount = 1
-	cs1 := leafCellSize([]byte("aaa"), []byte("v1"))
+	cs1 := leafCellSizeWithOverflow([]byte("aaa"), []byte("v1"), indexLimits(usable))
 	writeLeafCell(leaf1.data[usable-cs1:], []byte("aaa"), []byte("v1"))
 	leaf1.header.cellContentOff = uint16(usable - cs1)
 	binary.BigEndian.PutUint16(leaf1.data[8:], uint16(usable-cs1))
@@ -1458,7 +1448,7 @@ func TestDeepCov_CursorPrevious_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf2 with one cell "zzz"
 	leaf2.header.pageType = pageTypeLeafIdx
 	leaf2.header.cellCount = 1
-	cs2 := leafCellSize([]byte("zzz"), []byte("v2"))
+	cs2 := leafCellSizeWithOverflow([]byte("zzz"), []byte("v2"), indexLimits(usable))
 	writeLeafCell(leaf2.data[usable-cs2:], []byte("zzz"), []byte("v2"))
 	leaf2.header.cellContentOff = uint16(usable - cs2)
 	binary.BigEndian.PutUint16(leaf2.data[8:], uint16(usable-cs2))
@@ -1737,13 +1727,6 @@ func TestDeepCov_ShmMmap_DMSLockFailure(t *testing.T) {
 }
 
 // =============================================================================
-// btree.go L1430-1432: collectLeafCells contentSize < 0
-// This is UNREACHABLE: contentAreaOffset either returns a valid offset
-// (≤ usableSize) or errors (sets contentOff = usableSize making contentSize = 0).
-// contentSize = usableSize - contentOff, which is always >= 0.
-// =============================================================================
-
-// =============================================================================
 // db.go L655-658, L663-672: overflow handling in AppendValue
 // L655-658 (parseLeafCellWithSize error) is already tested in gap_coverage.
 // L663-672 (getVarintSafe errors) are structurally unreachable.
@@ -1925,13 +1908,6 @@ func TestDeepCov_Init_BTREETrace(t *testing.T) {
 // CONFIRMED UNREACHABLE: Value() first calls parseLeafCellWithSize which
 // validates the same varints (keyLen, valLen). If they're corrupt,
 // parseLeafCellWithSize returns error at L2761-2762, never reaching L2770.
-// =============================================================================
-
-// =============================================================================
-// btree.go L1430-1432: collectLeafCells contentSize < 0
-// CONFIRMED UNREACHABLE: contentAreaOffset returns valid offset <= usableSize
-// (non-error) or error (fallback contentOff = usableSize, contentSize = 0).
-// contentSize = usableSize - contentOff is always >= 0.
 // =============================================================================
 
 // =============================================================================

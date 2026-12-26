@@ -1170,7 +1170,7 @@ func TestWriteOverflowChain_NotWriter(t *testing.T) {
 	require.NoError(t, p.open())
 	defer p.close()
 
-	_, err := p.writeOverflowChain(make([]byte, 100))
+	_, err := p.writeOverflowChainMulti(make([]byte, 100))
 	assert.ErrorIs(t, err, ErrReadOnly)
 }
 
@@ -1221,7 +1221,7 @@ func TestReadOverflowChainMVCC(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
-	firstPg, err := p.writeOverflowChain(data)
+	firstPg, err := p.writeOverflowChainMulti(data)
 	require.NoError(t, err)
 
 	_, _, _, err = p.commit(true, false)
@@ -3364,7 +3364,7 @@ func TestReadOverflowChain_MVCCPath(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	firstPg, err := p.writeOverflowChain(data)
+	firstPg, err := p.writeOverflowChainMulti(data)
 	require.NoError(t, err)
 
 	_, _, _, err = p.commit(true, false)
@@ -4077,7 +4077,7 @@ func TestPagerCommit_WriteFramesError(t *testing.T) {
 	p.endRead(slot)
 }
 
-// --- pager.go:1306-1308 writeOverflowChain() allocatePage error ---
+// --- pager.go:1306-1308 writeOverflowChainMulti() allocatePage error ---
 func TestWriteOverflowChain_AllocateError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -4091,7 +4091,7 @@ func TestWriteOverflowChain_AllocateError(t *testing.T) {
 	p.walMaxFrame.Store(mf)
 
 	// Don't start write transaction - allocatePage will fail with ErrReadOnly
-	_, err = p.writeOverflowChain([]byte("test data"))
+	_, err = p.writeOverflowChainMulti([]byte("test data"))
 	assert.ErrorIs(t, err, ErrReadOnly)
 
 	p.endRead(slot)
@@ -5183,7 +5183,7 @@ func TestWriteOverflowChain_MultiPage(t *testing.T) {
 		data[i] = byte(i % 251)
 	}
 
-	firstPg, err := p.writeOverflowChain(data)
+	firstPg, err := p.writeOverflowChainMulti(data)
 	require.NoError(t, err)
 	assert.Greater(t, firstPg, uint32(1))
 
@@ -5250,7 +5250,7 @@ func TestWriteOverflowChain_AllocateError_MidChainReleasesPrev(t *testing.T) {
 	usable := overflowPageUsable(p.usableSize())
 	data := make([]byte, usable+10)
 
-	_, err = p.writeOverflowChain(data)
+	_, err = p.writeOverflowChainMulti(data)
 	require.ErrorIs(t, err, ErrCorrupt)
 
 	// The first overflow page (allocated from pgB) must have been released by

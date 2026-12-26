@@ -80,10 +80,7 @@ func TestMergeCursor_BalanceRightChildSmallTree(t *testing.T) {
 }
 
 // =============================================================================
-// Area 2: removeChildFromParent — non-root empty interior + root collapse
-// Target: btree.go L2332-2335 (page 1 preserve DB header path)
-//         L2340-2342 (page 1 hdrOff = dbHeaderSize)
-//         L2354-2360 (non-root empty interior free + recursive remove)
+// Area 2: interior pages that become empty, and the root collapse
 // =============================================================================
 
 // TestMergeCursor_RootCollapseOnPage1 exercises the root collapse path on page 1.
@@ -125,7 +122,7 @@ func TestMergeCursor_RootCollapseOnPage1(t *testing.T) {
 
 // TestMergeCursor_RootCollapseViaDirectBtree exercises the root collapse path
 // using a btree constructed directly with tempPager. This avoids the namespace
-// API issues while still testing the removeChildFromParent root collapse logic.
+// API issues while still testing the root collapse.
 // The btree root is on page 1, which has the dbHeaderSize offset, so this tests
 // both the root collapse and the page-1 DB header preservation paths.
 func TestMergeCursor_RootCollapseViaDirectBtree(t *testing.T) {

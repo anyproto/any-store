@@ -285,13 +285,6 @@ func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, in
 	return c, pos - offset, nil
 }
 
-// leafCellSize returns the serialized size of a leaf cell (no overflow).
-// Format: [varint(keyLen)] [varint(valLen)] [key] [value]
-// DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
-func leafCellSize(key, value []byte) int {
-	return varintSize(uint64(len(key))) + varintSize(uint64(len(value))) + len(key) + len(value)
-}
-
 // leafCellSizeWithOverflow returns the in-page size of a leaf cell, accounting for overflow.
 // The payload (key||value) is treated as a single blob for overflow purposes.
 // DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
@@ -304,37 +297,6 @@ func leafCellSizeWithOverflow(key, value []byte, lim payloadLimits) int {
 		return hdr + nLocal + overflowPtrSize
 	}
 	return hdr + totalPayload
-}
-
-// leafCellSizeFromLengths returns the in-page size of a leaf cell from key/value lengths.
-// Same as leafCellSizeWithOverflow but takes int lengths instead of byte slices.
-// DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
-func leafCellSizeFromLengths(keyLen, valLen int, lim payloadLimits) int {
-	totalPayload := keyLen + valLen
-	hdr := varintSize(uint64(keyLen)) + varintSize(uint64(valLen))
-	maxLocal := lim.maxLocal
-	if totalPayload > maxLocal {
-		nLocal := localPayloadSize(totalPayload, lim)
-		return hdr + nLocal + overflowPtrSize
-	}
-	return hdr + totalPayload
-}
-
-// interiorCellSize returns the serialized size of an interior cell (no overflow).
-func interiorCellSize(key []byte) int {
-	return 4 + varintSize(uint64(len(key))) + len(key)
-}
-
-// interiorCellSizeWithOverflow returns the in-page size of an interior cell,
-// accounting for overflow. Matches SQLite's cellSizePtr() for index btrees.
-func interiorCellSizeWithOverflow(key []byte, usableSize int) int {
-	keyLen := len(key)
-	maxLocal := maxLocalPayload(usableSize)
-	if keyLen > maxLocal {
-		localSize := interiorLocalPayloadSize(keyLen, usableSize)
-		return 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
-	}
-	return interiorCellSize(key)
 }
 
 // writeLeafCell writes a leaf cell to buf and returns bytes written.
@@ -368,16 +330,6 @@ func writeLeafCellOverflow(buf []byte, key []byte, value []byte, nLocal int, ove
 	}
 	binary.BigEndian.PutUint32(buf[pos:], overflowPgno)
 	pos += 4
-	return pos
-}
-
-// writeInteriorCell writes an interior cell to buf and returns bytes written.
-func writeInteriorCell(buf []byte, leftChild uint32, key []byte) int {
-	binary.BigEndian.PutUint32(buf[0:4], leftChild)
-	pos := 4
-	pos += putVarint(buf[pos:], uint64(len(key)))
-	copy(buf[pos:], key)
-	pos += len(key)
 	return pos
 }
 

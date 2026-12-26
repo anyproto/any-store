@@ -766,27 +766,8 @@ func putVarint(buf []byte, v uint64) int {
 	return 9
 }
 
-// getVarint reads a varint from buf and returns the value and number of bytes consumed.
-func getVarint(buf []byte) (uint64, int) {
-	if buf[0] < 0x80 {
-		return uint64(buf[0]), 1
-	}
-
-	var v uint64
-	for i := range 8 {
-		b := buf[i]
-		if b < 0x80 {
-			v = (v << 7) | uint64(b)
-			return v, i + 1
-		}
-		v = (v << 7) | uint64(b&0x7f)
-	}
-	// 9th byte uses all 8 bits
-	v = (v << 8) | uint64(buf[8])
-	return v, 9
-}
-
-// getVarintSafe is like getVarint but returns an error if the buffer is too short.
+// getVarintSafe reads a varint from buf and returns the value and the number of
+// bytes consumed, or an error if the buffer is too short.
 func getVarintSafe(buf []byte) (uint64, int, error) {
 	if len(buf) == 0 {
 		return 0, 0, ErrCorrupt

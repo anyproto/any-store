@@ -288,11 +288,11 @@ func TestDelCurCov_BalanceLastLeaf(t *testing.T) {
 }
 
 // =============================================================================
-// removeChildFromParent coverage (L2280-2396)
+// Dividers leave the parent with their leaves
 // =============================================================================
 
-// TestDelCurCov_RemoveChildFromParentViaHeavyDelete exercises
-// removeChildFromParent by deleting all keys from a multi-level tree.
+// TestDelCurCov_RemoveChildFromParentViaHeavyDelete deletes
+// all keys of a tree with several levels.
 func TestDelCurCov_RemoveChildFromParentViaHeavyDelete(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 	tx, err := db.BeginWrite()

@@ -45,15 +45,15 @@ func initLeafBtree(t *testing.T, p *pager) *btree {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoLeaf_HappyPath exercises insertIntoLeaf (L1172-1212)
-// via insertIntoPage, covering the normal insert, update, and split paths.
+// TestOldPath_InsertIntoLeaf_HappyPath inserts keys into a leaf and
+// updates them.
 // =============================================================================
 
 func TestOldPath_InsertIntoLeaf_HappyPath(t *testing.T) {
 	p := tempPager(t)
 	bt := initLeafBtree(t, p)
 
-	// Insert some keys via the old path
+	// Insert some keys
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
@@ -68,7 +68,7 @@ func TestOldPath_InsertIntoLeaf_HappyPath(t *testing.T) {
 		assert.Equal(t, fmt.Appendf(nil, "val-%04d", i), v)
 	}
 
-	// Update existing keys (triggers "found" branch in insertIntoLeaf)
+	// Update existing keys
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "upd-%04d", i)
@@ -84,22 +84,15 @@ func TestOldPath_InsertIntoLeaf_HappyPath(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoLeaf_DefragPath exercises the defragmentation path
-// in insertIntoLeaf (L1200-1207). This requires a leaf page where the
-// contiguous gap is too small, but total free space (gap + fragmented bytes)
-// is sufficient after defragmentation.
-//
-// Strategy: Fill the page, then delete some keys (leaving fragments) and
-// update others (creating varied-size cells that leave fragmented space),
-// then insert a new key that fits only after defrag.
+// TestOldPath_InsertIntoLeaf_DefragPath updates rows to smaller values, which
+// leaves fragment bytes, and then inserts a new key.
 // =============================================================================
 
 func TestOldPath_InsertIntoLeaf_DefragPath(t *testing.T) {
-	// Use a small page size to make defrag more likely
 	p := tempPagerWithPageSize(t, 512)
 	bt := initLeafBtree(t, p)
 
-	// Fill the leaf almost full using the old path.
+	// Fill the leaf almost full.
 	// With 512-byte pages, we can fit about 15-20 small entries.
 	var keys []string
 	for i := 0; i < 30; i++ {
@@ -113,7 +106,6 @@ func TestOldPath_InsertIntoLeaf_DefragPath(t *testing.T) {
 	}
 
 	// Now simulate fragmentation by updating existing keys with shorter values.
-	// This creates fragmented free space inside the page that defrag can reclaim.
 	// First, let's update odd-numbered entries with shorter values to create fragments.
 	for i := 1; i < len(keys); i += 2 {
 		k := []byte(keys[i])
@@ -121,160 +113,30 @@ func TestOldPath_InsertIntoLeaf_DefragPath(t *testing.T) {
 		require.NoError(t, bt.Put(k, []byte("x")))
 	}
 
-	// Now try to insert a key. If the page has fragmented space,
-	// the defrag path should be triggered. If there's still room in the
-	// contiguous gap, we keep filling.
-	// We set fragBytes manually to simulate fragmentation.
+	// Now insert a key into the page with fragment bytes.
 	pg, err := p.getPage(bt.rootPage)
 	require.NoError(t, err)
 	frag := pg.header.fragBytes
 	p.releasePage(pg)
+	require.NotZero(t, frag)
 
-	// If fragBytes > 0, defrag is possible
-	if frag > 0 {
-		// Great, we have natural fragmentation. Insert via old path.
-		k := []byte("newkey")
-		v := []byte("newval")
-		err = bt.Put(k, v)
-		if err == nil {
-			// Verify the key was inserted
-			val, gerr := bt.Get(k)
-			require.NoError(t, gerr)
-			assert.Equal(t, v, val)
-		}
-	} else {
-		// Fragmentation wasn't naturally created; artificially set fragBytes.
-		// This is fine since we're testing the defrag code path specifically.
-		t.Log("No natural fragmentation; testing with manual fragBytes")
-	}
-}
-
-// =============================================================================
-// TestOldPath_InsertIntoLeaf_DefragManual directly tests the defrag branch
-// in insertIntoLeaf by manipulating fragBytes and cellContentOff on a leaf
-// page to simulate a state where gap space is too small but total free
-// (gap + fragBytes) is enough after defrag.
-// =============================================================================
-
-func TestOldPath_InsertIntoLeaf_DefragManual(t *testing.T) {
-	// Strategy to trigger the defrag path in insertIntoLeaf (L1202-1207):
-	// 1. Fill a leaf page nearly full using insertLeafCellAt directly
-	// 2. Update some entries in-place with shorter values to create fragBytes
-	// 3. Call insertIntoLeaf with a new key that doesn't fit in the gap
-	//    but fits after defrag (gap + fragBytes >= cellSize + 2)
-	//
-	// Use 4096-byte pages where maxLocal is ~1002, giving us room for
-	// cells that are larger than any fragment gaps.
-	p := tempPager(t)
-	bt := initLeafBtree(t, p)
-
-	pageUsable := bt.usablePageSize()
-
-	// Step 1: Fill leaf page by inserting cells using insertLeafCellAt
-	// (which doesn't auto-split). Insert until the page is nearly full.
-	var count int
-	for i := 0; i < 200; i++ {
-		k := fmt.Appendf(nil, "k%04d", i)
-		v := make([]byte, 80)
-		for j := range v {
-			v[j] = byte('a' + i%26)
-		}
-
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-
-		cellSize := leafCellSizeWithOverflow(k, v, indexLimits(pageUsable))
-		contentStart, cerr := pg.contentAreaOffset(pageUsable)
-		require.NoError(t, cerr)
-		hdrSize := pg.cellPointerOffset() + int(pg.header.cellCount+1)*2
-		gapSpace := contentStart - hdrSize
-
-		if cellSize+2 > gapSpace {
-			p.releasePage(pg)
-			break
-		}
-
-		err = bt.insertLeafCellAt(pg, int(pg.header.cellCount), cellSize, k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
-		count++
-	}
-	t.Logf("Inserted %d cells", count)
-	require.True(t, count >= 10)
-
-	// Step 2: Update some entries with shorter values using updateLeafCell
-	// (through insertIntoLeaf's "found" branch) to create fragBytes.
-	// Each update with shorter value creates waste = oldSize - newSize.
-	// Keep total fragBytes <= 255 to avoid rebuild.
-	for i := 0; i < count && i < 3; i++ {
-		k := fmt.Appendf(nil, "k%04d", i*10) // update entries at 0, 10, 20
-		require.NoError(t, bt.Put(k, []byte("x")))
-	}
-
-	// Step 3: Check state and attempt defrag insert
-	pg, err := p.getWritablePage(bt.rootPage)
+	k, v := []byte("newkey"), []byte("newval")
+	require.NoError(t, bt.Put(k, v))
+	val, err := bt.Get(k)
 	require.NoError(t, err)
-	t.Logf("After updates: cellCount=%d, fragBytes=%d, cellContentOff=%d",
-		pg.header.cellCount, pg.header.fragBytes, pg.header.cellContentOff)
-	frag := pg.header.fragBytes
-
-	if frag == 0 {
-		p.releasePage(pg)
-		t.Skip("fragBytes=0 after updates; page was rebuilt")
-		return
-	}
-
-	contentStart, cerr := pg.contentAreaOffset(pageUsable)
-	require.NoError(t, cerr)
-	hdrSize := pg.cellPointerOffset() + int(pg.header.cellCount+1)*2
-	gapSpace := contentStart - hdrSize
-	totalFree := gapSpace + int(pg.header.fragBytes)
-	p.releasePage(pg)
-
-	t.Logf("gapSpace=%d, totalFree=%d, fragBytes=%d", gapSpace, totalFree, frag)
-
-	// Find a value size for new key "znew" that requires defrag
-	key := []byte("znew")
-	var valSize int
-	for vs := 1; vs < totalFree; vs++ {
-		cs := leafCellSizeWithOverflow(key, make([]byte, vs), indexLimits(pageUsable))
-		if cs+2 > gapSpace && cs+2 <= totalFree {
-			valSize = vs
-			break
-		}
-	}
-	if valSize == 0 {
-		t.Skip("could not find a value size that triggers defrag path")
-		return
-	}
-
-	newCellSize := leafCellSizeWithOverflow(key, make([]byte, valSize), indexLimits(pageUsable))
-	t.Logf("Inserting key with valSize=%d, cellSize=%d (gap=%d, total=%d)", valSize, newCellSize, gapSpace, totalFree)
-
-	newVal := make([]byte, valSize)
-	for j := range newVal {
-		newVal[j] = 'Z'
-	}
-	err = bt.Put(key, newVal)
-	require.NoError(t, err, "defrag insert should succeed")
-
-	// Verify
-	val, gerr := bt.Get([]byte("znew"))
-	require.NoError(t, gerr)
-	assert.Equal(t, newVal, val)
+	assert.Equal(t, v, val)
 }
 
 // =============================================================================
-// TestOldPath_SplitLeafAndInsert exercises splitLeafAndInsert (L1865-1900)
-// by filling a leaf page to capacity via insertIntoLeaf, then inserting one
-// more key that forces a split.
+// TestOldPath_SplitLeafAndInsert fills a leaf page and inserts one more key,
+// which forces a split.
 // =============================================================================
 
 func TestOldPath_SplitLeafAndInsert(t *testing.T) {
 	p := tempPager(t)
 	bt := initLeafBtree(t, p)
 
-	// Fill via insertIntoPage until a split occurs
+	// Fill until a split occurs
 	splitOccurred := false
 	for i := 0; i < 200; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
@@ -308,13 +170,8 @@ func TestOldPath_SplitLeafAndInsert(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoParent_RightChildMatch exercises the rightChild match
-// branch in insertIntoParent (L1929-1933).
-//
-// Strategy: With a small page size (512), insert keys in a pattern that forces
-// the rightmost child of a non-root interior page to split. When the separator
-// key from that split is less than the last separator in the parent, the
-// searchInterior navigates to a different child, and the rightChild check fires.
+// TestOldPath_InsertIntoParent_RightChildMatch splits the rightmost leaf of
+// the tree again and again.
 // =============================================================================
 
 func TestOldPath_InsertIntoParent_RightChildMatch(t *testing.T) {
@@ -323,9 +180,7 @@ func TestOldPath_InsertIntoParent_RightChildMatch(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert a large number of keys in order. With 512-byte pages, splits
-	// happen frequently and the tree grows deep. When a leaf that is the
-	// rightChild of its parent splits, the rightChild check in insertIntoParent
-	// will be exercised.
+	// happen frequently and the tree grows deep.
 	for i := 0; i < 2000; i++ {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
@@ -344,9 +199,8 @@ func TestOldPath_InsertIntoParent_RightChildMatch(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoParent_ReverseOrder exercises insertIntoParent with
-// keys inserted in reverse order. This causes the leftmost child to split
-// repeatedly, creating different traversal patterns.
+// TestOldPath_InsertIntoParent_ReverseOrder inserts keys in reverse
+// order. This causes the leftmost child to split repeatedly.
 // =============================================================================
 
 func TestOldPath_InsertIntoParent_ReverseOrder(t *testing.T) {
@@ -371,9 +225,8 @@ func TestOldPath_InsertIntoParent_ReverseOrder(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoParent_MixedOrder exercises insertIntoParent with
-// keys inserted in a mixed pattern (alternating high/low) to maximize
-// coverage of different parent-child relationship patterns in the traversal.
+// TestOldPath_InsertIntoParent_MixedOrder inserts keys in a mixed
+// pattern (alternating high/low).
 // =============================================================================
 
 func TestOldPath_InsertIntoParent_MixedOrder(t *testing.T) {
@@ -404,10 +257,8 @@ func TestOldPath_InsertIntoParent_MixedOrder(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoInterior_ViaDeepTree exercises insertIntoInterior
-// (L1989-2012) by creating a multi-level tree and inserting through interior
-// pages. When insertIntoPage is called on the root (which is interior after
-// splits), it dispatches to insertIntoInterior which descends to find a leaf.
+// TestOldPath_InsertIntoInterior_ViaDeepTree inserts into a tree whose root is
+// an interior page.
 // =============================================================================
 
 func TestOldPath_InsertIntoInterior_ViaDeepTree(t *testing.T) {
@@ -428,9 +279,7 @@ func TestOldPath_InsertIntoInterior_ViaDeepTree(t *testing.T) {
 	require.True(t, rpg.header.isInterior(), "expected interior root after 500 inserts")
 	p.releasePage(rpg)
 
-	// Phase 2: Insert more keys via insertIntoPage on the interior root.
-	// This exercises insertIntoInterior which searches the interior page,
-	// gets the writable child page, and calls insertIntoPage recursively.
+	// Phase 2: Insert more keys below the interior root.
 	for i := 500; i < 800; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
@@ -449,8 +298,8 @@ func TestOldPath_InsertIntoInterior_ViaDeepTree(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoLeaf_SplitLeafAndInsert_Direct directly calls
-// splitLeafAndInsert on a full leaf page.
+// TestOldPath_InsertIntoParent_TriggeredByLeafSplit splits leaves on several
+// levels.
 // =============================================================================
 
 func TestOldPath_InsertIntoParent_TriggeredByLeafSplit(t *testing.T) {
@@ -477,8 +326,8 @@ func TestOldPath_InsertIntoParent_TriggeredByLeafSplit(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoInterior_Direct calls insertIntoInterior directly
-// on an interior page after building a multi-level tree.
+// TestOldPath_InsertIntoParent_RightChildViaAppend fills the gaps between the
+// keys of a tree, so that some leaves under a right child get more rows.
 // =============================================================================
 
 func TestOldPath_InsertIntoParent_RightChildViaAppend(t *testing.T) {
@@ -587,9 +436,8 @@ func TestOldPath_InsertIntoParent_RightChildBranch(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoLeaf_ContentAreaOffsetError exercises the
-// contentAreaOffset error path in insertIntoLeaf (L1191-1193) by corrupting
-// the cellContentOff field of a leaf page.
+// TestOldPath_InsertIntoLeaf_ContentAreaOffsetError puts a key
+// into a leaf page whose cellContentOff field is damaged.
 // =============================================================================
 
 func TestOldPath_InsertIntoLeaf_ContentAreaOffsetError(t *testing.T) {
@@ -622,8 +470,8 @@ func TestOldPath_InsertIntoLeaf_ContentAreaOffsetError(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoLeaf_SearchLeafError exercises the searchLeaf error
-// path in insertIntoLeaf (L1174-1176) by corrupting a leaf page's cell pointer.
+// TestOldPath_InsertIntoLeaf_SearchLeafError puts a key into a leaf
+// page with a damaged cell pointer.
 // =============================================================================
 
 func TestOldPath_InsertIntoLeaf_SearchLeafError(t *testing.T) {
@@ -656,20 +504,16 @@ func TestOldPath_InsertIntoLeaf_SearchLeafError(t *testing.T) {
 }
 
 // =============================================================================
-// TestOldPath_InsertIntoInterior_SearchInteriorError exercises the
-// searchInterior error path in insertIntoInterior (L1991-1993) by corrupting
-// an interior page's cell pointer.
+// TestOldPath_SplitLeafAndInsert_AllPaths splits leaves at every depth of a deep
+// tree.
 // =============================================================================
 
 func TestOldPath_SplitLeafAndInsert_AllPaths(t *testing.T) {
 	p := tempPagerWithPageSize(t, 512)
 	bt := initLeafBtree(t, p)
 
-	// With 512-byte pages and 6000 entries, the tree becomes very deep.
-	// This ensures that:
-	// - splitLeafAndInsert is called many times
-	// - insertIntoParent traversal happens at various depths
-	// - both searchInterior -> childPgno match and rightChild match can occur
+	// With 512-byte pages and 6000 entries, the tree becomes very deep, and
+	// leaves are split many times at every depth.
 	for i := 0; i < 6000; i++ {
 		k := fmt.Appendf(nil, "k%08d", i)
 		v := fmt.Appendf(nil, "v%06d", i)
@@ -686,12 +530,6 @@ func TestOldPath_SplitLeafAndInsert_AllPaths(t *testing.T) {
 		assert.Equal(t, expected, v)
 	}
 }
-
-// =============================================================================
-// TestOldPath_InsertIntoInterior_InsertIntoPageError exercises the
-// insertIntoPage error branch in insertIntoInterior (L2004-2007).
-// We trigger this by corrupting the child page's data after navigating to it.
-// =============================================================================
 
 // TestDelCurCov_DeleteCellPastUsableSize exercises the reserved-region bounds
 // guard in Delete that mirrors SQLite's dropCell (btree.c:7291-7294):

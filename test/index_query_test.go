@@ -1129,10 +1129,7 @@ func TestIndex_EdgeCases_LargeKeyPanic(t *testing.T) {
 		require.NoError(t, coll.UpsertOne(ctx, obj), "insert doc %d", i)
 	}
 
-	// Creating a non-unique index on "data" triggers the panic:
-	// EnsureIndex → buildIndex → insertKeys → btree.Put →
-	// splitLeafAndInsertWithPath → rebuildLeafPage → PANIC
-	// (slice bounds out of range [-N:] because the key exceeds maxLocalPayload)
+	// The keys of a non-unique index on "data" are longer than a page holds.
 	err = coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"data"}})
 	require.NoError(t, err, "EnsureIndex on large-value field should not panic")
 }

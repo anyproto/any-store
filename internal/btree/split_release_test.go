@@ -51,58 +51,6 @@ func leafCellsFor(n, valSize int) []cellData {
 	return cells
 }
 
-// splitFault names which rebuild of a split fails: none, the page being split
-// (left), or the page the split allocated (right).
-type splitFault int
-
-const (
-	noFault splitFault = iota
-	leftRebuildFails
-	rightRebuildFails
-)
-
-func (f splitFault) String() string {
-	switch f {
-	case leftRebuildFails:
-		return "left-rebuild-fails"
-	case rightRebuildFails:
-		return "right-rebuild-fails"
-	}
-	return "ok"
-}
-
-// splitFaultCases runs run under each fault with a full leaf root pinned for
-// writing and checks that the page the split allocated ends unpinned.
-func splitFaultCases(t *testing.T, faults []splitFault, run func(t *testing.T, bt *btree, pg *page) error) {
-	for _, fault := range faults {
-		t.Run(fault.String(), func(t *testing.T) {
-			p := tempPager(t)
-			bt := initLeafBtree(t, p)
-			pg, err := p.getWritablePage(bt.rootPage)
-			require.NoError(t, err)
-			defer p.releasePage(pg)
-			require.NoError(t, bt.rebuildLeafPage(pg, leafCellsFor(30, 100)))
-
-			newPgno := nextAllocPgno(t, p)
-			switch fault {
-			case leftRebuildFails:
-				failRebuildOf(t, p, pg.pgno)
-			case rightRebuildFails:
-				failRebuildOf(t, p, newPgno)
-			}
-
-			err = run(t, bt, pg)
-			if fault == noFault {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, errRebuildInjected)
-			}
-			requireUnpinned(t, p, newPgno)
-			assert.Equal(t, 1, pg.pinCount, "the split page keeps the caller's pin")
-		})
-	}
-}
-
 // rootLeafFaultCases runs run on a full leaf root, failing the rebuild of one
 // page at a time: the root itself, the child balance_deeper allocates, or the
 // page balance_nonroot allocates after it. Every page, the root included, must

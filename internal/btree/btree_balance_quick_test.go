@@ -272,8 +272,6 @@ func reportFillStats(t *testing.T, mode string, s *leafFillStats, usable, nRows 
 // produces tightly-packed leaves on monotonic workloads. Port of
 // SQLite balance_quick (btree.c:7992-8086, dispatch btree.c:9169-9192).
 //
-// Without the fast path, leafSplitPoint (btree.go:217) targets 2/3
-// fill on the left, freezing non-rightmost leaves at ~60.6% fill.
 // The fast path keeps the left page 100% full and puts only the new
 // cell on the new right sibling, so steady-state leaf fill jumps
 // from ~60% to ~88% (with the remaining ~12% gap coming from

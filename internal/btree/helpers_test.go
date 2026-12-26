@@ -258,6 +258,26 @@ func writerBtree(tx *WriteTx, ns *Namespace) *btree {
 	return &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
 }
 
+// getVarint reads a varint from buf and returns the value and number of bytes consumed.
+func getVarint(buf []byte) (uint64, int) {
+	if buf[0] < 0x80 {
+		return uint64(buf[0]), 1
+	}
+
+	var v uint64
+	for i := range 8 {
+		b := buf[i]
+		if b < 0x80 {
+			v = (v << 7) | uint64(b)
+			return v, i + 1
+		}
+		v = (v << 7) | uint64(b&0x7f)
+	}
+	// 9th byte uses all 8 bits
+	v = (v << 8) | uint64(buf[8])
+	return v, 9
+}
+
 // rebuildLeafPage makes pg a leaf with these records.
 func (bt *btree) rebuildLeafPage(pg *page, records []cellData) error {
 	var buf []byte
@@ -299,6 +319,33 @@ func (bt *btree) collectInteriorCells(pg *page) ([]cellData, error) {
 	return cells, nil
 }
 
+// interiorCellSize returns the serialized size of an interior cell (no overflow).
+func interiorCellSize(key []byte) int {
+	return 4 + varintSize(uint64(len(key))) + len(key)
+}
+
+// interiorCellSizeWithOverflow returns the in-page size of an interior cell,
+// accounting for overflow. Matches SQLite's cellSizePtr() for index btrees.
+func interiorCellSizeWithOverflow(key []byte, usableSize int) int {
+	keyLen := len(key)
+	maxLocal := maxLocalPayload(usableSize)
+	if keyLen > maxLocal {
+		localSize := interiorLocalPayloadSize(keyLen, usableSize)
+		return 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
+	}
+	return interiorCellSize(key)
+}
+
+// writeInteriorCell writes an interior cell to buf and returns bytes written.
+func writeInteriorCell(buf []byte, leftChild uint32, key []byte) int {
+	binary.BigEndian.PutUint32(buf[0:4], leftChild)
+	pos := 4
+	pos += putVarint(buf[pos:], uint64(len(key)))
+	copy(buf[pos:], key)
+	pos += len(key)
+	return pos
+}
+
 // rebuildInteriorPage rewrites an interior page from cells and a right child.
 // Keys that exceed maxLocal are written with overflow chains.
 func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint32) error {
@@ -334,7 +381,7 @@ func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint
 		if keyLen > maxLocal {
 			localSize := interiorLocalPayloadSize(keyLen, pageUsable)
 			overflowData := c.key[localSize:]
-			overflowPgno, err := bt.pager.writeOverflowChain(overflowData)
+			overflowPgno, err := bt.pager.writeOverflowChainMulti(overflowData)
 			if err != nil {
 				return err
 			}

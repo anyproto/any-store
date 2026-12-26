@@ -80,7 +80,7 @@ leaf cells, using `maxLocal`/`minLocal` from `BtShared`.
 
 ### Go (Interior Cell)
 
-In `parseInteriorCell()` / `writeInteriorCell()` (btree.go):
+In `parseInteriorCell()` / `dividerFor()` / `writeInteriorCellOverflow()` (btree.go, balance.go):
 
 ```
 [4-byte leftChild] [varint(keyLen)] [key_local] [4-byte overflow_ptr?]
@@ -2600,7 +2600,7 @@ a very large tree, whereas SQLite is always `i64`.
 <a id="drift-26-leaf-cell-size-missing-four-byte-minimum-clamp"></a>
 ### Drift: Leaf Cell Size Missing Four Byte Minimum Clamp
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `btree.go:leafCellSize` (`internal/btree/btree.go:298-300`), `btree.go:leafCellSizeFromLengths` (`btree.go:416-425`), `btree.go:leafCellSizeWithOverflow` (`btree.go:402-411`), `btree.go:parseLeafCellWithSize` (`internal/btree/btree.go:166-237`).
+- **Affected functions:** `btree.go:leafCellSizeWithOverflow`, `btree.go:parseLeafCellWithSize`.
 
 SQLite's `cellSizePtrTableLeaf` / `cellSizePtrIdxLeaf` and the cell parsers
 (`btreeParseCellPtr` / `btreeParseCellPtrIndex`) clamp the computed non-overflow cell size
@@ -2608,9 +2608,8 @@ up to a 4-byte minimum -- `if( nSize<4 ) nSize = 4;` (`btree.c:1551`, `1478`, `1
 `1380`). This floor
 is a hard on-disk-format invariant: when such a cell is later freed it is converted into an
 intra-page freeblock, whose header needs at least 4 bytes (2-byte next-pointer + 2-byte
-size). Go's size and parse routines (`leafCellSize` `btree.go:298-300`,
-`leafCellSizeFromLengths`, `leafCellSizeWithOverflow`, and `parseLeafCellWithSize`) all
-omit this minimum-cell-size clamp, returning the raw `hdr + payload` with no lower bound.
+size). Go's size and parse routines (`leafCellSizeWithOverflow` and
+`parseLeafCellWithSize`) omit this minimum-cell-size clamp, returning the raw `hdr + payload` with no lower bound.
 The consequence is that a degenerate tiny cell (sub-4-byte) would be sized below the
 freeblock minimum, so freeing it could not store a valid freeblock header -- a deviation
 from SQLite's free-space format guarantee that is harmless here because freed cells are
