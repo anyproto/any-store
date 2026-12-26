@@ -240,3 +240,70 @@ func TestCreationJournal_JournalBesideEmptyFileIsDeleted(t *testing.T) {
 		}
 	}
 }
+
+// filesOf returns the content of the files in a directory by name.
+func filesOf(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		require.NoError(t, err)
+		files[e.Name()] = string(b)
+	}
+	return files
+}
+
+// An open waits for the lock on a file that is removed or renamed meanwhile, and
+// somebody else begins at the path. The journal and the WAL there are not of the file
+// this open has: it does not create a database in it, and leaves everything as it is.
+func TestOpen_FileMovedDuringTheWait(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("an in-process open does not wait")
+	}
+	page1, journal := referenceEmptyPage1(t, DefaultOptions()), creationJournalHdr(DefaultPageSize)
+	for name, tc := range map[string]struct {
+		file []byte            // what the open has the lock for
+		then map[string][]byte // what is at the path when it gets it
+	}{
+		"empty, and nobody's now":            {nil, nil},
+		"empty, and a creator begins":        {nil, map[string][]byte{"": nil, "-journal": journal}},
+		"empty, and there is a database":     {nil, map[string][]byte{"": page1, "-wal": []byte("its log")}},
+		"a database, and a creator is there": {page1, map[string][]byte{"": page1, "-journal": journal, "-wal": []byte("stale")}},
+	} {
+		for _, renamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/renamed=%v", name, renamed), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "test.db")
+				require.NoError(t, os.WriteFile(path, tc.file, 0o644))
+				holder, err := os.OpenFile(path, os.O_RDWR, 0)
+				require.NoError(t, err)
+				require.NoError(t, acquireExclusiveDBLock(holder))
+				want := map[string]string{}
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage != "db-lock-busy" || holder == nil {
+						return
+					}
+					if renamed {
+						require.NoError(t, os.Rename(path, path+".moved"))
+						want["test.db.moved"] = string(tc.file)
+					} else {
+						require.NoError(t, os.Remove(path))
+					}
+					for suffix, content := range tc.then {
+						require.NoError(t, os.WriteFile(path+suffix, content, 0o644))
+						want["test.db"+suffix] = string(content)
+					}
+					require.NoError(t, holder.Close())
+					holder = nil
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+				_, err = testOpen(t, path, DefaultOptions())
+				require.ErrorIs(t, err, ErrDatabaseMoved)
+				require.Nil(t, holder, "the open has waited")
+				require.Equal(t, want, filesOf(t, dir))
+			})
+		}
+	}
+}

@@ -90,7 +90,9 @@ func openDBWithFault(t *testing.T, dir string, opts Options) (*DB, *faultFile) {
 			// Wrap the *.db file (not WAL or SHM)
 			if strings.HasSuffix(name, ".db") && !strings.Contains(name, "-wal") && !strings.Contains(name, "-shm") {
 				ff := &faultFile{File: f, failAfterN: -1}
-				dbFF = ff
+				if flag&os.O_RDWR != 0 { // not a look at the file by name (statThroughOpen)
+					dbFF = ff
+				}
 				return ff, nil
 			}
 			return f, nil
@@ -1577,7 +1579,9 @@ func openDBWithShortWrite(t *testing.T, dir string, opts Options) (*DB, *shortWr
 			}
 			if strings.HasSuffix(name, ".db") && !strings.Contains(name, "-wal") && !strings.Contains(name, "-shm") {
 				sw := &shortWriteFile{File: f}
-				dbSWF = sw
+				if flag&os.O_RDWR != 0 { // not a look at the file by name (statThroughOpen)
+					dbSWF = sw
+				}
 				return sw, nil
 			}
 			return f, nil

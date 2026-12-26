@@ -134,6 +134,70 @@ func TestOpen_RegistryFollowsInodeOfNewFile(t *testing.T) {
 	require.False(t, held, "the entry outlived its handle")
 }
 
+// changingIno reports another inode with every stat of an empty file.
+type changingIno struct {
+	emptyFileFakeIno
+	stats *atomic.Uint64
+}
+
+func (f changingIno) Stat() (os.FileInfo, error) {
+	info, err := f.emptyFileFakeIno.Stat()
+	if fake, ok := info.(fakeInoInfo); ok {
+		fake.sys.Ino += f.stats.Add(1)
+	}
+	return info, err
+}
+
+// The inode of an empty file on such a volume does not say whether the file is still
+// the one at the path: a database is created in it.
+func TestOpen_CreatesWhereAnEmptyFilesInodeChanges(t *testing.T) {
+	var stats atomic.Uint64
+	SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		return changingIno{emptyFileFakeIno{f}, &stats}, nil
+	}})
+	t.Cleanup(ResetVFS)
+	modelUnstableEmptyInode(t)
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "a.db"), Options{})
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.Greater(t, stats.Load(), uint64(1))
+}
+
+// On such a volume an open that has an empty file, and finds a database at the path
+// when it has the lock, does not take that database's log and journal for its own.
+func TestOpen_EmptyFileReplacedWhereItsInodeSaysNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	want := map[string]string{"a.db": string(referenceEmptyPage1(t, DefaultOptions())), "a.db-wal": "its log"}
+	replaced := false
+	SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		if name == path && flag&os.O_CREATE != 0 && !replaced {
+			replaced = true
+			require.NoError(t, os.Remove(path))
+			for name, content := range want {
+				require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(content), 0o644))
+			}
+		}
+		return emptyFileFakeIno{f}, nil
+	}})
+	t.Cleanup(ResetVFS)
+	modelUnstableEmptyInode(t)
+	_, err := testOpen(t, path, DefaultOptions())
+	require.ErrorIs(t, err, ErrDatabaseMoved)
+	require.True(t, replaced)
+	require.Equal(t, want, filesOf(t, filepath.Dir(path)))
+	db, err := testOpen(t, path, DefaultOptions())
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+}
+
 // Opens on such a volume serialize on the creator: while it holds the mutex
 // before writing page 1, a second open of its path, an open through a
 // symlink to it and an open of a different new database, each on its own

@@ -2432,6 +2432,13 @@
     ],
     "note": "automatic checkpoint: PASSIVE only, as sqlite3WalDefaultHook's"
   },
+  "pager.go:*pager.unmovedAtCreate": {
+    "sqlite": [
+      "pager.c:databaseIsUnmoved",
+      "os_unix.c:fileHasMoved"
+    ],
+    "note": "before a creation touches the journal or the WAL, for an empty file too; DRIFT: SQLite asks before it opens a journal to write, and not for a database of zero pages"
+  },
   "pager.go:*pager.usableSize": {
     "sqlite": [],
     "note": ""

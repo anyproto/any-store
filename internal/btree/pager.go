@@ -1407,9 +1407,11 @@ func (p *pager) downgradeDBLock(f fileHandle) error {
 // (pager.c:3355-3356): recovery would otherwise apply its frames to the new
 // database. The removal, and that of a journal found there, is made durable
 // before page 1 exists by the directory sync that follows the creation
-// journal's first sync (createPage1). The WAL is the log of a database that is gone, or of a
-// database file that was renamed or unlinked under a process still attached
-// to it; that process is not protected, here or in SQLite
+// journal's first sync (createPage1). Neither is removed when the file this
+// open has is no longer the one at the path (unmovedAtCreate). The WAL is the
+// log of a database that is gone, or of a database file that was renamed or
+// unlinked under a process still attached to it; that process is not
+// protected, here or in SQLite
 // (docs/btree/NOTES.md, drift-63, known limitations). The wal-index is left
 // to the first attacher's election, which truncates one that no process
 // holds (newPlatformShm).
@@ -1440,6 +1442,11 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	if err != nil {
 		return false, err
 	}
+	// Asked after the look that found the creation pending: a journal that is
+	// another file's was made after this one had lost the name.
+	if err := p.unmovedAtCreate(f, info); err != nil {
+		return false, err
+	}
 	if info.Size() != 0 {
 		err = p.playbackCreationJournal(f)
 	} else {
@@ -1466,6 +1473,40 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 		}
 	}
 	return true, nil
+}
+
+// unmovedAtCreate returns ErrDatabaseMoved unless the file at the path is
+// still f, whose FileInfo is info. The journal and the WAL are found by name:
+// beside a file that has lost it they are another database's, perhaps one that
+// is being created. ~ databaseIsUnmoved (pager.c:4142-4159), fileHasMoved
+// (os_unix.c:1623-1632), which take any error of the stat for a move; here only
+// a missing file is one, and another error fails the open too. Without an inode
+// the file counts as unmoved, as where SQLITE_FCNTL_HAS_MOVED is not implemented.
+// On a volume that reports a wrong inode for an empty file it does while the file
+// at the path is empty too.
+// DRIFT: SQLite asks this before it opens a journal to write, not before it plays one back or deletes it, and not for a database of zero pages (pager.c:4147, 5867-5869). See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
+func (p *pager) unmovedAtCreate(f fileHandle, info os.FileInfo) error {
+	dev, ino, ok := statIdentity(info)
+	if !ok {
+		return nil
+	}
+	named, err := osStat(p.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrDatabaseMoved
+	}
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 && emptyFileInodeUnstable(f) {
+		if named.Size() != 0 {
+			return ErrDatabaseMoved
+		}
+		return nil
+	}
+	if d, i, ok := statIdentity(named); ok && (d != dev || i != ino) {
+		return ErrDatabaseMoved
+	}
+	return nil
 }
 
 // lockDBForCreate is called with the shared DB-file lock held on a file

@@ -3025,7 +3025,7 @@ transaction and its locks, and must instead abort and re-begin.
 ### Drift: New DB Page 1 Written Directly To File Bypassing WAL
 - **Category:** changed-logic  -  **Severity:** low  -  **Status:** NARROWED 2026-11-21: creation runs under the exclusive DB-file lock and inside a rollback journal committed by its delete, a WAL beside a database of zero pages is deleted, and the codec is settled on the header read under the lock. What remains is listed below.
 - **Affected functions:** `pager.go:*pager.open`, `pager.go:*pager.createIfEmpty`,
-  `pager.go:*pager.lockDBForCreate`, `pager.go:*pager.lockDBShared`,
+  `pager.go:*pager.unmovedAtCreate`, `pager.go:*pager.lockDBForCreate`, `pager.go:*pager.lockDBShared`,
   `pager.go:*pager.downgradeDBLock`, `pager.go:*pager.createPage1`, `pager.go:*pager.newPage1`,
   `creation_journal.go` (all of it), `syncdir_unix.go` (all of it), `wal.go:*wal.syncFile`,
   `db.go:Open` (the `settleCodec` closure and the first look at the header).
@@ -3183,6 +3183,21 @@ if this open is the one that writes page 1.
    and one of them can delete the other's WAL or roll its creation back. One runtime per database
    is the caller's to ensure there
    ([drift-2026-06-25-07](#drift-2026-06-25-07-acquireexclusivedblock-is-a-no-op-on-plan9-wasip1-removing-the-cross-p)).
+7. *The file must still have its name when the creation begins* (`unmovedAtCreate`,
+   `ErrDatabaseMoved`). SQLite asks this before it opens a journal to write
+   (`databaseIsUnmoved`, `pager.c:5867-5869`), not for a database of zero pages (`pager.c:4147`),
+   and not before it plays a hot journal back or deletes a journal beside an empty file. Here it
+   is asked in each of these cases. An open can have a file that is removed or renamed while it
+   waits for the lock; the journal it then finds by name is that of a creation that is running,
+   in another file. It would empty its own file, which has a new name perhaps, delete that
+   journal and the WAL, and return a database that has no name. SQLite can meet the same;
+   here every open of a new path creates the database, not the first write.
+   SQLite takes any error of the stat for a move (`os_unix.c:1628-1630`), here only a missing file
+   is one, and another error is the open's: it fails either way.
+   A file without an inode counts as unmoved, as where `SQLITE_FCNTL_HAS_MOVED` is not
+   implemented (`pager.c:4150-4154`). On a volume that reports a wrong inode for an empty file
+   ([drift-2026-10-15-1](#drift-2026-10-15-1-empty-file-registry-key-is-the-path)) it does while
+   the file at the path is empty too.
 
 **Known limitations.**
 
@@ -3196,8 +3211,11 @@ if this open is the one that writes page 1.
   recovers only `if( badHdr )`, `wal.c:2694-2723`); until 2026-12-06 every attach rebuilt or
   initialized the index
   ([drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content)).
-- *A database path replaced while an open waits for the lock.* The pending test is made on the
-  descriptor and the WAL is deleted by name, as `pagerOpenWalIfPresent` does (`pager.c:3352-3356`).
+- *A database path replaced while an open waits for the lock.* An open that finds a database in
+  its file opens the WAL and the wal-index by name, and they can be another database's by then.
+  SQLite does the same (`pagerOpenWal`, `pager.c:7581`). A creation is protected (point 7
+  above), except where the file has no inode to compare, or where an empty file's inode says
+  nothing and the file at the path is empty too.
 - *Two spellings of one database file through a symbolic link* give two `-wal` names, two
   wal-indexes and two creation journals: every name beside the database is built from the path
   as the caller spelled it. SQLite resolves symbolic links before it builds them
@@ -3221,8 +3239,8 @@ SIGKILL at each step of its creation, plain and passphrase),
 `TestCreationJournal_WaitingOpenerRollsBack` (the creator is killed once the opener has been
 refused the lock); `TestInitNewDB_Page1_CrashRecoverable`,
 `TestInitNewDB_Page1_CrossProcessSerialization` (`pager_test.go`); the single-process tests of
-the journal in `creation_journal_test.go`; and, under the `vfs` tag, in
-`creation_journal_vfs_test.go`, on a VFS that keeps a file's content as of its last sync and a
+the journal, and `TestOpen_FileMovedDuringTheWait`, in `creation_journal_test.go`; and, under the
+`vfs` tag, in `creation_journal_vfs_test.go`, on a VFS that keeps a file's content as of its last sync and a
 name as of its directory's last sync: `TestCreation_CommitOverADeadCreatorsPage1SurvivesPowerLoss`
 (a synced commit made after a creator died before its page-1 sync),
 `TestCreation_FirstCommitToANewWALSurvivesPowerLoss`,
@@ -4625,7 +4643,7 @@ In-process mode is not part of this: its index is heap memory that only this pro
 - **Category:** changed-logic  -  **Severity:** low
 - **Affected functions:** `pager.go:*pager.open` (registration and the create/existing decision), `pager.go:*pager.rekeyRegistry`, `pager.go:*pager.createIfEmpty`, `db.go:registryKey`, `db.go:unstableOpenMu`, `inode_unstable_darwin.go`.
 
-SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and a path-keyed handle keeps it until its re-key, so the move from path to inode is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`.
+SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and a path-keyed handle keeps it until its re-key, so the move from path to inode is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`.
 
 <a id="drift-2026-06-25-01-transient-busy-locked-equivalent-errors-are-made-sticky-in-b-rc-so-a-b"></a>
 ### Drift: Transient BUSY/LOCKED-Equivalent Errors Are Made Sticky In b.rc So A Backup Cannot Be Retried Or Resumed

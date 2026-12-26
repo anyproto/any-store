@@ -135,6 +135,11 @@ var (
 	// ErrProtocol indicates the WAL retry protocol was exhausted.
 	ErrProtocol = errors.New("btree: WAL protocol retry limit exhausted")
 
+	// ErrDatabaseMoved is returned by an Open whose file was removed or renamed
+	// before the Open could create the database in it. Nothing has been changed.
+	// ~ SQLITE_READONLY_DBMOVED
+	ErrDatabaseMoved = errors.New("btree: the database file was removed or renamed while it was opened")
+
 	// ErrDatabaseOpen indicates the database file is already open in this process.
 	ErrDatabaseOpen = errors.New("btree: database already open in this process")
 
