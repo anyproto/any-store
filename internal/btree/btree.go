@@ -3731,7 +3731,7 @@ func (c *Cursor) releasePages() {
 		}
 	}
 	// Logically empty the stack so the cursor no longer claims a tree position.
-	// Mirrors SQLite's pCur->iPage = -1 in btreeReleaseAllCursorPages (btree.c:707):
+	// Mirrors SQLite's pCur->iPage = -1 in btreeReleaseAllCursorPages (btree.c:697):
 	// after releasing pinned pages the cursor must report no position, otherwise
 	// post-close Next/Previous (whose guard is an invalid cursor with an empty
 	// stack) would re-pin released, possibly-repurposed pages. Capacity-preserving
@@ -3754,6 +3754,30 @@ func (c *Cursor) enterGate() error {
 		c.gated = true
 	}
 	return err
+}
+
+// enterMove is enterGate for a call that moves the cursor. DB.Close ending the
+// transaction ends the cursor's pin too (abandon), and a cursor off the
+// writer's list is refused.
+func (c *Cursor) enterMove() error {
+	if err := c.enterGate(); err != nil {
+		c.abandon()
+		return err
+	}
+	if c.offList() {
+		c.leaveGate()
+		return ErrTxClosed
+	}
+	return nil
+}
+
+// offList reports that a write transaction's cursor is off the writer's list:
+// it was closed, or its transaction has ended. It takes no page any more: no
+// write would save it, and no end of a transaction would take the pin of its
+// leaf back. A cursor that an error ended does not count, on the list or off it:
+// it reports that error.
+func (c *Cursor) offList() bool {
+	return !c.linked && c.state != cursorFault
 }
 
 // readsPinnedLeaf reports whether a read or an in-leaf step of this write
@@ -3791,8 +3815,7 @@ func (c *Cursor) leaveGate() {
 // pinned leaf (readsPinnedLeaf).
 
 func (c *Cursor) gatedMove(move func(*Cursor) error) error {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3803,8 +3826,7 @@ func (c *Cursor) gatedNext() error {
 	if testGatedPinnedLeafHook != nil {
 		testGatedPinnedLeafHook(c, 1)
 	}
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3815,8 +3837,7 @@ func (c *Cursor) gatedPrevious() error {
 	if testGatedPinnedLeafHook != nil {
 		testGatedPinnedLeafHook(c, -1)
 	}
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3824,8 +3845,7 @@ func (c *Cursor) gatedPrevious() error {
 }
 
 func (c *Cursor) gatedSeek(seek func(*Cursor, []byte) error, key []byte) error {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3833,8 +3853,7 @@ func (c *Cursor) gatedSeek(seek func(*Cursor, []byte) error, key []byte) error {
 }
 
 func (c *Cursor) gatedSkip(skip func(*Cursor, int) error, n int) error {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3892,8 +3911,7 @@ func (c *Cursor) gatedAppendValue(buf []byte) ([]byte, error) {
 }
 
 func (c *Cursor) gatedAppendValueByKey(key, buf []byte) ([]byte, error) {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return buf, err
 	}
 	defer c.leaveGate()
@@ -3901,8 +3919,7 @@ func (c *Cursor) gatedAppendValueByKey(key, buf []byte) ([]byte, error) {
 }
 
 func (c *Cursor) gatedCountUntil(endKey []byte, endInclusive bool) (int, error) {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return 0, err
 	}
 	defer c.leaveGate()
@@ -3914,6 +3931,9 @@ func (c *Cursor) gatedRangeFraction(low, high []byte) (float64, error) {
 		return 0, err
 	}
 	defer c.leaveGate()
+	if c.offList() {
+		return 0, ErrTxClosed
+	}
 	return c.RangeFraction(low, high)
 }
 

@@ -1104,7 +1104,7 @@ Key features:
 | Save/restore | Automatic via `pKey`/`nKey` | Same: `savedKey`, `saveAllCursors` at Put / Delete / savepoint rollback |
 | Delete during iterate | `SKIPNEXT` mechanism | Same (`cursorSkipNext`) |
 | Cursor list | `BtShared.pCursor`, every cursor | `pager.cursors`, the writer's cursors only: a reader's cursor reads a snapshot no write touches |
-| Trip on tx rollback | `sqlite3BtreeTripAllCursors` | The layer above closes a transaction's iterators before the btree tx ends (tx.go tripIters); the list is reset with the write; a write ending in the pager's error state trips them |
+| Trip on tx rollback | `sqlite3BtreeTripAllCursors` | The layer above closes a transaction's iterators before the btree tx ends (tx.go tripIters); a cursor still on the list when the write transaction ends, by commit or rollback, is ended with `ErrTxClosed`, or with the error of the failed write |
 | Writer's payload | The VDBE's own; `pExcept` keeps the writing cursor's pages | Put / Delete copy key and value when a cursor let a page go |
 | Failed move | `moveToChild` falls back to the parent, the cursor stays VALID | The cursor is ended (`cursorFault`): an interior frame holds no key to save |
 | Drop under an open cursor | OP_Destroy refuses (SQLITE_LOCKED) while any other statement of the connection is running — from its first step to its end, whatever it reads | The layer above refuses `Drop`, `DropIndex` and `CompactVectorIndex` while an iterator of the transaction is open on the collection, from its open to its `Close`, advanced or exhausted or not (`ErrIterOpen`, collection.go `droppable`: the planner creates its cursors at the first `Next`, so the btree cannot see every iterator); an iterator on another collection does not count — without autovacuum no other root moves; the btree trips the cursors of a dropped tree (`ErrNamespaceNotFound`), and the rollback of the drop revives them |
@@ -1116,9 +1116,13 @@ Key features:
 `btree.Delete()` do their own tree traversal rather than driving a cursor, so there
 is no `BTCF_WriteFlag` / `BTCF_Multiple` accounting and `saveAllCursors` saves every
 cursor on the written root (SQLite skips the writing cursor itself). `FAULT` is
-reached by a dropped tree, a failed move, or a write transaction ending in the
-pager's error state: an ordinary transaction end never meets a live cursor, the
-layer above closes them first.
+reached by a dropped tree, a failed move, or the end of the write transaction. In
+SQLite a cursor may outlive a commit (`btreeEndTransaction`, `btree.c:4336`), and a
+rollback saves or trips all of them (`btree.c:4526-4533`). Here a cursor belongs to
+its transaction: one still open at the end lets go of its page and reports
+`ErrTxClosed` (`pager.resetCursors`), and so does a closed one that is asked to move
+or to estimate a range. The layer above closes its cursors first. Tests:
+`cursor_left_open_test.go`.
 
 ---
 
@@ -4034,7 +4038,7 @@ The lock order is `writerOpMu` → `w.mu`, as a commit's `writeFrames` takes the
 <a id="drift-2026-11-21-25-close-waits-for-the-writers-call-in-flight"></a>
 ### Drift: Close Waits For The Writer's Call In Flight, Then Ends Its Transaction
 - **Category:** added-logic  -  **Severity:** low
-- **Affected functions:** `writer_gate.go:*writerGate.enter`, `leave`, `close`, `CloseState.EndedByClose`; `db.go:*DB.Close`, `*DB.releaseWriterLocks`, `*ReadTx.CloseState`; `pager.go:*pager.close`, `destroyEndedWriterCache`, `returnLent`; every call a write transaction makes into the pager: `db.go:*WriteTx.Commit`, `Rollback`, `Put`, `Delete`, `GetNamespace`, `HasChanges`, `Savepoint`, `RollbackToSavepoint`, `ReleaseSavepoint`, `CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, `*DB.CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, and, when the transaction is a write transaction, `*ReadTx.AppendValue`, `Has`, `AppendSeekKey`, `CountContext`, `GetNamespace`, `NamespaceSize`, `newCursor` and the moves and reads of `btree.go:*Cursor` (`First`, `Last`, `Seek`, `SeekNear`, `SeekExact`, `Next`, `Previous`, `Skip`, `SkipBackward`, `Key`, `KeyLocal`, `Value`, `AppendValue`, `AppendValueByKey`, `CountUntil`, `RangeFraction`, `Close`; `enterGate`, `leaveGate`, `abandon`, `readsPinnedLeaf` and the `gated…` functions); a backup's writes to its destination, `backup.go:*Backup.Step`, `update`.
+- **Affected functions:** `writer_gate.go:*writerGate.enter`, `leave`, `close`, `CloseState.EndedByClose`; `db.go:*DB.Close`, `*DB.releaseWriterLocks`, `*ReadTx.CloseState`; `pager.go:*pager.close`, `destroyEndedWriterCache`, `returnLent`; every call a write transaction makes into the pager: `db.go:*WriteTx.Commit`, `Rollback`, `Put`, `Delete`, `GetNamespace`, `HasChanges`, `Savepoint`, `RollbackToSavepoint`, `ReleaseSavepoint`, `CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, `*DB.CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, and, when the transaction is a write transaction, `*ReadTx.AppendValue`, `Has`, `AppendSeekKey`, `CountContext`, `GetNamespace`, `NamespaceSize`, `newCursor` and the moves and reads of `btree.go:*Cursor` (`First`, `Last`, `Seek`, `SeekNear`, `SeekExact`, `Next`, `Previous`, `Skip`, `SkipBackward`, `Key`, `KeyLocal`, `Value`, `AppendValue`, `AppendValueByKey`, `CountUntil`, `RangeFraction`, `Close`; `enterGate`, `enterMove`, `leaveGate`, `abandon`, `readsPinnedLeaf` and the `gated…` functions); a backup's writes to its destination, `backup.go:*Backup.Step`, `update`.
 
 SQLite cannot close a connection under a running statement. In serialized mode, the default build, `sqlite3_step` holds the connection mutex for the whole step (`vdbeapi.c:923`, `sqlite3_mutex_enter(db->mutex)`), `sqlite3Close` takes the same mutex (`main.c:1263`), and once it has it, it refuses with `SQLITE_BUSY` while a statement is unfinalized or a backup that reads from the connection unfinished (`connectionIsBusy`, `main.c:1283`; `backup.c:204`); `sqlite3_close_v2` marks the connection a zombie and closes it when the last of them goes. A b-tree operation therefore never sees its pager closed. In multi-thread mode an ordinary build gives the connection no mutex (`main.c:3388-3393`), and a close during another thread's step is the application's error. `sqlite3_backup_step` and `backupUpdate` hold the destination's connection mutex the same way (`backup.c:326`, `676`); the application must not pass the destination to any other API, a close included, until `sqlite3_backup_finish` (`sqlite.h.in:9712-9715`).
 

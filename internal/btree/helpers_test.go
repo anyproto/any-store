@@ -193,3 +193,13 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(m.Run())
 }
+
+// requireNoPins fails if a page of the writer's cache is still pinned.
+func requireNoPins(t testing.TB, p *pager) {
+	t.Helper()
+	for pgno := uint32(1); pgno <= p.dbSize.Load(); pgno++ {
+		if pg := p.writerCache.hashFind(pgno); pg != nil && pg.pinCount != 0 {
+			t.Fatalf("page %d keeps %d pins", pgno, pg.pinCount)
+		}
+	}
+}

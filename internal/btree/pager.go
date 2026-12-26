@@ -3798,6 +3798,7 @@ func (p *pager) commit(dataChanged, schemaChanged bool) (nFrame, newFCC, newSC u
 	for _, pg := range p.dirtyBuf {
 		p.writerCache.makeClean(pg)
 	}
+	p.resetCursors()
 
 	// Truncate the cache to the current database size. Pages beyond dbSize
 	// are stale (freed during the transaction, e.g. from freelist growth or
@@ -3809,7 +3810,6 @@ func (p *pager) commit(dataChanged, schemaChanged bool) (nFrame, newFCC, newSC u
 
 	p.freeSavepointPageBuffers(0, len(p.savepoints))
 	p.savepoints = p.savepoints[:0]
-	p.resetCursors()
 	clear(p.hasContent)
 	p.state.Store(int32(pagerOpen))
 	p.wal.endWrite()
@@ -3857,13 +3857,13 @@ func (p *pager) unwindWriter() {
 	}
 	if p.wal.index.mxCommitFrame.LoadLocal() > p.walBaseFrame() {
 		// Published: the commit is real. Writer-side discard only.
+		p.resetCursors()
 		for _, pg := range p.writerCache.dirtyPages() {
 			p.writerCache.discard(pg.pgno)
 		}
 		p.writerCache.clear()
 		p.freeSavepointPageBuffers(0, len(p.savepoints))
 		p.savepoints = p.savepoints[:0]
-		p.resetCursors()
 		clear(p.hasContent)
 		p.state.Store(int32(pagerOpen))
 		p.wal.endWrite()
@@ -3891,6 +3891,7 @@ func (p *pager) rollbackLocked() error {
 	if st == pagerError {
 		p.tripCursors(0, p.writeStateErr(), 0)
 	}
+	p.resetCursors()
 
 	// A rollback that undoes anything restarts the backups: pagerRollbackWal
 	// runs pagerUndoCallback for every logged and every dirty page, and it
@@ -3944,7 +3945,6 @@ func (p *pager) rollbackLocked() error {
 	p.doNotSpill &^= spillFlagRollback
 	p.freeSavepointPageBuffers(0, len(p.savepoints))
 	p.savepoints = p.savepoints[:0]
-	p.resetCursors()
 	clear(p.hasContent)
 	if undid || p.backupOwed.Load() {
 		p.backupOwed.Store(false)
@@ -5247,12 +5247,18 @@ func (p *pager) schemaRolledBack(seq uint64) {
 	p.schemaSeq = seq
 }
 
-// resetCursors forgets the list and the schema events as the write
-// transaction ends: the transaction's cursors are closed by then (the
-// layer above closes an iterator's cursors before its transaction ends);
-// one that is not is unlinked here, and its Close touches no list.
+// resetCursors ends the cursors on the list and forgets the schema events as
+// the write transaction ends, before the writer's cache drops pages. The
+// layer above closes an iterator's cursors before its transaction ends; one
+// that is still open lets go of its page here, reports ErrTxClosed from then
+// on, and its Close touches no list. Left alone, it would keep the page
+// pinned while later transactions change it, or unpin it in their hands.
+// DRIFT: a cursor ends with its write transaction; SQLite's can outlive it. See docs/btree/NOTES.md#old-drift-readonly-two-state-cursor
 func (p *pager) resetCursors() {
 	for c := p.cursors; c != nil; {
+		if c.state != cursorFault {
+			c.fault(ErrTxClosed)
+		}
 		next := c.nextCursor
 		c.nextCursor = nil
 		c.linked = false

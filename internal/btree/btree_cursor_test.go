@@ -1889,51 +1889,59 @@ func TestDelCurCov_DirectCursorSeekExactKeyError(t *testing.T) {
 }
 
 // TestDelCurCov_CursorCloseClearsStackNoRepin verifies that Close() empties the
-// cursor stack so that post-close Next()/Previous() short-circuit and do not
-// re-pin (and re-read) released pages. This mirrors SQLite's
-// btreeReleaseAllCursorPages setting pCur->iPage = -1 (btree.c:707): releasing
-// the pinned pages must also logically empty the stack, otherwise the
-// invalid-with-empty-stack guard in Next/Previous fails open and
-// the leaf frame (now pg==nil) is misclassified as interior, re-pinning a
-// possibly-repurposed page.
+// cursor stack so that post-close Next()/Previous() do not re-pin (and re-read)
+// released pages. This mirrors SQLite's btreeReleaseAllCursorPages setting
+// pCur->iPage = -1 (btree.c:697): releasing the pinned pages must also logically
+// empty the stack, otherwise the invalid-with-empty-stack guard in Next/Previous
+// fails open and the leaf frame (now pg==nil) is misclassified as interior,
+// re-pinning a possibly-repurposed page. A writer's cursor is refused before
+// that guard, as it is off the writer's list.
 func TestDelCurCov_CursorCloseClearsStackNoRepin(t *testing.T) {
-	p := tempPagerWithPageSize(t, 512)
-	bt := initLeafBtree(t, p)
-
-	// Build a multi-level tree so the cursor stack holds interior frames.
-	for i := 0; i < 100; i++ {
-		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, bt.Put(key, make([]byte, 20)))
-	}
-
-	pg, err := bt.getPage(bt.rootPage)
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	putN(t, db, "t", 100, 20)
+	ns, err := db.getNamespaceLocked("t")
 	require.NoError(t, err)
-	rootInterior := pg.header.isInterior()
-	bt.pager.releasePage(pg)
-	require.True(t, rootInterior, "expected a multi-level tree (interior root)")
+	rootHdr := pageHeaderOf(t, db, ns.rootPage)
+	require.True(t, rootHdr.isInterior(), "expected a multi-level tree (interior root)")
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = wtx.Rollback() }()
 
-	// pinned counts pages currently held pinned by the writer cache.
-	pinned := func() int { return bt.pager.writerCache.nPage - bt.pager.writerCache.nRecyclable }
+	for _, tc := range []struct {
+		name  string
+		cur   *Cursor
+		cache *pcache
+		want  error
+	}{
+		{"reader", rtx.NewCursor(ns), rtx.cache, nil},
+		{"writer", wtx.NewCursor(ns), db.pager.writerCache, ErrTxClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// pinned counts pages currently held pinned by the cursor's cache.
+			pinned := func() int { return tc.cache.nPage - tc.cache.nRecyclable }
+			before := pinned()
+			require.NoError(t, tc.cur.First())
+			require.True(t, tc.cur.Valid())
+			require.Equal(t, before+1, pinned())
 
-	cur := bt.NewCursor()
-	require.NoError(t, cur.First())
-	require.True(t, cur.Valid())
+			tc.cur.Close()
+			require.False(t, tc.cur.Valid())
+			require.Empty(t, tc.cur.stack, "Close() must empty the cursor stack")
+			require.Equal(t, before, pinned())
 
-	cur.Close()
-	require.False(t, cur.Valid())
-	require.Empty(t, cur.stack, "Close() must empty the cursor stack")
+			require.ErrorIs(t, tc.cur.Next(), tc.want)
+			require.False(t, tc.cur.Valid())
+			require.Equal(t, before, pinned(), "Next() after Close re-pinned a page")
 
-	pinnedAfterClose := pinned()
-
-	// Post-close Next/Previous must no-op (no error, stay invalid) and must not
-	// re-pin any pages.
-	require.NoError(t, cur.Next())
-	require.False(t, cur.Valid())
-	require.Equal(t, pinnedAfterClose, pinned(), "Next() after Close re-pinned a page")
-
-	require.NoError(t, cur.Previous())
-	require.False(t, cur.Valid())
-	require.Equal(t, pinnedAfterClose, pinned(), "Previous() after Close re-pinned a page")
+			require.ErrorIs(t, tc.cur.Previous(), tc.want)
+			require.False(t, tc.cur.Valid())
+			require.Equal(t, before, pinned(), "Previous() after Close re-pinned a page")
+		})
+	}
 }
 
 // TestDelCurCov_DirectNextEmptyInterior exercises Next() descent into an

@@ -10064,6 +10064,8 @@ func TestPagerError_CursorReportsTheCommitError(t *testing.T) {
 	require.ErrorIs(t, err, diskFull, "the cursor reports the commit's error")
 	require.NotErrorIs(t, err, ErrCorrupt)
 	require.NotErrorIs(t, err, ErrReadOnly)
+	require.ErrorIs(t, cur.First(), diskFull, "and goes on to")
+	require.ErrorIs(t, cur.Seek([]byte("k")), diskFull)
 	require.Nil(t, db.pager.errCode, "the error state ends with the cleanup")
 	_ = tx.Rollback()
 
