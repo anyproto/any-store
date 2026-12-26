@@ -275,6 +275,32 @@ func TestUpdateLeafCell_GrowOnNonRootLeafBalances(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
+// An update to a shorter value leaves the bytes left over as fragments of the
+// page, up to 60 of them; one more rebuilds the page.
+func TestUpdateLeafCell_FragmentLimit(t *testing.T) {
+	for _, tc := range []struct{ left, want int }{{20, 60}, {21, 0}} {
+		t.Run(fmt.Sprintf("40+%d bytes", tc.left), func(t *testing.T) {
+			// given
+			db := tempDBWithPageSize(t, 512)
+			createNamespaces(t, db, "t1")
+			putN(t, db, "t1", 3, 90) // no overflow chain in either format
+			ns, err := db.getNamespaceLocked("t1")
+			require.NoError(t, err)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			require.NoError(t, tx.Put(ns, binary.BigEndian.AppendUint32(nil, 1), make([]byte, 90-40)))
+			require.Equal(t, 40, int(writerHeader(t, db, ns.rootPage).fragBytes))
+			// when
+			require.NoError(t, tx.Put(ns, binary.BigEndian.AppendUint32(nil, 2), make([]byte, 90-tc.left)))
+			// then
+			require.Equal(t, tc.want, int(writerHeader(t, db, ns.rootPage).fragBytes))
+			require.NoError(t, tx.Commit())
+			require.NoError(t, db.IntegrityCheck())
+		})
+	}
+}
+
 // Every rebuild of the root-leaf split and of a growing update is failed in
 // turn. Each failure must leave a transaction that rolls back to the committed
 // state with a sound file.

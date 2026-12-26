@@ -920,3 +920,44 @@ func TestLeafKeyOverflow_MixedSizes(t *testing.T) {
 	require.NoError(t, rtx.Rollback())
 	require.NoError(t, db.IntegrityCheck())
 }
+
+// An update that makes the leaf cell much smaller but keeps an overflow chain
+// writes the new chain once.
+func TestUpdateLeafCell_WritesChainOnce(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	// the local part of a cell: a long one, then minLocal
+	long, short := 0, 0
+	lim := db.pager.leafLimits()
+	for n := 4000; long == 0 || short == 0; n++ {
+		switch local := localPayloadSize(n+1, lim); {
+		case local > lim.minLocal+60:
+			long = n
+		case local == lim.minLocal:
+			short = n
+		}
+	}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, tx.Put(ns, []byte("k"), make([]byte, long)))
+
+	// when
+	allocs := 0
+	setAllocPageFaultHook(func() error { allocs++; return nil })
+	defer setAllocPageFaultHook(nil)
+	err = tx.Put(ns, []byte("k"), bytes.Repeat([]byte{1}, short))
+	setAllocPageFaultHook(nil)
+
+	// then
+	require.NoError(t, err)
+	ovfl := db.pager.usableSize() - overflowPtrSize
+	require.Equal(t, (short+1-lim.minLocal+ovfl-1)/ovfl, allocs)
+	v, err := tx.Get(ns, []byte("k"))
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{1}, short), v)
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.IntegrityCheck())
+}

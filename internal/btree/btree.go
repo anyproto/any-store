@@ -1645,9 +1645,9 @@ func (bt *btree) insertLeafCellAt(pg *page, idx int, key, value []byte) error {
 	return nil
 }
 
-// updateLeafCell updates an existing leaf cell. When the new cell fits in the
-// same space as the old cell, the update is done in-place without rebuilding
-// the entire page. This avoids the O(n) cost of collectLeafCells + rebuildLeafPage
+// updateLeafCell updates an existing leaf cell. When the new cell fits the old
+// cell's place and the bytes left over fit the page's fragment limit, it is
+// written there. This avoids the O(n) cost of collectLeafCells + rebuildLeafPage
 // for the common case where the value size doesn't change significantly.
 //
 // When the new cell is larger and causes the page to overflow, the page is split
@@ -1655,6 +1655,7 @@ func (bt *btree) insertLeafCellAt(pg *page, idx int, key, value []byte) error {
 // sqlite3BtreeInsert (btree.c): dropCell + insertCell, then balance() if the
 // page overflows.
 // DRIFT: space left by a smaller replacement is tracked as fragment bytes, not a freeblock. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
+// DRIFT: the old overflow chain is freed before the new one is written; SQLite writes first. See docs/btree/NOTES.md#drift-2026-12-26-1-an-update-frees-the-old-chain-before-it-writes-the-new-one
 func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte, path []pathEntry) error {
 	lim := bt.leafLimits()
 
@@ -1668,11 +1669,13 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte, path []pat
 	// Compute new cell size
 	newCellSize := leafCellSizeWithOverflow(key, value, lim)
 
-	// Fast path: if the new cell fits in the old cell's space,
-	// overwrite in place. This avoids the full page rebuild.
-	if newCellSize <= oldCellSize {
-		// Free old overflow pages — safe here because we overwrite in place
-		// and won't call collectLeafCells (unless frag limit is hit below).
+	// Fast path: the new cell takes the old cell's place. The bytes left over
+	// are fragments, of which a page holds at most 60 (pageFindSlot,
+	// btree.c:1743-1745, 1768-1770), as in Delete. This is decided before the old
+	// chain is freed, so that the new chain is written once.
+	waste := oldCellSize - newCellSize
+	newFrag := int(pg.header.fragBytes) + waste
+	if waste == 0 || waste > 0 && newFrag <= 60 {
 		if oldCell.overflowPg != 0 {
 			if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
 				return err
@@ -1680,9 +1683,7 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte, path []pat
 		}
 
 		totalPayload := len(key) + len(value)
-		maxLocal := lim.maxLocal
-
-		if totalPayload > maxLocal {
+		if totalPayload > lim.maxLocal {
 			// New cell needs overflow. Unified payload: (key||value).
 			nLocal := localPayloadSize(totalPayload, lim)
 			localKeyBytes := min(nLocal, len(key))
@@ -1697,34 +1698,15 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte, path []pat
 		} else {
 			writeLeafCell(pg.data[cellOff:], key, value)
 		}
-
-		// Account for wasted space as fragmentation.
-		// SQLite tracks fragmentation in the page header's fragBytes field.
-		// SQLite's fragmentation budget is 60 bytes: pageFindSlot refuses to
-		// reuse a sub-4-byte slot once that would push fragBytes past 60
-		// (btree.c:1755 "may not exceed 60", btree.c:1780 aData[hdr+7]>57).
-		// Cap the in-place overwrite at the same limit so it matches both
-		// SQLite and the Delete path's threshold (btree.go:2508).
-		waste := oldCellSize - newCellSize
 		if waste > 0 {
-			newFrag := int(pg.header.fragBytes) + waste
-			if newFrag <= 60 {
-				pg.header.fragBytes = uint8(newFrag)
-				hdrOff := 0
-				if pg.pgno == 1 {
-					hdrOff = dbHeaderSize
-				}
-				pg.header.serialize(pg.data[hdrOff:])
-				return nil
+			pg.header.fragBytes = uint8(newFrag)
+			hdrOff := 0
+			if pg.pgno == 1 {
+				hdrOff = dbHeaderSize
 			}
-			// Too much fragmentation — fall through to full rebuild.
-			// Note: at this point the on-page cell already has the NEW data
-			// (written above), so collectLeafCells will see the new overflow
-			// pgno (if any), not the old one. No double-free.
-		} else {
-			// Exact fit, no wasted space
-			return nil
+			pg.header.serialize(pg.data[hdrOff:])
 		}
+		return nil
 	}
 
 	// Slow path: new cell doesn't fit or too much fragmentation.

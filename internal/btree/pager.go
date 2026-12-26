@@ -2593,6 +2593,18 @@ func (p *pager) allocatePage() (*page, error) {
 	return p.allocatePageNear(0)
 }
 
+// allocPageFaultHook is a test-only fault-injection point for page
+// allocation, nil in production. setAllocPageFaultHook installs it.
+var allocPageFaultHook atomic.Pointer[func() error]
+
+func setAllocPageFaultHook(fn func() error) {
+	if fn == nil {
+		allocPageFaultHook.Store(nil)
+		return
+	}
+	allocPageFaultHook.Store(&fn)
+}
+
 // allocatePageNear allocates a new page, preferring one close to the
 // given pgno when possible. Nearby == 0 disables the hint (same as
 // allocatePage). Matches SQLite's `allocateBtreePage(pBt, ..., nearby,
@@ -2604,6 +2616,11 @@ func (p *pager) allocatePage() (*page, error) {
 // fall through to growing the DB file; grow is always monotonic and
 // a hint has no meaning there.
 func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
+	if hook := allocPageFaultHook.Load(); hook != nil {
+		if err := (*hook)(); err != nil {
+			return nil, err
+		}
+	}
 	if pagerState(p.state.Load()) != pagerWriter {
 		return nil, p.writeStateErr()
 	}

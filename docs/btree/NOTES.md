@@ -4482,12 +4482,12 @@ with the `btreetesthooks` build tag: default builds define `const walTestHooks =
 load; `-tags btreetesthooks` enables the hook and the two ErrBusySnapshot retry-contract tests. The drift is only
 the mechanism (build tag + const vs `#ifdef`); the gating structure follows upstream.
 
-Two fault hooks are compiled into every build instead, as nil-checked atomic pointers: `walReadFrameFaultHook`
-(`wal.readFrame`, `wal.readFrameRaw`, `pager.readWalFrameData`) and `rebuildPageFaultHook` (`btree.rebuildLeafPage`,
-`btree.rebuildInteriorPage`); the plain function-variable test hooks (for example `testRecycleTempPageHook` and
-`testCommitPrePublishHook`) are always compiled as well. Each costs one nil check on a path that already moves a
-page of data, and the tests behind them run in the default `go test` (no Makefile or CI target passes
-`-tags btreetesthooks`, so a tag-gated hook would leave them unrun).
+Three fault hooks are compiled into every build instead, as nil-checked atomic pointers: `walReadFrameFaultHook`
+(`wal.readFrame`, `wal.readFrameRaw`, `pager.readWalFrameData`), `rebuildPageFaultHook` (`btree.rebuildLeafPage`,
+`btree.rebuildInteriorPage`) and `allocPageFaultHook` (`pager.allocatePageNear`); the plain function-variable test
+hooks (for example `testRecycleTempPageHook` and `testCommitPrePublishHook`) are always compiled as well. Each costs
+one nil check on a path that already moves or allocates a page, and the tests behind them run in the default `go test`
+(no Makefile or CI target passes `-tags btreetesthooks`, so a tag-gated hook would leave them unrun).
 
 ---
 
@@ -5129,3 +5129,26 @@ In each of these the checkpoint's backfill moves neither counter (`nBackfill`, `
 Slot 0 is released by one deferred call on every way out once it is held, a panic included, and before the RESTART/TRUNCATE tail explicitly, as SQLite releases it (`wal.c:2337`, before `wal.c:2346`). The test for a closed disk WAL moved ahead of the lock: the in-process index of a closed WAL still grants its locks and hands out zeroed segments.
 
 Tests: `TestCheckpointBlockedBySlot0BuildsNoIterator`, `TestCheckpointWaitsForSlot0WithBusyTimeout`, `TestCheckpointSaltMismatchReleasesSlot0`, `TestCheckpointClosedDiskWAL`, `TestCheckpointClosedDiskWALWithSlot0Busy`, `TestCheckpointReleasesSlot0BeforeTruncateTail` (checkpoint_test.go), `TestWalIndexMapError_CheckpointReleasesSlot0`, `TestWalIndexMapError_Slot0ReaderIsMetBeforeTheIterator`, `TestWalIndexMapError_ChangedSaltsAreMetBeforeTheIterator`, `TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint`, `TestWalIndexMapError_CheckpointComparesTheFirstCopysSalts`, `TestWalIndexMapError_SaltReadErrorEndsTheCheckpoint`, `TestWalIndexMapError_Slot0LockErrorIsMetBeforeTheIterator`, `TestWalIndexMapError_AutoCheckpointBehindSlot0Reader` (wal_index_map_error_test.go), `TestCheckpointFailureReleasesSlot0` (checkpoint_fault_test.go, `-tags vfs`).
+
+<a id="drift-2026-12-26-1-an-update-frees-the-old-chain-before-it-writes-the-new-one"></a>
+### Drift: An Update Frees The Old Overflow Chain Before It Writes The New One
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `btree.go:*btree.updateLeafCell`.
+
+`sqlite3BtreeInsert` builds the new cell with `fillInCell`, which allocates and writes its chain (`btree.c:9586`), and then frees the old cell's chain with `BTREE_CLEAR_CELL` (`btree.c:9607`). The new cell takes the old one's place only if both have the same size and the old one had no chain (`btree.c:9610-9631`); otherwise `dropCell` and `insertCellFast` follow (`btree.c:9632`, `9641`).
+
+`updateLeafCell` frees the old chain first, for every update, and writes the new one onto the pages just freed. The new cell takes the old one's place when it is not larger and the bytes left over fit the 60 bytes of fragments a page may have, with a chain or without.
+
+The order stays because it writes fewer pages. SQLite's new chain needs pages while the old one still holds its own, so it takes them from the freelist or from the end of the file, and the freelist's trunk and page 1 change. Pages per commit for one update to another size, 400 rows, 1000 updates, 4 KiB pages, page 1 included:
+
+| Documents | any-store | SQLite 3.52.0 |
+|---|---|---|
+| 4.2-6 KB | 2.4 | 4.3 |
+| 6-14 KB | 4.9 | 5.5 |
+| 14-40 KB | 9.3 | 9.6 |
+
+The shape of the tree (pages, cells, free bytes) is the same with either order, but after an update of a record with a chain the page numbers are not SQLite's.
+
+An update to the same payload size is another case. SQLite overwrites the record in place and writes only the pages whose bytes differ (`btreeOverwriteCell`, `btreeOverwriteContent`, `btree.c:9249-9361`). any-store has no counterpart and writes the leaf and the whole chain.
+
+A failure between the two steps leaves a cell that points at freed pages. The b-tree opens no savepoint of its own ([its entry](#drift-2026-06-25-30-b-tree-mutations-open-no-implicit-per-statement-savepoint-a-mid-balanc)), so the caller has to roll back, as after a failure in SQLite's order. Test: `overflow_test.go` (`TestUpdateLeafCell_WritesChainOnce`: the new chain is allocated once, also when the cell cannot take the old one's place).
