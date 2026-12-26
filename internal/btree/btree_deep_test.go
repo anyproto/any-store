@@ -408,7 +408,7 @@ func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 // TestDeep_InsertIntoParentSmallPage exercises insertIntoParent with a small
 // page size to force more frequent splits and deeper trees.
 func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	p := newPager(filepath.Join(dir, "t.db"), 512, 200, true)
 	require.NoError(t, p.open())

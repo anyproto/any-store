@@ -622,7 +622,7 @@ func TestCursorSave_Randomized(t *testing.T) {
 func TestCursorSave_WriteWithCursorSlices(t *testing.T) {
 	for _, cache := range []int{8, 64} {
 		t.Run(fmt.Sprintf("cache=%d", cache), func(t *testing.T) {
-			resetPageBufferPool()
+			freshPageBufferPool(t)
 			db, err := Open(filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, CacheSize: cache})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
@@ -691,7 +691,7 @@ func TestCursorSave_WriteWithCursorSlices(t *testing.T) {
 // and neither a write to the tree nor a savepoint rollback is held up by
 // it.
 func TestCursorSave_FailedMoveEndsCursor(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, DisableAutoCheckpoint: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })

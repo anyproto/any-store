@@ -46,7 +46,7 @@ func TestOpenAdoptChild(t *testing.T) {
 	if path == "" {
 		t.Skip("child of the TestOpenAdopt_* tests")
 	}
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	opts := openAdoptOpts
 	if ps := os.Getenv(openAdoptEnvPageSize); ps != "" {
 		n, err := strconv.Atoi(ps)

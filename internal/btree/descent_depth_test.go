@@ -64,8 +64,7 @@ func closesWithin(t *testing.T, db *DB) {
 // default size.
 func openSmallPages(t *testing.T, name string) *DB {
 	t.Helper()
-	resetPageBufferPool()
-	t.Cleanup(resetPageBufferPool)
+	freshPageBufferPool(t)
 	db, err := Open(filepath.Join(t.TempDir(), name), Options{PageSize: 1024})
 	require.NoError(t, err)
 	return db

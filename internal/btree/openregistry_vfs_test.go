@@ -99,7 +99,7 @@ func fakeVolume(t *testing.T, stall string, wrap func(*stallingFile), fsync ...f
 	}})
 	t.Cleanup(ResetVFS)
 	modelUnstableEmptyInode(t)
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 }
 
 func closeIfOpen(t *testing.T, db *DB) {
@@ -177,7 +177,7 @@ func TestOpen_OpensOnUnstableVolumeSerializeOnCreate(t *testing.T) {
 // joins the file by inode there: a later same-path open is refused.
 func TestOpen_PathKeyedOpenJoinsContentByInode(t *testing.T) {
 	dir := t.TempDir()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	tmpl, err := Open(filepath.Join(dir, "tmpl.db"), Options{})
 	require.NoError(t, err)
 	require.NoError(t, tmpl.Close())

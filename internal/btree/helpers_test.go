@@ -9,10 +9,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// freshPageBufferPool empties the process-wide page buffer pool, now and when
+// the test ends. Call it before the cleanup that closes the database, so that
+// the pool is emptied after the close: a later test that opens a pager without
+// a reset must not get buffers of this test's page size.
+func freshPageBufferPool(t testing.TB) {
+	t.Helper()
+	resetPageBufferPool()
+	t.Cleanup(resetPageBufferPool)
+}
+
 // tempDBWithPageSize creates a temp DB with a custom page size and registers cleanup.
 func tempDBWithPageSize(t *testing.T, pageSize uint32) *DB {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: pageSize})
 	require.NoError(t, err)
@@ -24,7 +34,7 @@ func tempDBWithPageSize(t *testing.T, pageSize uint32) *DB {
 // call Open directly instead of tempDBWithPageSize.
 func testOpen(t testing.TB, path string, opts Options) (*DB, error) {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	return Open(path, opts)
 }
 

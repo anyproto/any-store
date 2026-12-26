@@ -79,7 +79,7 @@ func openRecordingWAL(t *testing.T, path string, opts Options) (*DB, *recordingW
 		},
 	})
 	t.Cleanup(ResetVFS)
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(path, opts)
 	require.NoError(t, err)
 	return db, rec

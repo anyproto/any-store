@@ -2388,7 +2388,7 @@ func TestShmHashWriteGet_CrossSegment(t *testing.T) {
 // ============================================================
 
 func TestPagerOpen_ExistingDBWithWALRecovery(t *testing.T) {
-	resetPageBufferPool() // isolate: a prior test may have left a non-4096 page-buffer-pool size
+	freshPageBufferPool(t) // isolate: a prior test may have left a non-4096 page-buffer-pool size
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
@@ -2430,7 +2430,7 @@ func TestPagerOpen_ExistingDBWithWALRecovery(t *testing.T) {
 }
 
 func TestPagerOpen_ExistingDBZeroPageSize(t *testing.T) {
-	resetPageBufferPool() // isolate: a prior test may have left a non-4096 page-buffer-pool size
+	freshPageBufferPool(t) // isolate: a prior test may have left a non-4096 page-buffer-pool size
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
@@ -4420,7 +4420,7 @@ func TestWALRecover_PartialFrame(t *testing.T) {
 
 // --- wal.go:1161-1163 recover() readAt error in committed frame rebuild ---
 func TestWALRecover_RebuildReadError(t *testing.T) {
-	resetPageBufferPool() // isolate: a prior test may have left a non-4096 page-buffer-pool size
+	freshPageBufferPool(t) // isolate: a prior test may have left a non-4096 page-buffer-pool size
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 
@@ -8177,7 +8177,7 @@ func TestWriteOverflowChain_ContiguousOnFreshFreelist(t *testing.T) {
 // on a throwaway path, closes it, and reads back the raw main-file image.
 func referenceEmptyPage1(t *testing.T, opts Options) []byte {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	p := filepath.Join(t.TempDir(), "ref.db")
 	db, err := Open(p, opts)
 	require.NoError(t, err)
@@ -8192,7 +8192,7 @@ func referenceEmptyPage1(t *testing.T, opts Options) []byte {
 // a write transaction can create a namespace, store a key, and read it back.
 func assertValidEmptyDB(t *testing.T, path string, opts Options) {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(path, opts)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.Close()) }()
@@ -8228,7 +8228,7 @@ func TestInitNewDB_Page1_CrashRecoverable(t *testing.T) {
 	opts := DefaultOptions()
 
 	t.Run("zero-length leftover re-initializes", func(t *testing.T) {
-		resetPageBufferPool()
+		freshPageBufferPool(t)
 		path := filepath.Join(t.TempDir(), "test.db")
 
 		// Create then truncate to 0 to model "crash before page-1 WriteAt landed":
@@ -8281,7 +8281,7 @@ func TestInitNewDB_Page1_CrossProcessSerialization(t *testing.T) {
 	if path := os.Getenv(childCreateEnvVar); path != "" {
 		// === CHILD PROCESS ===
 		// Race the other children to create page 1, then close immediately.
-		resetPageBufferPool()
+		freshPageBufferPool(t)
 		db, err := Open(path, opts)
 		require.NoError(t, err)
 		require.NoError(t, db.Close())

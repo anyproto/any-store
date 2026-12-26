@@ -1208,7 +1208,7 @@ func TestOpen_OnDiskPageSizeMismatchSharedPool(t *testing.T) {
 
 	// Create DB A with the minimum page size, then close it so the on-disk
 	// header records PageSize == MinPageSize.
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dbA, err := Open(pathA, Options{PageSize: MinPageSize})
 	require.NoError(t, err)
 	require.NoError(t, dbA.Close())
@@ -4215,7 +4215,7 @@ func TestOpen_SameProcessRefusalKeepsLiveSnapshot(t *testing.T) {
 // losers touch nothing is what the shm probes in double_open_test.go pin.)
 func TestOpen_ConcurrentSameProcessOpensOneWins(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "new.db")
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	const n = 8
 	dbs := make([]*DB, n)
 	errs := make([]error, n)

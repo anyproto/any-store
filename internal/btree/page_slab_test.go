@@ -396,7 +396,7 @@ func TestPageSlab_PutKeepsOnlySlabBuffers(t *testing.T) {
 func TestPageSlab_DoublePutAtFullListIsDropped(t *testing.T) {
 	var s pageSlab
 	defer s.Reset()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	s.Init(4096, 2)
 
 	a, b := s.Get(), s.Get()

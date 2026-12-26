@@ -24,7 +24,7 @@ func tmpEncryptedFile(t *testing.T, name string) string {
 // configuration. Uses a Cleanup to reset again at teardown for hygiene.
 func encTestSetup(t testing.TB) {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 }
 
 // A database created with a Passphrase or with a raw Key opens again with
