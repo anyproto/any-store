@@ -8063,6 +8063,31 @@ func TestAllocateFromFreelist_NearbyZeroTakesFirstLeaf(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 }
 
+// The root of a new tree takes the free leaf nearest to page 1
+// (btreeCreateTable, btree.c:10168), wherever the trunk lists it.
+func TestCreateNamespace_RootNearPage1(t *testing.T) {
+	// given
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), DefaultOptions())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	for range 50 {
+		pg, err := db.pager.allocatePage()
+		require.NoError(t, err)
+		db.pager.releasePage(pg)
+	}
+	buildTrunkWithLeaves(t, db.pager, []uint32{22, 10, 45})
+
+	// when
+	ns, err := tx.CreateNamespace("t")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, uint32(10), ns.rootPage)
+}
+
 // TestWriteOverflowChain_ContiguousOnFreshFreelist asserts that when
 // the freelist offers contiguous leaves, writeOverflowChainMulti
 // produces an overflow chain with strictly increasing pgnos (i.e.

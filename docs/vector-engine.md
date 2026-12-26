@@ -41,9 +41,9 @@ shadow in-memory structure that can diverge from disk.
   consistent snapshot; a crash leaves either the whole change or none.
 - **Multi-process.** Because the index is just btree pages, a second process opening
   the file sees the committed index. After a peer commits index DDL or a compaction
-  (which moves the root), the reader **reconciles from the on-disk infos** rather than
-  trusting a cached root — verified by cross-process consistency tests (build in a
-  subprocess, query/compact in another).
+  (which gives the index a new build identity and can move its roots), the reader
+  **reconciles from the on-disk infos** rather than trusting a cached root — verified
+  by cross-process consistency tests (build in a subprocess, query/compact in another).
 
 ### HNSW layout
 - The graph is serialized into the btree: per-node **adjacency** (`:adj`), stored

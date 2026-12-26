@@ -532,7 +532,8 @@ func OpenTx(rtx *btree.ReadTx, prefix string) (*StoreIndex, error) {
 	return ix, nil
 }
 
-// MetaRoot is the :meta namespace root page (staleness check after compaction).
+// MetaRoot is the :meta namespace root page. A rebuild can put it back on the
+// same page; Build tells the builds apart.
 func (ix *StoreIndex) MetaRoot() uint32 { return ix.metaRoot }
 
 // Build returns the identity of the build this object serves (meta.build).
@@ -617,9 +618,10 @@ func (ix *StoreIndex) DriftScore(rtx *btree.ReadTx) (float64, error) {
 
 // Rebuild re-trains the centroids from the live vectors and rewrites the whole
 // index, clearing accumulated drift (the IVF analog of compaction). It recreates
-// the namespaces (root pages move — the caller MarkSchemaChanged so peers
-// reconcile). nlist is re-derived from the current live count, so the partition
-// also rescales. Returns a fresh StoreIndex bound to the rebuilt namespaces.
+// the namespaces under a new build identity (the caller MarkSchemaChanged so
+// peers reconcile). nlist is re-derived from the current live count, so the
+// partition also rescales. Returns a fresh StoreIndex bound to the rebuilt
+// namespaces.
 func Rebuild(wtx *btree.WriteTx, prefix string) (*StoreIndex, error) {
 	rtx := &wtx.ReadTx
 	old, err := OpenTx(rtx, prefix)

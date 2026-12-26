@@ -26,11 +26,12 @@ import (
 //
 // Relabeling safety: live nodes get fresh labels, so any label-keyed RAM cache
 // (the layer-0 mirror, the vector tier) built before the compaction would be
-// invalid. Recreating the namespaces moves their btree root pages, so the
-// collection's reconcile reopens the Index with fresh handles and empty caches
-// (the same root-moved path that handles a range index's drop+recreate). The
-// old Index object is only ever read at the pre-compaction MVCC snapshot, where
-// its caches are still correct, so no in-place cache versioning is needed.
+// invalid. The rebuilt index has a new build identity (meta.build), by which the
+// collection's reconcile reopens the Index with fresh handles and empty caches;
+// the root pages alone do not tell the two apart, as the recreated namespaces
+// can get back the pages they had. The old Index object is only ever read at the
+// pre-compaction MVCC snapshot, where its caches are still correct, so no
+// in-place cache versioning is needed.
 func Compact(wtx *btree.WriteTx, prefix string, seed int64) (*Index, error) {
 	rtx := &wtx.ReadTx
 	old, err := OpenTx(rtx, prefix, seed)
@@ -93,7 +94,7 @@ func Compact(wtx *btree.WriteTx, prefix string, seed int64) (*Index, error) {
 
 	// Drop and recreate the namespaces. DeleteNamespace removes the master-table
 	// entry (dirty-visible in this tx), so the subsequent Create of the same name
-	// succeeds and lands on fresh root pages.
+	// succeeds; it can get the root page just freed.
 	for _, name := range nsNames(prefix) {
 		if derr := wtx.DeleteNamespace(name); derr != nil {
 			return nil, derr
@@ -121,9 +122,8 @@ func Compact(wtx *btree.WriteTx, prefix string, seed int64) (*Index, error) {
 	}, seed, ids, vecs, 0)
 }
 
-// MetaRoot returns the btree root page of the index's meta namespace. The
-// collection compares it against the on-disk namespace to detect that a peer
-// compaction recreated the index (root moved) and the Index must be reopened.
+// MetaRoot returns the btree root page of the index's meta namespace. A
+// compaction can put it back on the same page; Build tells the builds apart.
 func (ix *Index) MetaRoot() uint32 { return ix.vmeta.RootPage() }
 
 // Build returns the identity of the build this object serves (meta.build).

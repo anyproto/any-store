@@ -2587,8 +2587,9 @@ func (p *pager) getWritablePage(pgno uint32) (*page, error) {
 }
 
 // allocatePage allocates a new page and returns it. Equivalent to
-// allocatePageNear(0) — no locality hint. Most callers (btree splits,
-// root allocation) don't have a meaningful hint and use this form.
+// allocatePageNear(0) — no locality hint, as in balance_quick
+// (btree.c:8010). balance_deeper and balance_nonroot allocate near the root
+// and near the page before (btree.c:9049, 8666); the splits here do not.
 func (p *pager) allocatePage() (*page, error) {
 	return p.allocatePageNear(0)
 }
@@ -2609,7 +2610,8 @@ func setAllocPageFaultHook(fn func() error) {
 // given pgno when possible. Nearby == 0 disables the hint (same as
 // allocatePage). Matches SQLite's `allocateBtreePage(pBt, ..., nearby,
 // BTALLOC_ANY)` at btree.c:6499-6505 — used for overflow chains to
-// keep the chain pages contiguous on disk (btree.c:7197 fillInCell).
+// keep the chain pages contiguous on disk (btree.c:7197 fillInCell), and
+// for the root of a new tree (btree.c:10168).
 //
 // Hint semantics: within the freelist trunk selected, the leaf with
 // minimum |leafPgno - nearby| is popped. If the freelist is empty we

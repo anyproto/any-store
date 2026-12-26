@@ -1606,8 +1606,9 @@ func (db *DB) CreateNamespace(tx *WriteTx, name string) error {
 		return err
 	}
 
-	// Allocate a new page for the namespace's B-tree root
-	rootPg, err := db.pager.allocatePage()
+	// Allocate a new page for the namespace's B-tree root, near the start of
+	// the file (btreeCreateTable, btree.c:10168).
+	rootPg, err := db.pager.allocatePageNear(1)
 	if err != nil {
 		return tx.halt(err)
 	}
