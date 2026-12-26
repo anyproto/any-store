@@ -20,9 +20,10 @@ type Bound struct {
 	// may open such an endpoint back up when it needs the index's own order
 	// over possibly-multikey data — widening to the pre-bracketing range is
 	// sound and costs nothing that range did not already cost, while opening
-	// a VALUE cut could turn a point seek into a scan. The planner keeps the
-	// marks through its stored-space transform: an edge endpoint is exact as
-	// it stands (no key-suffix pad) and orders bytewise among inverted Starts.
+	// a VALUE cut could turn a point seek into a scan. In the planner's stored
+	// space a mark says only that the endpoint is exact as it stands (no
+	// key-suffix pad), and a $regex prefix's endpoints carry it too: what cuts
+	// through values is read off the value-space bounds.
 	startEdge, endEdge bool
 	// startPad/endPad record the planner's key-suffix pads (enc(v)‖0xFF) so
 	// Explain renders the logical bound rather than the padded key.

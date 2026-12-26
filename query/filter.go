@@ -1362,9 +1362,9 @@ func ContainsElemMatch(f Filter) bool {
 //     null key, and Ok rejects both;
 //   - $regex beyond a whole anchored literal: the prefix range admits every
 //     continuation, the pattern only some (^abc$, ^ab.*c, ^a\w). A whole
-//     literal is exact ascending only: the reverse transform pads a
-//     prefix-derived bound past the group's neighbours (see
-//     qplanner.transformReverseBounds);
+//     literal is exact, and stays so on a field stored inverted
+//     (qplanner.transformReverseBounds), where the residual is kept all the
+//     same;
 //   - $not, $nor, $exists, $size: no bounds at all against a selective Ok.
 //
 // A Key holding any of them anywhere in f must keep its residual filter.
