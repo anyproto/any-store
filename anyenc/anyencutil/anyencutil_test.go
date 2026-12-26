@@ -2,6 +2,7 @@ package anyencutil
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,6 +41,26 @@ func TestEqual(t *testing.T) {
 		for _, v := range equalList {
 			assert.False(t, Equal(anyenc.MustParseJson(v[0]), anyenc.MustParseJson(v[1])), v[0], v[1])
 		}
+	})
+	t.Run("nan", func(t *testing.T) {
+		arena := &anyenc.Arena{}
+		nan := func() *anyenc.Value { return arena.NewNumberFloat64(math.NaN()) }
+
+		assert.True(t, Equal(nan(), nan()))
+		assert.False(t, Equal(nan(), arena.NewNumberFloat64(0)))
+		assert.False(t, Equal(arena.NewNumberFloat64(1), nan()))
+
+		arr1 := arena.NewArray()
+		arr1.SetArrayItem(0, nan())
+		arr2 := arena.NewArray()
+		arr2.SetArrayItem(0, nan())
+		assert.True(t, Equal(arr1, arr2))
+
+		obj1 := arena.NewObject()
+		obj1.Set("n", nan())
+		obj2 := arena.NewObject()
+		obj2.Set("n", nan())
+		assert.True(t, Equal(obj1, obj2))
 	})
 	t.Run("bytes type", func(t *testing.T) {
 		arena := &anyenc.Arena{}
