@@ -690,7 +690,7 @@ cache and max-readers limiter are additions for the many-open-databases scenario
 
 SQLite uses a trunk/leaf freelist format (btree.c):
 - Trunk page: `[4B next_trunk] [4B leaf_count] [4B leaf_pgno * N]`
-- Max leaves per trunk: fills to `usableSize/4 - 8` (`freePage2`, btree.c:6913), reserving 6 slots for pre-3.6.0 backward compat; the *corruption ceiling* is `usableSize/4 - 2`
+- Max leaves per trunk: fills to `usableSize/4 - 8` (`freePage2`, btree.c:6895), reserving 6 slots for pre-3.6.0 backward compat; the *corruption ceiling* is `usableSize/4 - 2`
 - Pages freed via `freePage2()` which handles auto-vacuum pointer-map updates
 - `btreeSetHasContent()` / `btreeGetHasContent()` with `BtShared.pHasContent` bitvec
 - `PGHDR_DONT_WRITE` flag on freed leaf pages
@@ -699,13 +699,13 @@ SQLite uses a trunk/leaf freelist format (btree.c):
 
 The Go implementation uses the same trunk/leaf format (pager.go):
 - Same layout: `[4B next_trunk] [4B leaf_count] [4B leaf_pgno * N]`
-- Fills trunks to `(usableSize - 8) / 4` == `usableSize/4 - 2` (SQLite's corruption ceiling), **not** SQLite's conservative `usableSize/4 - 8` — see Drift
+- Fills trunks to `usableSize/4 - 8` (`freelistFillLeaves`) and takes more than `usableSize/4 - 2` leaves for corruption (`freelistMaxLeaves`), as SQLite does
 - `hasContent` map (replacing SQLite's bitvec) for savepoint-safe freelist reuse
 - No `PGHDR_DONT_WRITE` equivalent: in WAL mode the flag has no effect (only the rollback-journal writer reads it; frames are written at spill and commit)
 - Bounds validation on trunk/leaf page numbers
 
 <a id="old-drift-freelist-trunk-fill-corruption-ceiling"></a>
-**Severity:** medium (trunk fills to usableSize/4-2 (corruption ceiling) not SQLite's conservative -8; pre-3.6.0 readers flag it corrupt)
+**Severity:** none  -  **Status:** RESOLVED 2026-12-26: `freePage` starts a new trunk page at `usableSize/4 - 8` leaves, as `freePage2` does (`btree.c:6895`); up to v2.7.0 it filled one to `usableSize/4 - 2`, the most a trunk page may hold (`btree.c:6891`). Files written by those versions keep such trunks. They are read, checked and allocated from as before, and a free appends to one again once it is below the new limit, as in SQLite. Tests: `freelist_test.go` (`TestFreelist_TrunkFilledByOlderVersion`, `TestFreelistTrunkOverflow`).
 ### Drift
 
 | Aspect | SQLite | Go |
@@ -715,14 +715,11 @@ The Go implementation uses the same trunk/leaf format (pager.go):
 | dontWrite flag | Page header flag (`PGHDR_DONT_WRITE`), no I/O effect in WAL mode | None |
 | Auto-vacuum integration | Pointer-map page updates during free/alloc | Not applicable |
 | Leaf-first allocation | Prefers leaf pages from most-recent trunk | Same behavior |
-| Trunk fill bound | Fills to `usableSize/4 - 8` (6 slots reserved for pre-3.6.0 compat) | Fills to `usableSize/4 - 2` (the corruption ceiling) — 6 more leaves/trunk; format drift vs SQLite <3.6.0 only (3.6.0+ accepts it) |
+| Trunk fill bound | Fills to `usableSize/4 - 8` (6 slots reserved for pre-3.6.0 compat) | Same |
 
-**Classification: Intentional (format) / Divergent (trunk fill)** -- The format is identical
-and implementation details differ harmlessly (map vs bitvec). One behavioral drift: any-store
-packs freelist trunks to the corruption ceiling (`usableSize/4 - 2`) rather than SQLite's
-conservative `usableSize/4 - 8`, so trunks it writes carry up to 6 more leaves than SQLite
-would — readable by SQLite 3.6.0+ but flagged corrupt by pre-3.6.0. The auto-vacuum
-pointer-map integration is absent because auto-vacuum is not implemented.
+**Classification: Intentional** -- The format is identical and implementation details differ
+harmlessly (map vs bitvec). The auto-vacuum pointer-map integration is absent because
+auto-vacuum is not implemented.
 
 ---
 
@@ -2001,7 +1998,8 @@ and triggers a full rebuild when it exceeds 60 bytes.
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>
 **Freelist Formula Respects Reserved Space** -- Resolved (stale drift note)
 
-**Severity:** low
+**Severity:** none  -  **Status:** RESOLVED 2026-12-26: the fill bound is SQLite's `usableSize/4 - 8` now, see
+[the entry in section 10](#old-drift-freelist-trunk-fill-corruption-ceiling). What follows describes the code before that.
 
 `freelistMaxLeaves()` uses `(p.usableSize() - 8) / 4` where `usableSize`
 is `pageSize - ReservedSpace`. Correct regardless of ReservedSpace

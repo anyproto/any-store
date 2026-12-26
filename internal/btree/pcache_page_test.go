@@ -2765,8 +2765,8 @@ func TestIntegrityCheck_TooManyErrors_CheckListLoop(t *testing.T) {
 	// Cover integrity.go line 93: tooManyErrors at top of checkList for-loop.
 	// Need: 2+ freelist trunk pages, errors on first trunk that reach maxErrors,
 	// then line 93 triggers on the second trunk iteration.
-	// With pageSize=512, freelistMaxLeaves = (512-8)/4 = 126.
-	// So we need > 126 free pages to get 2 trunks.
+	// With pageSize=512 a trunk is filled to 512/4-8 = 120 leaves, so more than
+	// 121 free pages take 2 trunks.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	opts := DefaultOptions()
@@ -2793,7 +2793,7 @@ func TestIntegrityCheck_TooManyErrors_CheckListLoop(t *testing.T) {
 	totalFree := db.pager.header.TotalFreelistPgs
 	trunkPgno := db.pager.header.FirstFreelistPg
 	t.Logf("totalFree=%d, trunkPgno=%d", totalFree, trunkPgno)
-	require.True(t, totalFree > 126, "need multiple freelist trunks")
+	require.True(t, totalFree > 121, "need multiple freelist trunks")
 	db.Close()
 
 	// Modify file: corrupt leaf entries on the first trunk page

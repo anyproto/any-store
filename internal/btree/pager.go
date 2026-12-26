@@ -2657,7 +2657,7 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 //	  Offset 4:  4 bytes - number of leaf page numbers on this trunk
 //	  Offset 8+: 4 bytes each - leaf page numbers
 //
-// Max leaves per trunk = (pageSize - 8) / 4
+// A trunk page has room for usable/4-2 leaves; a free stops at usable/4-8.
 
 // usableSize returns the usable page size (total page size minus reserved space).
 // This must be used for all cell/content calculations. The full pageSize is only
@@ -2706,17 +2706,22 @@ func (p *pager) checkRefreshedHeader(h *dbHeader) error {
 	return nil
 }
 
-// freelistMaxLeaves returns the max number of leaf entries per trunk page.
-// DRIFT: trunk fills to usableSize/4-2 (corruption ceiling) not SQLite's conservative -8; pre-3.6.0 See docs/btree/NOTES.md#old-drift-freelist-trunk-fill-corruption-ceiling
-// DRIFT: freelist trunk fills to usableSize/4-2 (corruption ceiling), not SQLite's usableSize/4-8 See docs/btree/NOTES.md#old-drift-freelist-trunk-fill-bound-corruption-ceiling
+// freelistMaxLeaves is the number of leaf entries a trunk page has room for. A
+// larger count is corruption (btree.c:6606, 6891, 10731).
 func (p *pager) freelistMaxLeaves() int {
-	return (p.usableSize() - 8) / 4
+	return p.usableSize()/4 - 2
+}
+
+// freelistFillLeaves is the number of leaves at which freePage starts a new
+// trunk: like SQLite it leaves the last six entries of a trunk unused
+// (freePage2, btree.c:6895). Files of releases up to v2.7.0 have fuller trunks.
+func (p *pager) freelistFillLeaves() int {
+	return p.usableSize()/4 - 8
 }
 
 // freePage adds a page to the freelist.
 // DRIFT: freePage2 trunk decision uses offset 32 not nFree; freed-leaf isInit not cleared See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: secure_delete page-zeroing on free unsupported and undocumented See docs/btree/NOTES.md#drift-74-secure-delete-page-zeroing-on-free-unsupported
-// DRIFT: freelist trunk fills to usableSize/4-2 (corruption ceiling), not SQLite's usableSize/4-8 See docs/btree/NOTES.md#old-drift-freelist-trunk-fill-bound-corruption-ceiling
 func (p *pager) freePage(pgno uint32) error {
 	if pagerState(p.state.Load()) != pagerWriter {
 		return p.writeStateErr()
@@ -2742,15 +2747,14 @@ func (p *pager) freePage(pgno uint32) error {
 			return err
 		}
 		leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
-		maxLeaves := p.freelistMaxLeaves()
 
 		// Validate leaf count (fix 5.1).
-		if leafCount < 0 || leafCount > maxLeaves {
+		if leafCount < 0 || leafCount > p.freelistMaxLeaves() {
 			p.releasePage(trunkPg)
 			return ErrCorrupt
 		}
 
-		if leafCount < maxLeaves {
+		if leafCount < p.freelistFillLeaves() {
 			// Trunk has room — append as leaf entry
 			binary.BigEndian.PutUint32(trunkPg.data[8+leafCount*4:], pgno)
 			binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount+1))

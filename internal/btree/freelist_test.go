@@ -1,7 +1,10 @@
 package btree
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,10 +49,11 @@ func TestFreelistAllocFree(t *testing.T) {
 
 func TestFreelistTrunkOverflow(t *testing.T) {
 	p := tempPager(t)
-	maxLeaves := p.freelistMaxLeaves() // 1022 for 4KB pages
+	fill := p.freelistFillLeaves()
+	require.Equal(t, 1016, fill) // SQLite's usable/4-8
 
 	// Allocate enough pages to fill one trunk and overflow
-	total := maxLeaves + 5
+	total := fill + 5
 	pages := make([]uint32, total)
 	for i := range pages {
 		pg, err := p.allocatePage()
@@ -65,9 +69,9 @@ func TestFreelistTrunkOverflow(t *testing.T) {
 
 	assert.Equal(t, uint32(total), p.header.TotalFreelistPgs)
 
-	// Verify we have at least 2 trunk pages (first trunk filled, second created)
-	// The first trunk can hold maxLeaves leaves, so with total > maxLeaves,
-	// we need 2 trunk pages.
+	// The first page freed is a trunk, the next fill pages are its leaves, and
+	// the one after them starts the second trunk with the 3 pages left.
+	require.Equal(t, []trunkInfo{{pages[fill+1], 3}, {pages[0], fill}}, freelistTrunks(t, p))
 
 	// Reallocate all - should reuse
 	dbSizeBefore := p.dbSize.Load()
@@ -78,6 +82,141 @@ func TestFreelistTrunkOverflow(t *testing.T) {
 	}
 	assert.Equal(t, dbSizeBefore, p.dbSize.Load())
 	assert.Equal(t, uint32(0), p.header.TotalFreelistPgs)
+}
+
+type trunkInfo struct {
+	pgno   uint32
+	leaves int
+}
+
+// freelistTrunks lists the trunk pages of the freelist in order.
+func freelistTrunks(t testing.TB, p *pager) []trunkInfo {
+	var out []trunkInfo
+	for pgno := p.header.FirstFreelistPg; pgno != 0; {
+		pg, err := p.getPage(pgno)
+		require.NoError(t, err)
+		out = append(out, trunkInfo{pgno, int(binary.BigEndian.Uint32(pg.data[4:]))})
+		pgno = binary.BigEndian.Uint32(pg.data)
+		p.releasePage(pg)
+	}
+	return out
+}
+
+// Releases up to v2.7.0 filled a trunk page to usable/4-2 leaves. Such a trunk
+// is read and allocated from, and a free appends to it once it is below
+// usable/4-8 again.
+func TestFreelist_TrunkFilledByOlderVersion(t *testing.T) {
+	for _, ps := range []uint32{512, 4096} {
+		for over := -1; over <= 7; over++ {
+			t.Run(fmt.Sprintf("%d/%+d", ps, over), func(t *testing.T) {
+				db := tempDBWithPageSize(t, ps)
+				p := db.pager
+				fill, room := int(ps)/4-8, int(ps)/4-2
+				leaves := fill + over
+				tx, err := db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				pages := make([]uint32, leaves+2)
+				for i := range pages {
+					pg, err := p.allocatePage()
+					require.NoError(t, err)
+					pages[i] = pg.pgno
+					p.releasePage(pg)
+				}
+				trunk, extra := pages[0], pages[leaves+1]
+				require.NoError(t, p.freePage(trunk))
+				pg, err := p.getWritablePage(trunk)
+				require.NoError(t, err)
+				binary.BigEndian.PutUint32(pg.data[4:], uint32(leaves))
+				for i, l := range pages[1 : 1+min(leaves, room)] {
+					binary.BigEndian.PutUint32(pg.data[8+4*i:], l)
+				}
+				p.releasePage(pg)
+				p.header.TotalFreelistPgs += uint32(leaves)
+
+				if leaves > room {
+					require.ErrorIs(t, p.freePage(extra), ErrCorrupt)
+					_, err := p.allocatePage()
+					require.ErrorIs(t, err, ErrCorrupt)
+					return
+				}
+				// The free next to the full trunk.
+				require.NoError(t, p.freePage(extra))
+				want := []trunkInfo{{extra, 0}, {trunk, leaves}}
+				if over < 0 {
+					want = []trunkInfo{{trunk, leaves + 1}}
+				}
+				require.Equal(t, want, freelistTrunks(t, p))
+				require.NoError(t, tx.Commit())
+				require.NoError(t, db.IntegrityCheck())
+
+				// Allocate until the old trunk has room, then free into it.
+				tx, err = db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				size := p.dbSize.Load()
+				var got []uint32
+				for ts := freelistTrunks(t, p); len(ts) > 1 || ts[0].leaves >= fill; ts = freelistTrunks(t, p) {
+					pg, err := p.allocatePage()
+					require.NoError(t, err)
+					got = append(got, pg.pgno)
+					p.releasePage(pg)
+				}
+				require.Equal(t, []trunkInfo{{trunk, fill - 1}}, freelistTrunks(t, p))
+				require.Equal(t, size, p.dbSize.Load())
+				for i, pgno := range got {
+					require.NoError(t, p.freePage(pgno))
+					if i == 0 {
+						require.Equal(t, []trunkInfo{{trunk, fill}}, freelistTrunks(t, p))
+					}
+				}
+				require.NoError(t, tx.Commit())
+				require.NoError(t, db.IntegrityCheck())
+				require.Equal(t, uint32(leaves+2), p.header.TotalFreelistPgs)
+			})
+		}
+	}
+}
+
+// The limits of a trunk page count the usable bytes: in a file with reserved
+// bytes the leaf entries keep clear of them.
+func TestFreelist_TrunkWithReservedBytes(t *testing.T) {
+	// given
+	codec, err := NewAESCodec(bytes.Repeat([]byte{1}, KeyLen))
+	require.NoError(t, err)
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, Codec: codec})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	p := db.pager
+	require.Less(t, p.usableSize(), 512)
+	fill := p.usableSize()/4 - 8
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	pages := make([]uint32, fill+3)
+	for i := range pages {
+		pg, err := p.allocatePage()
+		require.NoError(t, err)
+		pages[i] = pg.pgno
+		p.releasePage(pg)
+	}
+	// when
+	for _, pgno := range pages {
+		require.NoError(t, p.freePage(pgno))
+	}
+	// then: a full trunk, and the last two pages freed are a new one
+	require.Equal(t, []trunkInfo{{pages[fill+1], 1}, {pages[0], fill}}, freelistTrunks(t, p))
+
+	// when: the full trunk comes first and counts one leaf more than it has room for
+	pg, err := p.getWritablePage(pages[0])
+	require.NoError(t, err)
+	binary.BigEndian.PutUint32(pg.data[4:], uint32(p.usableSize()/4-1))
+	p.releasePage(pg)
+	p.header.FirstFreelistPg = pages[0]
+	// then
+	_, err = p.allocatePage()
+	require.ErrorIs(t, err, ErrCorrupt)
+	require.ErrorIs(t, p.freePage(pages[fill+1]), ErrCorrupt)
 }
 
 func TestFreelistPersistence(t *testing.T) {

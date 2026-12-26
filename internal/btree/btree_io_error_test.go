@@ -424,7 +424,7 @@ func TestIO_AllocateFromFreelist_NextTrunkCorrupt(t *testing.T) {
 	db, err := testOpen(t, path, Options{PageSize: 512})
 	require.NoError(t, err)
 
-	// With 512 page size, freelist trunk holds (512-8)/4 = 126 leaves.
+	// With 512 page size a freelist trunk is filled to 512/4-8 = 120 leaves.
 	// Insert and delete enough to get multiple trunk pages.
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)
