@@ -612,6 +612,22 @@ func (p *page) getCellOffsetSafe(i int) (uint16, error) {
 	return binary.BigEndian.Uint16(p.data[base : base+2]), nil
 }
 
+// childAt returns the child pointer of slot i of an interior page; the slot
+// after the last cell is the right child.
+func (p *page) childAt(i int) (uint32, error) {
+	if i == int(p.header.cellCount) {
+		return p.header.rightChild, nil
+	}
+	off, err := p.getCellOffsetSafe(i)
+	if err != nil {
+		return 0, err
+	}
+	if int(off)+4 > len(p.data) {
+		return 0, ErrCorrupt
+	}
+	return binary.BigEndian.Uint32(p.data[off:]), nil
+}
+
 // contentAreaOffset returns the resolved cell content area offset, validating
 // it against the usable page size. Matches SQLite's allocateSpace() validation
 // (btree.c lines 1843-1853): if cellContentOff is 0 and usableSize is 65536,

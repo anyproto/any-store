@@ -5208,17 +5208,56 @@ func (c *Cursor) CountUntil(endKey []byte, endInclusive bool) (int, error) {
 	return count, nil
 }
 
+// childCells returns the number of cells of the page a child pointer leads to.
+func (c *Cursor) childCells(pgno uint32) (int, error) {
+	pg, err := c.bt.descendChild(pgno)
+	if err != nil {
+		return 0, err
+	}
+	defer c.bt.pager.releasePage(pg)
+	return int(pg.header.cellCount), nil
+}
+
+// lastLeavesRank returns the rank (0..1) of a key among the entries under the
+// parent of the tree's last two leaves, which has n cells. The key is in the leaf
+// at slot, after the share within of its entries. The last two leaves hold cnt
+// entries and weigh as much as they hold, against the fuller of the two; the
+// leaves before them weigh one each.
+func lastLeavesRank(slot, n int, within float64, cnt [2]int) float64 {
+	full := float64(max(cnt[0], cnt[1]))
+	w0, w1 := float64(cnt[0])/full, float64(cnt[1])/full
+	before := float64(n - 1)
+	pos := float64(slot) + within
+	switch slot {
+	case n - 1:
+		pos = before + within*w0
+	case n:
+		pos = before + w0 + within*w1
+	}
+	return pos / (before + w0 + w1)
+}
+
 // keyRank returns the approximate fraction (0..1) of the tree's entries that sort
-// strictly before key, via SQLite-style B-tree page interpolation. At each
-// interior node it takes the descended child index over the child count, weighted
+// strictly before key, interpolated from the pages on the way to it. It is
+// any-store's own: SQLite estimates a range from ANALYZE data or by constants. At
+// each interior node it takes the descended child index over the child count, weighted
 // by the product of the ancestors' inverse fanouts; the leaf contributes its
 // in-page position. This assumes uniform fanout (each child subtree holds roughly
-// the same number of entries) — exact subtree counts are not stored. Because a
-// self-balancing B-tree devotes pages in proportion to data density, the estimate
-// tracks skew far better than a value-domain min/max interpolation would, and is
-// more than accurate enough for the planner's "is this range selective enough to
-// beat a full scan" decision. It reads one page per level (tree depth ≈ 3–5),
-// exactly the pages a Seek touches, and holds no page across the call.
+// the same number of entries) — exact subtree counts are not stored.
+//
+// The last two leaves of the tree are weighed by their cell counts instead:
+// appends fill a leaf before they start the next one (balance_quick), so the
+// last leaf can hold a single entry, and the newest entries are what a range
+// often asks for. Every key under the parent of these two gets the same weights,
+// so that the ranks keep the order of the keys.
+//
+// Because a self-balancing B-tree devotes pages in proportion to data density,
+// the estimate tracks skew far better than a value-domain min/max interpolation
+// would, and is more than accurate enough for the planner's "is this range
+// selective enough to beat a full scan" decision. It reads one page per level
+// (tree depth ≈ 3–5), exactly the pages a Seek touches, and up to two leaves
+// more under the last parent of leaves, which in a tree of two levels is the
+// root, so every key pays for them there; it holds no page across the call.
 func (c *Cursor) keyRank(key []byte) (float64, error) {
 	if c.state == cursorFault {
 		return 0, c.faultErr
@@ -5229,6 +5268,12 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 	}
 	var r, weight float64 = 0, 1
 	depth := 0
+	// The page above the one reached: r and weight at it, the slot descended
+	// through, and on the right edge of the tree its cells and last two children.
+	var up, upWeight float64
+	var nUp, slot int
+	var tail [2]uint32
+	edge := true // on the way down the right edge of the tree
 	for pg.header.isInterior() {
 		if depth >= btCursorMaxDepth {
 			c.bt.pager.releasePage(pg)
@@ -5243,6 +5288,15 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 		}
 		// fanout = n separators + the right child = n+1 children. cellIdx is the
 		// number of children entirely to the left of the descended child.
+		up, upWeight, nUp, slot = r, weight, 0, cellIdx
+		if edge && n > 0 {
+			nUp, tail[1] = n, pg.header.rightChild
+			if tail[0], serr = pg.childAt(n - 1); serr != nil {
+				c.bt.pager.releasePage(pg)
+				return 0, serr
+			}
+		}
+		edge = edge && cellIdx == n
 		fanout := float64(n + 1)
 		r += weight * float64(cellIdx) / fanout
 		weight /= fanout
@@ -5253,12 +5307,29 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 	}
 	n := int(pg.header.cellCount)
 	idx, _, serr := c.bt.searchLeaf(pg, key)
+	leafPgno := pg.pgno
 	c.bt.pager.releasePage(pg)
 	if serr != nil {
 		return 0, serr
 	}
+	var cnt [2]int // the cells of the last two leaves, under their parent
+	if nUp > 0 {
+		for i, pgno := range tail {
+			if pgno == leafPgno {
+				cnt[i] = n
+			} else if cnt[i], err = c.childCells(pgno); err != nil {
+				return 0, err
+			}
+		}
+	}
+	within := 0.0
 	if n > 0 {
-		r += weight * float64(idx) / float64(n)
+		within = float64(idx) / float64(n)
+	}
+	if cnt[0]+cnt[1] > 0 {
+		r = up + upWeight*lastLeavesRank(slot, nUp, within, cnt)
+	} else {
+		r += weight * within
 	}
 	if r < 0 {
 		r = 0

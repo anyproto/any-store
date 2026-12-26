@@ -2071,6 +2071,36 @@ func TestIndex_Planner_FullScanLimit_EarlyTerminationCost(t *testing.T) {
 	assert.Len(t, docs, 5)
 }
 
+// An index filled in ascending order ends in a leaf that holds one entry just
+// after the leaf before it filled up. A range over the newest few entries is
+// still a few rows then, not a share of a full leaf, and is read by its index.
+// Under the root of a tree no leaf starts with one entry yet, and the index here
+// has two levels: the plan has to stay the same once one does.
+func TestIndex_Planner_NewestOfAscendingIndex(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "test")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"ts"}}))
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"type"}}))
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"name"}}))
+
+	for n := range 1500 {
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(fmt.Sprintf(
+			`{"id":%d,"ts":%d,"type":"t%d","name":"n%04d"}`, n, n, n%50, n*7919%10000))))
+		if n < 500 {
+			continue
+		}
+		for _, q := range []anystore.Query{
+			coll.Find(fmt.Sprintf(`{"ts":{"$gt":%d},"type":"t%d"}`, n-3, n%50)),
+			coll.Find(fmt.Sprintf(`{"ts":{"$gt":%d}}`, n-3)).Sort("name").Limit(1),
+		} {
+			explain, err := q.Explain(ctx)
+			require.NoError(t, err)
+			require.Contains(t, explain.Sql, "(ts)", "%d documents\n%s", n+1, explain.Plan)
+		}
+	}
+}
+
 // setupBenchRangeDesc creates a collection with n docs carrying unique string
 // pks ("docNNNNNNNN"), the shape of the descending-range over-scan report:
 // with the End bound dropped, Find(id>lo AND id<hi).Sort("-id").Limit(k)
