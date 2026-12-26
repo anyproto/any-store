@@ -260,8 +260,8 @@ func TestDelCurCov_DeleteInteriorDescentGetPageError(t *testing.T) {
 // tryMergeLeaf coverage (L2137-2276)
 // =============================================================================
 
-// TestDelCurCov_TryMergeLeafDirectExercise exercises tryMergeLeaf including
-// the left-merge path by targeting the rightChild leaf.
+// TestDelCurCov_TryMergeLeafDirectExercise empties the last leaf, a right
+// child, so that it is balanced with the leaves to its left.
 func TestDelCurCov_TryMergeLeafDirectExercise(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
@@ -277,36 +277,13 @@ func TestDelCurCov_TryMergeLeafDirectExercise(t *testing.T) {
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	for i := 65; i <= 80; i++ {
+	for i := 50; i <= 79; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
 		_ = tx2.Delete(ns, key)
 	}
 	require.NoError(t, tx2.Commit())
 
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: nCell, nCell: nCell})
-		rc := pg.header.rightChild
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(rc)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 }
 

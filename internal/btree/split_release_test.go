@@ -103,12 +103,11 @@ func splitFaultCases(t *testing.T, faults []splitFault, run func(t *testing.T, b
 	}
 }
 
-// rootLeafFaultCases runs run on a full leaf root pinned for writing, failing
-// the rebuild of one page at a time: the root itself, the child balance_deeper
-// allocates, or the page balance_nonroot allocates after it. Every page the
-// operation allocated must end unpinned and the root must keep only the
-// caller's pin.
-func rootLeafFaultCases(t *testing.T, run func(bt *btree, pg *page) error) {
+// rootLeafFaultCases runs run on a full leaf root, failing the rebuild of one
+// page at a time: the root itself, the child balance_deeper allocates, or the
+// page balance_nonroot allocates after it. Every page, the root included, must
+// end unpinned.
+func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
 	for _, tc := range []struct {
 		name string
 		// failed is the page whose rebuild fails, as an offset from the first
@@ -126,8 +125,8 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree, pg *page) error) {
 			bt := initLeafBtree(t, p)
 			pg, err := p.getWritablePage(bt.rootPage)
 			require.NoError(t, err)
-			defer p.releasePage(pg)
 			require.NoError(t, bt.rebuildLeafPage(pg, leafCellsFor(30, 100)))
+			p.releasePage(pg)
 			firstNew := nextAllocPgno(t, p)
 			switch {
 			case tc.failed == -1:
@@ -137,7 +136,7 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree, pg *page) error) {
 			}
 
 			// when
-			err = run(bt, pg)
+			err = run(bt)
 
 			// then
 			if tc.failed == -2 {
@@ -148,23 +147,23 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree, pg *page) error) {
 			for pgno := firstNew; pgno <= p.dbSize.Load(); pgno++ {
 				requireUnpinned(t, p, pgno)
 			}
-			assert.Equal(t, 1, pg.pinCount, "the root keeps the caller's pin")
+			requireUnpinned(t, p, bt.rootPage)
 		})
 	}
 }
 
 func TestUpdateLeafCell_ReleasesPagesOnRebuildError(t *testing.T) {
-	rootLeafFaultCases(t, func(bt *btree, pg *page) error {
+	rootLeafFaultCases(t, func(bt *btree) error {
 		// A value nine times the old one cannot be written in place and
 		// pushes the page over its size: the old cell is dropped and the new
 		// one is balanced in.
-		return bt.updateLeafCell(pg, 15, []byte("key-000015"), bytes.Repeat([]byte{'w'}, 900), nil)
+		return bt.Put([]byte("key-000015"), bytes.Repeat([]byte{'w'}, 900))
 	})
 }
 
 func TestSplitRootLeafAndInsert_ReleasesPagesOnRebuildError(t *testing.T) {
-	rootLeafFaultCases(t, func(bt *btree, pg *page) error {
-		return bt.splitRootLeafAndInsert(pg, 16, []byte("key-000015x"), bytes.Repeat([]byte{'w'}, 900))
+	rootLeafFaultCases(t, func(bt *btree) error {
+		return bt.Put([]byte("key-000015x"), bytes.Repeat([]byte{'w'}, 900))
 	})
 }
 

@@ -132,10 +132,7 @@ func TestIntSplit_NonPathSplitLeafAndInsert(t *testing.T) {
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "k-%06d", i)
 		v := fmt.Appendf(nil, "v-%06d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify all keys
@@ -176,10 +173,7 @@ func TestIntSplit_NonPathRandomOrderSplits(t *testing.T) {
 	for _, idx := range keys {
 		k := fmt.Appendf(nil, "r-%06d", idx)
 		v := fmt.Appendf(nil, "v-%06d", idx)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -252,10 +246,7 @@ func TestIntSplit_NonPathOverflowKeyInteriorSplit(t *testing.T) {
 			k[j] = byte('a' + (i % 26))
 		}
 		v := []byte("v")
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -334,10 +325,7 @@ func TestIntSplit_NonPathMultiLevelTraversal(t *testing.T) {
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "m-%06d", i)
 		v := fmt.Appendf(nil, "v-%04d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -363,10 +351,7 @@ func TestIntSplit_UpdateLeafCellNilPathSplit(t *testing.T) {
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "u-%06d", i)
 		v := []byte("s") // small value
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Now update some keys with much larger values to trigger overflow splits
@@ -375,10 +360,7 @@ func TestIntSplit_UpdateLeafCellNilPathSplit(t *testing.T) {
 		k := fmt.Appendf(nil, "u-%06d", i)
 		v := make([]byte, 200) // large value — will cause page overflow
 		copy(v, fmt.Appendf(nil, "bigval-%04d", i))
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -455,10 +437,7 @@ func TestIntSplit_MixedInsertUpdateSplits(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "x-%06d", i)
 		v := []byte("val")
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Phase 2: update a subset with larger values to cause splits through
@@ -467,10 +446,7 @@ func TestIntSplit_MixedInsertUpdateSplits(t *testing.T) {
 		k := fmt.Appendf(nil, "x-%06d", i)
 		v := make([]byte, 300) // big enough to overflow the leaf
 		copy(v, fmt.Appendf(nil, "big-%04d", i))
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Phase 3: insert more keys in random order
@@ -484,10 +460,7 @@ func TestIntSplit_MixedInsertUpdateSplits(t *testing.T) {
 	for _, idx := range more {
 		k := fmt.Appendf(nil, "x-%06d", idx)
 		v := fmt.Appendf(nil, "v-%04d", idx)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()

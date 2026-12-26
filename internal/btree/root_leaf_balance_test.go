@@ -262,6 +262,7 @@ func TestUpdateLeafCell_GrowOnNonRootLeafBalances(t *testing.T) {
 	require.Greater(t, db.pager.balanceNonrootDispatchCount.Load(), before, "no update overflowed its leaf")
 	rtx, err := db.BeginRead()
 	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
 	for i := 1; i <= n; i++ {
 		got, err := rtx.Get(ns, binary.BigEndian.AppendUint32(nil, uint32(i)))
 		require.NoError(t, err, "key %d", i)
@@ -271,7 +272,6 @@ func TestUpdateLeafCell_GrowOnNonRootLeafBalances(t *testing.T) {
 		}
 		require.Equal(t, want, got, "key %d", i)
 	}
-	require.NoError(t, rtx.Rollback())
 	require.NoError(t, db.IntegrityCheck())
 }
 
@@ -359,10 +359,10 @@ func TestRootLeafPaths_RebuildFailureRollsBack(t *testing.T) {
 			require.NoError(t, db.IntegrityCheck())
 			rtx, err := db.BeginRead()
 			require.NoError(t, err)
+			defer func() { _ = rtx.Rollback() }()
 			got, err := rtx.Get(ns, key)
 			require.NoError(t, err)
 			assert.Equal(t, value, got)
-			require.NoError(t, rtx.Rollback())
 		})
 	}
 }
@@ -477,11 +477,23 @@ func TestBalanceNonroot_PoolFailureReleasesAllSiblings(t *testing.T) {
 		first.data[off+i] = 0xff
 	}
 	p.releasePage(first)
-	bt := &btree{pager: p, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
-
-	// when: the middle leaf is balanced with its neighbours
-	err = bt.balanceNonroot(root, 1, true, nil, injectedCell{})
 	p.releasePage(root)
+	middle, err := p.getPage(children[1])
+	require.NoError(t, err)
+	var keys [][]byte
+	for i := range int(middle.header.cellCount) {
+		cell, _, err := parseLeafCellWithSize(middle.data, int(middle.getCellOffset(i)), p.leafLimits())
+		require.NoError(t, err)
+		keys = append(keys, bytes.Clone(cell.key))
+	}
+	p.releasePage(middle)
+
+	// when: deletes leave the middle leaf under a third full
+	for _, k := range keys {
+		if err = tx.Delete(ns, k); err != nil {
+			break
+		}
+	}
 
 	// then
 	require.ErrorIs(t, err, ErrCorrupt)

@@ -146,12 +146,7 @@ func TestInsertIntoPageAndInterior(t *testing.T) {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-
-		ierr := bt.Put(k, v)
-		require.NoError(t, ierr)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	for i := 0; i < 200; i++ {
@@ -237,44 +232,17 @@ func TestTryMergeLeaf(t *testing.T) {
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	for i := 2; i <= 48; i += 2 {
+	for i := 2; i <= 48; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
 		require.NoError(t, tx2.Delete(ns, key))
 	}
 	require.NoError(t, tx2.Commit())
 
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	searchKey := binary.BigEndian.AppendUint32(nil, uint32(3))
-
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, _ := bt.searchInterior(pg, searchKey)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 
 	remaining := countKeys(t, db, "t1")
-	assert.Equal(t, 26, remaining)
+	assert.Equal(t, 3, remaining)
 }
 
 func TestTryMergeLeafEmptyPath(t *testing.T) {
@@ -301,10 +269,9 @@ func TestTryMergeLeafEmptyPath(t *testing.T) {
 }
 
 func TestTryMergeLeafNoFit(t *testing.T) {
-	// Regression test for tryMergeLeaf-overflow-double-ref bug (BUGS.md).
-	// With 512-byte pages and 100-byte values, cells require overflow pages.
-	// Calling tryMergeLeaf on two leaves whose combined content exceeds one
-	// page must return nil (no merge) WITHOUT freeing overflow chains.
+	// The first leaf underflows beside full ones, so its balance cannot merge
+	// them all. In the format 5 leaf rule these cells own overflow chains, and
+	// none of them may be freed.
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -316,45 +283,18 @@ func TestTryMergeLeafNoFit(t *testing.T) {
 	// Insert 60 rows with 100-byte values to force overflow pages.
 	putN(t, db, "t1", 60, 100)
 
-	// Delete key 1 to leave a partially-empty leaf.
 	tx2, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	key1 := binary.BigEndian.AppendUint32(nil, 1)
-	require.NoError(t, tx2.Delete(ns, key1))
+	for i := range 8 {
+		require.NoError(t, tx2.Delete(ns, binary.BigEndian.AppendUint32(nil, uint32(1+i))))
+	}
 	require.NoError(t, tx2.Commit())
 
-	// Find the leaf containing key 2 and call tryMergeLeaf.
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns, err = db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	searchKey := binary.BigEndian.AppendUint32(nil, 2)
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, _ := bt.searchInterior(pg, searchKey)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	// tryMergeLeaf should return nil (doesn't fit) with no side effects.
-	err = bt.tryMergeLeaf(leafPgno, path)
-	assert.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
-	assert.Equal(t, 59, countKeys(t, db, "t1"))
+	assert.Equal(t, 52, countKeys(t, db, "t1"))
 }
 
 func TestTryMergeLeafRightChild(t *testing.T) {
@@ -378,32 +318,7 @@ func TestTryMergeLeafRightChild(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	searchKey := binary.BigEndian.AppendUint32(nil, uint32(29))
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, _ := bt.searchInterior(pg, searchKey)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	assert.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 }
 
@@ -1689,11 +1604,8 @@ func TestInsertIntoPageOldPathManyKeys(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "k-%05d", i)
 		v := fmt.Appendf(nil, "v-%05d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		ierr := bt.Put(k, v)
 		require.NoError(t, ierr)
-		p.releasePage(pg)
 	}
 
 	// Verify all keys present
@@ -1726,20 +1638,14 @@ func TestInsertIntoPageOldPathUpdate(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Update existing keys (triggers the "found" branch in insertIntoLeaf)
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "new-%04d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify updated values
@@ -3440,12 +3346,9 @@ func TestInsertIntoLeafDefragOldPath(t *testing.T) {
 
 	// Fill the page with entries
 	for i := 0; i < 30; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Delete some to create fragmentation
@@ -3457,12 +3360,9 @@ func TestInsertIntoLeafDefragOldPath(t *testing.T) {
 
 	// Insert new entries — should trigger defrag in insertIntoLeaf (old path)
 	for i := 100; i < 110; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 }
 
@@ -4126,12 +4026,9 @@ func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
 
 	// Insert enough entries to eventually trigger a split through old path
 	for i := 0; i < 100; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%05d", i)
 		v := fmt.Appendf(nil, "val-%05d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Now delete some keys to create fragmentation
@@ -4142,12 +4039,9 @@ func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
 
 	// Insert new keys that might trigger defrag in insertIntoLeaf
 	for i := 200; i < 230; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%05d", i)
 		v := fmt.Appendf(nil, "val-%05d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify keys
@@ -4904,12 +4798,9 @@ func TestCov_SplitLeafViaOldPath(t *testing.T) {
 
 	// Insert enough to cause many splits and multiple tree levels
 	for i := 0; i < 800; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "k-%06d", i)
 		v := fmt.Appendf(nil, "v-%06d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify
@@ -4962,12 +4853,9 @@ func TestCov_InsertIntoInteriorPath(t *testing.T) {
 
 	// Insert enough to create interior pages, then insert more through interior
 	for i := 0; i < 300; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := binary.BigEndian.AppendUint32(nil, uint32(i))
 		v := bytes.Repeat([]byte("x"), 20)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify all keys

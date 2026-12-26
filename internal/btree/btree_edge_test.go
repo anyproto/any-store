@@ -22,20 +22,14 @@ func TestFinal_UpdateLeafCellNilPathSplit(t *testing.T) {
 	// Fill the leaf page with small values via the old insert path
 	for i := 0; i < 20; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(key, make([]byte, 10))
-		p.releasePage(pg)
+		err := bt.Put(key, make([]byte, 10))
 		require.NoError(t, err)
 	}
 
 	// Now update a key with a much larger value that will cause the page to overflow.
 	// This triggers the slow path in updateLeafCell (L1365+) → split with path=nil (L1408-1411)
 	key := binary.BigEndian.AppendUint32(nil, uint32(10))
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
-	err = bt.Put(key, make([]byte, 400))
-	p.releasePage(pg)
+	err := bt.Put(key, make([]byte, 400))
 	require.NoError(t, err)
 }
 
@@ -50,11 +44,7 @@ func TestFinal_InsertIntoLeafDefragPath(t *testing.T) {
 	// Fill the leaf page with cells
 	for i := 0; i < 15; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(key, make([]byte, 20))
-		p.releasePage(pg)
-		require.NoError(t, err)
+		require.NoError(t, bt.Put(key, make([]byte, 20)))
 	}
 
 	// Delete some cells via Drop (not through btree Delete, but by directly manipulating)
@@ -62,22 +52,14 @@ func TestFinal_InsertIntoLeafDefragPath(t *testing.T) {
 	// which creates fragmentation in the page header.
 	for i := 0; i < 10; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
 		// Update with a much smaller value - creates waste tracked as fragBytes
-		err = bt.Put(key, make([]byte, 5))
-		p.releasePage(pg)
-		require.NoError(t, err)
+		require.NoError(t, bt.Put(key, make([]byte, 5)))
 	}
 
 	// Now insert a new key that fits in totalFree but not gapSpace
 	// This should trigger the defrag path
 	key := binary.BigEndian.AppendUint32(nil, uint32(100))
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
-	err = bt.Put(key, make([]byte, 20))
-	p.releasePage(pg)
-	require.NoError(t, err)
+	require.NoError(t, bt.Put(key, make([]byte, 20)))
 }
 
 // ---- insertLeafCellAt overflow path (L1237-1239, L1250-1256) ----
@@ -90,11 +72,7 @@ func TestFinal_InsertLeafCellAtOverflow(t *testing.T) {
 
 	// Insert a cell with overflow-sized value via old path
 	key := binary.BigEndian.AppendUint32(nil, uint32(1))
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
-	err = bt.Put(key, make([]byte, 400))
-	p.releasePage(pg)
-	require.NoError(t, err)
+	require.NoError(t, bt.Put(key, make([]byte, 400)))
 
 	// Verify by reading
 	pg2, err := bt.getPage(bt.rootPage)
@@ -114,11 +92,7 @@ func TestFinal_CollectLeafCellsContentAreaError(t *testing.T) {
 	// Insert some data
 	for i := 0; i < 5; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(key, make([]byte, 20))
-		p.releasePage(pg)
-		require.NoError(t, err)
+		require.NoError(t, bt.Put(key, make([]byte, 20)))
 	}
 
 	// Corrupt the cellContentOff to trigger contentAreaOffset error
@@ -141,11 +115,7 @@ func TestFinal_CollectLeafCellsNegativeContentSize(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(key, make([]byte, 10))
-		p.releasePage(pg)
-		require.NoError(t, err)
+		require.NoError(t, bt.Put(key, make([]byte, 10)))
 	}
 
 	// Set cellContentOff beyond usableSize to create negative contentSize
@@ -222,10 +192,7 @@ func TestFinal_SplitRootViaOldPath(t *testing.T) {
 	// Fill the root leaf to capacity via old insertIntoLeaf, triggering splitRoot
 	for i := 0; i < 50; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(key, make([]byte, 15))
-		p.releasePage(pg)
+		err := bt.Put(key, make([]byte, 15))
 		require.NoError(t, err)
 	}
 

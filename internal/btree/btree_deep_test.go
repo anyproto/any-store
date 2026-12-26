@@ -387,12 +387,8 @@ func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-
 		ierr := bt.Put(k, v)
 		require.NoError(t, ierr)
-		p.releasePage(pg)
 	}
 
 	// Verify all entries are retrievable
@@ -445,12 +441,8 @@ func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "v-%04d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-
 		ierr := bt.Put(k, v)
 		require.NoError(t, ierr)
-		p.releasePage(pg)
 	}
 
 	// Verify
@@ -844,11 +836,7 @@ func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 		k := fmt.Appendf(nil, "k%04d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-		ierr := bt.Put(k, v)
-		require.NoError(t, ierr)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	// Update some entries with smaller values to create fragmentation
@@ -856,11 +844,7 @@ func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 		k := fmt.Appendf(nil, "k%04d", i)
 		v := []byte("s") // much smaller than original
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-		ierr := bt.Put(k, v)
-		require.NoError(t, ierr)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	// Verify entries
@@ -1221,13 +1205,10 @@ func TestDeepCov_InsertLeafCellAt_ContentAreaOffsetError(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert a key so the page has content
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("aaa"), []byte("val")))
-	p.releasePage(pg)
 
 	// Get the page again and corrupt cellContentOff to be beyond usableSize
-	pg, err = p.getWritablePage(bt.rootPage)
+	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 
 	// Corrupt cellContentOff to a value > usableSize
@@ -1288,13 +1269,10 @@ func TestDeepCov_UpdateLeafCell_ParseCellError(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert a key via the normal path
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("key1"), []byte("val1")))
-	p.releasePage(pg)
 
 	// Get page and corrupt the cell data
-	pg, err = p.getWritablePage(bt.rootPage)
+	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 
 	// Find the cell offset for cell 0
@@ -1347,10 +1325,7 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 
 	// Insert a key, then update it with a smaller value to trigger the
 	// fragmentation path where hdrOff = dbHeaderSize (L1349-1351)
-	pg, err = p.getWritablePage(1)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("testkey"), []byte("longvalue123456")))
-	p.releasePage(pg)
 
 	// Update with shorter value — should trigger waste > 0, newFrag <= 255
 	pg, err = p.getWritablePage(1)
@@ -1680,12 +1655,9 @@ func TestDeepCov_UpdateLeafCell_HdrOff_NonPage1(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert then update with shorter value to trigger fragmentation path
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("k1"), []byte("long_value_here_123")))
-	p.releasePage(pg)
 
-	pg, err = p.getWritablePage(bt.rootPage)
+	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 	// Update with shorter value — waste > 0, newFrag <= 255
 	err = bt.updateLeafCell(pg, 0, []byte("k1"), []byte("x"), nil)

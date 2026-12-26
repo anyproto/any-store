@@ -57,10 +57,7 @@ func TestOldPath_InsertIntoLeaf_HappyPath(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify
@@ -75,10 +72,7 @@ func TestOldPath_InsertIntoLeaf_HappyPath(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "upd-%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	for i := 0; i < 50; i++ {
@@ -111,10 +105,7 @@ func TestOldPath_InsertIntoLeaf_DefragPath(t *testing.T) {
 	for i := 0; i < 30; i++ {
 		k := fmt.Appendf(nil, "k%03d", i)
 		v := fmt.Appendf(nil, "v%03d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(k, v)
-		p.releasePage(pg)
+		err := bt.Put(k, v)
 		if err != nil {
 			break // page split occurred, stop filling
 		}
@@ -126,28 +117,25 @@ func TestOldPath_InsertIntoLeaf_DefragPath(t *testing.T) {
 	// First, let's update odd-numbered entries with shorter values to create fragments.
 	for i := 1; i < len(keys); i += 2 {
 		k := []byte(keys[i])
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
 		// Update with a much shorter value to leave fragments
-		err = bt.Put(k, []byte("x"))
-		p.releasePage(pg)
-		require.NoError(t, err)
+		require.NoError(t, bt.Put(k, []byte("x")))
 	}
 
 	// Now try to insert a key. If the page has fragmented space,
 	// the defrag path should be triggered. If there's still room in the
 	// contiguous gap, we keep filling.
 	// We set fragBytes manually to simulate fragmentation.
-	pg, err := p.getWritablePage(bt.rootPage)
+	pg, err := p.getPage(bt.rootPage)
 	require.NoError(t, err)
+	frag := pg.header.fragBytes
+	p.releasePage(pg)
 
 	// If fragBytes > 0, defrag is possible
-	if pg.header.fragBytes > 0 {
+	if frag > 0 {
 		// Great, we have natural fragmentation. Insert via old path.
 		k := []byte("newkey")
 		v := []byte("newval")
 		err = bt.Put(k, v)
-		p.releasePage(pg)
 		if err == nil {
 			// Verify the key was inserted
 			val, gerr := bt.Get(k)
@@ -155,7 +143,6 @@ func TestOldPath_InsertIntoLeaf_DefragPath(t *testing.T) {
 			assert.Equal(t, v, val)
 		}
 	} else {
-		p.releasePage(pg)
 		// Fragmentation wasn't naturally created; artificially set fragBytes.
 		// This is fine since we're testing the defrag code path specifically.
 		t.Log("No natural fragmentation; testing with manual fragBytes")
@@ -221,11 +208,7 @@ func TestOldPath_InsertIntoLeaf_DefragManual(t *testing.T) {
 	// Keep total fragBytes <= 255 to avoid rebuild.
 	for i := 0; i < count && i < 3; i++ {
 		k := fmt.Appendf(nil, "k%04d", i*10) // update entries at 0, 10, 20
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(k, []byte("x"))
-		require.NoError(t, err)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, []byte("x")))
 	}
 
 	// Step 3: Check state and attempt defrag insert
@@ -272,10 +255,7 @@ func TestOldPath_InsertIntoLeaf_DefragManual(t *testing.T) {
 	for j := range newVal {
 		newVal[j] = 'Z'
 	}
-	pg, err = p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	err = bt.Put(key, newVal)
-	p.releasePage(pg)
 	require.NoError(t, err, "defrag insert should succeed")
 
 	// Verify
@@ -299,11 +279,8 @@ func TestOldPath_SplitLeafAndInsert(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 
 		// Check if root is now interior (meaning a split happened)
 		rpg, rerr := p.getPage(bt.rootPage)
@@ -352,11 +329,8 @@ func TestOldPath_InsertIntoParent_RightChildMatch(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify a sample of keys
@@ -382,11 +356,8 @@ func TestOldPath_InsertIntoParent_ReverseOrder(t *testing.T) {
 	for i := 1500; i >= 0; i-- {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify
@@ -422,11 +393,8 @@ func TestOldPath_InsertIntoParent_MixedOrder(t *testing.T) {
 			k = fmt.Appendf(nil, "z%06d", n-i/2)
 		}
 		v = fmt.Appendf(nil, "v%06d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify first and last
@@ -450,11 +418,8 @@ func TestOldPath_InsertIntoInterior_ViaDeepTree(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify root is interior
@@ -469,11 +434,8 @@ func TestOldPath_InsertIntoInterior_ViaDeepTree(t *testing.T) {
 	for i := 500; i < 800; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify all keys
@@ -502,11 +464,8 @@ func TestOldPath_InsertIntoParent_TriggeredByLeafSplit(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%06d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify
@@ -532,11 +491,8 @@ func TestOldPath_InsertIntoParent_RightChildViaAppend(t *testing.T) {
 	for i := 0; i < 300; i += 3 {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Now fill in the gaps - these go to existing leaves and may cause splits
@@ -544,20 +500,14 @@ func TestOldPath_InsertIntoParent_RightChildViaAppend(t *testing.T) {
 	for i := 1; i < 300; i += 3 {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 	for i := 2; i < 300; i += 3 {
 		k := fmt.Appendf(nil, "k%06d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify all 300 keys
@@ -624,11 +574,8 @@ func TestOldPath_InsertIntoParent_RightChildBranch(t *testing.T) {
 		k := fmt.Appendf(nil, "k%08d", idx)
 		v := make([]byte, 20)
 		binary.BigEndian.PutUint32(v, uint32(idx))
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify some keys exist
@@ -653,11 +600,7 @@ func TestOldPath_InsertIntoLeaf_ContentAreaOffsetError(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	// Corrupt the cellContentOff to an invalid value
@@ -671,10 +614,10 @@ func TestOldPath_InsertIntoLeaf_ContentAreaOffsetError(t *testing.T) {
 		hdrOff = dbHeaderSize
 	}
 	pg.header.serialize(pg.data[hdrOff:])
+	p.releasePage(pg)
 
 	// Now try to insert a new (non-existing) key - should hit contentAreaOffset error
 	err = bt.Put([]byte("zzz-new"), []byte("val"))
-	p.releasePage(pg)
 	assert.ErrorIs(t, err, ErrCorrupt)
 }
 
@@ -691,11 +634,7 @@ func TestOldPath_InsertIntoLeaf_SearchLeafError(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
-		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	// Corrupt ALL cell pointers to point outside the page.
@@ -709,10 +648,10 @@ func TestOldPath_InsertIntoLeaf_SearchLeafError(t *testing.T) {
 	for i := 0; i < int(pg.header.cellCount); i++ {
 		binary.BigEndian.PutUint16(pg.data[cpOff+i*2:], badOff)
 	}
+	p.releasePage(pg)
 
 	// Now searchLeaf should fail because every cell pointer is invalid
 	err = bt.Put([]byte("key-0002"), []byte("val"))
-	p.releasePage(pg)
 	assert.Error(t, err)
 }
 
@@ -734,11 +673,8 @@ func TestOldPath_SplitLeafAndInsert_AllPaths(t *testing.T) {
 	for i := 0; i < 6000; i++ {
 		k := fmt.Appendf(nil, "k%08d", i)
 		v := fmt.Appendf(nil, "v%06d", i)
-		pg, err := p.getWritablePage(bt.rootPage)
+		err := bt.Put(k, v)
 		require.NoError(t, err)
-		err = bt.Put(k, v)
-		require.NoError(t, err)
-		p.releasePage(pg)
 	}
 
 	// Verify integrity by checking first, last, and some middle keys
@@ -770,9 +706,9 @@ func TestDelCurCov_DeleteCellPastUsableSize(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	key := binary.BigEndian.AppendUint32(nil, 1)
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put(key, make([]byte, 40)))
+	pg, err := p.getPage(bt.rootPage)
+	require.NoError(t, err)
 	cellOff := int(pg.getCellOffset(0))
 	_, cellSize, perr := parseLeafCellWithSize(pg.data, cellOff, p.leafLimits())
 	require.NoError(t, perr)
