@@ -243,9 +243,10 @@ const noncePoolSize = 4096
 // NOT safe for concurrent use, and it takes no lock: each pool belongs to
 // one aeadScratch, whose owner encrypts from one goroutine at a time. The
 // WAL's frame writer draws under the database's write lock; the pager's
-// only draw is createPage1's page-1 encrypt, inside Open, which has the pager
-// to itself then. A pool must never be reachable from a codec, which is
-// shared (see aeadScratch).
+// draws are createPage1's page-1 encrypt, inside Open, which has the pager to
+// itself then, and the pages a temporary database's writer sends to its file
+// (tempStore). A pool must never be reachable from a codec, which is shared
+// (see aeadScratch).
 type noncePool struct {
 	buf [noncePoolSize]byte
 	off int // position to read from; starts == len(buf) so first call triggers a refill

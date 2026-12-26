@@ -5269,3 +5269,23 @@ The shape of the tree (pages, cells, free bytes) is the same with either order, 
 An update to the same payload size is another case. SQLite overwrites the record in place and writes only the pages whose bytes differ (`btreeOverwriteCell`, `btreeOverwriteContent`, `btree.c:9249-9361`). any-store has no counterpart and writes the leaf and the whole chain.
 
 A failure between the two steps leaves a cell that points at freed pages. The b-tree opens no savepoint of its own ([its entry](#drift-2026-06-25-30-b-tree-mutations-open-no-implicit-per-statement-savepoint-a-mid-balanc)), so the caller has to roll back, as after a failure in SQLite's order. Test: `overflow_test.go` (`TestUpdateLeafCell_WritesChainOnce`: the new chain is allocated once, also when the cell cannot take the old one's place).
+
+<a id="drift-2026-12-25-1-vacuum-temporary-file"></a>
+### Drift: Where The Temporary File Of A Vacuum Goes
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `tempdb.go:openTempFile`, `tempdb.go:createTempFile`, `tempdb.go:*DB.openTemp`, `systemTempDirs` (tempfile_other.go, tempfile_windows.go, tempfile_js.go).
+
+A vacuum builds its copy in a temporary database whose pages go to a file once its page cache is full. SQLite puts such a file into the first directory that exists and is writable of `sqlite3_temp_directory`, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and `.` (`os_unix.c:6262-6303`), names it `etilqs_` and random characters (`os_unix.c:6310-6342`), opens it with mode 0600 (`os_unix.c:6501-6502`) and unlinks it at once (`os_unix.c:6749`). On Windows the directory is `sqlite3_temp_directory` or `GetTempPathW`'s and the file is deleted when it is closed (`os_win.c:5036-5234`, `5425-5432`). The mode, the unlink and the deletion on close are the same here. What differs:
+
+- **The name** begins with `anystore_`, for whoever finds one left behind. When a file has it already, up to eleven are tried, as SQLite does on Unix (`os_unix.c:6327-6338`). On Windows SQLite makes one and does not look (`os_win.c:5218-5233`); here eleven are tried there as well.
+- **The last directory** is the database's own. On Unix it takes the place of the working one: a library must not write into whatever the working directory happens to be, and the database's directory is known to be writable, because the WAL is there. On Windows it replaces nothing and is tried after the one directory SQLite has.
+- **On Windows the file is not marked** `FILE_ATTRIBUTE_TEMPORARY` and `FILE_ATTRIBUTE_HIDDEN` (`os_win.c:5430-5431`). `os.OpenFile` passes the file flags on, but no attributes. The first asks the system to keep the pages in its cache when it can, the second leaves the file out of listings; neither changes what is read or when the file goes.
+- **No setting of its own.** `sqlite3_temp_directory` and `SQLITE_TMPDIR` have no counterpart; `TMPDIR` does the same.
+- **A directory is tried by creating the file in it**, not by `stat` and `access`. One where that fails is passed over, and with none left the last error is returned, SQLite's being `SQLITE_IOERR_GETTEMPPATH`. The file system under a VFS build has no `access`, and one that knows only the application's directory gets to the database's this way.
+- **An in-memory database's temporary database has no file.** SQLite's has one: whether it does depends on `SQLITE_TEMP_STORE` and `PRAGMA temp_store` alone (`btree.c:2552-2554`), not on the database that is vacuumed. Here nothing of a database the application chose to hold in memory goes to a disk, and no directory is needed. The cost is memory for the whole second copy.
+- **`js/wasm`** keeps the temporary database in memory, as `SQLITE_TEMP_STORE=3` does. The file systems of that build cannot remove an open file.
+- **A page that the file does not hold in full is an error.** `readDbPage` zero-fills a short read ([drift-7](#drift-7-short-db-file-read-treated-as-hard-error)).
+
+The temporary database of a database with checksums has checksums as well, verified whatever `ContinueOnIntegrityError` says, and that of an encrypted one shares its codec, as `ATTACH` without a `KEY` does in SQLCipher (`attach.c:250-260`).
+
+Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead` (tempdb_vfs_test.go).

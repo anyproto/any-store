@@ -94,6 +94,7 @@ type pager struct {
 	lentMu      sync.Mutex
 	lent        map[*page]lentPage
 	master      *masterStore // InMemory "disk" — holds checkpointed page data
+	temp        *tempStore   // a temporary database's file, nil in any other (openTemp)
 	header      dbHeader
 	pageSize    uint32
 	path        string // the database's full name once open has run (FullPathname)
@@ -371,19 +372,20 @@ type pager struct {
 	// proves the key on page 1 (readPage1AtOpen).
 	keyed bool
 	// codecScratch is a reusable page-sized scratch buffer used on the
-	// writer side (createPage1, getPageWriter, wal.writeFrame) to hold
-	// ciphertext while the source plaintext stays live in the pcache.
+	// writer side (createPage1, getPageWriter, wal.writeFrame, tempStore)
+	// to hold ciphertext while the source plaintext stays live in the pcache.
 	// Allocated once in installCodec; reused for the pager's lifetime.
-	// Safe to share because all three users are writer-serialized
+	// Safe to share because all its users are writer-serialized
 	// (single-writer invariant). Reader paths cannot use this buffer
 	// because multiple read transactions may run concurrently.
 	// Modeled after SQLCipher's codec_ctx->buffer (crypto_impl.c).
 	codecScratch []byte
 	// codecAEAD holds the nonce/AAD scratch for writer-side codec calls,
-	// and the nonce pool createPage1's page-1 encrypt draws from: this
-	// pager's own, never shared with another database that has the same
-	// codec. Heap-allocated as part of the pager struct; passed by pointer
-	// so the crypto/cipher.AEAD interface calls don't force per-call escape.
+	// and the nonce pool that createPage1's page-1 encrypt and a temporary
+	// database's file (tempStore) draw from: this pager's own, never shared
+	// with another database that has the same codec. Heap-allocated as part
+	// of the pager struct; passed by pointer so the crypto/cipher.AEAD
+	// interface calls don't force per-call escape.
 	codecAEAD aeadScratch
 	// settleCodec, when set, installs the codec that goes with the database
 	// header given, or with a file that has no database yet (nil). open
@@ -2117,6 +2119,13 @@ func (p *pager) getPageWriter(pgno, walMaxFrame uint32) (*page, error) {
 			}
 			// END ENCRYPTION
 		}
+	} else if p.temp != nil && pgno != 1 {
+		// A temporary database: the page was spilled (pagerStress). Page 1
+		// never is, and before its first change it is in the master store.
+		if err := p.temp.readPage(pgno, pg.data); err != nil {
+			p.writerCache.discard(pg.pgno)
+			return nil, err
+		}
 	} else if p.master != nil {
 		// InMemory: read from masterStore (replaces the DB file)
 		if !p.master.readPageInto(pgno, pg.data) {
@@ -3444,7 +3453,8 @@ func (p *pager) readWalFrameDataRaw(frame uint32, buf []byte) error {
 
 // pagerStress is the pcache stress callback invoked when the writer's cache
 // is full and all clean pages are exhausted. It spills a single dirty page
-// to the WAL without committing, making it clean and evictable.
+// to the WAL without committing, or to the file of a temporary database,
+// making it clean and evictable.
 // Only the writer's cache has xStress set; reader caches have no stress callback.
 // Modeled after SQLite's pagerStress() (pager.c:4609-4681).
 // DRIFT: pagerStress guards pgno==1; C relies on page-1 staying pinned (never a victim) See docs/btree/NOTES.md#old-drift-pagerstress-page1-exclusion
@@ -3517,8 +3527,15 @@ func (p *pager) pagerStress(pg *page) error {
 		}
 	}
 
-	// Write the page to WAL without commit (SQLite pager.c:4649).
-	if err := p.wal.writeFrames([]*page{pg}, false, 0); err != nil {
+	// Write the page to WAL without commit (SQLite pager.c:4649), or to a
+	// temporary database's file (pager_write_pagelist, pager.c:4670).
+	var err error
+	if p.temp != nil {
+		err = p.temp.writePage(pg.pgno, pg.data)
+	} else {
+		err = p.wal.writeFrames([]*page{pg}, false, 0)
+	}
+	if err != nil {
 		if errors.Is(err, errWriteEndedByClose) {
 			// Close ended the transaction after the guard above: nothing
 			// was written, and the transaction is not this goroutine's to
@@ -4957,6 +4974,11 @@ func (p *pager) close() error {
 	p.savepoints = nil
 	p.dirtyBuf = nil
 
+	var err error
+	if p.temp != nil {
+		err = p.temp.close()
+	}
+
 	// Tear down the mmap reader before closing the file so the fd
 	// remains valid during munmap. Matches SQLite's unixUnmapfile
 	// ordering (os_unix.c:5562-5566, called before the fd close).
@@ -4965,7 +4987,6 @@ func (p *pager) close() error {
 		p.dbMmap = nil
 	}
 
-	var err error
 	if p.file != nil {
 		err = p.file.Close()
 		p.file = nil

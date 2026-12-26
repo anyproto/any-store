@@ -2867,6 +2867,65 @@
     ],
     "note": "the directory fsync unixSync does for a descriptor marked UNIXFILE_DIRSYNC; a directory that does not open, and the fsync's result, are ignored, as there"
   },
+  "tempdb.go:*DB.openTemp": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the ATTACH of a database without a name (vacuum.c:223-287): page size, cache size and codec of the vacuumed database (attach.c:250-260 of SQLCipher for the key)"
+  },
+  "tempdb.go:*tempStore.close": {
+    "sqlite": [
+      "pager.c:sqlite3PagerClose"
+    ],
+    "note": "closing the file removes it; a name that could not be removed while the file was open is removed after it"
+  },
+  "tempdb.go:*tempStore.offset": {
+    "sqlite": [],
+    "note": "(pgno-1)*pageSize, inline in SQLite"
+  },
+  "tempdb.go:*tempStore.readPage": {
+    "sqlite": [
+      "pager.c:readDbPage"
+    ],
+    "note": "a page that is not in the file in full is an error; readDbPage zero-fills a short read"
+  },
+  "tempdb.go:*tempStore.writePage": {
+    "sqlite": [
+      "pager.c:pagerOpentemp",
+      "pager.c:pager_write_pagelist"
+    ],
+    "note": "opens the file on the first call (pager.c:4442-4445)"
+  },
+  "tempdb.go:createTempFile": {
+    "sqlite": [
+      "os_unix.c:unixGetTempname",
+      "os_unix.c:unixOpen"
+    ],
+    "note": "one directory of openTempFile's: a random name, the open with mode 0600 and the unlink"
+  },
+  "tempdb.go:openTempFile": {
+    "sqlite": [
+      "os_unix.c:unixGetTempname",
+      "os_unix.c:unixOpen"
+    ],
+    "note": "DRIFT: the database's directory in place of the working one, and a directory is tried by creating the file (drift-2026-12-25-1)"
+  },
+  "tempfile_js.go:systemTempDirs": {
+    "sqlite": [],
+    "note": "none: the temporary database stays in memory, SQLITE_TEMP_STORE=3"
+  },
+  "tempfile_other.go:systemTempDirs": {
+    "sqlite": [
+      "os_unix.c:unixTempFileDir"
+    ],
+    "note": "the list only; without sqlite3_temp_directory and SQLITE_TMPDIR (drift-2026-12-25-1)"
+  },
+  "tempfile_windows.go:systemTempDirs": {
+    "sqlite": [
+      "os_win.c:winGetTempname"
+    ],
+    "note": "GetTempPath only; without sqlite3_temp_directory (drift-2026-12-25-1)"
+  },
   "testseam.go:*DB.TestSeam": {
     "sqlite": [],
     "note": "test seam for the packages above"

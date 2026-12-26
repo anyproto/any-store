@@ -636,11 +636,6 @@
       },
       {
         "file": "pager.c",
-        "func": "pagerOpentemp",
-        "reason": "opens a unique unnamed temp file via VFS; any-store handles temp/in-memory storage via masterStore without temp-file creation."
-      },
-      {
-        "file": "pager.c",
         "func": "pagerPagecount",
         "reason": "reads file size and divides by pageSize; any-store keeps dbSize as an atomic.Uint32 updated on allocate/truncate."
       },

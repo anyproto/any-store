@@ -37,7 +37,7 @@ func main() {
 		goDir   = flag.String("go", "./internal/btree", "directory with Go sources")
 		outC    = flag.String("out-c", "docs/btree/mappings/sqlite_funcs.gen.json", "output JSON for C")
 		outGo   = flag.String("out-go", "docs/btree/mappings/any_store_funcs.gen.json", "output JSON for Go")
-		cFiles  = flag.String("c-files", "btree.c,btree.h,btreeInt.h,wal.c,wal.h,pager.c,pager.h,pcache.c,pcache.h,pcache1.c,memdb.c,backup.c,util.c,os_unix.c,os_win.c", "comma-separated C files to scan (relative to -c)")
+		cFiles  = flag.String("c-files", "btree.c,btree.h,btreeInt.h,wal.c,wal.h,pager.c,pager.h,pcache.c,pcache.h,pcache1.c,memdb.c,backup.c,util.c,vacuum.c,os_unix.c,os_win.c", "comma-separated C files to scan (relative to -c)")
 		shmOnly = flag.Bool("shm-filter-os", true, "for os_unix.c/os_win.c, keep only shm-related functions")
 	)
 	flag.Parse()
