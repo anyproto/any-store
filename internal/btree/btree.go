@@ -1203,7 +1203,7 @@ func (bt *btree) AppendValue(key []byte, buf []byte) ([]byte, error) {
 		}
 		depth++
 		// Reject an out-of-range child pointer as corruption before fetching
-		// (~ getAndInitPage's pgno>btreePagecount guard, btree.c:2396-2399);
+		// (~ getAndInitPage's pgno>btreePagecount guard, btree.c:2386-2389);
 		// see descendChild. Inlined here because this path reads with the
 		// spill-inclusive maxFrame, not bt.walMaxFrame.
 		if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {

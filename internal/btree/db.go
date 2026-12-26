@@ -1802,7 +1802,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 			// Bounds-check the interior child-pointer read: a corrupt 16-bit
 			// cell offset near page end must yield ErrCorrupt, not a panic in
 			// the writer goroutine (C equivalent: btreeInitPage validation via
-			// getAndInitPage, btree.c:10231).
+			// getAndInitPage, btree.c:10213).
 			off, oerr := pg.getCellOffsetSafe(i)
 			if oerr != nil {
 				db.pager.releasePage(pg)
@@ -1816,9 +1816,9 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 			children = append(children, childPgno)
 			// Free the overflow chain hanging off this interior divider cell.
 			// clearDatabasePage runs BTREE_CLEAR_CELL on EVERY cell including
-			// interior dividers (btree.c:10240-10248); the macro frees the
+			// interior dividers (btree.c:10222-10230); the macro frees the
 			// cell's overflow chain whenever the payload spills off-page
-			// (btree.c:7056-7062). Collect the chain heads while the page is
+			// (btree.c:7038-7044). Collect the chain heads while the page is
 			// held; free them after releasing the page.
 			c, _, perr := parseInteriorCell(pg.data, int(off), usableSize)
 			if perr != nil {
@@ -2128,7 +2128,7 @@ func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
 // txDescendChild fetches a child page reached from an interior cell during a
 // cursor-free descent, after rejecting an out-of-range pgno as corruption.
 // ~ C's getAndInitPage upfront guard `if( pgno>btreePagecount(pBt) ) return
-// SQLITE_CORRUPT_BKPT` (btree.c:2396-2399). The pager getters keep zero-filling
+// SQLITE_CORRUPT_BKPT` (btree.c:2386-2389). The pager getters keep zero-filling
 // above-bound pages (drift-4); this guard lives at the descent call site so a
 // wild or freed child pointer fails fast with ErrCorrupt instead of descending
 // into a fabricated zero page. The bound is the snapshot page count: the

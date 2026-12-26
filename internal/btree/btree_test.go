@@ -1579,8 +1579,8 @@ func TestDB_PageSizeAndDatabaseSize(t *testing.T) {
 // drift-11 (docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-):
 // on a VALID tree, no cursor/seek descent step ever lands on a zero-cell
 // (nCell<1) interior page. SQLite enforces this with moveToChild's
-// `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5477-5482, inlined at
-// btree.c:6253-6258); the Go descent paths carry no such per-child guard, so the
+// `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5459-5464, inlined at
+// btree.c:6235-6240); the Go descent paths carry no such per-child guard, so the
 // guard is "kept by-design" (drift-11) ONLY because a valid any-store tree never
 // produces a descendable zero-cell interior. This helper replays every descent
 // path the cursor uses — First (cell-0 child), Last (rightChild), and Seek
@@ -1659,7 +1659,7 @@ func assertDescentNeverHitsZeroCellInterior(t *testing.T, bt *btree, probeKeys [
 // TestMoveToChild_DescentNeverHitsZeroCellInterior pins the drift-11 read-path
 // invariant: on a valid any-store tree, cursor/seek descent never lands on a
 // zero-cell (nCell<1) interior page, so the missing moveToChild nCell>=1 guard
-// (btree.c:5477-5482) is unreachable by-design rather than unsafe.
+// (btree.c:5459-5464) is unreachable by-design rather than unsafe.
 //
 // It builds a multi-level tree, then drives a heavy delete workload. A balance
 // can take the last divider out of a parent; the parent is then under one third

@@ -715,10 +715,11 @@ The Go implementation uses the same trunk/leaf format (pager.go):
 | dontWrite flag | Page header flag (`PGHDR_DONT_WRITE`), no I/O effect in WAL mode | None |
 | Auto-vacuum integration | Pointer-map page updates during free/alloc | Not applicable |
 | Leaf-first allocation | Prefers leaf pages from most-recent trunk | Same behavior |
-| Trunk fill bound | Fills to `usableSize/4 - 8` (6 slots reserved for pre-3.6.0 compat) | Same |
+| Trunk fill bound | Fills to `usableSize/4 - 8` (6 slots reserved for pre-3.6.0 compat) | Same; trunks written by any-store up to v2.7.0 hold up to `usableSize/4 - 2` |
 
 **Classification: Intentional** -- The format is identical and implementation details differ
-harmlessly (map vs bitvec). The auto-vacuum pointer-map integration is absent because
+harmlessly (map vs bitvec). Both fill a trunk to `usableSize/4 - 8` leaves and take more than
+`usableSize/4 - 2` for corruption, so the fuller trunks of files written up to v2.7.0 are valid in both. The auto-vacuum pointer-map integration is absent because
 auto-vacuum is not implemented.
 
 ---
@@ -736,7 +737,7 @@ auto-vacuum is not implemented.
 ### Go (pager.go)
 
 Three functions:
-- `writeOverflowChain()`: Allocates pages, writes data sequentially
+- `writeOverflowChainMulti()`: Allocates pages, writes data sequentially
 - `readOverflowChainAt()`: Reads via writer cache (`getPageWriter`) -- for writers
 - `readOverflowChainReader()`: Reads via reader's private cache (`getPageReader`) -- for readers
 
@@ -762,7 +763,7 @@ Key features:
 | Cache isolation | Per-connection caches | Per-connection caches — matches SQLite |
 | Direct overflow read | Bypass page cache for large reads | Not implemented |
 | Circular chain protection | Trusts page structure | `maxIter` counter + bounds checking |
-| Write support | `eOp=1` writes through overflow chain | Separate `writeOverflowChain()` |
+| Write support | `eOp=1` writes through overflow chain | Separate `writeOverflowChainMulti()` |
 
 **Classification: Divergent** -- The Go implementation matches SQLite's per-connection
 cache model for overflow reads. It lacks the overflow page cache (`aOverflow[]`), which
@@ -2043,6 +2044,10 @@ old cell size), in-place delete (with fragmentation tracking), and
 defragmentation-before-split. Our approach tracks fragmentation in `fragBytes`
 and triggers a full rebuild when it exceeds 60 bytes.
 
+An insert that rebuilds its leaf compares the free bytes with those the header gave, as SQLite's
+`defragmentPage` does (`btree.c:1721`). An update and a delete that rebuild theirs add up the cells
+and do not compare: a wrong fragment count on a damaged leaf is put right there and not reported.
+
 ### Freelist
 
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>
@@ -2700,7 +2705,7 @@ risking that the second cursor is left referencing a now-stale/repurposed root p
 
 <a id="drift-35-legacy-superseded-insert-path-functions-undocumented"></a>
 ### Drift: Legacy Superseded Insert Path Functions Undocumented
-- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: the cluster (`insertIntoPage`, `insertIntoLeaf`, `insertIntoInterior`, `splitLeafAndInsert`, the non-path `insertIntoParent`) and `leafSplitPoint` are removed; their tests drive `Put`.
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: the cluster (`insertIntoPage`, `insertIntoLeaf`, `insertIntoInterior`, `splitLeafAndInsert`, the non-path `insertIntoParent`) and `leafSplitPoint` are removed; their tests drive `Put`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.splitLeafAndInsert` (`btree.go:2362`).
 
 The live insert path is `Put` (`btree.go:1196`) -> `path := pathBuf[:0]` (`btree.go:1216`)
@@ -4704,7 +4709,7 @@ On the non-root general-balance path, Go's `balanceNonroot` gathers the `nOld` c
 
 <a id="drift-2026-06-25-05-updateleafcell-grow-and-overflow-uses-an-inline-2-way-leafsplitpoint-s"></a>
 ### Drift: updateLeafCell Grow-And-Overflow Uses An Inline 2-Way leafSplitPoint Split Not The Faithful balanceNonroot The Insert Path Uses
-- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: when the replacement cell does not fit, `updateLeafCell` rebuilds the page without the old cell (`dropCell`, `btree.c:9632`) and hands the new cell to the dispatch an insert uses (`balance_quick`, `balanceNonroot`, or `balance_deeper` for a root leaf). A root leaf follows `balance()` too (`btree.c:9134-9151`): `balanceDeeper` moves its cells to a new child and `balanceNonroot` balances that child under the zero-cell root, so the cells are spread over as many pages as they need, and balance-shallower copies the child back when it took them all. Regression tests: `split_release_test.go` (`TestUpdateLeafCell_ReleasesPagesOnRebuildError`, `TestSplitRootLeafAndInsert_ReleasesPagesOnRebuildError`).
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: when the replacement cell does not fit, `updateLeafCell` rebuilds the page without the old cell (`dropCell`, `btree.c:9632`) and hands the new cell to the dispatch an insert uses (`balance_quick`, `balanceNonroot`, or `balance_deeper` for a root leaf). A root leaf follows `balance()` too (`btree.c:9134-9151`): `balanceDeeper` moves its cells to a new child and `balanceNonroot` balances that child under the zero-cell root, so the cells are spread over as many pages as they need, and balance-shallower copies the child back when it took them all. Regression tests: `split_release_test.go` (`TestUpdateLeafCell_ReleasesPagesOnRebuildError`, `TestSplitRootLeafAndInsert_ReleasesPagesOnRebuildError`). What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.updateLeafCell` (`internal/btree/btree.go:1432`), `btree.go:leafSplitPoint` (`internal/btree/btree.go:312`), `balance.go:*btree.balanceNonroot` (`internal/btree/balance.go:194`).
 
 When an in-place update grows a value so the replacement cell no longer fits, Go's `updateLeafCell` does not route through the sibling-gathering balancer the insert path uses. After collecting the leaf's cells and confirming they overflow one page (`internal/btree/btree.go:1536`), it performs an inline 2-way median split: `leafSplitPoint(cells, pageUsable)` (`internal/btree/btree.go:1542`) picks a single split index targeting ~2/3 left-fill (`internal/btree/btree.go:312-345`), the page is rebuilt into the original plus one freshly allocated `rightPg`, and the separator is pushed up via `insertIntoParentWithPath` / `insertIntoParent` (`internal/btree/btree.go:1566-1568`). This always manufactures a new page even when an immediate sibling has free room. SQLite's `sqlite3BtreeInsert` treats the grow-an-existing-entry case identically to any other overflow: it `dropCell`s the old cell (`btree.c:9632`), re-inserts the new one, and when the page overflows calls `balance(pCur)` (`btree.c:9665`), whose `balance_nonroot` redistributes cells across up to three siblings (the path any-store itself reproduces in `balanceNonroot`, `internal/btree/balance.go:194`) and only adds a page when the gathered siblings genuinely cannot absorb the cells. The consequence is that value-growing updates produce a different, less-balanced tree shape than both SQLite and any-store's own insert path -- they unconditionally allocate a new page, raising page count and lowering fill factor -- a correctness-preserving but structural/performance divergence.

@@ -505,7 +505,7 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 	p.lastBalanceNNew.Store(int64(nNew))
 
 	// The old pages are used again as far as they are needed, and new ones are
-	// allocated after that (btree.c:8651-8687). The cells go to them in the order
+	// allocated after that (btree.c:8651-8681). The cells go to them in the order
 	// of the page numbers, for a scan of the file (btree.c:8695-8723).
 	pageType, lastChild := apOld[0].header.pageType, apOld[nOld-1].header.rightChild
 	near := apOld[0].pgno
@@ -669,7 +669,7 @@ func (bt *btree) dropInteriorCell(pg *page, i, size int) error {
 	return nil
 }
 
-// insertInteriorCell is insertCell (btree.c:7316-7407): the cell, with child in
+// insertInteriorCell is insertCell (btree.c:7316-7401): the cell, with child in
 // it, goes to slot i, or to up if the page has no room for it. After one cell
 // went there the rest follow.
 func (bt *btree) insertInteriorCell(pg *page, up *overflowCells, i int, cell []byte, child uint32) error {
