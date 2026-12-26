@@ -1521,7 +1521,6 @@ func (bt *btree) Put(key, value []byte) error {
 }
 
 // insertIntoLeafWithPath inserts into a leaf page, using path for split propagation.
-// DRIFT: the fit check counts the new cell's pointer twice (hdrSize already has its slot, then cellSize+2). See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
 // DRIFT: freed cell space is tracked as fragment bytes and reclaimed by a rebuild, not kept on a freeblock chain. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
 func (bt *btree) insertIntoLeafWithPath(pg *page, key, value []byte, path []pathEntry) error {
 	idx, found, serr := bt.searchLeaf(pg, key)
@@ -1537,6 +1536,8 @@ func (bt *btree) insertIntoLeafWithPath(pg *page, key, value []byte, path []path
 	lim := bt.leafLimits()
 	cellSize := leafCellSizeWithOverflow(key, value, lim)
 
+	// The header and the pointers, the new cell's included, so that the test
+	// below is sz+2>nFree (insertCellFast, btree.c:7433).
 	hdrSize := pg.cellPointerOffset() + int(pg.header.cellCount+1)*2
 	// Validate cellContentOff before using as slice index.
 	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
@@ -1546,7 +1547,7 @@ func (bt *btree) insertIntoLeafWithPath(pg *page, key, value []byte, path []path
 	}
 	gapSpace := contentStart - hdrSize
 
-	if cellSize+2 <= gapSpace {
+	if cellSize <= gapSpace {
 		return bt.insertLeafCellAt(pg, idx, key, value)
 	}
 
@@ -1555,7 +1556,7 @@ func (bt *btree) insertIntoLeafWithPath(pg *page, key, value []byte, path []path
 	// SQLite's allocateSpace() (btree.c ~line 1882) calls defragmentPage()
 	// when the gap is insufficient but total free space is enough.
 	totalFree := gapSpace + int(pg.header.fragBytes)
-	if cellSize+2 <= totalFree {
+	if cellSize <= totalFree {
 		cells, cellBuf, cerr := bt.collectLeafCells(pg)
 		if cerr != nil {
 			return cerr
@@ -2335,7 +2336,6 @@ func (bt *btree) splitLeafAndInsertWithPath(pg *page, idx int, key, value []byte
 // into the root. On page 1 the child has dbHeaderSize more room than the root,
 // so it may not fit back: the root then stays a zero-cell interior page with
 // one child, as in SQLite (btree.c:8942).
-// DRIFT: a cell that fits the root with under two bytes to spare arrives here, because the insert fit check counts its pointer twice; balance-shallower then restores the root. See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
 func (bt *btree) splitRootLeafAndInsert(pg *page, idx int, key, value []byte) error {
 	if err := bt.balanceDeeper(pg); err != nil {
 		return err
@@ -2351,12 +2351,9 @@ func (bt *btree) splitRootLeafAndInsert(pg *page, idx int, key, value []byte) er
 		return err
 	}
 	// Balance-shallower (btree.c:8942-8967): the child took every cell, so the
-	// root is left with no cells and one child. The insert check that sent the
-	// cell here (insertIntoLeafWithPath) counts the new cell's pointer twice,
-	// so a cell that fits the root with less than two bytes to spare arrives
-	// too. Copy the child back into the root; on page 1 collapseSingleChild
-	// keeps the zero-cell root when the child does not fit it. It releases the
-	// pin it is given, so it gets its own.
+	// root is left with no cells and one child. collapseSingleChild copies the
+	// child back if it fits the root. It releases the pin it is given, so it
+	// gets its own.
 	rootPg, err := bt.pager.getWritablePage(pg.pgno)
 	if err != nil {
 		return err
@@ -2454,7 +2451,7 @@ func (bt *btree) insertSepIntoAncestor(leftPgno uint32, key []byte, rightPgno ui
 // Invariant: 0 <= insertIdx <= parentPg.header.cellCount. When
 // insertIdx == cellCount we descended via rightChild; when less, we
 // descended via the cell at that index.
-// DRIFT: the fit check counts the new divider's pointer twice, as the leaf one does. See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
+// DRIFT: the fit check counts the new divider's pointer twice (hdrSize already has its slot, then cellSize+2). See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
 // DRIFT: a full ROOT interior page is split two ways here, not balanced. See docs/btree/NOTES.md#drift-29-root-interior-overflow-uses-2-way-split-not-balance-deeper-p
 func (bt *btree) insertSepIntoInterior(parentPg *page, leftPgno uint32, key []byte, rightPgno uint32, insertIdx int, parentPath []pathEntry) error {
 	// Insert separator into parent interior page

@@ -40,8 +40,8 @@ func TestFinal_UpdateLeafCellNilPathSplit(t *testing.T) {
 }
 
 // ---- insertIntoLeaf defrag path (L1202-1207) ----
-// When insertIntoLeaf detects that totalFree >= cellSize+2 but gapSpace < cellSize+2,
-// it triggers defragmentation via rebuildLeafPage.
+// A new cell that does not fit the gap, but fits the gap and the fragment bytes
+// together, is placed by a rebuild of the page (rebuildLeafPage).
 
 func TestFinal_InsertIntoLeafDefragPath(t *testing.T) {
 	p := tempPagerWithPageSize(t, 512)
