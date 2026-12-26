@@ -1177,7 +1177,7 @@ func TestDeepCov_InsertLeafCellAt_ContentAreaOffsetError(t *testing.T) {
 	pg.header.serialize(pg.data[hdr:])
 
 	// Call insertLeafCellAt directly — should hit contentAreaOffset error at L1249
-	err = bt.insertLeafCellAt(pg, 0, []byte("bbb"), []byte("val2"))
+	err = bt.insertLeafCellAt(pg, 0, 9, []byte("bbb"), []byte("val2"))
 	assert.ErrorIs(t, err, ErrCorrupt)
 	p.releasePage(pg)
 }
@@ -1212,7 +1212,7 @@ func TestDeepCov_InsertLeafCellAt_ContentStartBoundsError(t *testing.T) {
 	// Now call insertLeafCellAt with key+value larger than available space.
 	// contentStart is cpOff+3, cellSize will be > contentStart, making newContentStart < 0
 	bigKey := make([]byte, 100)
-	err = bt.insertLeafCellAt(pg, 0, bigKey, []byte("val"))
+	err = bt.insertLeafCellAt(pg, 0, 105, bigKey, []byte("val"))
 	assert.ErrorIs(t, err, ErrCorrupt)
 	p.releasePage(pg)
 }

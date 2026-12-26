@@ -194,7 +194,7 @@ func TestOldPath_InsertIntoLeaf_DefragManual(t *testing.T) {
 			break
 		}
 
-		err = bt.insertLeafCellAt(pg, int(pg.header.cellCount), k, v)
+		err = bt.insertLeafCellAt(pg, int(pg.header.cellCount), cellSize, k, v)
 		require.NoError(t, err)
 		p.releasePage(pg)
 		count++

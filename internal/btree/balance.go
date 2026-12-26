@@ -320,18 +320,9 @@ func (bt *btree) newOverflow() *overflowCells {
 func (bt *btree) leafOverflow(idx int, key, value []byte) (*overflowCells, error) {
 	ov, lim := bt.newOverflow(), bt.leafLimits()
 	cell := ov.push(idx, leafCellSizeWithOverflow(key, value, lim))
-	total := len(key) + len(value)
-	if total <= lim.maxLocal {
-		writeLeafCell(cell, key, value)
-		return ov, nil
-	}
-	nLocal := localPayloadSize(total, lim)
-	localKey := min(nLocal, len(key))
-	first, err := bt.pager.writeOverflowChainMulti(key[localKey:], value[nLocal-localKey:])
-	if err != nil {
+	if err := bt.fillInCell(cell, key, value, lim); err != nil {
 		return nil, err
 	}
-	writeLeafCellOverflow(cell, key, value, nLocal, first)
 	return ov, nil
 }
 

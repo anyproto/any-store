@@ -1465,7 +1465,7 @@ func TestPage1KeepsFileHeader(t *testing.T) {
 	require.NoError(t, err)
 	defer p.releasePage(child)
 	bt.zeroPage(child, pageTypeLeafIdx)
-	require.NoError(t, bt.insertLeafCellAt(child, 0, []byte("ns1"), []byte("root")))
+	require.NoError(t, bt.insertLeafCellAt(child, 0, 9, []byte("ns1"), []byte("root")))
 
 	// Literal on purpose: a rename or edit of the magic must fail here rather
 	// than pass by comparing the constant against itself.

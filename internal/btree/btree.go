@@ -1432,77 +1432,49 @@ func (bt *btree) putIntoLeaf(pg *page, key, value []byte) (*overflowCells, error
 			return nil, ErrCorrupt
 		}
 	}
-	return nil, bt.insertLeafCellAt(pg, idx, key, value)
+	return nil, bt.insertLeafCellAt(pg, idx, size, key, value)
 }
 
-// insertLeafCellAt inserts a cell at position idx in a leaf page.
-// Returns an error if overflow pages need to be allocated and allocation fails.
-func (bt *btree) insertLeafCellAt(pg *page, idx int, key, value []byte) error {
-	pageUsable := bt.usablePageSize()
+// insertLeafCellAt puts a new cell of size bytes in slot idx of a leaf that has
+// room for it.
+func (bt *btree) insertLeafCellAt(pg *page, idx, size int, key, value []byte) error {
 	lim := bt.leafLimits()
-	totalPayload := len(key) + len(value)
-	maxLocal := lim.maxLocal
-
-	var cellSize int
-	var overflowPgno uint32
-
-	if totalPayload > maxLocal {
-		// Need overflow pages. Unified payload: (key||value) can overflow at any point.
-		nLocal := localPayloadSize(totalPayload, lim)
-		localKeyBytes := min(nLocal, len(key))
-		localValBytes := nLocal - localKeyBytes
-		// Stream key remainder + value remainder directly to overflow pages
-		// without intermediate buffer (matches SQLite fillInCell pattern).
-		var err error
-		overflowPgno, err = bt.pager.writeOverflowChainMulti(
-			key[localKeyBytes:], value[localValBytes:],
-		)
-		if err != nil {
-			return err
-		}
-		hdr := varintSize(uint64(len(key))) + varintSize(uint64(len(value)))
-		cellSize = hdr + nLocal + overflowPtrSize
-	} else {
-		cellSize = leafCellSize(key, value)
+	contentOff, err := pg.contentAreaOffset(lim.usable)
+	if err != nil {
+		return err
 	}
-
-	// Compute new content offset.
-	// Validate cellContentOff before using as slice index.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentStart, cerr := pg.contentAreaOffset(pageUsable)
-	if cerr != nil {
-		return cerr
-	}
-	newContentStart := contentStart - cellSize
-	if newContentStart < 0 || newContentStart >= len(pg.data) {
+	n, ptr := int(pg.header.cellCount), pg.cellPointerOffset()
+	contentOff -= size
+	if contentOff < ptr+2*n+2 { // btree.c:1888
 		return ErrCorrupt
 	}
-
-	// Write cell data
-	if overflowPgno != 0 {
-		nLocal := localPayloadSize(totalPayload, lim)
-		writeLeafCellOverflow(pg.data[newContentStart:], key, value, nLocal, overflowPgno)
-	} else {
-		writeLeafCell(pg.data[newContentStart:], key, value)
+	if err := bt.fillInCell(pg.data[contentOff:], key, value, lim); err != nil {
+		return err
 	}
-
-	// Shift cell pointers to make room
-	n := int(pg.header.cellCount)
-	for i := n; i > idx; i-- {
-		pg.setCellOffset(i, pg.getCellOffset(i-1))
-	}
-	pg.setCellOffset(idx, uint16(newContentStart))
-
-	// Update header
+	slots := pg.data[ptr+2*idx : ptr+2*n+2]
+	copy(slots[2:], slots)
+	binary.BigEndian.PutUint16(slots, uint16(contentOff))
 	pg.header.cellCount++
-	pg.header.cellContentOff = uint16(newContentStart)
+	pg.header.cellContentOff = uint16(contentOff)
+	pg.header.serialize(pg.data[pg.hdrOffset():])
+	return nil
+}
 
-	// Write header back to page
-	off := 0
-	if pg.pgno == 1 {
-		off = dbHeaderSize
+// fillInCell writes the leaf cell of a record to dst, after the overflow chain
+// it needs (btree.c:7059).
+func (bt *btree) fillInCell(dst, key, value []byte, lim payloadLimits) error {
+	total := len(key) + len(value)
+	if total <= lim.maxLocal {
+		writeLeafCell(dst, key, value)
+		return nil
 	}
-	pg.header.serialize(pg.data[off:])
+	nLocal := localPayloadSize(total, lim)
+	localKey := min(nLocal, len(key))
+	first, err := bt.pager.writeOverflowChainMulti(key[localKey:], value[nLocal-localKey:])
+	if err != nil {
+		return err
+	}
+	writeLeafCellOverflow(dst, key, value, nLocal, first)
 	return nil
 }
 
@@ -1542,29 +1514,12 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 			}
 		}
 
-		totalPayload := len(key) + len(value)
-		if totalPayload > lim.maxLocal {
-			// New cell needs overflow. Unified payload: (key||value).
-			nLocal := localPayloadSize(totalPayload, lim)
-			localKeyBytes := min(nLocal, len(key))
-			localValBytes := nLocal - localKeyBytes
-			overflowPgno, err := bt.pager.writeOverflowChainMulti(
-				key[localKeyBytes:], value[localValBytes:],
-			)
-			if err != nil {
-				return nil, err
-			}
-			writeLeafCellOverflow(pg.data[cellOff:], key, value, nLocal, overflowPgno)
-		} else {
-			writeLeafCell(pg.data[cellOff:], key, value)
+		if err := bt.fillInCell(pg.data[cellOff:], key, value, lim); err != nil {
+			return nil, err
 		}
 		if waste > 0 {
 			pg.header.fragBytes = uint8(newFrag)
-			hdrOff := 0
-			if pg.pgno == 1 {
-				hdrOff = dbHeaderSize
-			}
-			pg.header.serialize(pg.data[hdrOff:])
+			pg.header.serialize(pg.data[pg.hdrOffset():])
 		}
 		return nil, nil
 	}
@@ -1787,7 +1742,6 @@ func (bt *btree) rebuildLeafPage(pg *page, cells []cellData) error {
 	pg.header.firstFreeBlk = 0
 	pg.header.fragBytes = 0
 
-	maxLocal := lim.maxLocal
 	contentOff := pageUsable
 	for i, c := range cells {
 		// pCellptr after writing this cell's pointer (C: pCellptr += 2).
@@ -1804,33 +1758,12 @@ func (bt *btree) rebuildLeafPage(pg *page, cells []cellData) error {
 			contentOff -= size
 			copy(pg.data[contentOff:], c.rawCell)
 		} else {
-			totalPayload := len(c.key) + len(c.value)
-
-			if totalPayload > maxLocal {
-				// Need overflow. Unified payload: (key||value).
-				nLocal := localPayloadSize(totalPayload, lim)
-				localKeyBytes := min(nLocal, len(c.key))
-				localValBytes := nLocal - localKeyBytes
-				overflowPgno, err := bt.pager.writeOverflowChainMulti(
-					c.key[localKeyBytes:], c.value[localValBytes:],
-				)
-				if err != nil {
-					return err
-				}
-				hdr := varintSize(uint64(len(c.key))) + varintSize(uint64(len(c.value)))
-				size := hdr + nLocal + overflowPtrSize
-				if contentOff-size < ptrOff+2 {
-					return ErrCorrupt
-				}
-				contentOff -= size
-				writeLeafCellOverflow(pg.data[contentOff:], c.key, c.value, nLocal, overflowPgno)
-			} else {
-				size := leafCellSize(c.key, c.value)
-				if contentOff-size < ptrOff+2 {
-					return ErrCorrupt
-				}
-				contentOff -= size
-				writeLeafCell(pg.data[contentOff:], c.key, c.value)
+			contentOff -= leafCellSizeWithOverflow(c.key, c.value, lim)
+			if contentOff < ptrOff+2 {
+				return ErrCorrupt
+			}
+			if err := bt.fillInCell(pg.data[contentOff:], c.key, c.value, lim); err != nil {
+				return err
 			}
 		}
 		// Write cell pointer
