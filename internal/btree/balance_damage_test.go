@@ -405,36 +405,64 @@ func TestBalance_DividerOverlapsDropped(t *testing.T) {
 	requireNoPins(t, db.pager)
 }
 
-// TestRebuildLeafPage_CellsDoNotFit: cells read from a damaged leaf can be longer
-// than the page. They are refused before one is written over the cell pointers
+// TestWriteCells_DoNotFit: cells read from a damaged leaf can be longer than the
+// page. They are refused before one is written over the cell pointers
 // (btree.c:7675).
-func TestRebuildLeafPage_CellsDoNotFit(t *testing.T) {
+func TestWriteCells_DoNotFit(t *testing.T) {
 	bt := initLeafBtree(t, tempPager(t))
 	pg, err := bt.pager.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 	defer bt.pager.releasePage(pg)
-	key := []byte("key")
-	for name, cell := range map[string]cellData{
-		"raw":        {rawCell: make([]byte, 71)},
-		"new":        {key: key, value: make([]byte, 66)},
-		"with chain": {key: key, value: make([]byte, 4591)},
-	} {
-		size := len(cell.rawCell)
-		if size == 0 {
-			size = leafCellSizeWithOverflow(cell.key, cell.value, bt.leafLimits())
-		}
-		fit := (bt.usablePageSize() - 8) / (size + 2)
-		require.Zero(t, (bt.usablePageSize()-8)%(size+2), "%s: the cells fill the page to the last byte", name)
-		cells := slices.Repeat([]cellData{cell}, fit)
-		require.NoError(t, bt.rebuildLeafPage(pg, cells), name)
-		if cell.rawCell != nil {
-			cells[fit-1].rawCell = make([]byte, size+1)
-		} else {
-			cells[fit-1].value = make([]byte, len(cell.value)+1)
-		}
-		require.ErrorIs(t, bt.rebuildLeafPage(pg, cells), ErrCorrupt, "%s: a byte too many", name)
-		require.ErrorIs(t, bt.rebuildLeafPage(pg, slices.Repeat([]cellData{cell}, fit+1)), ErrCorrupt, name)
+	const size = 71
+	src := make([]byte, size+1)
+	cells := slices.Repeat([]cellRef{{0, size}}, (bt.usablePageSize()-8)/(size+2))
+	require.Zero(t, (bt.usablePageSize()-8)%(size+2), "the cells fill the page to the last byte")
+	require.NoError(t, bt.writeCells(pg, src, cells))
+	require.ErrorIs(t, bt.writeCells(pg, src, append(cells, cells[0])), ErrCorrupt)
+	cells[len(cells)-1].size++
+	require.ErrorIs(t, bt.writeCells(pg, src, cells), ErrCorrupt, "a byte too many")
+}
+
+// TestCollectLeafCells_Copy: the cells are in a copy of the page, so they can be
+// written back to it in any order.
+func TestCollectLeafCells_Copy(t *testing.T) {
+	bt := initLeafBtree(t, tempPager(t))
+	for i := range byte(40) {
+		require.NoError(t, bt.Put([]byte{i}, bytes.Repeat([]byte{i}, int(i))))
 	}
+	pg, err := bt.pager.getWritablePage(bt.rootPage)
+	require.NoError(t, err)
+	defer bt.pager.releasePage(pg)
+	cells, buf, err := bt.collectLeafCells(pg)
+	require.NoError(t, err)
+	slices.Reverse(cells)
+	require.NoError(t, bt.writeCells(pg, buf, cells))
+	require.Len(t, cells, 40)
+	for i := range 40 {
+		c, _, err := parseLeafCellWithSize(pg.data, int(pg.getCellOffset(39-i)), bt.leafLimits())
+		require.NoError(t, err)
+		require.Equal(t, []byte{byte(i)}, c.key)
+		require.Equal(t, bytes.Repeat([]byte{byte(i)}, i), c.value)
+	}
+}
+
+// TestCollectLeafCells_Damaged: cells that don't lie on the page, or slots.
+func TestCollectLeafCells_Damaged(t *testing.T) {
+	bt := initLeafBtree(t, tempPager(t))
+	require.NoError(t, bt.Put([]byte("key"), make([]byte, 60)))
+	pg, err := bt.pager.getWritablePage(bt.rootPage)
+	require.NoError(t, err)
+	defer bt.pager.releasePage(pg)
+	off := pg.getCellOffset(0)
+	pg.setCellOffset(0, off+1) // reads 60 and 'k' as the two lengths
+	_, _, err = bt.collectLeafCells(pg)
+	require.ErrorIs(t, err, ErrCorrupt)
+	pg.setCellOffset(0, off)
+	_, _, err = bt.collectLeafCells(pg)
+	require.NoError(t, err)
+	pg.header.cellCount = uint16((bt.usablePageSize()-8)/2 + 1)
+	_, _, err = bt.collectLeafCells(pg)
+	require.ErrorIs(t, err, ErrCorrupt)
 }
 
 // TestRebuildLeafPage_DamagedCell: a cell that cannot be read stops an operation

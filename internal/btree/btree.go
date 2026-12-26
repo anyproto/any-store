@@ -12,15 +12,13 @@ import (
 	"sync/atomic"
 )
 
-// debugOverflowReadErrors is a test-only toggle retained as a stricter-debug
-// aid. collectLeafCells propagates overflow read/parse errors directly (instead
-// of silently ignoring them), so this flag no longer gates a panic there; real
-// error propagation supersedes it. Set via atomic for test use only.
+// debugOverflowReadErrors is a test-only toggle that no code reads any more. It
+// made collectLeafCells panic on an overflow chain it could not read; that
+// function reads no chain now, and the chain readers return their errors.
 var debugOverflowReadErrors atomic.Int32
 
-// SetDebugOverflowReadErrors enables or disables the test-only debug toggle.
-// collectLeafCells surfaces overflow read errors directly, so this is a no-op
-// for production behavior; kept for test compatibility.
+// SetDebugOverflowReadErrors sets debugOverflowReadErrors. It has no effect and is
+// kept for the tests that call it.
 func SetDebugOverflowReadErrors(enabled bool) {
 	if enabled {
 		debugOverflowReadErrors.Store(1)
@@ -136,7 +134,6 @@ type cellData struct {
 	value      []byte
 	leftChild  uint32 // only for interior pages
 	overflowPg uint32 // overflow page number (0 = no overflow)
-	rawCell    []byte // raw on-page cell bytes for passthrough during splits
 }
 
 // parseLeafCell parses a leaf cell at the given offset in page data.
@@ -1416,14 +1413,11 @@ func (bt *btree) putIntoLeaf(pg *page, key, value []byte) (*overflowCells, error
 	// SQLite's allocateSpace defragments the page when the gap is too small
 	// (btree.c:1882).
 	if size+2 > free-int(pg.header.fragBytes) {
-		cells, cellBuf, err := bt.collectLeafCells(pg)
+		cells, buf, err := bt.collectLeafCells(pg)
 		if err != nil {
 			return nil, err
 		}
-		err = bt.rebuildLeafPage(pg, cells)
-		bt.pager.recycleCellSlice(cells)
-		bt.pager.recycleCellBuf(cellBuf)
-		if err != nil {
+		if err := bt.writeCells(pg, buf, cells); err != nil {
 			return nil, err
 		}
 		// Now the free bytes are those that the cells leave. They have to be as many
@@ -1480,8 +1474,7 @@ func (bt *btree) fillInCell(dst, key, value []byte, lim payloadLimits) error {
 
 // updateLeafCell updates an existing leaf cell. When the new cell fits the old
 // cell's place and the bytes left over fit the page's fragment limit, it is
-// written there. This avoids the O(n) cost of collectLeafCells + rebuildLeafPage
-// for the common case where the value size doesn't change significantly.
+// written there. Otherwise the page is written again.
 //
 // When the page has no room for the new cell, the old one is dropped and the new
 // one is returned as the page's overflow cell, for balance (sqlite3BtreeInsert,
@@ -1524,185 +1517,69 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 		return nil, nil
 	}
 
-	// Slow path: new cell doesn't fit or too much fragmentation.
-	// collectLeafCells preserves overflow chains (raw passthrough).
-	// Free overflow only for the cell being replaced.
-	cells, cellBuf, cerr := bt.collectLeafCells(pg)
-	if cerr != nil {
-		return nil, cerr
+	// The page is written again, with the new cell if it fits. Its cells are read
+	// before the old chain is freed: if one is damaged, nothing has changed yet.
+	cells, buf, err := bt.collectLeafCells(pg)
+	if err != nil {
+		return nil, err
 	}
-	defer bt.pager.recycleCellSlice(cells)
-	defer bt.pager.recycleCellBuf(cellBuf)
-	if cells[idx].overflowPg != 0 {
+	if oldCell.overflowPg != 0 {
 		// clearCellOverflow's failure fails the update (btree.c:7020-7026).
-		if err := bt.pager.freeOverflowChain(cells[idx].overflowPg); err != nil {
+		if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
 			return nil, err
 		}
 	}
-	cells[idx] = cellData{key: key, value: value} // rawCell=nil → will be encoded fresh
-
-	// Check if all cells still fit on one page after replacement.
-	// This mirrors SQLite's insertCellFast (btree.c ~line 7433): if the new
-	// cell doesn't fit in nFree, it sets nOverflow and defers to balance().
-	pageUsable := bt.usablePageSize()
-	hdrOff := 0
-	if pg.pgno == 1 {
-		hdrOff = dbHeaderSize
-	}
-	hdrSize := hdrOff + 8 + len(cells)*2 // page header + cell pointers
-	totalContent := 0
+	used := pg.cellPointerOffset() + 2*len(cells) + newCellSize - oldCellSize
 	for _, c := range cells {
-		if c.rawCell != nil {
-			totalContent += len(c.rawCell)
-		} else {
-			totalContent += leafCellSizeWithOverflow(c.key, c.value, lim)
+		used += int(c.size)
+	}
+	if used > lim.usable {
+		if err := bt.writeCells(pg, buf, slices.Delete(cells, idx, idx+1)); err != nil {
+			return nil, err
 		}
+		return bt.leafOverflow(idx, key, value)
 	}
-
-	if hdrSize+totalContent <= pageUsable {
-		return nil, bt.rebuildLeafPage(pg, cells)
-	}
-
-	// Drop the old cell, whose chain was freed above.
-	copy(cells[idx:], cells[idx+1:])
-	cells = cells[:len(cells)-1]
-	if err := bt.rebuildLeafPage(pg, cells); err != nil {
+	cells[idx] = cellRef{uint32(len(buf)), uint32(newCellSize)}
+	buf = buf[:len(buf)+newCellSize]
+	if err := bt.fillInCell(cells[idx].in(buf), key, value, lim); err != nil {
 		return nil, err
 	}
-	return bt.leafOverflow(idx, key, value)
+	return nil, bt.writeCells(pg, buf, cells)
 }
 
-// collectLeafCells reads all cells from a leaf page.
-// Cell data is copied into a single contiguous buffer to avoid per-cell allocations.
-// Overflow chains are preserved: raw cell bytes (including the 4-byte overflow pointer)
-// are copied into the buffer and stored in rawCell for passthrough during rebuildLeafPage.
-// This matches SQLite's balance_nonroot which never reads or frees overflow data during
-// rebalancing — overflow chains are only created/destroyed when cell content actually changes.
-//
-// Draws its scratch buffer and descriptor slice from the pager's bounded
-// free-lists (cellBufFree/cellSliceFree, SQLite Pager.pTmpSpace / apCell). The
-// buffer/slice are "taken" on each call and "returned" by the caller via
-// pager.recycleCellBuf/recycleCellSlice after the cells are consumed. The
-// free-list (rather than a single buffer) lets the balance path keep all NB
-// gathered siblings' buffers alive at once without falling back to make() — only
-// an empty free-list allocates fresh, and recycle folds that buffer back in.
-func (bt *btree) collectLeafCells(pg *page) ([]cellData, []byte, error) {
-	n := int(pg.header.cellCount)
-
-	// Reuse pager's pooled cellData slice to avoid per-call allocation.
-	// +1 cap so split callers can append one cell without re-allocating.
-	cells := bt.pager.takeCellSlice(n + 1)
-	if cells != nil {
-		cells = cells[:n]
-	} else {
-		cells = make([]cellData, n, n+1)
+// collectLeafCells returns the cells of a leaf, for writeCells to write the page
+// again. They are in a copy of the page, in the pager's scratch memory: writeCells
+// reads them while it overwrites the page (defragmentPage, btree.c:1689-1691). The
+// copy has room for one more cell that fits the page. Both slices are valid until
+// the next call. Only putIntoLeaf compares the free bytes with those the header
+// gave (btree.c:1721); an update and a delete add up the cells.
+func (bt *btree) collectLeafCells(pg *page) ([]cellRef, []byte, error) {
+	p, lim, n := bt.pager, bt.leafLimits(), int(pg.header.cellCount)
+	if pg.cellPointerOffset()+2*n > lim.usable {
+		return nil, nil, ErrCorrupt
 	}
-	usableSize := bt.usablePageSize()
-	lim := bt.leafLimits()
-
-	// Estimate actual content size from page header to avoid over-allocation.
-	// Validate contentOff to avoid negative capacity from corrupted headers.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentOff, coErr := pg.contentAreaOffset(usableSize)
-	if coErr != nil {
-		contentOff = usableSize
+	if p.leafBuf == nil {
+		p.leafBuf = make([]byte, 0, 2*lim.usable)
 	}
-	contentSize := usableSize - contentOff
-	if contentSize < 0 {
-		contentSize = 0
-	}
-
-	// Take pager's reusable buffer if available (set to nil so overlapping
-	// calls like the merge path each get their own buffer). Callers return
-	// the buffer via bt.pager.recycleCellBuf after consuming the cells.
-	buf := bt.pager.takeCellBuf(contentSize)
-	if buf == nil {
-		buf = make([]byte, 0, contentSize)
-	}
-
+	buf, cells := append(p.leafBuf, pg.data[:lim.usable]...), p.leafCells[:0]
 	for i := range n {
-		off := pg.getCellOffset(i)
-		var bytesRead int
-		var perr error
-		// A malformed cell surfaces as corruption, mirroring SQLite's cell-pointer
-		// load loop where a bad cell yields SQLITE_CORRUPT (btree.c:8443-8446,
-		// 8467-8470). Recycle the taken slice/buf before returning.
-		cells[i], bytesRead, perr = parseLeafCellWithSize(pg.data, int(off), lim)
-		if perr != nil {
-			bt.pager.recycleCellSlice(cells)
-			bt.pager.recycleCellBuf(buf)
-			return nil, nil, perr
+		off := int(pg.getCellOffset(i))
+		size, err := pg.cellSize(off, lim)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		// Copy raw cell bytes into contiguous buffer for passthrough.
-		rcStart := len(buf)
-		buf = append(buf, pg.data[int(off):int(off)+bytesRead]...)
-		cells[i].rawCell = buf[rcStart : rcStart+bytesRead]
-
-		if cells[i].overflowPg != 0 {
-			// For overflow cells, parse the full key for separator extraction.
-			// The local key portion is already in cells[i].key (from parseLeafCellWithSize),
-			// but it points into pg.data. Copy it into buf so it survives page rebuild.
-			kStart := len(buf)
-			buf = append(buf, cells[i].key...)
-			cells[i].key = buf[kStart:len(buf)]
-			// value is only the local portion; not needed for separator extraction
-			cells[i].value = nil
-		} else {
-			// Non-overflow: key and value are fully on-page.
-			// Copy into buf so they survive page rebuild.
-			kStart := len(buf)
-			buf = append(buf, cells[i].key...)
-			vStart := len(buf)
-			buf = append(buf, cells[i].value...)
-			cells[i].key = buf[kStart:vStart]
-			cells[i].value = buf[vStart:len(buf)]
+		if off+size > lim.usable { // btree.c:1707
+			return nil, nil, ErrCorrupt
 		}
+		cells = append(cells, cellRef{uint32(off), uint32(size)})
 	}
+	p.leafCells = cells
 	return cells, buf, nil
 }
 
-// cellFullKey returns the full key for a cell collected by collectLeafCells.
-// For non-overflow cells, c.key is already the full key.
-// For overflow cells where the key fits locally (only value overflows), c.key is full.
-// For the rare case where the key itself overflows, read the remainder from overflow pages.
-func (bt *btree) cellFullKey(c *cellData) ([]byte, error) {
-	if c.rawCell == nil || c.overflowPg == 0 {
-		return c.key, nil // already full
-	}
-	// Parse keyLen from rawCell varints
-	keyLen, kn := getVarint(c.rawCell)
-	if int(keyLen) == len(c.key) {
-		return c.key, nil // key fits locally
-	}
-	// Key overflows — read the full key from overflow pages.
-	// The overflow chain contains (keyRemainder || valueRemainder).
-	lim := bt.leafLimits()
-	valLen, _ := getVarint(c.rawCell[kn:])
-	totalPayload := int(keyLen) + int(valLen)
-	nLocal := localPayloadSize(totalPayload, lim)
-	localKeyBytes := min(nLocal, int(keyLen))
-	keyOverflow := int(keyLen) - localKeyBytes
-
-	// Only the key is read, so only the key's bytes are tested against the
-	// file, as in leafFullKey.
-	if !payloadInFile(bt.pager, bt.cache, int(keyLen)) {
-		return nil, ErrCorrupt
-	}
-	fullKey := make([]byte, int(keyLen))
-	copy(fullKey, c.key[:localKeyBytes])
-	overflowBuf := make([]byte, keyOverflow)
-	if err := bt.pager.readOverflowChainAt(c.overflowPg, overflowBuf, bt.walMaxFrame); err != nil {
-		return nil, err
-	}
-	copy(fullKey[localKeyBytes:], overflowBuf)
-	return fullKey, nil
-}
-
-// rebuildPageFaultHook is a test-only fault-injection point for
-// rebuildLeafPage and writeCells. It is nil in production, so a rebuild pays
-// one atomic load. Tests install it with setRebuildPageFaultHook to fail the
-// rebuild of a chosen page.
+// rebuildPageFaultHook is a test-only fault-injection point for writeCells. It
+// is nil in production, so a rebuild pays one atomic load. Tests install it with
+// setRebuildPageFaultHook to fail the rebuild of a chosen page.
 var rebuildPageFaultHook atomic.Pointer[func(pg *page) error]
 
 // setRebuildPageFaultHook installs (fn != nil) or clears (fn == nil) the
@@ -1713,71 +1590,6 @@ func setRebuildPageFaultHook(fn func(pg *page) error) {
 		return
 	}
 	rebuildPageFaultHook.Store(&fn)
-}
-
-// rebuildLeafPage rewrites a leaf page from a list of cells.
-// Cells with large values will have overflow chains written automatically.
-func (bt *btree) rebuildLeafPage(pg *page, cells []cellData) error {
-	if hook := rebuildPageFaultHook.Load(); hook != nil {
-		if err := (*hook)(pg); err != nil {
-			return err
-		}
-	}
-	pageUsable := bt.usablePageSize()
-	lim := bt.leafLimits()
-	hdrOff := 0
-	if pg.pgno == 1 {
-		hdrOff = dbHeaderSize
-	}
-
-	// Clear the page (preserve DB header if page 1)
-	if pg.pgno == 1 {
-		clear(pg.data[dbHeaderSize:])
-	} else {
-		clear(pg.data)
-	}
-
-	pg.header.pageType = pageTypeLeafIdx
-	pg.header.cellCount = uint16(len(cells))
-	pg.header.firstFreeBlk = 0
-	pg.header.fragBytes = 0
-
-	contentOff := pageUsable
-	for i, c := range cells {
-		// pCellptr after writing this cell's pointer (C: pCellptr += 2).
-		ptrOff := hdrOff + pg.header.headerSize() + i*2
-		if c.rawCell != nil {
-			// Raw passthrough: copy cell bytes directly, preserving overflow pointer.
-			size := len(c.rawCell)
-			// Mirror C btree.c:7675: reject if content area would collide
-			// with the cell-pointer array (pData < pCellptr). Check before
-			// writing so we never emit content we cannot fit.
-			if contentOff-size < ptrOff+2 {
-				return ErrCorrupt
-			}
-			contentOff -= size
-			copy(pg.data[contentOff:], c.rawCell)
-		} else {
-			contentOff -= leafCellSizeWithOverflow(c.key, c.value, lim)
-			if contentOff < ptrOff+2 {
-				return ErrCorrupt
-			}
-			if err := bt.fillInCell(pg.data[contentOff:], c.key, c.value, lim); err != nil {
-				return err
-			}
-		}
-		// Write cell pointer
-		binary.BigEndian.PutUint16(pg.data[ptrOff:], uint16(contentOff))
-	}
-
-	if contentOff < pageUsable {
-		pg.header.cellContentOff = uint16(contentOff)
-	} else {
-		pg.header.cellContentOff = uint16(pageUsable)
-	}
-
-	pg.header.serialize(pg.data[hdrOff:])
-	return nil
 }
 
 // Delete removes a key from the B-tree.
@@ -1859,14 +1671,12 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 	// The cells are read before the chain is freed: if one is damaged, nothing has
 	// changed yet.
 	rebuild := newFrag > 60
-	var cells []cellData
+	var cells []cellRef
+	var buf []byte
 	if rebuild {
-		var cellBuf []byte
-		if cells, cellBuf, err = bt.collectLeafCells(pg); err != nil {
+		if cells, buf, err = bt.collectLeafCells(pg); err != nil {
 			return err
 		}
-		defer bt.pager.recycleCellSlice(cells)
-		defer bt.pager.recycleCellBuf(cellBuf)
 	}
 	if cell.overflowPg != 0 {
 		if err := bt.pager.freeOverflowChain(cell.overflowPg); err != nil {
@@ -1874,7 +1684,7 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 		}
 	}
 	if rebuild {
-		return bt.rebuildLeafPage(pg, slices.Delete(cells, idx, idx+1))
+		return bt.writeCells(pg, buf, slices.Delete(cells, idx, idx+1))
 	}
 	if n == 1 {
 		// dropCell starts over on a page without cells (btree.c:7283-7288).

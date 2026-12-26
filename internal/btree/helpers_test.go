@@ -258,6 +258,22 @@ func writerBtree(tx *WriteTx, ns *Namespace) *btree {
 	return &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
 }
 
+// rebuildLeafPage makes pg a leaf with these records.
+func (bt *btree) rebuildLeafPage(pg *page, records []cellData) error {
+	var buf []byte
+	lim, cells := bt.leafLimits(), make([]cellRef, len(records))
+	for i, r := range records {
+		size := leafCellSizeWithOverflow(r.key, r.value, lim)
+		cells[i] = cellRef{uint32(len(buf)), uint32(size)}
+		buf = append(buf, make([]byte, size)...)
+		if err := bt.fillInCell(cells[i].in(buf), r.key, r.value, lim); err != nil {
+			return err
+		}
+	}
+	pg.header = pageHeader{pageType: pageTypeLeafIdx}
+	return bt.writeCells(pg, buf, cells)
+}
+
 // collectInteriorCells reads the cells of an interior page with their whole
 // keys and frees the keys' chains: rebuildInteriorPage writes new ones.
 func (bt *btree) collectInteriorCells(pg *page) ([]cellData, error) {

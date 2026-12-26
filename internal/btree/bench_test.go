@@ -455,12 +455,11 @@ func BenchmarkCollectRebuildOverflow(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		cells, cellBuf, cerr := bt.collectLeafCells(wpg)
+		cells, buf, cerr := bt.collectLeafCells(wpg)
 		if cerr != nil {
 			b.Fatal(cerr)
 		}
-		_ = bt.rebuildLeafPage(wpg, cells)
-		bt.pager.recycleCellBuf(cellBuf)
+		_ = bt.writeCells(wpg, buf, cells)
 		bt.pager.releasePage(wpg)
 
 		if err := txw.Rollback(); err != nil {

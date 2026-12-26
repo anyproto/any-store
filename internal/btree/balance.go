@@ -631,12 +631,7 @@ func (bt *btree) dividerFor(left, right []byte) ([]byte, error) {
 
 // leafCellKey returns the whole key of a leaf cell.
 func (bt *btree) leafCellKey(cell []byte) ([]byte, error) {
-	c, _, err := parseLeafCellWithSize(cell, 0, bt.leafLimits())
-	if err != nil {
-		return nil, err
-	}
-	c.rawCell = cell
-	return bt.cellFullKey(&c)
+	return leafFullKey(cell, 0, bt.leafLimits(), bt.pager, bt.walMaxFrame, bt.cache)
 }
 
 // dropInteriorCell is dropCell (btree.c:7252) for a cell that cellAt has checked.
@@ -720,6 +715,7 @@ func (bt *btree) writeCells(pg *page, src []byte, cells []cellRef) error {
 		ptr += 2
 	}
 	clear(pg.data[end:contentOff])
+	pg.header.firstFreeBlk, pg.header.fragBytes = 0, 0
 	pg.header.cellCount = uint16(len(cells))
 	pg.header.cellContentOff = uint16(contentOff)
 	pg.header.serialize(pg.data[pg.hdrOffset():])

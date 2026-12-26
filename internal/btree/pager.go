@@ -249,31 +249,11 @@ type pager struct {
 	// Reusable slice for collecting dirty pages during commit
 	dirtyBuf []*page
 
-	// cellBufScratch holds reusable temp buffers for collectLeafCells /
-	// collectInteriorCells, matching SQLite's scratch space (Pager.pTmpSpace /
-	// sqlite3ScratchMalloc, pager.c). Each buffer grows to at most the content
-	// size of one page, so retained RAM is ~cellScratchMax*pageSize. See
-	// scratchPool for the free-list rationale and bounds.
-	cellBufScratch scratchPool[byte]
-
-	// cellSliceScratch is the matching free-list of reusable []cellData backing
-	// slices (SQLite apCell[]). clearOnPut releases stale cellData headers so
-	// they do not pin old cellBuf backing arrays in the GC. Besides the
-	// collect* results, balanceNonroot's pooled cell array (b.cells) and
-	// rewriteParentAfterBalance's spliced parent cell list draw from this pool.
-	cellSliceScratch scratchPool[cellData]
-
-	// Additional balance scratch pools, same bound and single-writer rationale
-	// as cellBufScratch. They eliminate the per-balance make() churn that
-	// dominated write-path allocation profiles (balanceNonroot +
-	// rewriteParentAfterBalance were ~70-80% of allocated bytes):
-	//   szScratch   — cellArray.sz (SQLite szCell[])
-	//   keyScratch  — rewriteParentAfterBalance's oldDivs/newDivs key splices
-	//   pgnoScratch — rewriteParentAfterBalance's oldChildren/newChildren
-	szScratch   scratchPool[int]
-	keyScratch  scratchPool[[]byte]
-	pgnoScratch scratchPool[uint32]
-	balScratch  *balanceScratch // see takeBalanceScratch
+	// leafBuf and leafCells are the memory of collectLeafCells: SQLite's
+	// Pager.pTmpSpace. balScratch is the balancer's (takeBalanceScratch).
+	leafBuf    []byte
+	leafCells  []cellRef
+	balScratch *balanceScratch
 
 	// backups is the list of in-flight online backups reading from this
 	// pager. ~ Pager.pBackup (singly-linked list head in SQLite). Go slice
@@ -451,30 +431,10 @@ func newPager(path string, pageSize uint32, cacheSize int, purgeable bool) *page
 		pageSize: pageSize,
 		// useSlab defaults to false; set by btree.Open from Options.UsePageSlab.
 		writerCache: newPcache(int(pageSize), cacheSize, purgeable),
-		// cellData and [][]byte scratch entries hold pointers into recycled
-		// buffers; clear them on put so stale headers do not pin backing
-		// arrays in the GC (see scratchPool.clearOnPut).
-		cellSliceScratch: scratchPool[cellData]{clearOnPut: true},
-		keyScratch:       scratchPool[[]byte]{clearOnPut: true},
 	}
 	p.writerCache.xStress = p.pagerStress
 	p.wgate = newWriterGate()
 	return p
-}
-
-// cellScratchMax bounds how many cell buffers / cellData slices the pager
-// retains in its scratch free-lists. The balance path's peak concurrent demand
-// is NB sibling buffers (nbMaxOut covers the gathered run plus output pages); a
-// couple of spares absorb the rewriteParentAfterBalance parent read overlapping
-// a cascade up the tree. Retained RAM is bounded by cellScratchMax*pageSize.
-const cellScratchMax = nbMaxOut + 3
-
-// takeCellBuf removes and returns a reusable cell buffer from the free-list
-// whose capacity is >= minCap. Returns nil if none qualifies (the caller then
-// allocates its own, which recycleCellBuf folds back into the pool). The caller
-// owns the returned slice until it recycles it.
-func (p *pager) takeCellBuf(minCap int) []byte {
-	return p.cellBufScratch.take(minCap)
 }
 
 // readDBPage fills buf with the contents of pgno from the DB file.
@@ -563,47 +523,6 @@ func (p *pager) dbFileReadErr(pgno uint32, size, n int, err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: page %d, the file is %d bytes", errPageCutShort, pgno, info.Size())
-}
-
-// recycleCellBuf returns a byte buffer to the pager's free-list for reuse. If
-// the pool is full it keeps the larger buffers (replacing the smallest when the
-// incoming one is bigger), so the pool converges on page-content-sized buffers
-// and never grows past cellScratchMax entries.
-func (p *pager) recycleCellBuf(buf []byte) {
-	p.cellBufScratch.put(buf)
-}
-
-// takeCellSlice removes and returns a reusable cellData slice from the
-// free-list whose capacity is >= minCap. Returns nil if none qualifies (the
-// caller then allocates its own, which recycleCellSlice folds back into the
-// pool).
-func (p *pager) takeCellSlice(minCap int) []cellData {
-	return p.cellSliceScratch.take(minCap)
-}
-
-// recycleCellSlice returns a cellData slice to the pager's free-list for reuse.
-// Clears all entries first (clearOnPut) to release references to cellBuf data,
-// preventing stale slice headers from pinning old buffers in the GC. When the
-// pool is full it keeps the larger slices, bounded at cellScratchMax entries.
-func (p *pager) recycleCellSlice(s []cellData) {
-	p.cellSliceScratch.put(s)
-}
-
-// initCellScratch (re-)seeds the cell-scratch free-list. It pre-allocates
-// nbSiblings page-content-sized buffers so the very first balance does not have
-// to make() its gathered-sibling buffers; the pool then self-tunes within the
-// cellScratchMax bound. Called from the pager init / re-open paths where the
-// usable page size is known. Replaces the former single-buffer pre-allocation.
-func (p *pager) initCellScratch() {
-	p.cellBufScratch.reset()
-	p.cellSliceScratch.reset()
-	p.szScratch.reset()
-	p.keyScratch.reset()
-	p.pgnoScratch.reset()
-	p.balScratch = nil
-	for i := 0; i < nbSiblings; i++ {
-		p.cellBufScratch.put(make([]byte, 0, p.usableSize_))
-	}
 }
 
 // open opens the database file, initializes the WAL, and recovers if needed.
@@ -904,7 +823,6 @@ func (p *pager) open() (err error) {
 		return fmt.Errorf("%w: usable size %d < 480", ErrHeaderCorrupt, p.usableSize_)
 	}
 
-	p.initCellScratch()
 	p.writerCache = newPcache(int(p.pageSize), p.writerCache.maxPages, p.writerCache.purgeable)
 	p.writerCache.useSlab = p.useSlab
 	p.writerCache.xStress = p.pagerStress
@@ -1645,7 +1563,6 @@ func (p *pager) newPage1() []byte {
 	p.header.Salt = p.keySalt
 	// END ENCRYPTION
 	p.usableSize_ = int(p.pageSize) - int(p.header.ReservedSpace)
-	p.initCellScratch()
 
 	// Create page 1 with the database header and an empty leaf table page
 	buf := make([]byte, p.pageSize)

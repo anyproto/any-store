@@ -1192,17 +1192,15 @@ func TestRebuildLeafPageWithOverflow(t *testing.T) {
 
 	// Verify raw passthrough round-trip: collect preserves overflow chains,
 	// rebuild copies raw cells, and the data is still readable via parsing.
-	got, _, err := bt.collectLeafCells(pg)
+	got, buf, err := bt.collectLeafCells(pg)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	assert.Equal(t, []byte("key"), got[0].key)
-	assert.NotNil(t, got[0].rawCell, "overflow cell should have rawCell set")
-	assert.NotZero(t, got[0].overflowPg, "overflow cell should have overflowPg set")
 
 	// Rebuild from raw cells and verify data integrity via full read
 	pg2, err := p.allocatePage()
 	require.NoError(t, err)
-	require.NoError(t, bt.rebuildLeafPage(pg2, got))
+	bt.zeroPage(pg2, pageTypeLeafIdx)
+	require.NoError(t, bt.writeCells(pg2, buf, got))
 	// Parse the cell and read the full value via overflow chain
 	off := pg2.getCellOffset(0)
 	c, _, cerr := parseLeafCellWithSize(pg2.data, int(off), p.leafLimits())

@@ -887,7 +887,7 @@ writer); a reader's count is the pager's, not page 1's
 It runs before every allocation sized by a declared length, on the bytes that are
 read: key and value for the value readers (`btree.AppendValue`, `ReadTx.AppendValue`,
 `Cursor.Value`, `Cursor.AppendValue`, `leafFullValue`), the key alone for the key readers
-(`leafFullKey`, `interiorFullKey`, `cellFullKey`).
+(`leafFullKey`, `interiorFullKey`).
 `leafFullKey` also gives its first overflow pointer the chain readers' page test before it
 allocates. SQLite's index probe likewise sizes the key it rebuilds from the key alone
 (`btree.c:6159-6168`). A value length over the file therefore fails the read of that value,
@@ -4528,8 +4528,8 @@ load; `-tags btreetesthooks` enables the hook and the two ErrBusySnapshot retry-
 the mechanism (build tag + const vs `#ifdef`); the gating structure follows upstream.
 
 Three fault hooks are compiled into every build instead, as nil-checked atomic pointers: `walReadFrameFaultHook`
-(`wal.readFrame`, `wal.readFrameRaw`, `pager.readWalFrameData`), `rebuildPageFaultHook` (`btree.rebuildLeafPage`,
-`btree.writeCells`) and `allocPageFaultHook` (`pager.allocatePageNear`); the plain function-variable test
+(`wal.readFrame`, `wal.readFrameRaw`, `pager.readWalFrameData`), `rebuildPageFaultHook` (`btree.writeCells`)
+and `allocPageFaultHook` (`pager.allocatePageNear`); the plain function-variable test
 hooks (for example `testRecycleTempPageHook` and `testCommitPrePublishHook`) are always compiled as well. Each costs
 one nil check on a path that already moves or allocates a page, and the tests behind them run in the default `go test`
 (no Makefile or CI target passes `-tags btreetesthooks`, so a tag-gated hook would leave them unrun).
