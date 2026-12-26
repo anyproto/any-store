@@ -735,9 +735,9 @@ func TestVectorIndex_CompactMovesRootAndDetects(t *testing.T) {
 }
 
 // TestKnnResidual_NoKnnSurvives is the hard post-condition behind the
-// fail-closed design: for every legal placement, the residual handed to the
-// FilterIter contains no Knn (a leaked Knn rejects every candidate — 0 rows,
-// no-op Delete, err == nil — silently, on all verbs).
+// fail-closed design: for every legal placement, the residual filter contains
+// no Knn (a leaked Knn rejects every candidate — 0 rows, no-op Delete,
+// err == nil — silently, on all verbs).
 func TestKnnResidual_NoKnnSurvives(t *testing.T) {
 	for _, cond := range []string{
 		fmt.Sprintf(`{"v":%s}`, kd),

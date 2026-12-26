@@ -2755,6 +2755,189 @@ func TestKnn_IVFHugeVectors(t *testing.T) {
 	assert.Equal(t, 2, res.Modified)
 }
 
+// A list of ids is read by id when that is cheaper than the search, also in a
+// collection whose only index is the vector index.
+func TestKnn_IdListWithoutOtherIndex(t *testing.T) {
+	const n, listed = 2000, 100
+	all := make([]string, n)
+	for i := range all {
+		all[i] = fmt.Sprint(i)
+	}
+	ids, first := all[n-listed:], all[:600] // ids: the farthest from the query
+	for _, mode := range []anystore.VectorMode{anystore.VectorModeIVFSQ, anystore.VectorModeBTree, anystore.VectorModeHybrid, anystore.VectorModeBruteForce} {
+		t.Run(mode.String(), func(t *testing.T) {
+			coll, err := newFixture(t).CreateCollection(ctx, "docs")
+			require.NoError(t, err)
+			docs := make([]*anyenc.Value, n)
+			for i := range docs {
+				docs[i] = anyenc.MustParseJson(vecDocJSON(i, []float32{float32(i), 1}))
+			}
+			require.NoError(t, coll.Insert(ctx, docs...))
+			require.NoError(t, coll.CreateIndex(ctx, anystore.IndexInfo{Name: "emb", Kind: anystore.IndexKindVector,
+				Vector: &anystore.VectorParams{Field: "v", Dim: 2, Metric: anystore.VectorL2, Mode: mode}}))
+			q := coll.Find(fmt.Sprintf(`{"v":{"$knn":{"$query":[0,1],"$k":3,"$ef":30}},"id":{"$in":[%s]}}`, strings.Join(ids, ",")))
+			exp, err := q.Explain(ctx)
+			require.NoError(t, err)
+			assert.Contains(t, exp.Plan, "Plan: KnnProbeIds")
+			if mode == anystore.VectorModeBruteForce {
+				assert.Contains(t, exp.Plan, "of 400 docs", "no more are counted than decide the plan")
+			} else {
+				assert.Contains(t, exp.Plan, "of 2000 docs")
+			}
+			assert.Equal(t, []int{1900, 1901, 1902}, collectIds(t, q))
+
+			// The index counts the vectors a search can pass, in the HNSW modes
+			// also the deleted ones, and no document without one.
+			require.NoError(t, coll.DeleteId(ctx, 0))
+			insertJSON(t, coll, `{"id":2000}`, `{"id":2001}`)
+			want := map[anystore.VectorMode]string{anystore.VectorModeIVFSQ: "of 1999 docs",
+				anystore.VectorModeBTree: "of 2000 docs", anystore.VectorModeHybrid: "of 2000 docs",
+				anystore.VectorModeBruteForce: "of 2001 docs"}[mode] // every document, for a long list
+			exp, err = coll.Find(fmt.Sprintf(`{"v":{"$knn":{"$query":[0,1],"$k":3,"$ef":30}},"id":{"$in":[%s]}}`,
+				strings.Join(first, ","))).Explain(ctx)
+			require.NoError(t, err)
+			assert.Contains(t, exp.Plan, want)
+		})
+	}
+}
+
+// cancelFilter cancels a ctx the first time a document is judged, and counts them.
+type cancelFilter struct {
+	query.Filter
+	cancel context.CancelFunc
+	judged *int
+}
+
+func (f cancelFilter) Ok(v *anyenc.Value, buf *syncpool.DocBuffer) bool {
+	f.cancel()
+	*f.judged++
+	return f.Filter.Ok(v, buf)
+}
+
+// The read of a list of ids stops when its ctx ends, also while the ids are of no
+// document, and so does that of the documents it chose.
+func TestKnn_IdListCancelled(t *testing.T) {
+	coll, err := newFixture(t).CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	ids := make([]string, 1100) // the first 600 are there, and the last
+	var docs []*anyenc.Value
+	for i := range ids {
+		ids[i] = fmt.Sprint(i)
+		if i < 600 || i == len(ids)-1 {
+			docs = append(docs, anyenc.MustParseJson(vecDocJSON(i, []float32{float32(i), 1})))
+		}
+	}
+	require.NoError(t, coll.Insert(ctx, docs...))
+	makeVectorIndex(t, coll, anystore.VectorModeIVFSQ, 2)
+	find := func(first int, f query.Filter) anystore.Query {
+		in := query.MustParseCondition(`{"id":{"$in":[` + strings.Join(ids[first:], ",") + `]}}`)
+		q := coll.Find(query.And{vectorKnnFilter([]float32{0, 1}, 600), in, f}).IndexHint(anystore.IndexHint{IndexName: "id", Boost: 1 << 30})
+		exp, err := q.Explain(ctx)
+		require.NoError(t, err)
+		require.Contains(t, exp.Plan, "Plan: KnnProbeIds")
+		return q
+	}
+	all := query.MustParseCondition(`{"v":{"$exists":true}}`)
+
+	for _, tc := range []struct {
+		name          string
+		first, judged int
+	}{{"the ids", 0, 256}, {"missing ids", 599, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			judged := 0
+			_, err := find(tc.first, cancelFilter{all, cancel, &judged}).Delete(cctx)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, tc.judged, judged)
+			n, err := coll.Count(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 601, n)
+		})
+	}
+	t.Run("the chosen documents", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		iter, err := find(0, all).Iter(cctx)
+		require.NoError(t, err)
+		defer func() { _ = iter.Close() }()
+		rows := 0
+		for ; iter.Next(); rows++ {
+			cancel()
+		}
+		assert.ErrorIs(t, iter.Err(), context.Canceled)
+		assert.Less(t, rows, 300)
+	})
+}
+
+// A condition on _distance is on the computed one, also where the documents are
+// keyed by a field of that name.
+func TestKnn_DistancePrimaryKey(t *testing.T) {
+	coll, err := newFixture(t).CreateCollection(ctx, "docs", anystore.CollectionOptions{PrimaryKey: "_distance"})
+	require.NoError(t, err)
+	insertJSON(t, coll, `{"id":1,"_distance":10,"v":[0]}`, `{"id":2,"_distance":1,"v":[1]}`)
+	makeVectorIndex(t, coll, anystore.VectorModeBTree, 1)
+	for _, cond := range []string{`{"$in":[0,1]}`, `0`, `{"$gte":0,"$lt":1}`} {
+		assert.Equal(t, []int{1}, collectIds(t, coll.Find(`{"v":{"$knn":{"$query":[0],"$k":1}},"_distance":`+cond+`}`)), cond)
+	}
+}
+
+// A distance that is NaN comes after every number, and does not end the search
+// for a threshold before the documents within it.
+func TestKnn_NaNDistanceLast(t *testing.T) {
+	t.Run("IVFSQ, past the range of float32", func(t *testing.T) {
+		coll, err := newFixture(t).CreateCollection(ctx, "docs")
+		require.NoError(t, err)
+		insertJSON(t, coll, `{"id":1,"v":[5e18]}`, `{"id":2,"v":[2e19]}`, `{"id":3,"v":[1e19]}`)
+		require.NoError(t, coll.CreateIndex(ctx, anystore.IndexInfo{Name: "emb", Kind: anystore.IndexKindVector, Vector: &anystore.VectorParams{
+			Field: "v", Dim: 1, Metric: anystore.VectorL2, Mode: anystore.VectorModeIVFSQ, NList: 1, NProbe: 1}}))
+		assert.Equal(t, []int{3, 1, 2}, collectIds(t, coll.Find(`{"v":{"$knn":{"$query":[1e19],"$k":3}}}`)))
+		for i := 4; i <= 11; i++ { // one document more than the first search returns
+			insertJSON(t, coll, vecDocJSON(i, []float32{0}))
+		}
+		assert.Equal(t, []int{3}, collectIds(t, coll.Find(`{"v":{"$knn":{"$query":[1e19],"$k":1}},"_distance":{"$lt":1e17}}`)))
+	})
+	for _, mode := range []anystore.VectorMode{anystore.VectorModeBTree, anystore.VectorModeHybrid, anystore.VectorModeBruteForce} {
+		t.Run(mode.String()+", stored", func(t *testing.T) {
+			coll, err := newFixture(t).CreateCollection(ctx, "docs")
+			require.NoError(t, err)
+			nan := math.Float32frombits(0xffc00000) // with a sign, as the hardware can give it
+			a := new(anyenc.Arena)
+			for i, x := range []float32{nan, 1, nan} {
+				doc := a.NewObject()
+				doc.Set("id", a.NewNumberInt(i+1))
+				doc.Set("v", a.NewVectorF32([]float32{x}))
+				require.NoError(t, coll.Insert(ctx, doc))
+			}
+			makeVectorIndex(t, coll, mode, 1)
+			const knn = `{"v":{"$knn":{"$query":[1],"$k":3}}}`
+			const near = `{"v":{"$knn":{"$query":[1],"$k":3}},"_distance":{"$gte":0}}`
+			const byId = `{"v":{"$knn":{"$query":[1],"$k":3}},"id":{"$in":[1,2,3]}}`
+			for _, match := range []string{knn, near, byId} {
+				assert.Equal(t, []int{2, 1, 3}, collectIds(t, coll.Find(match)), match)
+				assert.Equal(t, []int{2, 1, 3}, collectIds(t, coll.Find(match).Sort("_distance", "id")), match)
+				// The document is read again after the sort, and has the same distance.
+				for _, sort := range []string{``, `{"$sort":{"_distance":1}},`} {
+					n, err := coll.Aggregate(`[{"$match":` + match + `},` + sort + `{"$limit":3},{"$match":{"_distance":{"$lt":1}}}]`).Count(ctx)
+					require.NoError(t, err)
+					assert.Equal(t, 1, n, "%s %s", match, sort)
+				}
+			}
+			assert.Equal(t, []int{2}, collectIds(t, coll.Find(`{"v":{"$knn":{"$query":[1],"$k":1}}}`)))
+			assert.Equal(t, []int{2, 1}, collectIds(t, coll.Find(`{"v":{"$knn":{"$query":[1],"$k":2}}}`)))
+			iter, err := coll.Find(knn).Iter(ctx)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, iter.Close()) }()
+			for iter.Next() {
+				doc, err := iter.Doc()
+				require.NoError(t, err)
+				assert.Equal(t, math.Float64bits(float64(iter.Distance())), math.Float64bits(doc.Value().GetFloat64("_distance")))
+			}
+			require.NoError(t, iter.Err())
+		})
+	}
+}
+
 // An explicit $ef is the most candidates the query considers: it comes back with
 // the ones that pass. Explain shows the bound, wider than the first search
 // without one.

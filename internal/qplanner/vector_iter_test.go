@@ -1,6 +1,7 @@
 package qplanner
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -258,6 +259,7 @@ func TestVectorIter_Widens(t *testing.T) {
 		{"distance threshold", `{"_distance":{"$lt":2}}`, 3, 4, 1000, []int{4}, []int{0, 1}},
 		{"distance range past the first search", `{"_distance":{"$gte":10,"$lte":11}}`, 3, 4, 1000, []int{4, 16}, []int{10, 11}},
 		{"no distance matches", `{"$and":[{"_distance":{"$lt":2}},{"_distance":{"$gt":5}}]}`, 3, 4, 1000, []int{4}, nil},
+		{"distance not equal", `{"id":{"$gte":20},"_distance":{"$ne":21}}`, 3, 4, 1000, []int{4, 16, 64}, []int{20, 22, 23}},
 		{"distance lower bound", `{"_distance":{"$gt":60}}`, 3, 4, 1000, []int{4, 16, 64}, []int{61, 62, 63}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -403,8 +405,7 @@ func TestVectorIter_WidenBudget(t *testing.T) {
 	}
 }
 
-// A candidate found again is known by its id: a distance past the range of
-// float32 can be NaN, which the backends do not order as the merge does.
+// A candidate found again is known by its id, also when its distance is NaN.
 func TestVectorIter_WidenedNaN(t *testing.T) {
 	rtx, ns, idOf := vectorTestDB(t, 3)
 	nan := float32(math.NaN())
@@ -422,6 +423,48 @@ func TestVectorIter_WidenedNaN(t *testing.T) {
 				}}})
 		assert.ElementsMatch(t, []int{1, 2}, planIds(t, plan), "filter %v", filter)
 		assert.Equal(t, 2, searches)
+	}
+}
+
+// A NaN is farther than any number, so a document a wider search finds takes its
+// place. Two of them come in the order of their ids.
+func TestVectorIter_WidenedNaNLast(t *testing.T) {
+	rtx, ns, idOf := vectorTestDB(t, 5)
+	nan, inf := float32(math.NaN()), float32(math.Inf(1))
+	assert.Negative(t, compareCands(VectorCandidate{DocId: idOf(2), Distance: nan}, VectorCandidate{DocId: idOf(3), Distance: nan}))
+	for _, filter := range []query.Filter{nil, query.MustParseCondition(`{"id":{"$gte":0}}`)} {
+		for k, want := range map[int][]int{2: {0, 1}, 5: {0, 1, 4, 2, 3}} {
+			searches := 0
+			plan := BuildPlan(&PlanParams{Tx: rtx, DataNs: ns, Buf: syncpool.NewSyncPool(0).GetDocBuf(), Filter: filter,
+				Vector: &VectorQuerySpec{Query: []float32{1}, K: k, Ef: 5, MaxEf: 20, IndexName: "emb", TotallyOrdered: true,
+					Search: func(*btree.ReadTx, []float32, int, bool) ([]VectorCandidate, bool, error) {
+						if searches++; searches == 1 {
+							return []VectorCandidate{{DocId: idOf(3), Distance: nan}}, true, nil
+						}
+						return []VectorCandidate{{DocId: idOf(0), Distance: 0}, {DocId: idOf(1), Distance: 0.1},
+							{DocId: idOf(4), Distance: inf}, {DocId: idOf(2), Distance: nan}}, false, nil
+					}}})
+			assert.Equal(t, want, planIds(t, plan), "k=%d filter %v", k, filter)
+		}
+	}
+}
+
+// The hardware can give a NaN a sign. The filter and the sort take it for the
+// farthest distance all the same, as the search does.
+func TestInjectDistance_NaN(t *testing.T) {
+	rtx, ns, idOf := vectorTestDB(t, 2)
+	nan := math.Float32frombits(0xffc00000)
+	doc := new(anyenc.Arena).NewObject()
+	injectDistance(new(anyenc.Arena), doc, nan)
+	assert.Positive(t, bytes.Compare(doc.Get(DistanceField).MarshalTo(nil), anyenc.AppendAnyValue(nil, math.Inf(1))))
+	for _, more := range []bool{false, true} {
+		plan := BuildPlan(&PlanParams{Tx: rtx, DataNs: ns, Buf: syncpool.NewSyncPool(0).GetDocBuf(),
+			Filter: query.MustParseCondition(`{"_distance":{"$lt":1}}`),
+			Vector: &VectorQuerySpec{Query: []float32{1}, K: 2, Ef: 2, MaxEf: 20, IndexName: "emb", TotallyOrdered: true,
+				Search: func(*btree.ReadTx, []float32, int, bool) ([]VectorCandidate, bool, error) {
+					return []VectorCandidate{{DocId: idOf(0)}, {DocId: idOf(1), Distance: nan}}, more, nil
+				}}})
+		assert.Equal(t, []int{0}, planIds(t, plan), "more=%v", more)
 	}
 }
 
@@ -507,7 +550,7 @@ func TestVectorIter_WidenedChangedSince(t *testing.T) {
 // The selected documents are read again as they are yielded: the cancel ends
 // that too.
 func TestVectorIter_WidenedReadCancelled(t *testing.T) {
-	const n = 3 * knnCtxCheckEvery
+	const n = 3 * lookupsPerPoll
 	rtx, ns, idOf := vectorTestDB(t, n)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -525,7 +568,7 @@ func TestVectorIter_WidenedReadCancelled(t *testing.T) {
 		_, docId, _, err = plan.Root.Next()
 	}
 	require.ErrorIs(t, err, context.Canceled)
-	assert.LessOrEqual(t, rows, knnCtxCheckEvery+1)
+	assert.LessOrEqual(t, rows, lookupsPerPoll+1)
 }
 
 func TestVectorIter_WidenCancelled(t *testing.T) {

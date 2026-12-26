@@ -1,7 +1,10 @@
 package qplanner
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -60,6 +63,73 @@ func TestVectorScoreIter_RankedArenaLimit(t *testing.T) {
 		_, err := run(t, 0)
 		require.ErrorIs(t, err, errRankedTooLarge)
 	})
+}
+
+// The exact plan ranks a NaN after every number, whatever the order it reads the
+// documents in, and filters none that is too far already.
+func TestVectorScoreIter_Ranks(t *testing.T) {
+	nan := float32(math.NaN())
+	for _, tc := range []struct {
+		dists    []float32 // by id
+		k        int
+		want     []int
+		filtered int
+		reverse  bool // the last id is read first
+	}{
+		{[]float32{nan, 3, nan, 1, 2}, 5, []int{3, 4, 1, 0, 2}, 5, false},
+		{[]float32{nan, 3, nan, 1, 2}, 4, []int{3, 4, 1, 0}, 5, false},
+		{[]float32{nan, nan, 1}, 1, []int{2}, 2, false},
+		{[]float32{1, nan, 2, 1, 0}, 1, []int{4}, 2, false},
+		{[]float32{1, 1, 2}, 1, []int{0}, 3, true},
+		{[]float32{nan, nan}, 1, []int{0}, 2, true},
+	} {
+		var hits []fakeHit
+		for i := range tc.dists {
+			id := []byte{'a' + byte(i)}
+			doc := new(anyenc.Arena).NewObject()
+			doc.Set("n", new(anyenc.Arena).NewNumberInt(i))
+			hits = append(hits, fakeHit{key: id, docId: id, doc: doc})
+		}
+		if tc.reverse {
+			slices.Reverse(hits)
+		}
+		plan, f := &Plan{}, &countOk{Filter: query.MustParseCondition(`{"n":{"$gte":0}}`)}
+		it := &VectorScoreIter{
+			Spec: &VectorQuerySpec{K: tc.k, DistFromDoc: func(doc *anyenc.Value) (float32, bool) {
+				return tc.dists[doc.GetInt("n")], true
+			}},
+			Source: &fakeIter{plan: plan, hits: hits},
+			Filter: f,
+			Plan:   plan,
+		}
+		require.NoError(t, it.init())
+		var got []int
+		for _, c := range it.kept {
+			got = append(got, int(it.arena[c.off]-'a'))
+		}
+		assert.Equal(t, tc.want, got, "%v", tc.dists)
+		assert.Equal(t, tc.filtered, f.n, "%v", tc.dists)
+	}
+}
+
+// Past KnnBruteScanPerId documents for each id listed the ids are read, however
+// many documents there are.
+func TestKnnBruteScanPerId(t *testing.T) {
+	for _, dim := range []int{1, 4096} {
+		for _, n := range []int{1, 2, 100, 20000} {
+			for _, k := range []int{1, 100, 10000} {
+				bounds := make(query.Bounds, n)
+				for i := range bounds {
+					id := binary.BigEndian.AppendUint32(nil, uint32(i))
+					bounds[i] = query.Bound{Start: id, End: id, StartInclude: true, EndInclude: true}
+				}
+				plan := BuildPlan(&PlanParams{Buf: syncpool.NewSyncPool(0).GetDocBuf(), TotalDocs: n * KnnBruteScanPerId, IDBounds: bounds,
+					Vector: &VectorQuerySpec{Query: make([]float32, dim), K: k, BruteDriver: true, IndexName: "emb",
+						DistFromDoc: func(*anyenc.Value) (float32, bool) { return 0, true }}})
+				assert.Equal(t, "KnnProbeIds", plan.Explain.Candidates[0].Name, "dim=%d ids=%d k=%d", dim, n, k)
+			}
+		}
+	}
 }
 
 // The driver is priced for the searches VectorIter runs to K documents that pass

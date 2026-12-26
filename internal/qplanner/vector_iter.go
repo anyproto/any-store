@@ -2,20 +2,21 @@ package qplanner
 
 import (
 	"bytes"
-	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/btree"
+	"github.com/anyproto/any-store/v2/internal/vecf"
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-store/v2/syncpool"
 )
 
 // DistanceField is the virtual field name under which a vector query exposes the
 // per-document distance. It is injected into the in-flight parsed document so
-// the existing FilterIter/SortIter can read it like any field, and is surfaced
+// the filter and SortIter can read it like any field, and is surfaced
 // on the public iterator via Distance().
 const DistanceField = "_distance"
 
@@ -36,7 +37,8 @@ type VectorCandidate struct {
 type VectorSearchFunc func(tx *btree.ReadTx, query []float32, ef int, wide bool) (cands []VectorCandidate, more bool, err error)
 
 // VectorQuerySpec directs BuildPlan to build a vector-search ($knn) plan. When
-// present it is the SOLE source — all range-index/CBO selection is bypassed.
+// present the ANN search is the source, or, where that is cheaper, the exact
+// distances of the documents an index or a list of ids gives (buildKnnPlan).
 type VectorQuerySpec struct {
 	Query []float32
 	// K is the $knn clause's mandatory neighbour count: the k-cut
@@ -72,6 +74,10 @@ type VectorQuerySpec struct {
 	// brute-force backend, whose driver cost is a full collection scan.
 	BruteDriver       bool
 	SearchCostPerCand float64
+	// Count reads how many vectors a search can pass, in one point read: the HNSW
+	// graph still leads over the deleted ones. It is nil for the brute-force
+	// backend, which keeps no count.
+	Count func(tx *btree.ReadTx) (int, error)
 	// DistFromDoc computes the query↔document distance from a parsed document
 	// (the same vector source and kernel as the brute-force backend). nil
 	// means the probe form is unavailable and only the ANN driver is legal.
@@ -79,12 +85,8 @@ type VectorQuerySpec struct {
 }
 
 // knnWiden is the factor by which each search that widens the one before is
-// deeper: searches at growing depths cost a third more than the last one alone.
+// deeper, up to MaxEf.
 const knnWiden = 4
-
-// knnCtxCheckEvery is how many documents are read between two polls of the
-// plan's ctx: a point lookup per candidate polls nothing itself. A power of two.
-const knnCtxCheckEvery = 256
 
 // VectorIter is the source iterator for a vector query: it runs the ANN search,
 // fetches+parses each candidate's document, injects the _distance virtual field,
@@ -187,7 +189,7 @@ func (it *VectorIter) yield(c VectorCandidate) (key []byte, docId []byte, multiK
 		if it.Plan.Distances == nil {
 			it.Plan.Distances = &FloatSidecar{}
 		}
-		it.Plan.Distances.Set(c.DocId, float64(c.Distance))
+		it.Plan.Distances.Set(c.DocId, distanceValue(c.Distance))
 	}
 	return c.DocId, c.DocId, false, nil
 }
@@ -255,8 +257,7 @@ func (it *VectorIter) search(ef int, wide bool) (more bool, err error) {
 }
 
 // unseen adds the candidates to seen and returns the ones that were not in it, in
-// their order and memory. It goes by the id alone: a distance can be NaN, which the
-// backends do not order as compareCands does.
+// their order and memory.
 func (it *VectorIter) unseen(cands []VectorCandidate) []VectorCandidate {
 	fresh := cands[:0]
 	for _, c := range cands {
@@ -305,8 +306,8 @@ func (it *VectorIter) fill() (past bool, err error) {
 
 // compareCands orders candidates as the backends do: by (distance, docId).
 func compareCands(a, b VectorCandidate) int {
-	if a.Distance != b.Distance {
-		return cmp.Compare(a.Distance, b.Distance)
+	if c := vecf.CompareDistance(a.Distance, b.Distance); c != 0 {
+		return c
 	}
 	return bytes.Compare(a.DocId, b.DocId)
 }
@@ -346,10 +347,8 @@ func (it *VectorIter) load(c VectorCandidate) (doc *anyenc.Value, err error) {
 		it.Plan.DocParsed = nil
 	}
 	it.loaded++
-	if it.loaded%knnCtxCheckEvery == 0 && it.Data.Ctx != nil {
-		if err = it.Data.Ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err = it.Data.pollLookup(it.loaded); err != nil {
+		return nil, err
 	}
 	it.Buf.DocBuf, err = it.Data.AppendValue(c.DocId, it.Buf.DocBuf[:0])
 	if err != nil {
@@ -371,10 +370,20 @@ func (it *VectorIter) load(c VectorCandidate) (doc *anyenc.Value, err error) {
 // injectDistance sets the _distance virtual field on the in-flight document. The
 // arena is reset each call: the previous candidate's doc has already been
 // consumed downstream (SortIter copies the sort key into its own arena, and
-// FilterIter evaluates synchronously) by the time the next candidate is read.
+// the filter has run) by the time the next candidate is read.
 func injectDistance(arena *anyenc.Arena, doc *anyenc.Value, dist float32) {
 	arena.Reset()
-	doc.Set(DistanceField, arena.NewNumberFloat64(float64(dist)))
+	doc.Set(DistanceField, arena.NewNumberFloat64(distanceValue(dist)))
+}
+
+// distanceValue is dist as _distance has it. A NaN has no sign there, as one with a
+// sign is encoded before every number, and stays the same as a float32, which the
+// public Distance() returns.
+func distanceValue(dist float32) float64 {
+	if dist != dist {
+		dist = float32(math.NaN())
+	}
+	return float64(dist)
 }
 
 func (it *VectorIter) Close() {}

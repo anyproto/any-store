@@ -431,3 +431,53 @@ func TestIterator_DocAfterSortWithLongIds(t *testing.T) {
 	assert.Equal(t, n, rows)
 	assert.EqualValues(t, n, pipeperf.DocFallbacks.Load(), "Doc() re-seeks by id after an in-memory sort")
 }
+
+// After the last row there is no current document: neither the last one returned
+// nor one the plan read and did not return.
+func TestIterator_DocAfterEnd(t *testing.T) {
+	coll, err := newFixture(t).CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	insertJSON(t, coll,
+		`{"id":1,"v":[1,0],"n":1,"body":"red"}`,
+		`{"id":2,"v":[2,0],"n":2,"body":"red"}`,
+		`{"id":3,"v":[3,0],"n":3,"body":"blue"}`,
+	)
+	require.NoError(t, coll.CreateIndex(ctx, IndexInfo{Name: "vec", Kind: IndexKindVector,
+		Vector: &VectorParams{Field: "v", Dim: 2, Metric: VectorL2, Mode: VectorModeBTree}}))
+	require.NoError(t, coll.CreateIndex(ctx, IndexInfo{Kind: IndexKindFulltext, Fields: []string{"body"}}))
+	pipeperf.Enable(true) // counts the lookups by id
+	t.Cleanup(func() { pipeperf.Enable(false) })
+	const knn = `"v":{"$knn":{"$query":[0,0],"$k":2}}`
+	for _, tc := range []struct {
+		name string
+		q    Query
+		rows int
+	}{
+		{"$knn, no match", coll.Find(`{` + knn + `,"n":9}`), 0},
+		{"$knn, the last candidate rejected", coll.Find(`{` + knn + `,"n":1}`), 1},
+		{"$knn, offset past the end", coll.Find(`{` + knn + `}`).Offset(2), 0},
+		{"$knn, limit", coll.Find(`{` + knn + `}`).Limit(1), 1},
+		{"$knn by exact distance, no match", coll.Find(`{` + knn + `,"id":1,"n":9}`), 0},
+		{"full scan", coll.Find(`{"n":1}`), 1},
+		{"limit", coll.Find(nil).Limit(1), 1},
+		{"offset past the end", coll.Find(`{"n":1}`).Offset(5), 0},
+		{"sort", coll.Find(nil).Sort("-n"), 3},
+		{"$text", coll.Find(`{"$text":{"$search":"red"}}`).Limit(1), 1},
+	} {
+		iter, err := tc.q.Iter(ctx)
+		require.NoError(t, err)
+		rows := 0
+		for iter.Next() {
+			rows++
+		}
+		require.NoError(t, iter.Err())
+		require.Equal(t, tc.rows, rows, tc.name)
+		lookups := pipeperf.DocFallbacks.Load()
+		_, err = iter.Doc()
+		assert.ErrorIs(t, err, ErrDocNotFound, tc.name)
+		assert.Equal(t, lookups, pipeperf.DocFallbacks.Load(), tc.name)
+		assert.Zero(t, iter.Distance(), tc.name)
+		assert.Zero(t, iter.Score(), tc.name)
+		require.NoError(t, iter.Close())
+	}
+}

@@ -253,9 +253,10 @@ type PlanParams struct {
 	// filter.IndexBounds repeatedly (avoids ~N redundant filter tree traversals).
 	FieldBounds *BoundsResult
 
-	// Vector, when set, makes this a vector (ANN) query: BuildPlan builds a
-	// VectorIter source and ignores all other indexes. Filter (the residual,
-	// minus the vector clause) and Sorter still apply as downstream stages.
+	// Vector, when set, makes this a vector query: buildKnnPlan chooses between
+	// the search and the exact distances of the documents an index gives. Filter
+	// (the residual, minus the vector clause) and Sorter still apply as
+	// downstream stages.
 	Vector *VectorQuerySpec
 
 	// Fts, when set, makes this a full-text query: BuildPlan builds an FtsIter

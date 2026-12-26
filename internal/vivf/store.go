@@ -13,6 +13,7 @@ import (
 
 	"github.com/anyproto/any-store/v2/internal/btree"
 	"github.com/anyproto/any-store/v2/internal/simd"
+	"github.com/anyproto/any-store/v2/internal/vecf"
 )
 
 // Candidate is one search result: the document id and its distance to the query
@@ -104,6 +105,7 @@ type searcher struct {
 	docOff  [][2]int
 	vbufF32 []float32 // reused dequant target for a cell record (scalar path)
 	dbuf    []byte    // reused :lbl (docID) read buffer
+	seek    [8]byte   // the key scanCell seeks
 
 	// byteDist mirrors StoreIndex.byteDist for this (read-only) search; qsum=Σq
 	// and qnorm2=‖q‖² are the per-query terms of the offset-binary byte distance.
@@ -614,6 +616,15 @@ func (ix *StoreIndex) DriftScore(rtx *btree.ReadTx) (float64, error) {
 	return score, nil
 }
 
+// Count is the number of live vectors. Like DriftScore it is just a meta read.
+func (ix *StoreIndex) Count(rtx *btree.ReadTx) (int, error) {
+	mt, err := ix.readMeta(rtx)
+	if err != nil {
+		return 0, err
+	}
+	return int(mt.count), nil
+}
+
 // Rebuild re-trains the centroids from the live vectors and rewrites the whole
 // index, clearing accumulated drift (the IVF analog of compaction). It recreates
 // the namespaces (root pages move — the caller MarkSchemaChanged so peers
@@ -851,7 +862,7 @@ func (ix *StoreIndex) SearchWide(rtx *btree.ReadTx, q []float32, ef, atLeast int
 		out[i].DocID = backing[s.docOff[i][0]:s.docOff[i][1]]
 	}
 	slices.SortFunc(out, func(a, b Candidate) int {
-		if c := cmpF32(a.Distance, b.Distance); c != 0 {
+		if c := vecf.CompareDistance(a.Distance, b.Distance); c != 0 {
 			return c
 		}
 		return bytes.Compare(a.DocID, b.DocID)
@@ -983,9 +994,9 @@ func (ix *StoreIndex) scanCells(s *searcher, cur *btree.Cursor, qn []float32, at
 // straight from the bytes with the byte kernel, else dequantized. found reports
 // whether the cell holds any.
 func (ix *StoreIndex) scanCell(s *searcher, cur *btree.Cursor, qn []float32, c int) (found bool, err error) {
-	var seek [8]byte // the cell's first possible key: label 0
-	binary.BigEndian.PutUint32(seek[0:], uint32(c))
-	if err := cur.Seek(seek[:]); err != nil {
+	seek := s.seek[:] // the cell's first possible key: label 0
+	binary.BigEndian.PutUint32(seek, uint32(c))
+	if err := cur.Seek(seek); err != nil {
 		if errors.Is(err, btree.ErrKeyNotFound) {
 			return false, nil
 		}

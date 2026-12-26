@@ -500,6 +500,46 @@ func TestStoreEmptyCellsNotProbed(t *testing.T) {
 	require.Empty(t, search(0, 5), "no vector is left")
 }
 
+// Two distances that are NaN come last, in the order of the ids, not of the labels.
+func TestStoreSearchNaNOrder(t *testing.T) {
+	db := openMem(t)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+	ix, err := BulkBuild(tx, "ivf", StoreParams{Dim: 1, NList: 1, NProbe: 1},
+		[][]byte{bid(3), bid(1), bid(2)}, [][]float32{{4e19}, {4e19}, {1e19}})
+	require.NoError(t, err)
+	ix.byteDist = true // its squared norms and dot product are both past float32
+	got, _, err := ix.SearchWide(&tx.ReadTx, []float32{1e19}, 3, 0)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, [][]byte{bid(2), bid(1), bid(3)}, [][]byte{got[0].DocID, got[1].DocID, got[2].DocID})
+	require.True(t, got[1].Distance != got[1].Distance && got[2].Distance != got[2].Distance, "both are NaN")
+}
+
+// What a search allocates does not depend on how many cells it reads.
+func TestStoreSearchAllocsPerCell(t *testing.T) {
+	const n, nlist = 2000, 50
+	db := openMem(t)
+	emptyCellsStore(t, db, n, nlist, 1)
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rtx.Rollback()) }()
+	ix, err := OpenTx(rtx, "ivf")
+	require.NoError(t, err)
+	cur := rtx.NewCursor(ix.vcell)
+	defer cur.Close()
+	s := new(searcher) // of the test's own: the pool can drop one between two calls
+	allocs := func(atLeast int) float64 {
+		return testing.AllocsPerRun(20, func() {
+			s.dedup.reset()
+			_, err := ix.scanCells(s, cur, []float32{0, 0}, atLeast)
+			require.NoError(t, err)
+		})
+	}
+	require.InDelta(t, allocs(0), allocs(n), nlist/5, "one cell against all of them")
+}
+
 // SearchWide reads further cells, nearest first, until it has read atLeast
 // vectors; more is false once there is no candidate left to return.
 func TestStoreSearchWide(t *testing.T) {

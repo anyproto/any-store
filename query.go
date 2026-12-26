@@ -427,8 +427,9 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 		return plan, cbo, nil
 	}
 
-	// $knn drives the query when present (CBO bypassed): the ANN search is the
-	// sole source on EVERY verb — filter → cut-to-k → sort → page. The blast
+	// $knn drives the query when present: the ANN search, or the exact distances of
+	// the documents an index or a list of ids gives where that is cheaper, is the
+	// source on EVERY verb — filter → cut-to-k → sort → page. The blast
 	// radius of a write is k, a number the caller typed into the clause, so no
 	// verb rejects $knn. No default distance SortIter: the source is
 	// TotallyOrdered ((distance, docId) ascending), so with no explicit sort
@@ -441,6 +442,9 @@ func (q *collQuery) compilePlan(ctx context.Context, btx *btree.ReadTx, s *collS
 		vspec.NeedDistances = opts.needSidecars
 		// CBO inputs for the ANN-driver / exact-probe cost decision — same
 		// assembly and same no-candidate skip as the $text branch.
+		if q.c.primaryKey == qplanner.DistanceField {
+			idBounds = nil // the condition is on the computed distance, not on the key
+		}
 		params := &qplanner.PlanParams{
 			Ctx:        ctx,
 			Tx:         btx,
@@ -1067,8 +1071,7 @@ func (q *collQuery) Explain(ctx context.Context) (explain Explain, err error) {
 		// The shared compiler, in report mode: exact TotalDocs (a human reads
 		// it), and the CBO candidate list is returned even on the fts/vector
 		// paths so the index report never silently shrinks. Vector queries
-		// are honestly explained as their ANN plan now, exactly what Iter and
-		// the write verbs execute.
+		// are honestly explained as the plan Iter and the write verbs execute.
 		// needSidecars mirrors Iter so the described chain (rank vs stream
 		// probe form) is exactly the one Rows(Q) executes.
 		plan, cboIndexes, perr := q.compilePlan(ctx, tx, s, buf, qb.idBounds, planOpts{
@@ -1162,7 +1165,14 @@ func (q *collQuery) fillProbeInputs(btx *btree.ReadTx, s *collSchema, residual q
 	}
 	idxs := plannableIndexes(s.indexes)
 	probePossible = idFixed
-	if params.TotalDocs, err = q.docCountForPlan(params.Ctx, btx, s, idxs); err != nil {
+	if len(idxs) == 0 && params.Vector != nil {
+		if idFixed {
+			params.TotalDocs, err = knnDocCount(btx, s, params)
+		}
+	} else {
+		params.TotalDocs, err = q.docCountForPlan(params.Ctx, btx, s, idxs)
+	}
+	if err != nil {
 		return false, err
 	}
 	if len(idxs) > 0 {
@@ -1264,6 +1274,28 @@ func (q *collQuery) docCountForPlan(ctx context.Context, tx countTx, s *collSche
 		return 0, nil
 	}
 	return countForPlan(ctx, tx, s)
+}
+
+// knnDocCount is docCountForPlan for a $knn with a list of ids on a collection
+// without secondary indexes: the ids can be read instead of the vector index, and
+// the count decides which. The index knows how many vectors its search can pass,
+// which is what that is priced by. For a brute-force scan the documents are counted,
+// up to the number from which on the ids are read. Errors are advisory, as
+// countForPlan's.
+func knnDocCount(tx *btree.ReadTx, s *collSchema, params *qplanner.PlanParams) (n int, err error) {
+	if params.Vector.Count != nil {
+		n, _ = params.Vector.Count(tx)
+		return n, nil
+	}
+	cur := tx.NewCursorContext(params.Ctx, s.ns)
+	defer cur.Close()
+	enough := len(params.IDBounds) * qplanner.KnnBruteScanPerId
+	for err = cur.First(); err == nil && cur.Valid(); err = cur.Next() {
+		if n++; n == enough {
+			break
+		}
+	}
+	return n, params.Ctx.Err()
 }
 
 // countForPlan is the namespace walk behind the plan's document count. The

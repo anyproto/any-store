@@ -8,6 +8,7 @@ import (
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/btree"
+	"github.com/anyproto/any-store/v2/internal/vecf"
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/anyproto/any-store/v2/syncpool"
 )
@@ -48,6 +49,10 @@ const (
 	knnPlanProbeIds
 	knnPlanProbeSeek
 )
+
+// KnnBruteScanPerId is how many documents for each id listed settle, at the costs
+// below, that reading the ids is cheaper than the brute-force scan.
+const KnnBruteScanPerId = 4
 
 // buildKnnPlan enumerates the legal $knn plans, costs them, and builds the
 // cheapest. Without a probe form (no DistFromDoc) or without any bounded
@@ -240,14 +245,14 @@ func buildKnnPlan(params *PlanParams) *Plan {
 //	driver -> [dedup] -> Fetch -> VectorScore(residual, k-cut) -> [Sort] -> [Limit]
 //
 // VectorScoreIter owns the residual (it must run over _distance-decorated
-// documents, exactly like the driver plan's FilterIter) and the k-cut.
+// documents, exactly like VectorIter in the driver plan) and the k-cut.
 func buildKnnProbePlan(params *PlanParams, cand *knnCandidate) *Plan {
 	dataCS := &CursorSource{Ctx: params.Ctx, Tx: params.Tx, Ns: params.DataNs}
 	indexName := params.Vector.IndexName
 
 	var root Iterator
 	if cand.kind == knnPlanProbeIds {
-		root = &IdBoundsIter{Bounds: params.IDBounds}
+		root = &IdBoundsIter{Bounds: params.IDBounds, Data: dataCS}
 	} else {
 		idx := cand.idx
 		indexName = idx.Info.Name
@@ -356,8 +361,8 @@ type scoredVecCand struct {
 }
 
 func (it *VectorScoreIter) less(a, b scoredVecCand) bool {
-	if a.dist != b.dist {
-		return a.dist < b.dist
+	if c := vecf.CompareDistance(a.dist, b.dist); c != 0 {
+		return c < 0
 	}
 	return bytes.Compare(it.arena[a.off:a.off+a.ln], it.arena[b.off:b.off+b.ln]) < 0
 }
@@ -385,21 +390,25 @@ func (it *VectorScoreIter) init() error {
 		if !ok {
 			continue // no valid vector at the field — never an ANN candidate
 		}
-		// The residual runs over the decorated document, mirroring the driver
-		// chain's FilterIter position (before the k-cut).
+		full := k > 0 && len(it.kept) == k
+		if full {
+			// Compared against the worst kept BEFORE the residual, which can cost
+			// far more, and any arena append: on a tie the incumbent wins only
+			// when its docId is smaller — the total order decides, not arrival.
+			root := it.kept[0]
+			c := vecf.CompareDistance(dist, root.dist)
+			if c > 0 || (c == 0 && bytes.Compare(docId, it.arena[root.off:root.off+root.ln]) >= 0) {
+				continue
+			}
+		}
+		// The residual runs over the decorated document and before the k-cut, as
+		// in VectorIter.
 		injectDistance(&it.injArena, doc, dist)
 		if it.Filter != nil && !it.Filter.Ok(doc, it.Buf) {
 			continue
 		}
-		if k > 0 && len(it.kept) == k {
-			// Compared against the worst kept BEFORE any arena append: on a
-			// tie the incumbent wins only when its docId is smaller — the
-			// total order decides, not arrival.
+		if full {
 			root := &it.kept[0]
-			if dist > root.dist ||
-				(dist == root.dist && bytes.Compare(docId, it.arena[root.off:root.off+root.ln]) >= 0) {
-				continue
-			}
 			// An eviction strands the incumbent's id bytes; compact when the
 			// waste dominates (an enumeration order correlated with distance
 			// would otherwise grow the arena with every candidate).
@@ -491,6 +500,9 @@ func (it *VectorScoreIter) Next() (key []byte, docId []byte, multiKey bool, err 
 		}
 	}
 	for it.idx < len(it.kept) {
+		if err = it.Data.pollLookup(it.idx); err != nil {
+			return nil, nil, false, err
+		}
 		c := it.kept[it.idx]
 		it.idx++
 		id := it.arena[c.off : c.off+c.ln]
@@ -511,7 +523,7 @@ func (it *VectorScoreIter) Next() (key []byte, docId []byte, multiKey bool, err 
 						if it.Plan.Distances == nil {
 							it.Plan.Distances = &FloatSidecar{}
 						}
-						it.Plan.Distances.Set(id, float64(c.dist))
+						it.Plan.Distances.Set(id, distanceValue(c.dist))
 					}
 				}
 				return id, id, false, nil
@@ -527,7 +539,7 @@ func (it *VectorScoreIter) Next() (key []byte, docId []byte, multiKey bool, err 
 				if it.Plan.Distances == nil {
 					it.Plan.Distances = &FloatSidecar{}
 				}
-				it.Plan.Distances.Set(id, float64(c.dist))
+				it.Plan.Distances.Set(id, distanceValue(c.dist))
 			}
 			injectDistance(&it.injArena, doc, c.dist)
 			it.Plan.DocParsed = doc

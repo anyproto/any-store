@@ -176,7 +176,7 @@ defer iter.Close()
 |---|---|---|
 | `$query` | **required** | the query vector: a plain number array or a packed `{"$vector":[...]}` value |
 | `$k` | **required** | how many neighbours to select, `1..10000` |
-| `$ef` | optional | ANN candidate/beam depth (`numCandidates`), `$k..65536`: the most candidates the query considers. By default it is sized from the index, over-fetches ×10 when a residual filter is present, and grows while fewer than `$k` documents pass the filter ([below](#limit-offset-and-candidate-set-size)) |
+| `$ef` | optional | ANN candidate/beam depth (`numCandidates`), `$k..65536`: the most candidates a search of the vector index considers. By default it is sized from the index, over-fetches ×10 when a residual filter is present, and grows while fewer than `$k` documents pass the filter ([below](#limit-offset-and-candidate-set-size)) |
 | `$index` | optional | vector index name — required only when the field has more than one vector index |
 
 Programmatic consumers build the clause with `query.NewKnn(vec, k, opts...)`
@@ -212,11 +212,13 @@ set, not of a document, so `$knn` does not behave like a predicate:
   match", because `$knn` has no match set.
 - **`Delete`/`Update` mutate exactly the k nearest** — the blast radius is `$k`,
   a number you typed. "Delete everything near X" is unrepresentable.
-- **The result is approximate** (recall < 1) except in brute-force mode.
-- **Fewer than `$k` rows** mean that fewer documents match or, with a very
+- **The result is approximate** (recall < 1), except in brute-force mode and where
+  the planner reads the matching documents by id or from an ordinary index
+  (`KnnProbe` in `Explain`).
+- **Fewer than `$k` rows** usually mean that fewer documents match or, with a very
   selective residual filter, that the search reached the most candidates it
   considers ([below](#limit-offset-and-candidate-set-size)). An index on the
-  filter's field avoids that.
+  filter's field usually avoids that.
 - **The set is not stable across index churn** (compaction, tombstones, a
   different `$ef`). For exact determinism use brute-force mode, or collect ids
   from `Iter` and act by id.
@@ -267,9 +269,9 @@ documents `$knn` denotes.
 The search starts with `ef` candidates: the index default, raised to `$k`
 (over-fetched ×10 when a residual filter is present, capped at ~4096 but never
 below `$k`). If fewer than `$k` documents pass the filter, it searches again,
-four times as deep each time, until `$k` do, the index has no more candidates, or
-it has considered 10,000 of them (10 × `$k` when that is more). `Explain` shows
-both depths: `KnnSearch(k=10,ef=128..10000)`.
+up to four times as deep each time, until `$k` do, the index has no more
+candidates, or it has considered 10,000 of them (10 × `$k` when that is more).
+`Explain` shows both depths: `KnnSearch(k=10,ef=128..10000) -> Filter`.
 
 So a selective filter costs latency first, and rows only past that bound:
 
@@ -286,24 +288,31 @@ So a selective filter costs latency first, and rows only past that bound:
   a threshold the search reads on past the `NProbe` cells until it has 4 vectors
   per candidate. It can still end before the cell of one: where none may be
   missed, use `BruteForce` mode.
+- The time grows with the size of the documents, since each candidate's is read. In
+  the HNSW modes it also grows with the vectors deleted or replaced since the last
+  compaction: the search passes them, and they do not count towards the bound.
+- Outside a transaction, a query holds one of the `Config.ReadConcurrency` reader
+  slots until its iterator is closed. Many long searches at once make other reads wait.
 - The query does not report that it stopped at the bound.
 
 An index on the filter's field is the remedy, for a condition that gives a range
 of it (an equality, `$in`, a comparison; not `$exists`): when few documents match,
 the planner reads those from it and ranks them by exact distance (`KnnProbeSeek`
-in `Explain`), with no bound and usually in less time.
+in `Explain`), with no bound and usually in less time. A list of ids needs no index
+(`KnnProbeIds`).
 
-An explicit `$ef` is the budget of the query: it considers that many candidates
-and no more. Set it low to bound the latency, or above 10,000 to look further:
+An explicit `$ef` is the budget of the search: it considers that many candidates
+and no more. `BruteForce` mode and the `KnnProbe` plans do not use it. Set it low to
+spend less time, or above 10,000 to look further:
 
 ```go
 q := coll.Find(`{"embedding":{"$knn":{"$query":[...], "$k":20, "$ef":200}}, "lang":"en"}`)
 ```
 
 `$ef` also raises recall in the HNSW modes. In `IVFSQ` mode it can do so only
-among the documents in the `NProbe` nearest cells: neither `$ef` nor `$k` adds
-cells to a search that fills `$k`, unless it filters by `_distance`. There
-`NProbe` is the recall dial.
+among the documents in the `NProbe` nearest cells that hold any: neither `$ef` nor
+`$k` adds cells to a search that fills `$k`, unless it filters by `_distance`.
+There `NProbe` is the recall dial.
 
 How deep the search goes depends on the clause and the documents in the snapshot,
 never on `Limit`/`Offset`/`Sort` or the verb, so every verb denotes the same set —

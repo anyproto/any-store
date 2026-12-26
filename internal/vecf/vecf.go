@@ -6,9 +6,16 @@
 package vecf
 
 import (
+	"cmp"
 	"math"
 	"unsafe"
 )
+
+// CompareDistance orders distances ascending, with NaN after every number. Two
+// NaNs are equal, as two equal numbers are: the caller breaks the tie.
+func CompareDistance(a, b float32) int {
+	return cmp.Compare(-b, -a) // cmp has NaN before every number
+}
 
 // F32Bytes reinterprets a []float32 as its host byte view (write path).
 func F32Bytes(v []float32) []byte {
