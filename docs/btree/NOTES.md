@@ -2484,7 +2484,7 @@ capped and the 32-bit pgno guard SQLite relies on is absent.
 
 <a id="drift-10-missing-refcount-greater-than-one-in-use-page-corruption-det"></a>
 ### Drift: Missing Refcount Greater Than One In Use Page Corruption Detection
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: a page that the write transaction has pinned is refused with `ErrCorrupt` (`pager.pageInUse`) where SQLite calls `btreeGetUnusedPage` for an allocation: the trunk (`btree.c:6581`), the leaf taken from it (`btree.c:6726`) and the page after the end of the file (`btree.c:6789`). SQLite looks after it has fetched the page and has a statement journal to undo the rest; any-store looks before it changes anything. Test: `TestAllocate_PageInUse` (`page_in_use_test.go`). What follows describes the code before that.
 - **Affected functions:** `pager.go:*pager.getPageNoContent` (`internal/btree/pager.go:1309`).
 
 SQLite fetches freelist/grow pages through `btreeGetUnusedPage` (`btree.c:2449`), which
@@ -3379,13 +3379,11 @@ iteration (guarded by `if( nOvfl )`, `btree.c:7000-7002`) so it never reads the 
 page; additionally, for each page already in the cache it checks
 `sqlite3PagerPageRefcount(pOvfl->pDbPage)!=1` and returns `SQLITE_CORRUPT_BKPT` instead of freeing
 a page with more than one outstanding reference (`btree.c:7005-7018`), detecting a mis-typed or
-shared "overflow" page still in use by a cursor. Go's `freeOverflowChain` (`pager.go:3046-3086`)
-instead walks next-pointers to a zero terminator and omits both the fixed expected-count derivation
-and the `refcount==1` outstanding-reference corruption check. Go does add bounds
-(`pgno >= 2 && pgno <= dbSize`) and a maxIter guard (`pager.go:3063-3072`) that catch out-of-range
-and circular chains, so the residual gap is specifically the `refcount==1` shared-reference check
-(and reading the last page's next-pointer): Go can still free a page that is actually still
-referenced by a cursor, where SQLite would have stopped with a corruption error.
+shared "overflow" page still in use. Go's `freeOverflowChain` makes that check too, since 2026-12-26
+(`pager.pageInUse`, test `TestAllocate_PageInUse`). What differs is the count: it walks next-pointers to a zero
+terminator, so it reads the last page's next-pointer, and frees a chain that is longer or shorter than the payload
+needs, where SQLite leaves the rest or returns `SQLITE_CORRUPT`. Bounds (`pgno >= 2 && pgno <= dbSize`) and a limit of as many steps as the file has pages
+catch out-of-range and circular chains.
 
 <a id="drift-73-freepage2-trunk-decision-and-page-invalidation-drifts"></a>
 ### Drift: freePage2 Trunk Decision And Page Invalidation Drifts

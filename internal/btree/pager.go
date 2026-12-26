@@ -2380,7 +2380,6 @@ func (p *pager) getPageReader(pgno, walMaxFrame uint32, cache *pcache) (*page, e
 // the freelist or growing the database, where the old content is irrelevant.
 // Modeled after SQLite's PAGER_GET_NOCONTENT flag in pager.c:5507.
 // DRIFT: no mxPgno / SQLITE_FULL max-page-count guard in page getters See docs/btree/NOTES.md#drift-8-max-page-count-sqlite-full-enforcement-absent
-// DRIFT: no btreeGetUnusedPage refcount>1 in-use ErrCorrupt check See docs/btree/NOTES.md#drift-10-missing-refcount-greater-than-one-in-use-page-corruption-det
 func (p *pager) getPageNoContent(pgno uint32) (*page, error) {
 	if pgno == 0 {
 		return nil, errPageZero
@@ -2605,6 +2604,17 @@ func setAllocPageFaultHook(fn func() error) {
 	allocPageFaultHook.Store(&fn)
 }
 
+// pageInUse reports whether the write transaction has the page pinned. A page
+// from the freelist, from after the end of the file or from an overflow chain
+// must not be: then two parts of the database claim it (btreeGetUnusedPage,
+// btree.c:2457; clearCellOverflow, btree.c:7005). SQLite looks at the reference
+// count once it has fetched the page, and its statement journal undoes what came
+// before. There is none here, so this is asked before anything is changed.
+func (p *pager) pageInUse(pgno uint32) bool {
+	pg := p.writerCache.hashFind(pgno)
+	return pg != nil && pg.pinCount > 0
+}
+
 // allocatePageNear allocates a new page, preferring one close to the
 // given pgno when possible. Nearby == 0 disables the hint (same as
 // allocatePage). Matches SQLite's `allocateBtreePage(pBt, ..., nearby,
@@ -2637,7 +2647,11 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 		return p.allocateFromFreelist(nearby)
 	}
 
-	pgno := p.dbSize.Add(1)
+	pgno := p.dbSize.Load() + 1
+	if p.pageInUse(pgno) {
+		return nil, ErrCorrupt
+	}
+	p.dbSize.Store(pgno)
 
 	// Use getPageNoContent: new pages have no existing content to read (fix 5.4).
 	pg, err := p.getPageNoContent(pgno)
@@ -2847,7 +2861,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 		return nil, ErrCorrupt
 	}
 	// Validate trunk page number (fix 5.1).
-	if trunkPgno > p.dbSize.Load() {
+	if trunkPgno > p.dbSize.Load() || p.pageInUse(trunkPgno) {
 		return nil, ErrCorrupt
 	}
 
@@ -2883,8 +2897,9 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 		}
 		leafPgno := binary.BigEndian.Uint32(trunkPg.data[8+pickIdx*4:])
 
-		// Validate leaf page number (fix 5.1).
-		if leafPgno < 2 || leafPgno > p.dbSize.Load() {
+		// Validate leaf page number (fix 5.1). The trunk is pinned, so a leaf
+		// that names it is refused as well.
+		if leafPgno < 2 || leafPgno > p.dbSize.Load() || p.pageInUse(leafPgno) {
 			p.releasePage(trunkPg)
 			return nil, ErrCorrupt
 		}
@@ -4622,7 +4637,7 @@ func (p *pager) readOverflowAt(firstPgno uint32, skip, amt int, dst []byte, walM
 }
 
 // freeOverflowChain frees all pages in an overflow chain.
-// DRIFT: freeOverflowChain walks-to-terminator and omits refcount==1 / nOvfl fixed count See docs/btree/NOTES.md#drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term
+// DRIFT: the chain is followed to its end; SQLite frees the number of pages the payload takes (nOvfl). See docs/btree/NOTES.md#drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term
 func (p *pager) freeOverflowChain(firstPgno uint32) error {
 	if debugTrace {
 		trace("freeOverflowChain: start firstPg=%d", firstPgno)
@@ -4639,7 +4654,7 @@ func (p *pager) freeOverflowChain(firstPgno uint32) error {
 
 	for pgno != 0 {
 		// Bounds checking (fix 8.2): page numbers must be >= 2 and <= dbSize.
-		if pgno < 2 || pgno > p.dbSize.Load() {
+		if pgno < 2 || pgno > p.dbSize.Load() || p.pageInUse(pgno) {
 			return ErrCorrupt
 		}
 
