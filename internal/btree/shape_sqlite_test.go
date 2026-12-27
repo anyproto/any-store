@@ -82,6 +82,16 @@ func (f shapeFile) record(n int) int {
 	return 1 + nulls + varintSize(uint64(12+2*n)) + n
 }
 
+// newSize is s or a little more: not the old size, because SQLite doesn't write
+// the same row again, and not one whose record length has a shorter varint than
+// the length of the value here.
+func (f shapeFile) newSize(s, old int) int {
+	for p := f.record(s); s == old || p == 127 || p == 16383; p = f.record(s) {
+		s++
+	}
+	return s
+}
+
 func (f shapeFile) sql(op shapeOp) string {
 	table, rowid, blob := "t", "k", "v"
 	if f.page1 {
@@ -110,12 +120,15 @@ func shapeSameChain(usable, p int) bool {
 }
 
 // shapeKey maps a rowid whose varint has v bytes, v > 3, to a key of v-2 bytes
-// in the same order: v and the low bytes.
+// in the same order: v, or 0 for a negative rowid, and the low bytes. So there
+// are 256 such rowids of 4 bytes.
 func shapeKey(rowid int64) []byte {
 	v := varintSize(uint64(rowid))
 	b := binary.BigEndian.AppendUint64(nil, uint64(rowid)-1<<(7*(v-1)))
-	b[8-(v-2)] = byte(v)
-	return b[8-(v-2):]
+	if b[10-v] = byte(v); rowid < 0 {
+		b[10-v] = 0
+	}
+	return b[10-v:]
 }
 
 // Inserts only, and workloads that delete too. chain never updates a row.
@@ -128,8 +141,16 @@ var (
 const shapeChainUpdates = "chain-updates"
 
 // shapeOps returns the first n operations of a workload. The -large ones have
-// cells that take a good part of a page.
+// cells that take a good part of a page. See shapePlaces for runs-<places> and
+// even-<places>.
 func shapeOps(kind string, f shapeFile, n int, seed int64) []shapeOp {
+	if kind == "full-root" {
+		return shapeFullRoot(f, n, seed)
+	}
+	if how, places, _ := strings.Cut(kind, "-"); how == "runs" || how == "even" {
+		k, _ := strconv.Atoi(places)
+		return shapePlaces(how == "even", k, f, n, seed)
+	}
 	r, ps := rand.New(rand.NewSource(seed)), f.usable()
 	kind, large := strings.CutSuffix(kind, "-large")
 	maxBlob := ps - 50 // stays on the leaf on both sides
@@ -194,18 +215,132 @@ func shapeOps(kind string, f shapeFile, n int, seed int64) []shapeOp {
 			continue
 		}
 		old, found := sizes[id]
-		s := size()
-		// Not the old row again, which SQLite does not write, and not a record
-		// whose length has a shorter varint than the value's here.
-		for p := f.record(s); found && s == old || p == 127 || p == 16383; p = f.record(s) {
-			s++
+		if !found {
+			old = -1
 		}
+		s := f.newSize(size(), old)
 		if sizes[id] = s; !found {
 			live = append(live, id)
 		}
 		ops = append(ops, shapeOp{id, s})
 	}
 	return ops
+}
+
+// shapePlaces returns the first n operations of a workload with a fixed number
+// of places for rows. A run fills some places next to each other, empties them,
+// or flips them, while the rest of the tree stays as it is. A row of over half a
+// page between two smaller ones splits their leaf in three, and flipping it does
+// so again and again.
+//
+// An even workload fills all places from one side and then empties them evenly,
+// so that all interior pages get down to a third at about the same time and
+// three of them fit in one. The number of places has to be a prime for that, and
+// shapePlace allows 1792.
+func shapePlaces(even bool, places int, f shapeFile, n int, seed int64) (ops []shapeOp) {
+	r, maxBlob := rand.New(rand.NewSource(seed)), f.usable()-50
+	if f.ps > 8192 {
+		maxBlob-- // the length of the blob takes a byte more in the record
+	}
+	sizes := slices.Repeat([]int{-1}, places) // of the rows, -1 for none
+	size := func(kind int) int {
+		switch kind {
+		case 0: // two to a leaf
+			return maxBlob/3 + r.Intn(maxBlob/6)
+		case 1: // one to a leaf
+			return maxBlob/2 + r.Intn(maxBlob/2)
+		case 2: // a full leaf
+			return maxBlob - 1 - r.Intn(8)
+		}
+		return r.Intn(maxBlob)
+	}
+	const empty, flip, fill = 0, 1, 2
+	for run := 0; len(ops) < n; run++ {
+		do, width, back := r.Intn(3), 1+r.Intn(places)>>r.Intn(8), r.Intn(2) == 0
+		first, step, count := r.Intn(places-width+1), 1+r.Intn(width), 1+r.Intn(width+4)
+		kinds, every := [2]int{r.Intn(4), r.Intn(4)}, 2 // every other row is of the first kind
+		if even {
+			do, width, first, step, count = fill, places, 0, 1, places
+			kinds, every = [2]int{3, 1}, 2+r.Intn(10)
+			if run%2 == 1 {
+				do, step = empty, places*618/1000 // the golden ratio
+			}
+		}
+		for k := range count {
+			i := first + k*step%width
+			if back {
+				i = 2*first + width - 1 - i
+			}
+			s, there := -1, sizes[i] >= 0
+			if do == empty && !there || do == fill && there && r.Intn(5) > 0 {
+				continue
+			}
+			if do == fill || !there {
+				s = f.newSize(size(kinds[min(i%every, 1)]), sizes[i])
+			}
+			sizes[i] = s
+			ops = append(ops, shapeOp{shapePlace(i, places), s})
+		}
+	}
+	return ops[:n]
+}
+
+// shapeFullRoot returns the first n operations of a workload that fills the root
+// to the last byte, changes one row in the middle, and deletes all rows again.
+// The leaves have one row each but for two in the middle: where the dividers of 13
+// bytes of the negative rowids end and those of 8 begin. When a cut moves to the
+// left there, the root gets a longer divider and has no room for it. So it can
+// have three cells too many, and a delete can make the tree deeper. Not for pages
+// of more than 2048 bytes: shapeKey has not enough keys with a short divider.
+func shapeFullRoot(f shapeFile, n int, seed int64) (ops []shapeOp) {
+	r, maxBlob := rand.New(rand.NewSource(seed)), f.usable()-50
+	room := f.usable() - 12
+	if f.page1 {
+		room -= 100
+	}
+	const short = int64(1) << 21 // the first rowid of 4 bytes
+	for len(ops) < n {
+		var rows []int64
+		put := func(rowid int64, percent, more int) { // of the largest row
+			ops = append(ops, shapeOp{rowid, f.newSize((percent+r.Intn(more))*maxBlob/100, -1)})
+			rows = append(rows, rowid)
+		}
+		// A divider and its slot take 15 bytes, or 10. Less than 5 stay free.
+		left := 2*(1+r.Intn(room/30-1)) + room%10/5
+		for i := range left {
+			put(int64(i-left-10), 90, 10)
+		}
+		put(-2, 50, 10)
+		put(short, 30, 10)
+		put(short+2, 50, 10)
+		put(short+4, 5, 10)
+		for i := range (room-15*left)/10 - 1 {
+			put(short+10+int64(i), 90, 10)
+		}
+		if i := left + r.Intn(5); i < left+4 && r.Intn(2) == 0 {
+			ops = append(ops, shapeOp{rows[i], -1})
+			rows = slices.Delete(rows, i, i+1)
+		} else {
+			put([]int64{-3, -1, short + 1, short + 3, short + 5}[r.Intn(5)], 1, 99)
+		}
+		for _, rowid := range rows {
+			ops = append(ops, shapeOp{rowid, -1})
+		}
+	}
+	return ops[:n]
+}
+
+// shapePlace is the rowid of place i. One seventh of the rowids is negative, one
+// has varints of 4 bytes, and so on up to 9, so that dividers differ in size. The
+// long dividers of the negative ones come before the shortest: a cut that moves
+// left there gives the parent a longer divider than it had.
+func shapePlace(i, places int) int64 {
+	class := i * 7 / places
+	id := int64(i - (class*places+6)/7)
+	if class == 0 {
+		return id - 1<<40
+	}
+	return id + 1<<(7*(class+2))
 }
 
 // shapeTrees returns the tree after every every operations.
@@ -236,6 +371,36 @@ func shapeOnly(trees shapeFunc) shapeFunc {
 	}
 }
 
+// shapeOften puts 20 trees into each check, because what a rare balance did wrong
+// can be gone some operations later.
+func shapeOften(trees shapeFunc) shapeFunc {
+	return func(t *testing.T, f shapeFile, ops []shapeOp, every int) (out [][]string) {
+		n := 20
+		if every%n != 0 {
+			n = 1
+		}
+		for c := range slices.Chunk(trees(t, f, ops, every/n), n) {
+			out = append(out, slices.Concat(c...))
+		}
+		return out
+	}
+}
+
+// shapeNoPage1 leaves page 1 out of the written pages. When a commit takes a page
+// from the freelist and gives another back, SQLite writes page 1 and any-store
+// doesn't: docs/btree/NOTES.md#drift-2026-11-12-5-page-1-written-when-its-header-changes
+func shapeNoPage1(writes shapeFunc) shapeFunc {
+	return func(t *testing.T, f shapeFile, ops []shapeOp, every int) [][]string {
+		out := writes(t, f, ops, every)
+		for _, commits := range out {
+			for i, pages := range commits {
+				commits[i] = strings.TrimPrefix(pages[1:], "1 ")
+			}
+		}
+		return out
+	}
+}
+
 func shapeDB(t *testing.T, f shapeFile) (*DB, *WriteTx, *Namespace) {
 	opts := Options{PageSize: uint32(f.ps), DisableAutoCheckpoint: true}
 	if f.reserved > 0 {
@@ -257,6 +422,8 @@ func shapeDB(t *testing.T, f shapeFile) (*DB, *WriteTx, *Namespace) {
 	return db, tx, ns
 }
 
+// shapeTreesSQLite asks dbstat, which takes the content offset of an empty page of
+// 65536 bytes for 0 and gives a negative number of unused bytes.
 func shapeTreesSQLite(t *testing.T, f shapeFile, ops []shapeOp, every int) (trees [][]string) {
 	name := "t"
 	if f.page1 {
@@ -267,7 +434,7 @@ func shapeTreesSQLite(t *testing.T, f shapeFile, ops []shapeOp, every int) (tree
 	for i, op := range ops {
 		sql.WriteString(f.sql(op))
 		if (i+1)%every == 0 {
-			fmt.Fprintf(&sql, "SELECT '#';\nSELECT 'p'||pageno||' '||(length(path)-length(replace(path,'/','')))||' '||pagetype||' '||ncell||' '||unused FROM dbstat WHERE name='%s' ORDER BY path;\n", name)
+			fmt.Fprintf(&sql, "SELECT '#';\nSELECT 'p'||pageno||' '||(length(path)-length(replace(path,'/','')))||' '||pagetype||' '||ncell||' '||((unused+65536)%%65536) FROM dbstat WHERE name='%s' ORDER BY path;\n", name)
 		}
 	}
 	sql.WriteString("COMMIT;\n")
@@ -479,6 +646,38 @@ func TestBalance_MatchesSQLite(t *testing.T) {
 			writes("writes-page1", kind, shapeFile{ps: ps, page1: true})
 		}
 		tree("tree-reserved", "mixed", shapeFile{ps: ps, reserved: 32}, 6000)
+	}
+	// Balances that the workloads above hardly ever do.
+	for _, w := range []struct {
+		what  string
+		f     shapeFile
+		kinds string
+	}{
+		{"trees", shapeFile{ps: 512}, "full-root runs-7 runs-541 runs-1451 even-103 even-967 even-971 even-1777"},
+		{"trees-page1", shapeFile{ps: 512, page1: true}, "full-root runs-7 runs-113 runs-263 runs-379 runs-479 even-61 even-103"},
+		{"trees-reserved", shapeFile{ps: 512, reserved: 32}, "full-root runs-137 runs-167 runs-283 even-211"},
+		{"trees-page1", shapeFile{ps: 1024, page1: true}, "full-root runs-7 runs-229 runs-409"},
+		{"trees", shapeFile{ps: 4096}, "runs-1381"},
+		{"trees-page1", shapeFile{ps: 4096, page1: true}, "even-1597"},
+		{"trees", shapeFile{ps: 65536}, "runs-7"},
+		// Without reserved bytes SQLite cannot delete the last row below page 1:
+		// editPage takes the content offset of the empty page, 65536, for 0
+		// (btree.c:7894).
+		{"trees-page1", shapeFile{ps: 65536, page1: true, reserved: 32}, "runs-7"},
+	} {
+		n := 6000
+		if w.f.ps == 65536 {
+			n = 1000
+		}
+		for _, kind := range strings.Fields(w.kinds) {
+			run(w.what, kind, w.f, n, shapeEnv("SHAPE_EVERY", n/10), shapeOften(shapeTrees), shapeOften(shapeTreesSQLite))
+		}
+	}
+	for _, w := range []struct{ what, kind string }{
+		{"pages", "runs-541"}, {"pages", "even-103"}, {"pages-page1", "full-root"}, {"pages-page1", "runs-113"},
+	} {
+		n := shapeEnv("SHAPE_WRITES", 1500)
+		run(w.what, w.kind, shapeFile{ps: 512, page1: w.what != "pages"}, n, n/10, shapeNoPage1(shapeWrites), shapeNoPage1(shapeWritesSQLite))
 	}
 	if g.update != nil && !t.Failed() {
 		require.Equal(t, runs, g.runs, "all runs have to take part in an update")
