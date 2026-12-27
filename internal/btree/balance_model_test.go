@@ -619,47 +619,111 @@ func TestBalance_CorruptPages(t *testing.T) {
 	t.Logf("%d files, %d errors", files, errs)
 }
 
-// modelCursor is an open cursor and the key it should stand on.
+// modelCursor is an open cursor and where it should stand: on key, or right
+// before (side 1) or after it (side -1), when a read found the entry gone and
+// went to its neighbour. Without a position it is not on.
 type modelCursor struct {
-	c   *Cursor
-	key string
+	c    *Cursor
+	key  string
+	side int
+	on   bool
 }
 
-// move steps the cursor and compares it with the sorted keys of the model.
-func (c *modelCursor) move(t testing.TB, m *model, sorted []string) {
-	at, found := slices.BinarySearch(sorted, c.key)
-	want := ""
-	if m.r.Intn(2) == 0 {
+func (c *modelCursor) seek(t testing.TB, key string) {
+	require.NoError(t, c.c.Seek([]byte(key)))
+	c.key, c.side, c.on = key, 0, true
+}
+
+// from is the index of the first of the sorted keys that is not before the
+// cursor, and whether the cursor stands on it.
+func (c *modelCursor) from(sorted []string) (at int, found bool) {
+	at, found = slices.BinarySearch(sorted, c.key)
+	if found && c.side < 0 {
+		at++
+	}
+	return at, found && c.side == 0
+}
+
+// use does something with the cursor and compares it with the sorted keys of
+// the model.
+func (c *modelCursor) use(t testing.TB, m *model, sorted []string) {
+	at, found := c.from(sorted)
+	switch p := m.r.Intn(8); {
+	case !c.on:
+		if len(sorted) > 0 {
+			c.seek(t, sorted[m.r.Intn(len(sorted))])
+			c.requireOn(t, m)
+		}
+	case p < 3:
 		if found {
 			at++
 		}
-		if at < len(sorted) {
-			want = sorted[at]
-		}
 		require.NoError(t, c.c.Next())
-	} else {
-		if at > 0 {
-			want = sorted[at-1]
-		}
+		c.stepped(t, m, sorted, at)
+	case p < 6:
 		require.NoError(t, c.c.Previous())
+		c.stepped(t, m, sorted, at-1)
+	case p < 7:
+		c.read(t, m, sorted)
+	default: // it ends without a position, on the first key after the end
+		if len(sorted) == 0 {
+			return
+		}
+		end := m.r.Intn(len(sorted))
+		n, err := c.c.CountUntil([]byte(sorted[end]), true)
+		require.NoError(t, err)
+		require.Equal(t, max(end+1-at, 0), n)
+		require.False(t, c.c.Valid())
+		c.on = false
 	}
-	c.key = want
-	require.Equal(t, want != "", c.c.Valid())
-	if want == "" {
-		return
+}
+
+// stepped checks a cursor that should have moved to the key of index at.
+func (c *modelCursor) stepped(t testing.TB, m *model, sorted []string, at int) {
+	c.on, c.side = at >= 0 && at < len(sorted), 0
+	require.Equal(t, c.on, c.c.Valid())
+	if c.on {
+		c.key = sorted[at]
+		c.requireOn(t, m)
 	}
+}
+
+func (c *modelCursor) requireOn(t testing.TB, m *model) {
 	k, err := c.c.Key()
 	require.NoError(t, err)
-	require.True(t, string(k) == want)
+	require.True(t, string(k) == c.key)
 	v, err := c.c.Value()
 	require.NoError(t, err)
-	require.True(t, bytes.Equal(v, m.ref[want]))
+	require.True(t, bytes.Equal(v, m.ref[c.key]))
+}
+
+// read reads the entry the cursor stands on. When it is gone, the cursor goes
+// to the one after it, or to the last one.
+func (c *modelCursor) read(t testing.TB, m *model, sorted []string) {
+	if _, found := c.from(sorted); found {
+		c.requireOn(t, m)
+		return
+	}
+	_, err := c.c.Key()
+	require.ErrorIs(t, err, ErrKeyNotFound)
+	if at, found := slices.BinarySearch(sorted, c.key); found {
+		return
+	} else if at < len(sorted) {
+		c.key, c.side = sorted[at], 1
+	} else if at > 0 {
+		c.key, c.side = sorted[at-1], -1
+	} else {
+		c.on = false
+	}
 }
 
 // TestCursor_AcrossBalances keeps up to six cursors of the write transaction
 // open on the tree it changes. Every move yields the neighbour of the key the
 // cursor stood on, be that key still there or not. Some writes take their key
-// from a cursor, as a slice of the page it pins.
+// from a cursor, as a slice of the page it pins. A write lets go of the pages of
+// all cursors, whatever their state, and so does the end of the transaction.
+// The rollback of a savepoint leaves the cursors where they stood, also when
+// the tree was dropped meanwhile.
 func TestCursor_AcrossBalances(t *testing.T) {
 	for _, ps := range []uint32{512, 1024, 4096} {
 		for _, kind := range modelKinds {
@@ -669,17 +733,29 @@ func TestCursor_AcrossBalances(t *testing.T) {
 					m := newModel(t, db, kind, seed)
 					r := m.r
 					var curs []*modelCursor
-					closeAll := func() {
-						for _, c := range curs {
-							c.c.Close()
-						}
-						curs = curs[:0]
-					}
 					tx, err := db.BeginWrite()
 					require.NoError(t, err)
 					defer func() { _ = tx.Rollback() }()
+					ref, keys := map[string][]byte{}, []string{} // as the transaction began
 					for i := range modelOps() {
-						if own := i % 7; own < 2 && len(curs) > 0 && curs[0].c.state == cursorValid {
+						if r.Intn(20) == 0 {
+							ref, keys := maps.Clone(m.ref), slices.Clone(m.keys)
+							sp, err := tx.Savepoint()
+							require.NoError(t, err)
+							for range r.Intn(3) {
+								m.step(t, tx)
+							}
+							if r.Intn(2) == 0 {
+								require.NoError(t, tx.DeleteNamespace("t"))
+								requireNoPins(t, db.pager)
+								for _, c := range curs {
+									require.ErrorIs(t, c.c.Next(), ErrNamespaceNotFound)
+								}
+							}
+							require.NoError(t, tx.RollbackToSavepoint(sp))
+							require.NoError(t, tx.ReleaseSavepoint(sp))
+							m.ref, m.keys = ref, keys
+						} else if own := i % 7; own < 2 && len(curs) > 0 && curs[0].c.state == cursorValid {
 							k, err := curs[0].c.Key()
 							require.NoError(t, err)
 							if key := bytes.Clone(k); own == 0 {
@@ -693,33 +769,52 @@ func TestCursor_AcrossBalances(t *testing.T) {
 						} else {
 							m.step(t, tx)
 						}
+						requireNoPins(t, db.pager)
 						sorted := slices.Sorted(maps.Keys(m.ref))
 						if len(curs) < 6 && r.Intn(4) == 0 && len(sorted) > 0 {
-							c := &modelCursor{tx.NewCursor(m.ns), sorted[r.Intn(len(sorted))]}
-							require.NoError(t, c.c.Seek([]byte(c.key)))
+							c := &modelCursor{c: tx.NewCursor(m.ns)}
+							c.seek(t, sorted[r.Intn(len(sorted))])
 							curs = append(curs, c)
 						}
 						r.Shuffle(len(curs), func(a, b int) { curs[a], curs[b] = curs[b], curs[a] })
 						curs = slices.DeleteFunc(curs, func(c *modelCursor) bool {
 							if r.Intn(3) == 0 {
-								c.move(t, m, sorted)
+								c.use(t, m, sorted)
 							}
-							if c.key == "" || r.Intn(40) == 0 {
+							if r.Intn(40) == 0 {
 								c.c.Close()
 								return true
 							}
 							return false
 						})
-						if i%100 == 99 {
-							closeAll()
-							requireNoPins(t, db.pager)
-							require.NoError(t, tx.Commit())
-							require.NoError(t, db.IntegrityCheck())
-							tx, err = db.BeginWrite()
-							require.NoError(t, err)
+						if r.Intn(40) > 0 {
+							continue
 						}
+						for _, c := range curs { // some are left open on a neighbour
+							if c.on {
+								c.read(t, m, sorted)
+							}
+						}
+						if r.Intn(4) > 0 {
+							require.NoError(t, tx.Commit())
+							ref, keys = maps.Clone(m.ref), slices.Clone(m.keys)
+						} else {
+							require.NoError(t, tx.Rollback())
+							m.ref, m.keys = maps.Clone(ref), slices.Clone(keys)
+						}
+						requireNoPins(t, db.pager)
+						require.NoError(t, db.IntegrityCheck())
+						tx, err = db.BeginWrite()
+						require.NoError(t, err)
+						for _, c := range curs {
+							require.ErrorIs(t, c.c.Next(), ErrTxClosed)
+							c.c.Close()
+						}
+						curs = curs[:0]
 					}
-					closeAll()
+					for _, c := range curs {
+						c.c.Close()
+					}
 					requireModel(t, &tx.ReadTx, m.ns, m.ref)
 				})
 			}
