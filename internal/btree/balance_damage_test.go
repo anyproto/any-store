@@ -490,6 +490,71 @@ func TestInsertLeafCellAt_NoRoom(t *testing.T) {
 	require.NoError(t, bt.insertLeafCellAt(pg, 1, size, key, value))
 }
 
+// TestPut_FailedChain: a new record whose overflow chain cannot be written
+// leaves the tree as it was, without a rollback. The leaf has room for its cell in
+// the gap, only among the fragments, or not at all.
+func TestPut_FailedChain(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	key := func(i int) []byte { return binary.BigEndian.AppendUint32(nil, uint32(i)) }
+	const cell, pages = 39 + 7, 2 // the least local part, and two chain pages
+	value := make([]byte, 39+pages*508-4)
+	require.Equal(t, cell, leafCellSizeWithOverflow(key(0), value, db.pager.leafLimits()))
+	for _, tc := range []struct {
+		name      string
+		records   int
+		drop      int // a record deleted before
+		gap, free bool
+	}{
+		{"gap", 4, 0, true, true},
+		{"fragments", 8, 4, false, true},
+		{"full", 8, 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for n := 1; n <= pages; n++ {
+				tx, err := db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				ref := map[string][]byte{}
+				for i := 1; i <= tc.records; i++ {
+					k, v := key(i*10), bytes.Repeat([]byte{byte(i)}, 50)
+					require.NoError(t, tx.Put(ns, k, v))
+					ref[string(k)] = v
+				}
+				if tc.drop > 0 {
+					require.NoError(t, tx.Delete(ns, key(tc.drop*10)))
+					delete(ref, string(key(tc.drop*10)))
+				}
+				bt := writerBtree(tx, ns)
+				pg, err := bt.getPage(ns.rootPage)
+				require.NoError(t, err)
+				free, err := pg.nFree(bt.usablePageSize())
+				require.NoError(t, err)
+				require.Equal(t, tc.free, free >= cell+2)
+				require.Equal(t, tc.gap, free-int(pg.header.fragBytes) >= cell+2)
+				bt.pager.releasePage(pg)
+				shape := treeShape(t, bt, ns.rootPage, 1, nil)
+
+				left := n
+				setAllocPageFaultHook(func() error {
+					if left--; left == 0 {
+						return errSweep
+					}
+					return nil
+				})
+				err = tx.Put(ns, key(15), value)
+				setAllocPageFaultHook(nil)
+				require.ErrorIs(t, err, errSweep)
+				require.Equal(t, shape, treeShape(t, bt, ns.rootPage, 1, nil), "chain page %d", n)
+				requireModel(t, &tx.ReadTx, ns, ref)
+				require.NoError(t, tx.Rollback())
+			}
+		})
+	}
+}
+
 // TestRebuildLeafPage_DamagedCellKeepsChain: the overflow chain of the changed row
 // is not freed when another cell of its page cannot be read.
 func TestRebuildLeafPage_DamagedCellKeepsChain(t *testing.T) {
