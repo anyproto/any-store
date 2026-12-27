@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"path/filepath"
 	"slices"
@@ -685,6 +686,63 @@ func TestCursorSave_WriteWithCursorSlices(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The value of a write is a slice of the leaf the write changes, on which a
+// cursor stands. Every record gives its value to every other one, and to a new
+// one that takes the place of a deleted one. The leaf is written in place, written
+// again or split; the record gets the value the cursor returned.
+func TestCursorSave_ValueFromWrittenLeaf(t *testing.T) {
+	db := openModelDB(t, Options{PageSize: 512})
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	key := func(i int) []byte { return []byte{byte(i), 'k'} }
+	const n = 14
+	ref := map[string][]byte{}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	for i := range n {
+		v := bytes.Repeat([]byte{byte(i)}, 23+i)
+		require.NoError(t, tx.Put(ns, key(i), v))
+		ref[string(key(i))] = v
+	}
+	require.Equal(t, 1, treeDepth(t, writerBtree(tx, ns)))
+	require.NoError(t, tx.Commit())
+
+	splits := 0
+	put := func(to, from int, replace bool) {
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		k, want := key(to), maps.Clone(ref)
+		if replace {
+			require.NoError(t, tx.Delete(ns, k))
+			delete(want, string(k))
+			k = append(k, 'n')
+		}
+		cur := tx.NewCursor(ns)
+		defer cur.Close()
+		require.NoError(t, cur.Seek(key(from)))
+		v, err := cur.Value()
+		require.NoError(t, err)
+		want[string(k)] = ref[string(key(from))]
+		require.NoError(t, tx.Put(ns, k, v))
+		requireModel(t, &tx.ReadTx, ns, want)
+		if treeDepth(t, writerBtree(tx, ns)) > 1 {
+			splits++
+		}
+	}
+	for to := range n {
+		for from := range n {
+			put(to, from, false)
+			if from != to {
+				put(to, from, true)
+			}
+		}
+	}
+	require.Positive(t, splits)
+	require.Less(t, splits, n*n)
 }
 
 // A move that fails ends the cursor: every later use reports the error,
