@@ -127,23 +127,57 @@ func (m *model) unset(k []byte) {
 // there.
 func (m *model) step(t testing.TB, tx *WriteTx) {
 	r := m.r
+	bt := writerBtree(tx, m.ns)
+	was := siblingBalances(bt.pager)
 	grow := (len(m.keys) < 40 || r.Intn(1000) > 2*len(m.keys)) == (r.Intn(5) > 0)
 	switch p := r.Intn(10); {
 	case len(m.keys) == 0 || grow && p < 7:
 		k := modelKey(r, m.kind, m.u)
 		v := modelValue(r, len(k), m.u, m.lim)
 		require.NoError(t, tx.Put(m.ns, k, v))
+		requireBalanced(t, bt, k, siblingBalances(bt.pager)-was, false)
 		m.set(k, v)
 	case p < 3 || grow:
 		k := []byte(m.keys[r.Intn(len(m.keys))])
 		v := modelValue(r, len(k), m.u, m.lim)
 		require.NoError(t, tx.Put(m.ns, k, v))
+		requireBalanced(t, bt, k, siblingBalances(bt.pager)-was, false)
 		m.set(k, v)
 	default:
 		k := []byte(m.keys[r.Intn(len(m.keys))])
 		require.NoError(t, tx.Delete(m.ns, k))
+		requireBalanced(t, bt, k, siblingBalances(bt.pager)-was, true)
 		m.unset(k)
 	}
+}
+
+// siblingBalances counts the pages balanced with their siblings so far, a page
+// split off by balance_quick included.
+func siblingBalances(p *pager) int {
+	return int(p.balanceNonrootDispatchCount.Load() + p.balanceQuickDispatchCount.Load())
+}
+
+// requireBalanced checks where the balance after a write of key ended. It goes
+// up one level with every page it balances, so n of them end at the page n
+// levels above the leaf. That page is the root, or it is at least a third full
+// (btree.c:9128). A page below it can be emptier when its siblings have cells too
+// large to share. A put that balances nothing doesn't look at the leaf, which a
+// smaller value can leave too empty (btree.c:9665).
+func requireBalanced(t testing.TB, bt *btree, key []byte, n int, del bool) {
+	leaf, path, err := bt.descendPath(key, nil)
+	require.NoError(t, err)
+	defer bt.releasePath(leaf, path)
+	if n >= len(path) || n == 0 && !del {
+		return
+	}
+	pg := leaf
+	if n > 0 {
+		pg = path[len(path)-n].pg
+	}
+	u := bt.usablePageSize()
+	free, err := pg.nFree(u)
+	require.NoError(t, err)
+	require.LessOrEqual(t, free*3, u*2, "page %d, %d above the leaf, is too empty", pg.pgno, n)
 }
 
 // requireModel reads the whole tree and compares it with ref.
