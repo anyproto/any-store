@@ -3,6 +3,7 @@ package btree
 import (
 	"bytes"
 	"fmt"
+	"math/rand"
 	"path/filepath"
 	"testing"
 
@@ -903,6 +904,56 @@ func TestLeafKeyOverflow_MixedSizes(t *testing.T) {
 	}
 	require.NoError(t, rtx.Rollback())
 	require.NoError(t, db.IntegrityCheck())
+}
+
+// Every way to read a value finds it in the overflow chain behind a key of any
+// length: the part of the key on the chain and the value each take from none to
+// more than ten pages.
+func TestOverflow_ValueBehindLongKey(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	r := rand.New(rand.NewSource(1))
+	ref := map[string][]byte{}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	for pages := range 15 {
+		for _, n := range []int{0, 1, 100, 1500, 7000} {
+			k, v := make([]byte, 20+pages*508), make([]byte, n)
+			r.Read(k)
+			r.Read(v)
+			require.NoError(t, tx.Put(ns, k, v))
+			ref[string(k)] = v
+		}
+	}
+	read := func(rtx *ReadTx) {
+		requireModel(t, rtx, ns, ref)
+		cur := rtx.NewCursor(ns)
+		defer cur.Close()
+		for k, v := range ref {
+			got, err := rtx.Get(ns, []byte(k))
+			require.NoError(t, err, "key of %d, value of %d", len(k), len(v))
+			require.True(t, bytes.Equal(v, got))
+			require.NoError(t, cur.SeekExact([]byte(k)))
+			got, err = cur.AppendValue(nil)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(v, got))
+		}
+	}
+	read(&tx.ReadTx)
+	bt := writerBtree(tx, ns)
+	for k, v := range ref {
+		got, err := bt.Get([]byte(k))
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(v, got))
+	}
+	require.NoError(t, tx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	read(rtx)
 }
 
 // An update that makes the leaf cell much smaller but keeps an overflow chain
