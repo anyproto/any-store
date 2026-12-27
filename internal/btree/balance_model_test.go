@@ -392,11 +392,25 @@ func TestBalance_Page1Model(t *testing.T) {
 
 var errSweep = errors.New("injected")
 
+// requireFreeCount fails if the header does not count the pages on the freelist.
+func requireFreeCount(t testing.TB, p *pager) {
+	n := 0
+	for pgno := p.header.FirstFreelistPg; pgno != 0; {
+		pg, err := p.getPage(pgno)
+		require.NoError(t, err)
+		n += 1 + int(binary.BigEndian.Uint32(pg.data[4:]))
+		pgno = binary.BigEndian.Uint32(pg.data)
+		p.releasePage(pg)
+	}
+	require.EqualValues(t, n, p.header.TotalFreelistPgs)
+}
+
 // TestBalance_FaultSweep repeats each operation on the same state, failing
 // its n-th page read, rebuild or allocation for n = 1, 2, ... until it
-// succeeds. After each failure nothing stays pinned and the savepoint brings
-// the tree back. The operations are inserts, updates and deletes. The tree of
-// "names" is that of the namespaces, whose root is page 1; it has no updates.
+// succeeds. After each failure nothing stays pinned, the header counts the pages
+// that the freelist has, and the savepoint brings the tree back. The operations
+// are inserts, updates and deletes. The tree of "names" is that of the
+// namespaces, whose root is page 1; it has no updates.
 func TestBalance_FaultSweep(t *testing.T) {
 	clearHooks := func() {
 		setWalReadFrameFaultHook(nil)
@@ -463,6 +477,7 @@ func TestBalance_FaultSweep(t *testing.T) {
 						break
 					}
 					require.ErrorIs(t, err, errSweep)
+					requireFreeCount(t, db.pager)
 					require.NoError(t, tx.RollbackToSavepoint(sp))
 				}
 				require.NoError(t, tx.Commit())
