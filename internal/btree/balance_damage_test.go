@@ -51,7 +51,7 @@ func (s *smallTree) child(t *testing.T, pgno uint32, i int) (child uint32, n int
 	if i < 0 {
 		i = n
 	}
-	child, err = pg.childAt(i)
+	child, err = pg.childAt(i, len(pg.data))
 	require.NoError(t, err)
 	return child, n
 }
@@ -303,9 +303,9 @@ func TestBalance_OverlappingDividers(t *testing.T) {
 				root, err := db.pager.getWritablePage(ns.rootPage)
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, int(root.header.cellCount), 3)
-				c0, err := root.childAt(0)
+				c0, err := root.childAt(0, len(root.data))
 				require.NoError(t, err)
-				c1, err := root.childAt(1)
+				c1, err := root.childAt(1, len(root.data))
 				require.NoError(t, err)
 				ref, err := root.cellAt(0, bt.leafLimits())
 				require.NoError(t, err)
@@ -373,9 +373,9 @@ func TestBalance_DividerOverlapsDropped(t *testing.T) {
 	copy(d3.in(root.data), cell)
 	root.setCellOffset(1, uint16(d3.off))
 	root.setCellOffset(3, uint16(d1.off))
-	c1, err := root.childAt(1)
+	c1, err := root.childAt(1, len(root.data))
 	require.NoError(t, err)
-	c2, err := root.childAt(2)
+	c2, err := root.childAt(2, len(root.data))
 	require.NoError(t, err)
 	// The last byte of the child is the first one of the cell at the end, 0:
 	// page 256 takes the place of child 2.

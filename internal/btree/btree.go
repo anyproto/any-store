@@ -1452,6 +1452,14 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	waste := oldCellSize - newCellSize
 	newFrag := int(pg.header.fragBytes) + waste
 	if waste == 0 || waste > 0 && newFrag <= 60 {
+		// A cell outside the content area (btree.c:9622-9627).
+		contentOff, err := pg.contentAreaOffset(lim.usable)
+		if err != nil {
+			return nil, err
+		}
+		if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
+			return nil, ErrCorrupt
+		}
 		if oldCell.overflowPg != 0 {
 			if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
 				return nil, err
@@ -3408,7 +3416,7 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 		up, upWeight, nUp, slot = r, weight, 0, cellIdx
 		if edge && n > 0 {
 			nUp, tail[1] = n, pg.header.rightChild
-			if tail[0], serr = pg.childAt(n - 1); serr != nil {
+			if tail[0], serr = pg.childAt(n-1, c.bt.usablePageSize()); serr != nil {
 				c.bt.pager.releasePage(pg)
 				return 0, serr
 			}

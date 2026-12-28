@@ -269,7 +269,7 @@ func TestKeyRank_LastTwoLeaves(t *testing.T) {
 		require.NoError(t, err)
 		defer db.pager.releasePage(root)
 		for i := 0; root.header.isInterior() && i <= int(root.header.cellCount); i++ {
-			c, err := root.childAt(i)
+			c, err := root.childAt(i, len(root.data))
 			require.NoError(t, err)
 			pg, err := db.pager.getPage(c)
 			require.NoError(t, err)
@@ -318,7 +318,7 @@ func TestKeyRank_LastTwoLeaves(t *testing.T) {
 	root, err := db.pager.getPage(ns.rootPage)
 	require.NoError(t, err)
 	for i := range 2 {
-		c, err := root.childAt(int(root.header.cellCount) - 1 + i)
+		c, err := root.childAt(int(root.header.cellCount)-1+i, len(root.data))
 		require.NoError(t, err)
 		pg, err := db.pager.getWritablePage(c)
 		require.NoError(t, err)

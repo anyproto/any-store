@@ -439,7 +439,7 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 	leaf := false
 	for i := range nOld {
 		slot := nxDiv + i
-		pgno, err := parent.childAt(slot)
+		pgno, err := parent.childAt(slot, lim.usable)
 		if err != nil {
 			return err
 		}

@@ -2668,8 +2668,8 @@ func (p *pager) freePage(pgno uint32) error {
 	trunkPgno := p.header.FirstFreelistPg
 
 	if trunkPgno != 0 {
-		// Validate trunk page number (fix 5.1).
-		if trunkPgno > p.dbSize.Load() {
+		// Validate trunk page number (fix 5.1). The trunk itself is free already.
+		if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || trunkPgno == pgno {
 			return ErrCorrupt
 		}
 		// Read the current trunk page. It is made writable only if the page is
@@ -2774,11 +2774,12 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	// Aggregate freelist-count corruption guard. C allocateBtreePage rejects the
 	// whole allocation if the recorded freelist page count is >= the DB page count
 	// (btree.c:6538-6542, n>=mxPage). page-1 offset 36 == header.TotalFreelistPgs.
-	if p.header.TotalFreelistPgs >= p.dbSize.Load() {
+	// A count of none beside a trunk page would wrap around below.
+	if n := p.header.TotalFreelistPgs; n == 0 || n >= p.dbSize.Load() {
 		return nil, ErrCorrupt
 	}
-	// Validate trunk page number (fix 5.1).
-	if trunkPgno > p.dbSize.Load() || p.pageInUse(trunkPgno) {
+	// Validate trunk page number (fix 5.1). Page 1 is not always pinned here.
+	if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || p.pageInUse(trunkPgno) {
 		return nil, ErrCorrupt
 	}
 
@@ -2908,7 +2909,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4])
 
 	// Validate next trunk page number (fix 5.1): 0 means end of list.
-	if nextTrunk != 0 && nextTrunk > p.dbSize.Load() {
+	if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > p.dbSize.Load() {
 		p.releasePage(trunkPg)
 		return nil, ErrCorrupt
 	}
@@ -4581,6 +4582,9 @@ func (p *pager) freeOverflowChain(firstPgno uint32) error {
 		}
 		nextPgno := binary.BigEndian.Uint32(pg.data[0:4])
 		p.releasePage(pg)
+		if nextPgno == pgno {
+			return ErrCorrupt
+		}
 		if err := p.freePage(pgno); err != nil {
 			return err
 		}

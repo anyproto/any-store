@@ -83,10 +83,10 @@ func TestAllocate_PageInUse(t *testing.T) {
 			require.Greater(t, len(path), 1)
 			require.Positive(t, slot)
 			pages := map[string]uint32{"parent": parent.pgno, "leaf": leaf.pgno, "trunk": p.header.FirstFreelistPg}
-			pages["left"], err = parent.childAt(slot - 1)
+			pages["left"], err = parent.childAt(slot-1, len(parent.data))
 			require.NoError(t, err)
 			if !tc.last {
-				pages["right"], err = parent.childAt(slot + 1)
+				pages["right"], err = parent.childAt(slot+1, len(parent.data))
 				require.NoError(t, err)
 			}
 			sp, err := tx.Savepoint()
@@ -158,4 +158,108 @@ func TestAllocate_PageInUse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFreelist_Damage: a trunk that names itself or page 1, a count of no free
+// pages beside a trunk, and a chain whose page names itself end with
+// ErrCorrupt before a page is allocated or freed.
+func TestFreelist_Damage(t *testing.T) {
+	put := func(t *testing.T, p *pager, pgno uint32, off int, v uint32) {
+		pg, err := p.getWritablePage(pgno)
+		require.NoError(t, err)
+		binary.BigEndian.PutUint32(pg.data[off:], v)
+		p.releasePage(pg)
+	}
+	alloc := func(p *pager, _ uint32) error { _, err := p.allocatePage(); return err }
+	for _, tc := range []struct {
+		name   string
+		damage func(t *testing.T, p *pager, trunk, chain uint32)
+		do     func(p *pager, chain uint32) error
+	}{
+		{"next trunk is the trunk", func(t *testing.T, p *pager, trunk, _ uint32) { put(t, p, trunk, 0, trunk) }, alloc},
+		{"next trunk is page 1", func(t *testing.T, p *pager, trunk, _ uint32) { put(t, p, trunk, 0, 1) }, alloc},
+		{"trunk is page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, alloc},
+		{"count is zero", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 0 }, alloc},
+		{"free the trunk", func(_ *testing.T, p *pager, _, chain uint32) { p.header.FirstFreelistPg = chain }, (*pager).freePage},
+		{"free beside a trunk on page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, (*pager).freePage},
+		{"chain names itself", func(t *testing.T, p *pager, _, chain uint32) { put(t, p, chain, 0, chain) }, (*pager).freeOverflowChain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			db := tempDBWithPageSize(t, 512)
+			p := db.pager
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			var pgnos [2]uint32
+			for i := range pgnos {
+				pg, err := p.allocatePage()
+				require.NoError(t, err)
+				pgnos[i] = pg.pgno
+				p.releasePage(pg)
+			}
+			trunk, chain := pgnos[0], pgnos[1]
+			require.NoError(t, p.freePage(trunk))
+			require.Equal(t, trunk, p.header.FirstFreelistPg)
+			tc.damage(t, p, trunk, chain)
+			first, total := p.header.FirstFreelistPg, p.header.TotalFreelistPgs
+
+			// when
+			err = tc.do(p, chain)
+
+			// then
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.Equal(t, first, p.header.FirstFreelistPg)
+			require.Equal(t, total, p.header.TotalFreelistPgs)
+			requireNoPins(t, p)
+		})
+	}
+}
+
+// TestUpdate_CellOutsideTheContentArea: an update writes a cell in its place
+// only where the page keeps its cells (btree.c:9622-9627).
+func TestUpdate_CellOutsideTheContentArea(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, tx.Put(ns, []byte("a"), []byte("one")))
+	require.NoError(t, tx.Put(ns, []byte("b"), []byte("two")))
+	pg, err := db.pager.getWritablePage(ns.rootPage)
+	require.NoError(t, err)
+	defer db.pager.releasePage(pg)
+	off := int(pg.getCellOffset(0)) // the cell of "a", copied into the gap
+	gap := pg.cellPointerOffset() + 2*int(pg.header.cellCount)
+	copy(pg.data[gap:], pg.data[off:off+6])
+	binary.BigEndian.PutUint16(pg.data[pg.cellPointerOffset():], uint16(gap))
+	v, err := tx.Get(ns, []byte("a"))
+	require.NoError(t, err)
+	require.Equal(t, "one", string(v))
+	before := bytes.Clone(pg.data)
+
+	require.ErrorIs(t, tx.Put(ns, []byte("a"), []byte("new")), ErrCorrupt)
+	require.Equal(t, before, pg.data)
+}
+
+// A child pointer in the reserved bytes of a page is none.
+func TestChildAt_ReservedBytes(t *testing.T) {
+	const usable = 512 - 32
+	pg := &page{pgno: 2, data: make([]byte, 512)}
+	pg.header = pageHeader{pageType: pageTypeIntIdx, cellCount: 1, rightChild: 7}
+	at := func(off int) (uint32, error) {
+		binary.BigEndian.PutUint16(pg.data[pg.cellPointerOffset():], uint16(off))
+		binary.BigEndian.PutUint32(pg.data[off:], 5)
+		return pg.childAt(0, usable)
+	}
+	child, err := at(usable - 4)
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), child)
+	_, err = at(usable - 3)
+	require.ErrorIs(t, err, ErrCorrupt)
+	child, err = pg.childAt(1, usable)
+	require.NoError(t, err)
+	require.Equal(t, uint32(7), child)
 }

@@ -221,7 +221,7 @@ func treeShape(t testing.TB, bt *btree, pgno uint32, depth int, out []string) []
 	if pg.header.isInterior() {
 		kind = "internal"
 		for i := range n + 1 {
-			c, err := pg.childAt(i)
+			c, err := pg.childAt(i, len(pg.data))
 			require.NoError(t, err)
 			children = append(children, c)
 		}

@@ -622,7 +622,7 @@ func (p *page) getCellOffsetSafe(i int) (uint16, error) {
 
 // childAt returns the child pointer of slot i of an interior page; the slot
 // after the last cell is the right child.
-func (p *page) childAt(i int) (uint32, error) {
+func (p *page) childAt(i, usable int) (uint32, error) {
 	if i == int(p.header.cellCount) {
 		return p.header.rightChild, nil
 	}
@@ -630,7 +630,7 @@ func (p *page) childAt(i int) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
-	if int(off)+4 > len(p.data) {
+	if int(off)+4 > usable {
 		return 0, ErrCorrupt
 	}
 	return binary.BigEndian.Uint32(p.data[off:]), nil

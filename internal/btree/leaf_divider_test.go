@@ -61,7 +61,7 @@ func eachDivider(t testing.TB, bt *btree, pgno uint32, fn func(div, left, right 
 	}
 	var div []byte
 	for i := range n + 1 {
-		child, err := pg.childAt(i)
+		child, err := pg.childAt(i, len(pg.data))
 		require.NoError(t, err)
 		l, r := eachDivider(t, bt, child, fn)
 		if i == 0 {

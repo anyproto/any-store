@@ -155,7 +155,7 @@ func chainHeads(t *testing.T, bt *btree, pgno uint32, heads map[uint32]bool) (in
 		return 0
 	}
 	for i := range int(pg.header.cellCount) + 1 {
-		child, err := pg.childAt(i)
+		child, err := pg.childAt(i, len(pg.data))
 		require.NoError(t, err)
 		interior += chainHeads(t, bt, child, heads)
 	}

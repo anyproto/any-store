@@ -396,7 +396,7 @@ func (w *layout) requireCells(pgno uint32) {
 			require.NoError(w.t, err)
 			left += int(c.size)
 		}
-		child, err := pg.childAt(i)
+		child, err := pg.childAt(i, len(pg.data))
 		require.NoError(w.t, err)
 		w.requireCells(child)
 	}
