@@ -387,27 +387,28 @@ func TestFreePage_TrunkFullNewTrunk(t *testing.T) {
 
 	// Allocate many pages (enough to fill a trunk)
 	fill := p.freelistFillLeaves()
-	pages := make([]*page, 0, fill+2)
+	pgnos := make([]uint32, 0, fill+2) // the cache reuses the released pages
 	for range fill + 2 {
 		pg, err := p.allocatePage()
 		require.NoError(t, err)
-		pages = append(pages, pg)
+		pgnos = append(pgnos, pg.pgno)
 		p.releasePage(pg)
 	}
 
 	// Free first page to create trunk
-	require.NoError(t, p.freePage(pages[0].pgno))
+	require.NoError(t, p.freePage(pgnos[0]))
 	firstTrunk := p.header.FirstFreelistPg
 
 	// Free enough pages to fill the trunk's leaves
 	for i := 1; i <= fill; i++ {
-		require.NoError(t, p.freePage(pages[i].pgno))
+		require.NoError(t, p.freePage(pgnos[i]))
 	}
 	assert.Equal(t, firstTrunk, p.header.FirstFreelistPg)
 
 	// Next free should create a new trunk (trunk is full)
-	require.NoError(t, p.freePage(pages[fill+1].pgno))
-	assert.Equal(t, pages[fill+1].pgno, p.header.FirstFreelistPg)
+	require.NoError(t, p.freePage(pgnos[fill+1]))
+	assert.Equal(t, pgnos[fill+1], p.header.FirstFreelistPg)
+	assert.Equal(t, uint32(fill+2), p.header.TotalFreelistPgs)
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
