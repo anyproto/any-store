@@ -526,11 +526,12 @@ the driver's `(score desc, IntDocID asc)` order. A `Count` whose residual is
 covered by the probe's driver fetches no documents.
 
 A `$knn` clause means "the K nearest among filter-passing documents". The ANN
-driver (`VectorIter`) approximates this by post-filtering ef candidates; the
-probe form (`knn_plan.go`, `VectorScoreIter`) enumerates the filter candidates
-from a bounded access path, scores each stored vector directly, and keeps the
-exact K nearest survivors — under a selective filter it is both cheaper and
-more accurate, and the cost model switches automatically.
+driver (`VectorIter`) approximates this: it filters the candidates of a search,
+and searches deeper while fewer than K pass, up to a bound. The probe form
+(`knn_plan.go`, `VectorScoreIter`) enumerates the filter candidates from a
+bounded access path, scores each stored vector directly, and keeps the exact K
+nearest survivors — under a selective filter it is both cheaper and more
+accurate, and the cost model switches automatically.
 
 Index hints force plans in both selectors: the fts/vector index name boosts
 the driver, the primary-key field name the pk probe, a secondary index name

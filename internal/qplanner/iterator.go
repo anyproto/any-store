@@ -145,6 +145,18 @@ type CursorSource struct {
 	Ns  *btree.Namespace
 }
 
+// lookupsPerPoll is how many documents are looked up by id between two polls of
+// the ctx: a lookup polls nothing itself. A power of two.
+const lookupsPerPoll = 256
+
+// pollLookup polls the ctx before the lookup numbered n, if it is its turn.
+func (cs *CursorSource) pollLookup(n int) error {
+	if n%lookupsPerPoll != 0 || cs.Ctx == nil {
+		return nil
+	}
+	return cs.Ctx.Err()
+}
+
 // NewCursor creates a new btree cursor for this source.
 func (cs *CursorSource) NewCursor() *btree.Cursor {
 	return cs.Tx.NewCursorContext(cs.Ctx, cs.Ns)
