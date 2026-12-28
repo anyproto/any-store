@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -820,4 +821,104 @@ func TestCursor_AcrossBalances(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Readers walk their snapshots while a writer with a small cache balances trees
+// of three levels, spills and checkpoints. In slab mode a page that is given
+// back too early is overwritten at once, and -race sees it.
+func TestBalance_BesideReaders(t *testing.T) {
+	globalPageSlab.Reset()
+	globalPageSlab.Init(4096, 256)
+	defer globalPageSlab.Reset()
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), Options{CacheSize: 20, UsePageSlab: true, NoCommitSync: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	createNamespaces(t, db, "t", "count")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	count, err := db.getNamespaceLocked("count")
+	require.NoError(t, err)
+	key := func(i int) []byte {
+		return append(binary.BigEndian.AppendUint32(nil, uint32(i)), bytes.Repeat([]byte{byte(i)}, 300+i%600)...)
+	}
+
+	var done atomic.Bool
+	walk := func() error {
+		rtx, err := db.BeginRead()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rtx.Rollback() }()
+		want, err := rtx.Get(count, []byte("n"))
+		if err != nil {
+			return err
+		}
+		c := rtx.NewCursor(ns)
+		defer c.Close()
+		n := 0
+		for err = c.First(); err == nil && c.Valid(); err = c.Next() {
+			k, err := c.Key()
+			if err != nil {
+				return err
+			}
+			if i := int(binary.BigEndian.Uint32(k)); !bytes.Equal(k, key(i)) {
+				return fmt.Errorf("key %d is damaged", i)
+			}
+			n++
+		}
+		if err == nil && n != int(binary.BigEndian.Uint32(want)) {
+			err = fmt.Errorf("%d entries, want %d", n, binary.BigEndian.Uint32(want))
+		}
+		return err
+	}
+	commit := func(tx *WriteTx, n int) {
+		require.NoError(t, tx.Put(count, []byte("n"), binary.BigEndian.AppendUint32(nil, uint32(n))))
+		require.NoError(t, tx.Commit())
+	}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	commit(tx, 0)
+	readers := make(chan error, 3)
+	defer done.Store(true)
+	for range cap(readers) {
+		go func() {
+			var err error
+			for err == nil && !done.Load() {
+				err = walk()
+			}
+			readers <- err
+		}()
+	}
+
+	r := rand.New(rand.NewSource(1))
+	live := map[int]bool{}
+	depth := 0
+	for round := range 300 {
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		from := r.Intn(4000)
+		for i := from; i < from+60; i++ { // grow for a while, then shrink
+			if k := key(i); round%20 < 13 {
+				require.NoError(t, tx.Put(ns, k, []byte("v")))
+				live[i] = true
+			} else if live[i] {
+				require.NoError(t, tx.Delete(ns, k))
+				delete(live, i)
+			}
+		}
+		depth = max(depth, treeDepth(t, writerBtree(tx, ns)))
+		commit(tx, len(live))
+		if round%5 == 4 {
+			if err := db.Checkpoint(CheckpointPassive); err != nil {
+				require.ErrorIs(t, err, ErrBusy)
+			}
+		}
+	}
+	done.Store(true)
+	for range cap(readers) {
+		require.NoError(t, <-readers)
+	}
+	require.GreaterOrEqual(t, depth, 3)
+	require.NoError(t, walk())
+	require.NoError(t, db.IntegrityCheck())
 }

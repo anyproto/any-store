@@ -52,10 +52,10 @@ func leafCellsFor(n, valSize int) []cellData {
 }
 
 // rootLeafFaultCases runs run on a full leaf root, failing the rebuild of one
-// page at a time: the root itself, the child balance_deeper allocates, or the
-// page balance_nonroot allocates after it. Every page, the root included, must
-// end unpinned.
-func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
+// page at a time: the root itself if run writes it again, the child
+// balance_deeper allocates, or the page balance_nonroot allocates after it.
+// Every page, the root included, must end unpinned.
+func rootLeafFaultCases(t *testing.T, writesRoot bool, run func(bt *btree) error) {
 	for _, tc := range []struct {
 		name string
 		// failed is the page whose rebuild fails, as an offset from the first
@@ -63,10 +63,14 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
 		failed int
 	}{
 		{name: "ok", failed: -2},
+		{name: "root-rebuild-fails", failed: -1},
 		{name: "child-rebuild-fails", failed: 0},
 		{name: "sibling-rebuild-fails", failed: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.failed == -1 && !writesRoot {
+				t.Skip("the root is not written again")
+			}
 			// given
 			p := tempPager(t)
 			bt := initLeafBtree(t, p)
@@ -76,6 +80,8 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
 			p.releasePage(pg)
 			firstNew := nextAllocPgno(t, p)
 			switch {
+			case tc.failed == -1:
+				failRebuildOf(t, p, bt.rootPage)
 			case tc.failed >= 0:
 				failRebuildOf(t, p, firstNew+uint32(tc.failed))
 			}
@@ -98,7 +104,7 @@ func rootLeafFaultCases(t *testing.T, run func(bt *btree) error) {
 }
 
 func TestUpdateLeafCell_ReleasesPagesOnRebuildError(t *testing.T) {
-	rootLeafFaultCases(t, func(bt *btree) error {
+	rootLeafFaultCases(t, true, func(bt *btree) error {
 		// A value nine times the old one cannot be written in place and
 		// pushes the page over its size: the old cell is dropped and the new
 		// one is balanced in.
@@ -107,7 +113,7 @@ func TestUpdateLeafCell_ReleasesPagesOnRebuildError(t *testing.T) {
 }
 
 func TestSplitRootLeafAndInsert_ReleasesPagesOnRebuildError(t *testing.T) {
-	rootLeafFaultCases(t, func(bt *btree) error {
+	rootLeafFaultCases(t, false, func(bt *btree) error {
 		return bt.Put([]byte("key-000015x"), bytes.Repeat([]byte{'w'}, 900))
 	})
 }

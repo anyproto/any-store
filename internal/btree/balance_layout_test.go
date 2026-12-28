@@ -543,10 +543,7 @@ func testLayouts(t *testing.T, n int, run func(w *layout)) {
 		{"65536 reserved", Options{PageSize: 65536, Checksum: true}, false, 60},
 		{"65536 names", Options{PageSize: 65536}, true, 60},
 	} {
-		n := int64(n) * modelSeeds() / int64(tc.part)
-		if n == 0 {
-			continue
-		}
+		n := max(int64(n)*modelSeeds()/int64(tc.part), 1)
 		t.Run(tc.name, func(t *testing.T) {
 			if useCurrentFormat(t); tc.name == "512 legacy" {
 				useLegacyFormat(t)
