@@ -203,18 +203,6 @@
     ],
     "note": "the two loops that choose the cells of each new page (btree.c:8545-8631)"
   },
-  "balance.go:*page.cellAt": {
-    "sqlite": [
-      "btree.c:dropCell"
-    ],
-    "note": "its check that the cell ends on the page (btree.c:7273), and that it begins in the content area; for every cell a balance reads"
-  },
-  "balance.go:*page.cellSize": {
-    "sqlite": [
-      "btree.c:cellSizePtr"
-    ],
-    "note": ""
-  },
   "balance.go:*pager.takeBalanceScratch": {
     "sqlite": [],
     "note": "SQLite takes this memory with sqlite3StackAllocRaw and sqlite3PagerTempSpace"
@@ -1620,8 +1608,20 @@
     ],
     "note": ""
   },
+  "page.go:*page.cellAt": {
+    "sqlite": [
+      "btree.c:dropCell"
+    ],
+    "note": "its check that the cell ends on the page (btree.c:7273), and that it begins in the content area; for every cell a balance reads"
+  },
   "page.go:*page.cellPointerOffset": {
     "sqlite": [],
+    "note": ""
+  },
+  "page.go:*page.cellSize": {
+    "sqlite": [
+      "btree.c:cellSizePtr"
+    ],
     "note": ""
   },
   "page.go:*page.childAt": {

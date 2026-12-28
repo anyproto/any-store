@@ -647,6 +647,39 @@ func (p *page) setChild(i int, child uint32) {
 	binary.BigEndian.PutUint32(p.data[p.getCellOffset(i):], child)
 }
 
+// cellAt finds the cell of slot i, which has to lie in the content area.
+func (p *page) cellAt(i int, lim payloadLimits) (cellRef, error) {
+	contentOff, err := p.contentAreaOffset(lim.usable)
+	if err != nil {
+		return cellRef{}, err
+	}
+	off := int(p.getCellOffset(i))
+	size, err := p.cellSize(off, lim)
+	if err != nil {
+		return cellRef{}, err
+	}
+	if off < contentOff || off+size > lim.usable {
+		return cellRef{}, ErrCorrupt
+	}
+	return cellRef{uint32(off), uint32(size)}, nil
+}
+
+// cellSize is cellSizePtr, with a short way for a small leaf cell. lim is the
+// rule for leaf cells.
+func (p *page) cellSize(off int, lim payloadLimits) (int, error) {
+	if p.header.isInterior() {
+		_, size, err := parseInteriorCell(p.data, off, lim.usable)
+		return size, err
+	}
+	if off+2 <= len(p.data) && p.data[off] < 0x80 && p.data[off+1] < 0x80 {
+		if n := int(p.data[off]) + int(p.data[off+1]); n <= lim.maxLocal {
+			return 2 + n, nil
+		}
+	}
+	_, size, err := parseLeafCellWithSize(p.data, off, lim)
+	return size, err
+}
+
 // contentAreaOffset returns the resolved cell content area offset, validating
 // it against the usable page size. Matches SQLite's allocateSpace() validation
 // (btree.c lines 1843-1853): if cellContentOff is 0 and usableSize is 65536,

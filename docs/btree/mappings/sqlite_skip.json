@@ -873,7 +873,7 @@
       {
         "file": "pager.c",
         "func": "sqlite3PagerPageRefcount",
-        "reason": "the b-tree reads page.pinCount directly (pageInUse, freeOverflowChain, balanceNonroot, balance)."
+        "reason": "the b-tree reads page.pinCount directly (pageInUse, balanceNonroot, balance)."
       },
       {
         "file": "pager.c",
@@ -890,7 +890,7 @@
       {
         "file": "pager.c",
         "func": "sqlite3PagerRekey",
-        "reason": "used by btree page-move for auto-vacuum to rewrite a page's pgno in the cache; any-store has no auto-vacuum and no cache-level rekey."
+        "reason": "used by balance_nonroot to give the output pages ascending numbers, and by the page move of auto-vacuum. balanceNonroot sorts the pages before it writes them whole, and any-store has no auto-vacuum."
       },
       {
         "file": "pager.c",

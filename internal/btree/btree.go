@@ -1300,7 +1300,7 @@ func (bt *btree) Put(key, value []byte) error {
 
 // descendPath goes down to the leaf for key and returns it with the path to it,
 // appended to path. All of them are pinned and none is made writable.
-func (bt *btree) descendPath(key []byte, path []pathEntry) (*page, []pathEntry, error) {
+func (bt *btree) descendPath(key []byte, path []pathEntry) (leaf *page, down []pathEntry, err error) {
 	pg, err := bt.getPage(bt.rootPage)
 	if err != nil {
 		return nil, nil, err
@@ -1512,7 +1512,7 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 // copy has room for one more cell that fits the page. Both slices are valid until
 // the next call. Only putIntoLeaf compares the free bytes with those the header
 // gave (btree.c:1721); an update and a delete add up the cells.
-func (bt *btree) collectLeafCells(pg *page) ([]cellRef, []byte, error) {
+func (bt *btree) collectLeafCells(pg *page) (cells []cellRef, buf []byte, err error) {
 	p, lim, n := bt.pager, bt.leafLimits(), int(pg.header.cellCount)
 	if pg.cellPointerOffset()+2*n > lim.usable {
 		return nil, nil, ErrCorrupt
@@ -1520,7 +1520,7 @@ func (bt *btree) collectLeafCells(pg *page) ([]cellRef, []byte, error) {
 	if p.leafBuf == nil {
 		p.leafBuf = make([]byte, 0, 2*lim.usable)
 	}
-	buf, cells := append(p.leafBuf, pg.data[:lim.usable]...), p.leafCells[:0]
+	buf, cells = append(p.leafBuf, pg.data[:lim.usable]...), p.leafCells[:0]
 	for i := range n {
 		off := int(pg.getCellOffset(i))
 		size, err := pg.cellSize(off, lim)
@@ -3343,25 +3343,6 @@ func (c *Cursor) childCells(pgno uint32) (int, error) {
 	return int(pg.header.cellCount), nil
 }
 
-// lastLeavesRank returns the rank (0..1) of a key among the entries under the
-// parent of the tree's last two leaves, which has n cells. The key is in the leaf
-// at slot, after the share within of its entries. The last two leaves hold cnt
-// entries and weigh as much as they hold, against the fuller of the two; the
-// leaves before them weigh one each.
-func lastLeavesRank(slot, n int, within float64, cnt [2]int) float64 {
-	full := float64(max(cnt[0], cnt[1]))
-	w0, w1 := float64(cnt[0])/full, float64(cnt[1])/full
-	before := float64(n - 1)
-	pos := float64(slot) + within
-	switch slot {
-	case n - 1:
-		pos = before + within*w0
-	case n:
-		pos = before + w0 + within*w1
-	}
-	return pos / (before + w0 + w1)
-}
-
 // keyRank returns the approximate fraction (0..1) of the tree's entries that sort
 // strictly before key, interpolated from the pages on the way to it. It is
 // any-store's own: SQLite estimates a range from ANALYZE data or by constants. At
@@ -3504,6 +3485,25 @@ func (c *Cursor) RangeFraction(low, high []byte) (float64, error) {
 		f = 1
 	}
 	return f, nil
+}
+
+// lastLeavesRank returns the rank (0..1) of a key among the entries under the
+// parent of the tree's last two leaves, which has n cells. The key is in the leaf
+// at slot, after the share within of its entries. The last two leaves hold cnt
+// entries and weigh as much as they hold, against the fuller of the two; the
+// leaves before them weigh one each.
+func lastLeavesRank(slot, n int, within float64, cnt [2]int) float64 {
+	full := float64(max(cnt[0], cnt[1]))
+	w0, w1 := float64(cnt[0])/full, float64(cnt[1])/full
+	before := float64(n - 1)
+	pos := float64(slot) + within
+	switch slot {
+	case n - 1:
+		pos = before + within*w0
+	case n:
+		pos = before + w0 + within*w1
+	}
+	return pos / (before + w0 + w1)
 }
 
 // NewCursor creates a new cursor for the B-tree.

@@ -59,39 +59,6 @@ func (c cellRef) overlaps(o cellRef) bool {
 	return c.off < o.off+o.size && o.off < c.off+c.size
 }
 
-// cellAt finds the cell of slot i, which has to lie in the content area.
-func (p *page) cellAt(i int, lim payloadLimits) (cellRef, error) {
-	contentOff, err := p.contentAreaOffset(lim.usable)
-	if err != nil {
-		return cellRef{}, err
-	}
-	off := int(p.getCellOffset(i))
-	size, err := p.cellSize(off, lim)
-	if err != nil {
-		return cellRef{}, err
-	}
-	if off < contentOff || off+size > lim.usable {
-		return cellRef{}, ErrCorrupt
-	}
-	return cellRef{uint32(off), uint32(size)}, nil
-}
-
-// cellSize is cellSizePtr, with a short way for a small leaf cell. lim is the
-// rule for leaf cells.
-func (p *page) cellSize(off int, lim payloadLimits) (int, error) {
-	if p.header.isInterior() {
-		_, size, err := parseInteriorCell(p.data, off, lim.usable)
-		return size, err
-	}
-	if off+2 <= len(p.data) && p.data[off] < 0x80 && p.data[off+1] < 0x80 {
-		if n := int(p.data[off]) + int(p.data[off+1]); n <= lim.maxLocal {
-			return 2 + n, nil
-		}
-	}
-	_, size, err := parseLeafCellWithSize(p.data, off, lim)
-	return size, err
-}
-
 // overflowCells are the cells that did not fit the page being balanced:
 // MemPage.nOverflow, apOvfl and aiOvfl. They are adjacent, so the slot of the
 // first is enough. space is balance()'s pSpace.
@@ -126,28 +93,6 @@ type balanceScratch struct {
 	cells []cellRef // where they are, in the order of their keys
 	ovfl  [2]overflowCells
 	div   []byte // a leaf divider
-}
-
-func (p *pager) takeBalanceScratch() *balanceScratch {
-	if p.balScratch == nil {
-		usable, divSize := p.usableSize(), maxInteriorCell(p.usableSize())
-		s := &balanceScratch{
-			// three siblings, a new leaf cell, four new dividers
-			arena: make([]byte, 0, (nbSiblings+1)*usable+maxOvfl*divSize),
-			div:   make([]byte, divSize),
-		}
-		for i := range s.ovfl {
-			s.ovfl[i].space = make([]byte, 0, max(maxOvfl*divSize, usable))
-		}
-		p.balScratch = s
-	}
-	return p.balScratch
-}
-
-// maxInteriorCell is the most an interior cell takes: child, length (a cell
-// copied from a page can have a varint of any size), local key, overflow page.
-func maxInteriorCell(usable int) int {
-	return 4 + 9 + maxLocalPayload(usable) + overflowPtrSize
 }
 
 // add copies a cell to the arena.
@@ -188,6 +133,28 @@ func (s *balanceScratch) gather(pg *page, ov *overflowCells, lim payloadLimits) 
 	}
 	s.cells = slices.Insert(s.cells, first+ov.idx, refs[:ov.n]...)
 	return used, nil
+}
+
+func (p *pager) takeBalanceScratch() *balanceScratch {
+	if p.balScratch == nil {
+		usable, divSize := p.usableSize(), maxInteriorCell(p.usableSize())
+		s := &balanceScratch{
+			// three siblings, a new leaf cell, four new dividers
+			arena: make([]byte, 0, (nbSiblings+1)*usable+maxOvfl*divSize),
+			div:   make([]byte, divSize),
+		}
+		for i := range s.ovfl {
+			s.ovfl[i].space = make([]byte, 0, max(maxOvfl*divSize, usable))
+		}
+		p.balScratch = s
+	}
+	return p.balScratch
+}
+
+// maxInteriorCell is the most an interior cell takes: child, length (a cell
+// copied from a page can have a varint of any size), local key, overflow page.
+func maxInteriorCell(usable int) int {
+	return 4 + 9 + maxLocalPayload(usable) + overflowPtrSize
 }
 
 // packing is the distribution of a balance's cells over n pages: SQLite's k,
@@ -354,7 +321,7 @@ func (bt *btree) zeroPage(pg *page, pageType uint8) {
 	pg.header.serialize(pg.data[pg.hdrOffset():])
 }
 
-// copyNodeContent makes to a copy of from (btree.c:8148-8176). When to is page 1,
+// copyNodeContent makes to a copy of from (btree.c:8148-8188). When to is page 1,
 // from has the 100 bytes to spare that the file header takes there.
 func (bt *btree) copyNodeContent(from, to *page) error {
 	usable := bt.usablePageSize()
