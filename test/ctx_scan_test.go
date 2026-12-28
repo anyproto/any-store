@@ -15,6 +15,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/query"
+	"github.com/anyproto/any-store/v2/syncpool"
 )
 
 // A running find, count, update or delete polls its context: the btree
@@ -392,4 +393,71 @@ func TestCtxScan_PlanReadEnds(t *testing.T) {
 		}
 		verb.did()
 	}
+}
+
+// endsOnMatch is a filter that ends a context at its n-th match.
+type endsOnMatch struct {
+	query.Filter
+	cancel context.CancelFunc
+	left   *int
+}
+
+func (f endsOnMatch) Ok(v *anyenc.Value, buf *syncpool.DocBuffer) bool {
+	ok := f.Filter.Ok(v, buf)
+	if ok {
+		if *f.left--; *f.left == 0 {
+			f.cancel()
+		}
+	}
+	return ok
+}
+
+// A write reads its rows, then changes them. A context that ended while it
+// read changes nothing, also when it ended at the last row: a plan that reads
+// a few rows polls its context nowhere after its start.
+func TestCtxScan_WriteEndsAfterItsRead(t *testing.T) {
+	fx, coll := newScanFixture(t)
+	const limit = 3
+	for _, tc := range []struct {
+		name, filter string
+		sort         []any
+	}{
+		{"rows side by side", `{"a":{"$gte":0}}`, nil},
+		{"rows far apart", `{"a":7}`, nil},
+		{"the last rows of the collection", `{"id":{"$gte":29997}}`, nil},
+		{"sorted", `{"a":7}`, []any{"-id"}},
+		{"sorted in memory", `{"a":7}`, []any{"b"}},
+	} {
+		for verb, write := range map[string]func(context.Context, anystore.Query) error{
+			"update": func(ctx context.Context, q anystore.Query) error {
+				_, err := q.Update(ctx, `{"$set":{"changed":true}}`)
+				return err
+			},
+			"delete": func(ctx context.Context, q anystore.Query) error {
+				_, err := q.Delete(ctx)
+				return err
+			},
+		} {
+			t.Run(tc.name+"/"+verb, func(t *testing.T) {
+				cctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				left := limit
+				count := func(filter any) int {
+					n, err := coll.Find(filter).Count(ctx)
+					require.NoError(t, err)
+					return n
+				}
+				docs, changed := count(nil), count(`{"changed":true}`)
+				q := coll.Find(endsOnMatch{query.MustParseCondition(tc.filter), cancel, &left}).Limit(limit)
+				if tc.sort != nil {
+					q = q.Sort(tc.sort...)
+				}
+				require.ErrorIs(t, write(cctx, q), context.Canceled)
+				require.LessOrEqual(t, left, 0, "the context ended at a row")
+				require.Equal(t, docs, count(nil))
+				require.Equal(t, changed, count(`{"changed":true}`))
+			})
+		}
+	}
+	slotFree(t, fx)
 }

@@ -867,6 +867,11 @@ func (q *collQuery) bulkWrite(ctx context.Context, mutate func(wtx WriteTx, btWt
 	}
 	closePlan()
 
+	// A ctx that ended while the rows were read begins no change: a plan that
+	// reads a few rows polls it nowhere after its start.
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	if err = mutate(tx, btWtx, s, buf, ids, &result); err != nil {
 		return
 	}
