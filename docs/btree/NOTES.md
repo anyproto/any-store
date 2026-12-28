@@ -1067,16 +1067,19 @@ Key features:
 - **Save/restore**: a write transaction's cursors are linked on `pager.cursors`
   (`BtShared.pCursor`, btree.c:4741). `btree.Put` / `btree.Delete` call
   `pager.saveAllCursors(root)` before a page of the tree changes
-  (`sqlite3BtreeInsert` btree.c:9424, `sqlite3BtreeDelete` btree.c:9917), and copy
-  the caller's key and value when a cursor let a page go — they may be slices of
-  it (SQLite's writing cursor keeps its pages, `pExcept`, and its payload is the
+  (`sqlite3BtreeInsert` btree.c:9424, `sqlite3BtreeDelete` btree.c:9917). They copy
+  the caller's key and value first when a cursor on the tree pins a page: they may
+  be slices of it, and the page can be evicted while the next cursor is saved
+  (SQLite's writing cursor keeps its pages, `pExcept`, and its payload is the
   VDBE's own). `WriteTx.RollbackToSavepoint` saves every root before the pager
   plays the savepoint back (`sqlite3BtreeSavepoint` btree.c:4614); `DeleteNamespace`
   trips the dropped root's cursors (`sqlite3BtreeTripAllCursors` btree.c:4467),
   and the rollback of a savepoint opened before the drop revives them, while it
-  ends the cursors on a tree created inside it (`pager.schemaRolledBack`; the VDBE
-  trips every cursor on the rollback of a savepoint that changed the schema,
-  vdbe.c OP_Savepoint). A saved cursor copies its key and releases its pages
+  ends the cursors on a tree created inside it (`pager.schemaRolledBack`). A new
+  tree can have the root page of a dropped one, so a cursor is told from those of
+  the other tree by when it was opened (`Cursor.openedSeq`). The VDBE
+  trips every cursor on the rollback of a savepoint that changed the schema
+  (vdbe.c OP_Savepoint). A saved cursor copies its key and releases its pages
   (`saveCursorPosition` btree.c:756); its next move or read seeks the key again
   (`btreeRestoreCursorPosition` btree.c:896). The key gone, the cursor stands on a
   neighbour in `cursorSkipNext`, and the move onward in the direction it landed —

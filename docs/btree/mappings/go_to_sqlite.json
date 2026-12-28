@@ -350,6 +350,10 @@
     "sqlite": [],
     "note": ""
   },
+  "btree.go:*Cursor.ended": {
+    "sqlite": [],
+    "note": "any-store: the fault of a cursor, for a call that moves and reads nothing"
+  },
   "btree.go:*Cursor.enterGate": {
     "sqlite": [],
     "note": "any-store: counts a cursor call of the write transaction in at the writer gate, once for the calls it makes on itself; C holds the connection mutex for the step, vdbeapi.c sqlite3_step (drift-2026-11-21-25)"
@@ -2146,6 +2150,10 @@
   "pager.go:*pager.halt": {
     "sqlite": [],
     "note": "sqlite3VdbeHalt's end of the cursors (closeAllCursors, vdbeaux.c:3335; sqlite3RollbackAll's trip, vdbeaux.c:3378, through sqlite3BtreeTripAllCursors, btree.c:4467-4492) as a call of the write transaction returns in the error state: every writer cursor faulted with pager.errCode, none saved"
+  },
+  "pager.go:*pager.hasPinnedCursor": {
+    "sqlite": [],
+    "note": "any-store: the key and value of a write may be slices of a page a cursor pins and are copied before saveAllCursors; SQLite's payload is the VDBE's own"
   },
   "pager.go:*pager.headerCountersAt": {
     "sqlite": [

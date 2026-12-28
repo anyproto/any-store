@@ -1270,19 +1270,18 @@ func (bt *btree) Put(key, value []byte) error {
 
 	// The cursors open on this tree are saved before a page of it changes
 	// (sqlite3BtreeInsert → saveAllCursors, btree.c:9424): the writer cache
-	// rewrites the pages they pin in place. A page a save let go can be
-	// evicted by this very descent, and key and value may be slices of it
-	// — the entry a cursor stands on, handed back by Key or Value — so they
-	// are copied first. SQLite's writing cursor keeps its pages (pExcept)
-	// and its payload is the VDBE's own; here every cursor on the tree is
-	// a reader's.
+	// rewrites the pages they pin in place. key and value may be slices of
+	// such a page, the entry a cursor stands on, handed back by Key or Value.
+	// A page is up for eviction as soon as its cursor is saved, and the save
+	// of the next cursor can read pages, so they are copied before the first.
+	// SQLite's writing cursor keeps its pages (pExcept) and its payload is the
+	// VDBE's own; here every cursor on the tree is a reader's.
 	if bt.pager.cursors != nil {
-		saved, err := bt.pager.saveAllCursors(bt.rootPage)
-		if err != nil {
-			return err
-		}
-		if saved {
+		if bt.pager.hasPinnedCursor(bt.rootPage) {
 			key, value = bytes.Clone(key), bytes.Clone(value)
+		}
+		if err := bt.pager.saveAllCursors(bt.rootPage); err != nil {
+			return err
 		}
 	}
 
@@ -1549,14 +1548,13 @@ func (bt *btree) Delete(key []byte) error {
 	// The cursors open on this tree are saved first (sqlite3BtreeDelete →
 	// saveAllCursors, btree.c:9917): the delete rewrites the leaf they pin in
 	// place and the rebalance frees pages their frames name. The key is
-	// copied when a page was let go: it may be a slice of it (see Put).
+	// copied first: it may be a slice of such a page (see Put).
 	if bt.pager.cursors != nil {
-		saved, err := bt.pager.saveAllCursors(bt.rootPage)
-		if err != nil {
-			return err
-		}
-		if saved {
+		if bt.pager.hasPinnedCursor(bt.rootPage) {
 			key = bytes.Clone(key)
+		}
+		if err := bt.pager.saveAllCursors(bt.rootPage); err != nil {
+			return err
 		}
 	}
 
@@ -1788,6 +1786,9 @@ type Cursor struct {
 	// or a failed write transaction.
 	faultErr error
 	faultSeq uint64
+	// openedSeq is the schema event the cursor was opened after: one opened
+	// before a tree was created is not on that tree, whatever its root page.
+	openedSeq uint64
 	// savedKey is the key the cursor stood on as it was saved
 	// (BtCursor.pKey); its buffer is kept across saves. A tripped cursor
 	// keeps it: the rollback of the drop that tripped it restores the key.
@@ -2076,9 +2077,8 @@ func (c *Cursor) clearSaved() {
 // (saveCursorPosition, btree.c:756): the key it stands on is copied, its
 // pages released, and the next move or read restores it. A cursor without
 // a position has nothing to save, and one already saved keeps its key
-// (saveCursorsOnList, btree.c:823). Reports whether a pinned page was let
-// go: the writer's own key and value may be slices of it.
-func (c *Cursor) savePosition() (saved bool, err error) {
+// (saveCursorsOnList, btree.c:823).
+func (c *Cursor) savePosition() error {
 	switch c.state {
 	case cursorValid:
 		c.skipNext = 0
@@ -2087,16 +2087,16 @@ func (c *Cursor) savePosition() (saved bool, err error) {
 		c.state = cursorValid
 	default:
 		c.releasePages()
-		return false, nil
+		return nil
 	}
 	k, err := c.Key()
 	if err != nil {
-		return false, err
+		return err
 	}
 	c.savedKey = append(c.savedKey[:0], k...)
 	c.releasePages()
 	c.state = cursorRequireSeek
-	return true, nil
+	return nil
 }
 
 // trip ends the cursor (sqlite3BtreeTripAllCursors, btree.c:4467): its
@@ -2104,7 +2104,7 @@ func (c *Cursor) savePosition() (saved bool, err error) {
 // first, so that the rollback of the drop that tripped it can revive it;
 // a position that cannot be saved is lost.
 func (c *Cursor) trip(err error, seq uint64) {
-	if _, serr := c.savePosition(); serr != nil {
+	if serr := c.savePosition(); serr != nil {
 		c.releasePages()
 		c.clearSaved()
 	}
@@ -2199,6 +2199,15 @@ func (c *Cursor) restorePosition() error {
 		c.state = cursorSkipNext
 	}
 	c.savedKey = c.savedKey[:0]
+	return nil
+}
+
+// ended returns the error of a cursor that is over, for a call that has
+// nothing to move or read.
+func (c *Cursor) ended() error {
+	if c.state == cursorFault {
+		return c.faultErr
+	}
 	return nil
 }
 
@@ -3132,7 +3141,7 @@ func (c *Cursor) Skip(n int) error {
 		return c.gatedSkip((*Cursor).Skip, n)
 	}
 	if n <= 0 {
-		return nil
+		return c.ended()
 	}
 	if c.state != cursorValid {
 		if err := c.restored(); err != nil {
@@ -3177,7 +3186,7 @@ func (c *Cursor) SkipBackward(n int) error {
 		return c.gatedSkip((*Cursor).SkipBackward, n)
 	}
 	if n <= 0 {
-		return nil
+		return c.ended()
 	}
 	if c.state != cursorValid {
 		if err := c.restored(); err != nil {
@@ -3223,7 +3232,7 @@ func (c *Cursor) Valid() bool {
 // CountUntil counts entries from the current position until the end key,
 // using page-level batch counting to avoid per-entry key extraction.
 // The cursor must be positioned at or after the start of the range.
-// After this call, the cursor is positioned past the end key (or invalid).
+// After this call, the cursor is invalid and holds no page.
 func (c *Cursor) CountUntil(endKey []byte, endInclusive bool) (int, error) {
 	if c.bt.writable && !c.gated {
 		return c.gatedCountUntil(endKey, endInclusive)
@@ -3303,6 +3312,7 @@ func (c *Cursor) CountUntil(endKey []byte, endInclusive bool) (int, error) {
 		if len(endKey) > 0 {
 			cmp := bytes.Compare(k, endKey)
 			if cmp > 0 || (cmp == 0 && !endInclusive) {
+				c.releasePages()
 				c.state = cursorInvalid
 				return count, nil
 			}
@@ -3460,6 +3470,9 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 func (c *Cursor) RangeFraction(low, high []byte) (float64, error) {
 	if c.bt.writable && !c.gated {
 		return c.gatedRangeFraction(low, high)
+	}
+	if err := c.ended(); err != nil {
+		return 0, err
 	}
 	var lo, hi float64 = 0, 1
 	if len(low) > 0 {

@@ -3015,7 +3015,7 @@ func (tx *WriteTx) RollbackToSavepoint(id int) error {
 		return err
 	}
 	defer tx.pager.wgate.leave()
-	if _, err := tx.pager.saveAllCursors(0); err != nil {
+	if err := tx.pager.saveAllCursors(0); err != nil {
 		return tx.halt(err)
 	}
 	return tx.halt(tx.pager.rollbackToSavepoint(id))

@@ -82,8 +82,11 @@ func TestCursor_OffTheListTakesNoPage(t *testing.T) {
 		{"Previous", (*Cursor).Previous},
 		{"Skip", func(c *Cursor) error { return c.Skip(1) }},
 		{"SkipBackward", func(c *Cursor) error { return c.SkipBackward(1) }},
+		{"Skip 0", func(c *Cursor) error { return c.Skip(0) }},
+		{"SkipBackward 0", func(c *Cursor) error { return c.SkipBackward(0) }},
 		{"CountUntil", func(c *Cursor) error { _, err := c.CountUntil(key(300), true); return err }},
 		{"RangeFraction", func(c *Cursor) error { _, err := c.RangeFraction(key(1), key(300)); return err }},
+		{"RangeFraction of all", func(c *Cursor) error { _, err := c.RangeFraction(nil, nil); return err }},
 	}
 	for _, how := range []string{"closed", "transaction ended", "made after the end"} {
 		t.Run(how, func(t *testing.T) {

@@ -5038,6 +5038,7 @@ func (p *pager) returnLent(pg *page) {
 func (p *pager) linkCursor(c *Cursor) {
 	c.nextCursor = p.cursors
 	c.linked = true
+	c.openedSeq = p.schemaSeq
 	p.cursors = c
 }
 
@@ -5065,30 +5066,40 @@ func (p *pager) unlinkCursor(c *Cursor) {
 // saveAllCursors saves the position of every writer cursor open on the
 // tree rooted at root, every tree for root 0, before the tree is modified
 // (saveAllCursors, btree.c:806): the next move or read of each seeks its
-// key again. Reports whether a cursor let a pinned page go. The common
-// case, no cursor open, is the caller's nil check.
-func (p *pager) saveAllCursors(root uint32) (saved bool, err error) {
+// key again. The common case, no cursor open, is the caller's nil check.
+func (p *pager) saveAllCursors(root uint32) error {
 	for c := p.cursors; c != nil; c = c.nextCursor {
 		if root != 0 && c.bt.rootPage != root {
 			continue
 		}
-		s, err := c.savePosition()
-		if err != nil {
-			return saved, err
+		if err := c.savePosition(); err != nil {
+			return err
 		}
-		saved = saved || s
 	}
-	return saved, nil
+	return nil
+}
+
+// hasPinnedCursor reports whether a writer cursor open on the tree rooted at
+// root stands on an entry: its leaf is pinned, and the caller of a write may
+// hold slices of it.
+func (p *pager) hasPinnedCursor(root uint32) bool {
+	for c := p.cursors; c != nil; c = c.nextCursor {
+		if c.bt.rootPage == root && (c.state == cursorValid || c.state == cursorSkipNext) {
+			return true
+		}
+	}
+	return false
 }
 
 // tripCursors ends every writer cursor open on the tree rooted at root,
 // every tree for root 0, with err (sqlite3BtreeTripAllCursors,
 // btree.c:4467): their pages are released, and every later use reports
 // err. seq is the schema event that drops the tree, 0 for the end of a
-// failed write.
+// failed write. With a root, a cursor that has ended stays as it is: it may
+// be of a dropped tree whose root page this one has taken.
 func (p *pager) tripCursors(root uint32, err error, seq uint64) {
 	for c := p.cursors; c != nil; c = c.nextCursor {
-		if root == 0 || c.bt.rootPage == root {
+		if root == 0 || c.bt.rootPage == root && c.state != cursorFault {
 			c.trip(err, seq)
 		}
 	}
@@ -5139,7 +5150,8 @@ func (p *pager) rootDropped(root uint32) {
 // schemaRolledBack is the rollback of a savepoint opened at schema count
 // seq: the trees dropped since are back, and their cursors go on from
 // their saved keys; the trees created since are gone, and the cursors on
-// them are ended for good.
+// them are ended for good. The count goes on from where it is: a cursor
+// opened since keeps its place in it (openedSeq).
 func (p *pager) schemaRolledBack(seq uint64) {
 	if p.schemaSeq == seq {
 		return
@@ -5151,14 +5163,19 @@ func (p *pager) schemaRolledBack(seq uint64) {
 	}
 	kept := p.createdRoots[:0]
 	for _, cr := range p.createdRoots {
-		if cr.seq > seq {
-			p.tripCursors(cr.root, ErrNamespaceNotFound, 0)
+		if cr.seq <= seq {
+			kept = append(kept, cr)
 			continue
 		}
-		kept = append(kept, cr)
+		// A cursor of a dropped tree that had this root page is back, and
+		// was opened before.
+		for c := p.cursors; c != nil; c = c.nextCursor {
+			if c.bt.rootPage == cr.root && c.openedSeq >= cr.seq && c.state != cursorFault {
+				c.trip(ErrNamespaceNotFound, 0)
+			}
+		}
 	}
 	p.createdRoots = kept
-	p.schemaSeq = seq
 }
 
 // resetCursors ends the cursors on the list and forgets the schema events as
