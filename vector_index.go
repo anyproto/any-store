@@ -1427,9 +1427,8 @@ func heapSiftDown[T any](h []T, i int, less func(a, b T) bool) {
 // (akin to MongoDB's numCandidates ≈ 10–20× limit guidance).
 const vectorOverFetch = 10
 
-// vectorEfCap bounds the auto-sized candidate list so a huge limit + selective
-// filter can't trigger a pathologically wide search. Callers that genuinely need
-// more set VectorEf explicitly.
+// vectorEfCap bounds the depth of the first search when $ef is not set; one that
+// leaves fewer than $k documents goes deeper (vectorWidenCap).
 const vectorEfCap = 4096
 
 // vectorWidenCap bounds the candidates a $knn without an explicit $ef considers

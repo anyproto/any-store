@@ -194,7 +194,7 @@ func TestPipeline_OverFetch(t *testing.T) {
 
 // TestPipeline_ExplicitEf: an explicit $ef bounds the candidate set — it
 // disables the auto ×10 residual over-fetch, so a selective residual
-// under-fills $k (the documented escape valve is raising $ef).
+// under-fills $k (an index on the filter's field or a higher $ef fills it).
 func TestPipeline_ExplicitEf(t *testing.T) {
 	const dim = 16
 	coll, vecs := setupPipelineEf(t, 1000, dim, 64)

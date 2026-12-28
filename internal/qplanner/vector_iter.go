@@ -376,9 +376,9 @@ func injectDistance(arena *anyenc.Arena, doc *anyenc.Value, dist float32) {
 	doc.Set(DistanceField, arena.NewNumberFloat64(distanceValue(dist)))
 }
 
-// distanceValue is dist as _distance has it. A NaN has no sign there, as one with a
-// sign is encoded before every number, and stays the same as a float32, which the
-// public Distance() returns.
+// distanceValue is dist as _distance holds it. A NaN loses its sign, because one
+// with a sign is encoded before every number. It is made as a float32, so that the
+// public Distance() returns the same bits.
 func distanceValue(dist float32) float64 {
 	if dist != dist {
 		dist = float32(math.NaN())

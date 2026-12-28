@@ -59,7 +59,9 @@ type Iterator interface {
 	// Next advances the iterator to the next document.
 	Next() bool
 
-	// Doc returns the current document.
+	// Doc returns the current document. Call it after Next has returned true. It
+	// fails with ErrDocNotFound before that, and for a document deleted since the
+	// query collected it.
 	Doc() (Doc, error)
 
 	// Distance returns the vector distance of the current document to the query

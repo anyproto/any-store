@@ -1225,6 +1225,38 @@ func vectorMetaBytes(t *testing.T, d *db, collName, indexName string) []byte {
 	return raw
 }
 
+// A search reports that it can go deeper only while the index has vectors it did
+// not return. Otherwise a filter that few documents pass would be searched for down
+// to the bound, in a small collection too.
+func TestVectorIndex_SearchMore(t *testing.T) {
+	const n = 30
+	for _, mode := range []VectorMode{VectorModeBTree, VectorModeHybrid, VectorModeIVFSQ, VectorModeBruteForce} {
+		t.Run(mode.String(), func(t *testing.T) {
+			coll, err := newFixture(t).CreateCollection(ctx, "docs")
+			require.NoError(t, err)
+			for i := range n {
+				insertJSON(t, coll, vecDocJSON(i, []float32{float32(i)}))
+			}
+			require.NoError(t, coll.CreateIndex(ctx, IndexInfo{Name: "vec", Kind: IndexKindVector,
+				Vector: &VectorParams{Field: "v", Dim: 1, Metric: VectorL2, Mode: mode}}))
+			c := coll.(*collection)
+			q := coll.Find(`{"v":{"$knn":{"$query":[0],"$k":1}},"n":1}`).(*collQuery)
+			require.NoError(t, c.db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+				s, err := c.resolve(tx)
+				require.NoError(t, err)
+				spec, _, err := q.detectKnnQuery(s)
+				require.NoError(t, err)
+				for _, ef := range []int{n / 3, n + 10} {
+					_, more, err := spec.Search(tx, spec.Query, ef, true)
+					require.NoError(t, err)
+					assert.Equal(t, ef < n && mode != VectorModeBruteForce, more, "ef %d", ef)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
 // A document the transaction deletes after the probe kept it is yielded as
 // kept: its Doc fails with ErrDocNotFound, its Distance stands and the scan
 // goes on to the end. The ANN driver skips it and yields the first k of the

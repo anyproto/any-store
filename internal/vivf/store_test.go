@@ -540,6 +540,24 @@ func TestStoreSearchAllocsPerCell(t *testing.T) {
 	require.InDelta(t, allocs(0), allocs(n), nlist/5, "one cell against all of them")
 }
 
+// A search that asks for few vectors still reads nprobe cells.
+func TestStoreSearchWideNProbe(t *testing.T) {
+	const n = 2000
+	db := openMem(t)
+	emptyCellsStore(t, db, n, 50, 5)
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rtx.Rollback()) }()
+	ix, err := OpenTx(rtx, "ivf")
+	require.NoError(t, err)
+	q := []float32{0, 0}
+	want, _, err := ix.SearchWide(rtx, q, n, 0)
+	require.NoError(t, err)
+	got, _, err := ix.SearchWide(rtx, q, n, 1)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 // SearchWide reads further cells, nearest first, until it has read atLeast
 // vectors; more is false once there is no candidate left to return.
 func TestStoreSearchWide(t *testing.T) {

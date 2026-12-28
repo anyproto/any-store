@@ -767,4 +767,16 @@ func TestTiedCellsBounded(t *testing.T) {
 	require.Empty(t, tied, "NaN distances are no tie")
 	_, tied = probe(0, nlist)
 	require.Empty(t, tied, "no cell is left")
+
+	for c := range cents { // the tied cells are not next to each other now
+		cents[c] = float32(c % 2)
+	}
+	first, tied = probe(0, 1)
+	want = nil
+	for c := 0; len(want) < maxTieProbes; c += 2 {
+		if !slices.Contains(first, c) {
+			want = append(want, c)
+		}
+	}
+	require.Equal(t, want, tied, "the lowest-index ones, whatever order the sort left")
 }

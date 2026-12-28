@@ -1195,7 +1195,8 @@ func (k Knn) Validate() error {
 // KnnOpt is an option for NewKnn.
 type KnnOpt func(*Knn)
 
-// KnnEf sets the explicit ANN candidate/beam depth ($ef).
+// KnnEf sets $ef, the most candidates the search considers. Without it a search
+// short of K documents goes deeper on its own.
 func KnnEf(ef int) KnnOpt { return func(k *Knn) { k.Ef = ef } }
 
 // KnnIndex names the vector index to search ($index) — required only when the

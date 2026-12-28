@@ -249,7 +249,7 @@ func TestVectorIter_Widens(t *testing.T) {
 		{"enough in the first search", `{"id":{"$gte":2}}`, 3, 8, 1000, []int{8}, []int{2, 3, 4}},
 		{"until k pass", `{"id":{"$gte":60}}`, 3, 4, 1000, []int{4, 16, 64}, []int{60, 61, 62}},
 		{"k reached with the last candidate", `{"id":{"$gte":13}}`, 3, 4, 1000, []int{4, 16}, []int{13, 14, 15}},
-		{"until the index has no more", `{"id":{"$gte":299}}`, 3, 4, 1000, []int{4, 16, 64, 256, 1000}, []int{299}},
+		{"until the index has no more", `{"id":{"$gte":299}}`, 3, 4, 5000, []int{4, 16, 64, 256, 1024}, []int{299}},
 		{"until MaxEf", `{"id":{"$gte":98}}`, 3, 4, 100, []int{4, 16, 64, 100}, []int{98, 99}},
 		{"nothing matches", `{"id":{"$gte":300}}`, 3, 4, 100, []int{4, 16, 64, 100}, nil},
 		{"MaxEf at the first depth", `{"id":{"$gte":60}}`, 3, 4, 4, []int{4}, nil},
@@ -446,6 +446,25 @@ func TestVectorIter_WidenedNaNLast(t *testing.T) {
 					}}})
 			assert.Equal(t, want, planIds(t, plan), "k=%d filter %v", k, filter)
 		}
+	}
+}
+
+// A NaN tells nothing about the candidates after it: with a sign or without, it
+// does not end the search for a document within the filter's distance.
+func TestVectorIter_WidensPastNaN(t *testing.T) {
+	rtx, ns, idOf := vectorTestDB(t, 2)
+	for _, bits := range []uint32{0x7fc00000, 0xffc00000} {
+		nan := VectorCandidate{DocId: idOf(1), Distance: math.Float32frombits(bits)}
+		plan := BuildPlan(&PlanParams{Tx: rtx, DataNs: ns, Buf: syncpool.NewSyncPool(0).GetDocBuf(),
+			Filter: query.MustParseCondition(`{"_distance":{"$lt":1}}`),
+			Vector: &VectorQuerySpec{Query: []float32{1}, K: 1, Ef: 1, MaxEf: 20, IndexName: "emb", TotallyOrdered: true,
+				Search: func(_ *btree.ReadTx, _ []float32, _ int, wide bool) ([]VectorCandidate, bool, error) {
+					if !wide {
+						return []VectorCandidate{nan}, true, nil
+					}
+					return []VectorCandidate{{DocId: idOf(0)}, nan}, false, nil
+				}}})
+		assert.Equal(t, []int{0}, planIds(t, plan), "%#x", bits)
 	}
 }
 
