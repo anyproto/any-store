@@ -14,6 +14,7 @@ import (
 
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/btree"
+	"github.com/anyproto/any-store/v2/internal/qplanner"
 	"github.com/anyproto/any-store/v2/query"
 )
 
@@ -53,6 +54,34 @@ func TestCollQuery_DocCountSkipsWalkWithoutIndexes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 42, n, "explain-path docCount must stay exact")
 	assert.Equal(t, 1, calls)
+}
+
+// Without another index the count is for a list of ids alone: no other plan reads
+// the documents without the vector index. The nil transaction fails a walk.
+func TestCollQuery_KnnDocCount(t *testing.T) {
+	const n = 42
+	count := func(*btree.ReadTx) (int, error) { return n, nil }
+	for _, tc := range []struct {
+		name  string
+		cond  string
+		count func(*btree.ReadTx) (int, error)
+		want  int
+	}{
+		{"index, no ids", `{"z":1}`, count, 0},
+		{"index, one id", `{"id":1}`, count, n},
+		{"index, two ids", `{"id":{"$in":[1,2]}}`, count, n},
+		{"index, id range", `{"id":{"$gt":1}}`, count, 0},
+		{"brute force, no ids", `{"z":1}`, nil, 0},
+		{"brute force, id ranges", `{"id":{"$ne":1}}`, nil, 0},
+	} {
+		for _, explain := range []bool{false, true} {
+			f := query.MustParseCondition(tc.cond)
+			p := &qplanner.PlanParams{Ctx: ctx, Vector: &qplanner.VectorQuerySpec{Count: tc.count}, IDBounds: f.IndexBounds("id", nil)}
+			_, err := new(collQuery).fillProbeInputs(nil, new(collSchema), f, false, planOpts{wantCandidates: explain}, p)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, p.TotalDocs, "%s, explain=%v", tc.name, explain)
+		}
+	}
 }
 
 // TestCollQuery_InArrayMember_CountIterConsistent: an $in set containing an

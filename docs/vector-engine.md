@@ -71,10 +71,13 @@ shadow in-memory structure that can diverge from disk.
   distance via the float×byte kernel. No codebook beyond the centroids, no encode
   step, no re-rank store — so build/insert are fast and the index is the smallest of
   any mode.
-- Search = probe `NProbe` cells (plus up to 64 more whose centroid is exactly as
-  near as the farthest of them, e.g. duplicated centroids) → score every member →
-  keep the `ef` best → resolve docIDs; results stream back distance-ordered (the
-  planner then skips the sort).
+- Search = probe the `NProbe` nearest cells that hold vectors (plus up to 64 more
+  whose centroid is exactly as near as the farthest of them, e.g. duplicated
+  centroids) → score every member → keep the `ef` best → resolve docIDs; results
+  stream back distance-ordered (the planner then skips the sort). Centroids stay
+  where the last build put them, so deletes leave empty cells; those are passed
+  over. A query short of `$k` documents, or one that filters by `_distance`, reads
+  further cells (`docs/vector-search.md`, "Limit, offset, and candidate set size").
 
 ---
 

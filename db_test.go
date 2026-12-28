@@ -1192,7 +1192,7 @@ func TestDb_Close(t *testing.T) {
 	// filter's holds the document its Next parsed, the sort's the rows it
 	// sorted, the aggregation's the groups it built.
 	t.Run("ends the iterators of a rolled-back write transaction", func(t *testing.T) {
-		for _, q := range []string{"filter", "sort", "aggregate"} {
+		for _, q := range []string{"filter", "ended", "sort", "aggregate"} {
 			fx, coll := newColl(t)
 			wtx, err := fx.WriteTx(ctx)
 			require.NoError(t, err)
@@ -1200,7 +1200,7 @@ func TestDb_Close(t *testing.T) {
 				anyenc.MustParseJson(`{"id":4,"a":1,"b":1}`), anyenc.MustParseJson(`{"id":5,"a":2,"b":3}`)))
 			var it Iterator
 			switch q {
-			case "filter":
+			case "filter", "ended":
 				it, err = coll.Find(`{"a":1}`).Iter(wtx.Context())
 			case "sort":
 				it, err = coll.Find(`{"a":1}`).Sort("b").Iter(wtx.Context())
@@ -1214,6 +1214,8 @@ func TestDb_Close(t *testing.T) {
 			require.True(t, it.Next())
 			_, err = it.Doc()
 			require.NoError(t, err)
+			for q == "ended" && it.Next() {
+			}
 
 			require.NoError(t, fx.DB.Close())
 

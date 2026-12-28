@@ -1024,3 +1024,141 @@ func TestSort_LongKeyLimitDelete_RemovesMatchedDoc(t *testing.T) {
 	assert.Equal(t, 1, res.Modified)
 	assert.Equal(t, []string{"doc2"}, longSortKeyIds(t, coll.Find(nil)))
 }
+
+// A prefix and the value right after its range share an endpoint; a
+// descending index must not scan that value for both.
+func TestReversePrefixBounds_NextValue(t *testing.T) {
+	for _, fields := range [][]string{{"v"}, {"-v"}, {"-v", "n"}} {
+		t.Run(strings.Join(fields, ","), func(t *testing.T) {
+			setup := func(t *testing.T) (anystore.Collection, anystore.Query) {
+				fx := newFixture(t)
+				coll, err := fx.CreateCollection(ctx, "test")
+				require.NoError(t, err)
+				require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx", Fields: fields}))
+				insertJSON(t, coll, `{"id":1,"v":"ab"}`, `{"id":2,"v":"b"}`)
+				q := coll.Find(`{"$or":[{"v":{"$regex":"^a"}},{"v":"b"}]}`).IndexHint(anystore.IndexHint{IndexName: "idx", Boost: 1 << 20})
+				ex, err := q.Explain(ctx)
+				require.NoError(t, err)
+				require.Contains(t, ex.Sql, "(idx)[bounds=")
+				return coll, q
+			}
+
+			t.Run("find", func(t *testing.T) {
+				_, q := setup(t)
+				assert.ElementsMatch(t, []int{1, 2}, writeOrderIterIds(t, q))
+			})
+			t.Run("count", func(t *testing.T) {
+				_, q := setup(t)
+				n, err := q.Count(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, 2, n)
+			})
+			t.Run("update", func(t *testing.T) {
+				coll, q := setup(t)
+				res, err := q.Update(ctx, `{"$inc":{"n":1}}`)
+				require.NoError(t, err)
+				assert.Equal(t, 2, res.Modified)
+				doc, err := coll.FindId(ctx, 2)
+				require.NoError(t, err)
+				assert.Equal(t, 1, doc.Value().GetInt("n"), "the modifier ran once")
+			})
+			t.Run("delete", func(t *testing.T) {
+				_, q := setup(t)
+				res, err := q.Delete(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, 2, res.Modified)
+			})
+		})
+	}
+}
+
+// The prefix of ^a\x00 is the whole value "a" and the byte that continues it:
+// a document that holds "a" beside such a value is found by the latter.
+func TestReversePrefixBounds_NulPrefixArray(t *testing.T) {
+	for _, field := range []string{"v", "-v"} {
+		t.Run(field, func(t *testing.T) {
+			fx := newFixture(t)
+			coll, err := fx.CreateCollection(ctx, "test")
+			require.NoError(t, err)
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{field}}))
+			trpbInsert(t, coll, 1, func(a *anyenc.Arena, d *anyenc.Value) {
+				arr := a.NewArray()
+				arr.SetArrayItem(0, a.NewString("a"))
+				arr.SetArrayItem(1, a.NewString("a\x00b"))
+				d.Set("v", arr)
+			})
+			trpbInsert(t, coll, 2, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString("a\x00c")) })
+			trpbInsert(t, coll, 3, func(a *anyenc.Arena, d *anyenc.Value) { d.Set("v", a.NewString("a")) })
+			hint := anystore.IndexHint{IndexName: field, Boost: 100}
+			assert.Equal(t, []int{1, 2}, trpbFindIds(t, ctx, coll, hint, `{"v":{"$regex":"^a\\x00"}}`))
+		})
+	}
+}
+
+// A prefix cuts through values: a descending index over arrays must not lend
+// its order to a sort by the smallest or largest element, which may lie
+// outside the prefix.
+func TestReversePrefixBounds_SortedArrays(t *testing.T) {
+	docs := []string{
+		`{"id":1,"n":1,"v":["ab","z"]}`, `{"id":2,"n":1,"v":"ac"}`, `{"id":3,"n":1,"v":["0","ad"]}`,
+		`{"id":4,"n":1,"v":["b","aa"]}`, `{"id":5,"n":1,"v":"b"}`, `{"id":6,"n":1,"v":["c","ba","a"]}`,
+		`{"id":7,"n":1,"v":["1","y"]}`, `{"id":8,"n":2,"v":"ae"}`,
+	}
+	fx := newFixture(t)
+	newColl := func(name string, fields ...string) anystore.Collection {
+		coll, err := fx.CreateCollection(ctx, name)
+		require.NoError(t, err)
+		if fields != nil {
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx", Fields: fields}))
+		}
+		for _, d := range docs {
+			require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(d)))
+		}
+		return coll
+	}
+	plain := newColl("plain")
+	for _, fields := range [][]string{{"-v"}, {"-v", "n"}, {"n", "-v"}} {
+		name := strings.Join(fields, ",")
+		coll := newColl(name, fields...)
+		for _, cond := range []string{
+			`{"n":1,"v":{"$regex":"^a"}}`,
+			`{"n":1,"$or":[{"v":{"$regex":"^a"}},{"v":"b"}]}`,
+			`{"n":1,"$or":[{"v":{"$regex":"^a"}},{"v":{"$gte":"b","$lt":"c"}}]}`,
+			`{"n":1,"$or":[{"v":{"$regex":"^a"}},{"v":{"$gt":"y"}}]}`,
+		} {
+			for _, sort := range [][]any{{"v", "-id"}, {"-v", "id"}} { // the runs a scan of the index yields
+				for _, limit := range []uint{0, 1, 3} {
+					q := func(c anystore.Collection) anystore.Query { return c.Find(cond).Sort(sort...).Limit(limit) }
+					got := q(coll).IndexHint(anystore.IndexHint{IndexName: "idx", Boost: 1 << 20})
+					assert.Equal(t, writeOrderIterIds(t, q(plain)), writeOrderIterIds(t, got), "%s %s sort %v limit %d", name, cond, sort, limit)
+				}
+			}
+		}
+	}
+}
+
+// "a\x01" and every string that continues it across a NUL are a range that
+// starts at the inverted "a\x01" and ends there too on a descending index, and
+// still no lookup of "a\x01" alone. It stops before the value stored next,
+// "a\x00b", which another bound holds.
+func TestReversePrefixBounds_ValueAndItsNulContinuations(t *testing.T) {
+	for _, unique := range []bool{false, true} {
+		for _, fields := range [][]string{{"v"}, {"-v"}, {"n", "-v"}} {
+			t.Run(fmt.Sprintf("%s unique=%v", strings.Join(fields, ","), unique), func(t *testing.T) {
+				fx := newFixture(t)
+				coll, err := fx.CreateCollection(ctx, "test")
+				require.NoError(t, err)
+				require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx", Fields: fields, Unique: unique}))
+				for i, v := range []string{"a\x01", "a\x01\x00b", "a\x01\x00c", "a\x00b", "b"} {
+					trpbInsert(t, coll, i+1, func(a *anyenc.Arena, d *anyenc.Value) {
+						d.Set("n", a.NewNumberInt(1))
+						d.Set("v", a.NewString(v))
+					})
+				}
+				const cond = `{"n":1,"$or":[{"v":{"$elemMatch":{"$gte":"a\u0001","$lt":"a\u0001\u0000b"}}},{"v":{"$regex":"^a\\x01\\x00"}},{"v":"a\u0000b"}]}`
+				hint := anystore.IndexHint{IndexName: "idx", Boost: 100}
+				assert.Equal(t, []int{2, 3, 4}, trpbFindIds(t, ctx, coll, hint, cond))
+			})
+		}
+	}
+}

@@ -164,8 +164,8 @@ func (it *SortIter) Next() (key []byte, docId []byte, multiKey bool, err error) 
 
 	for it.idx >= len(it.entries) {
 		// Group mode: the group is yielded, collect the next. Not past TopK
-		// rows: the caller's LimitIter pulls one row more than it yields, and
-		// that pull must not read another group.
+		// rows, which are all the caller's limit yields: a further pull must
+		// not read another group.
 		if it.GroupFields == 0 || it.sourceDone || (it.TopK > 0 && it.emitted >= it.TopK) {
 			if it.GroupFields > 0 {
 				it.release()

@@ -741,9 +741,9 @@ func TestVectorIndex_CompactMovesRootAndDetects(t *testing.T) {
 }
 
 // TestKnnResidual_NoKnnSurvives is the hard post-condition behind the
-// fail-closed design: for every legal placement, the residual handed to the
-// FilterIter contains no Knn (a leaked Knn rejects every candidate — 0 rows,
-// no-op Delete, err == nil — silently, on all verbs).
+// fail-closed design: for every legal placement, the residual filter contains
+// no Knn (a leaked Knn rejects every candidate — 0 rows, no-op Delete,
+// err == nil — silently, on all verbs).
 func TestKnnResidual_NoKnnSurvives(t *testing.T) {
 	for _, cond := range []string{
 		fmt.Sprintf(`{"v":%s}`, kd),
@@ -1236,6 +1236,38 @@ func vectorMetaBytes(t *testing.T, d *db, collName, indexName string) []byte {
 		return err
 	}))
 	return raw
+}
+
+// A search reports that it can go deeper only while the index has vectors it did
+// not return. Otherwise a filter that few documents pass would be searched for down
+// to the bound, in a small collection too.
+func TestVectorIndex_SearchMore(t *testing.T) {
+	const n = 30
+	for _, mode := range []VectorMode{VectorModeBTree, VectorModeHybrid, VectorModeIVFSQ, VectorModeBruteForce} {
+		t.Run(mode.String(), func(t *testing.T) {
+			coll, err := newFixture(t).CreateCollection(ctx, "docs")
+			require.NoError(t, err)
+			for i := range n {
+				insertJSON(t, coll, vecDocJSON(i, []float32{float32(i)}))
+			}
+			require.NoError(t, coll.CreateIndex(ctx, IndexInfo{Name: "vec", Kind: IndexKindVector,
+				Vector: &VectorParams{Field: "v", Dim: 1, Metric: VectorL2, Mode: mode}}))
+			c := coll.(*collection)
+			q := coll.Find(`{"v":{"$knn":{"$query":[0],"$k":1}},"n":1}`).(*collQuery)
+			require.NoError(t, c.db.doReadTx(ctx, func(tx *btree.ReadTx) error {
+				s, err := c.resolve(tx)
+				require.NoError(t, err)
+				spec, _, err := q.detectKnnQuery(s)
+				require.NoError(t, err)
+				for _, ef := range []int{n / 3, n + 10} {
+					_, more, err := spec.Search(tx, spec.Query, ef, true)
+					require.NoError(t, err)
+					assert.Equal(t, ef < n && mode != VectorModeBruteForce, more, "ef %d", ef)
+				}
+				return nil
+			}))
+		})
+	}
 }
 
 // A document the transaction deletes after the probe kept it is yielded as

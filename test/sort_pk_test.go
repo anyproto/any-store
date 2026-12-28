@@ -662,8 +662,7 @@ func keysetRows(t testing.TB, q anystore.Query) []keysetDoc {
 
 // Keyset pages over (modifiedAt, id) read the index in order: they concatenate
 // to the reference order with no gap or duplicate, no page sorts in memory,
-// and a page fetches at most its rows, the rest of the cursor's tie group and
-// the one row the limit pulls past its end.
+// and a page fetches at most its rows and the rest of the cursor's tie group.
 func TestKeyset_Pagination(t *testing.T) {
 	const n, ties, limit = 2000, 5, 50
 	docs := keysetDocs(n, ties)
@@ -694,7 +693,7 @@ func TestKeyset_Pagination(t *testing.T) {
 				rows := keysetRows(t, q)
 				fetched := qplannerSnapshot().Planner.FetchYields
 				assert.GreaterOrEqual(t, fetched, uint64(len(rows)), "page %d: every returned row is fetched", page)
-				assert.LessOrEqual(t, fetched, uint64(limit+ties+1), "page %d fetched %d rows", page, fetched)
+				assert.LessOrEqual(t, fetched, uint64(limit+ties), "page %d fetched %d rows", page, fetched)
 				maxFetched = max(maxFetched, fetched)
 
 				got = append(got, rows...)

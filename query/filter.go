@@ -791,12 +791,9 @@ func (e In) IndexBounds(fieldName string, bs Bounds) (bounds Bounds) {
 	return result.SortAndMerge()
 }
 
-// inBoundBytes aliases a map key string's bytes for use as a read-only bound.
-// Bound bytes are never written in place downstream, and unsafe.Slice yields
-// cap == len, so even the planner's bound-extension appends are forced to
-// reallocate rather than scribble over the string.
-func inBoundBytes(val string) []byte {
-	return unsafe.Slice(unsafe.StringData(val), len(val))
+// HasBounds reports whether IndexBounds yields bounds, without building them.
+func (e In) HasBounds() bool {
+	return len(e.Values) > 0 && len(e.Values) < orExpressionLimit
 }
 
 func (e In) String() string {
@@ -811,6 +808,14 @@ func (e In) String() string {
 		i++
 	}
 	return fmt.Sprintf(`{"$in":[%s]}`, strings.Join(subS, ", "))
+}
+
+// inBoundBytes aliases a map key string's bytes for use as a read-only bound.
+// Bound bytes are never written in place downstream, and unsafe.Slice yields
+// cap == len, so even the planner's bound-extension appends are forced to
+// reallocate rather than scribble over the string.
+func inBoundBytes(val string) []byte {
+	return unsafe.Slice(unsafe.StringData(val), len(val))
 }
 
 type Or []Filter
@@ -1195,7 +1200,8 @@ func (k Knn) Validate() error {
 // KnnOpt is an option for NewKnn.
 type KnnOpt func(*Knn)
 
-// KnnEf sets the explicit ANN candidate/beam depth ($ef).
+// KnnEf sets $ef, the most candidates the search considers. Without it a search
+// short of K documents goes deeper on its own.
 func KnnEf(ef int) KnnOpt { return func(k *Knn) { k.Ef = ef } }
 
 // KnnIndex names the vector index to search ($index) — required only when the
@@ -1362,9 +1368,9 @@ func ContainsElemMatch(f Filter) bool {
 //     null key, and Ok rejects both;
 //   - $regex beyond a whole anchored literal: the prefix range admits every
 //     continuation, the pattern only some (^abc$, ^ab.*c, ^a\w). A whole
-//     literal is exact ascending only: the reverse transform pads a
-//     prefix-derived bound past the group's neighbours (see
-//     qplanner.transformReverseBounds);
+//     literal is exact, and stays so on a field stored inverted
+//     (qplanner.transformReverseBounds), where the residual is kept all the
+//     same;
 //   - $not, $nor, $exists, $size: no bounds at all against a selective Ok.
 //
 // A Key holding any of them anywhere in f must keep its residual filter.

@@ -12,6 +12,9 @@ import (
 	"github.com/klauspost/compress/s2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-store/v2/anyenc"
+	"github.com/anyproto/any-store/v2/query"
 )
 
 // TestIndexSketch_Increment_DecrementEstimate covers Increment, Decrement,
@@ -897,4 +900,121 @@ func BenchmarkIndexSketch_GroupProfile(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s.GroupProfile(0)
 	}
+}
+
+// A set of points holds the sum of its points' counts, never more than the
+// level, and what its buckets hold of other values is not taken once more for
+// each point of a long set.
+func TestIndexSketch_PointEntries(t *testing.T) {
+	points := func(vals ...int) (bs query.Bounds) {
+		for _, v := range vals {
+			k := anyenc.AppendAnyValue(nil, v)
+			bs = append(bs, query.Bound{Start: k, End: k, StartInclude: true, EndInclude: true})
+		}
+		return bs
+	}
+	seq := func(from, n int) (vals []int) {
+		for i := range n {
+			vals = append(vals, from+i)
+		}
+		return vals
+	}
+	fill := func(n int, val func(i int) int) *IndexSketch {
+		s := NewIndexSketch(DefaultSketchSize, 1)
+		for i := range n {
+			s.Increment(0, points(val(i))[0].Start)
+		}
+		return s
+	}
+
+	skewed := fill(10000, func(i int) int { // 0 in nine of ten, 1..100 ten times each
+		if i%10 != 0 {
+			return 0
+		}
+		return 1 + i/10%100
+	})
+	assert.InDelta(t, 10, skewed.pointEntries(0, points(7)), 30)
+	assert.InDelta(t, 9010, skewed.pointEntries(0, points(7, 0)), 60)
+	assert.InDelta(t, 9300, skewed.pointEntries(0, points(append(seq(1, 30), 0)...)), 100, "a heavy value in a long set")
+	assert.Equal(t, 10000.0, skewed.pointEntries(0, points(0, 0, 0)), "no more than there are")
+	assert.Equal(t, 10000.0, skewed.pointEntries(0, points(seq(0, 5000)...)))
+
+	const n = 100_000
+	distinct := fill(n, func(i int) int { return i })
+	for _, k := range []int{100, 1000, 2400} {
+		got := distinct.pointEntries(0, points(seq(0, k)...))
+		assert.GreaterOrEqual(t, got, float64(k)/2, "%d points", k)
+		assert.LessOrEqual(t, got, n/200+2*float64(k), "%d points of %d distinct values", k, n)
+	}
+	// Two buckets hold some 200 entries already, eight some 800.
+	for _, k := range []int{2, 4, 8} {
+		got := distinct.pointEntries(0, points(seq(0, k)...))
+		assert.GreaterOrEqual(t, got, float64(k), "%d points", k)
+		assert.LessOrEqual(t, got, n/1024+20*float64(k), "%d points of %d distinct values", k, n)
+	}
+
+	assert.Zero(t, NewIndexSketch(DefaultSketchSize, 1).pointEntries(0, points(seq(0, 100)...)), "an empty sketch")
+	assert.Zero(t, distinct.pointEntries(1, points(seq(0, 100)...)), "a level it does not have")
+	// What the buckets hold of other values is not counted for points whose
+	// own buckets are empty.
+	some := fill(200000, func(i int) int { return i % 600 })
+	var absent []int
+	for v := 1000; len(absent) < 5; v++ {
+		if some.Estimate(0, points(v)[0].Start) == 0 {
+			absent = append(absent, v)
+		}
+	}
+	assert.Zero(t, some.pointEntries(0, points(absent...)), "points in empty buckets")
+	some.Increment(0, points(absent[0])[0].Start)
+	assert.Equal(t, 1.0, some.pointEntries(0, points(absent...)), "no more than their buckets hold")
+	assert.Zero(t, distinct.pointEntries(0, nil))
+
+	// Values of thirty entries each leave six in ten buckets empty and thirty
+	// or more in the others. A list of fifty meets some twenty of those.
+	groups := fill(15000, func(i int) int { return i % 500 })
+	var sum float64
+	for i := range 20 {
+		list := append(seq(i, 2), seq(1000+50*i, 48)...) // two of them are there
+		sum += groups.pointEntries(0, points(list...))
+	}
+	assert.Less(t, sum/20, 200.0, "two values of a list of fifty")
+	assert.InDelta(t, 1500, groups.pointEntries(0, points(seq(0, 50)...)), 400, "all of them")
+
+	// Two buckets of rare values hold about thirty entries of their own and
+	// forty of others, which counts once.
+	pair := fill(40000, func(i int) int {
+		if i < 60 {
+			return i % 2
+		}
+		return i
+	})
+	assert.InDelta(t, 100, pair.pointEntries(0, points(0, 1)), 15, "two values")
+
+	// Heavy values make the background of a list uneven, and what is left of
+	// its count beside it is not below the noise.
+	for name, heavy := range map[string]func(i int) int{
+		"two heavy values":   func(i int) int { return 3 + i/15000*12 },
+		"forty heavy values": func(i int) int { return i % 40 },
+	} {
+		s := fill(30000, func(i int) int {
+			if i < 27000 {
+				return heavy(i)
+			}
+			return 40 + i%200
+		})
+		assert.GreaterOrEqual(t, s.pointEntries(0, points(seq(40, 200)...)), 1000.0, "3,000 entries beside %s", name)
+	}
+
+	// Beside two heavy values the background is that of the rare ones, though
+	// both are among the buckets read for it.
+	two := fill(30000, func(i int) int {
+		if i < 27000 {
+			return 3 + i/15000*12
+		}
+		return 40 + i - 27000
+	})
+	require.Greater(t, two.Buckets[two.bucket(0, points(3)[0].Start)], uint64(14000))
+	assert.InDelta(t, 200, two.pointEntries(0, points(seq(40, 200)...)), 30, "two hundred rare values")
+
+	assert.Zero(t, (&IndexSketch{Levels: 1}).pointEntries(0, points(1, 2)), "no buckets")
 }

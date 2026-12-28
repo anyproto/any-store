@@ -2666,6 +2666,49 @@ func TestMultiKeyDedup_Coverage_PureSortNoBounds(t *testing.T) {
 		"Count on sort-only multi-key must match distinct-doc count")
 }
 
+// TestMultiKeyDedup_NulContinuationOrder: an index over arrays yields a
+// document where its smallest (largest) element stands, also when another
+// element continues that one across a NUL.
+func TestMultiKeyDedup_NulContinuationOrder(t *testing.T) {
+	fx := newFixture(t)
+	newColl := func(name string, fields ...string) anystore.Collection {
+		coll, err := fx.CreateCollection(ctx, name)
+		require.NoError(t, err)
+		if fields != nil {
+			require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "idx", Fields: fields}))
+		}
+		require.NoError(t, coll.Insert(ctx,
+			anyenc.MustParseJson(`{"id":1,"v":["a","a\u0000c"]}`),
+			anyenc.MustParseJson(`{"id":2,"v":"a\u0000b"}`),
+			anyenc.MustParseJson(`{"id":3,"v":["ab","b"]}`),
+			anyenc.MustParseJson(`{"id":4,"v":"0"}`),
+		))
+		return coll
+	}
+	plain := newColl("plain")
+	for _, field := range []string{"v", "-v"} {
+		coll := newColl(field, field)
+		for _, tc := range []struct{ cond, sort string }{
+			{`{}`, "v"},
+			{`{}`, "-v"},
+			{`{"v":{"$lt":"b"}}`, "v"},
+			{`{"v":{"$gte":"a"}}`, "-v"},
+			{`{"$or":[{"v":{"$lt":"a"}},{"v":{"$regex":"^a"}}]}`, "v"},
+		} {
+			for _, limit := range []uint{0, 2} {
+				name := fmt.Sprintf("index %s: %s sort %s limit %d", field, tc.cond, tc.sort, limit)
+				q := func(c anystore.Collection) anystore.Query { return c.Find(tc.cond).Sort(tc.sort).Limit(limit) }
+				got := q(coll).IndexHint(anystore.IndexHint{IndexName: "idx", Boost: 1 << 20})
+				ex, err := got.Explain(ctx)
+				require.NoError(t, err)
+				require.Contains(t, ex.Sql, "Dedup(canonical)", name)
+				require.NotRegexp(t, "Sort|TopK", ex.Sql, "the index gives the order: %s", name)
+				assert.Equal(t, writeOrderIterIds(t, q(plain)), writeOrderIterIds(t, got), name)
+			}
+		}
+	}
+}
+
 // --- from complex_filter_index_test.go ---
 
 // setupComplexFilterColl creates a collection with 100 docs where a=i%10, b=i%7

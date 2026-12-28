@@ -2,6 +2,7 @@ package qplanner
 
 import (
 	"encoding/binary"
+	"math"
 	"math/bits"
 	"slices"
 	"sync"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/klauspost/compress/s2"
+
+	"github.com/anyproto/any-store/v2/query"
 )
 
 // IndexSketch is a multi-level frequency sketch for cardinality estimation.
@@ -116,7 +119,7 @@ func NewIndexSketch(size, levels int) *IndexSketch {
 func (s *IndexSketch) NumLevels() int { return s.Levels }
 
 func (s *IndexSketch) validLevel(level int) bool {
-	return level >= 0 && level < s.Levels
+	return level >= 0 && level < s.Levels && s.Size > 0
 }
 
 // bucket returns the absolute bucket index for the given encoded prefix value at
@@ -173,6 +176,74 @@ func (s *IndexSketch) Estimate(level int, value []byte) uint64 {
 		return 0
 	}
 	return atomic.LoadUint64(&s.Buckets[s.bucket(level, value)])
+}
+
+// pointEntries estimates the entries a set of points ($in) holds at the given
+// level, one encoded prefix value a point: the sum of their counts, no more
+// than the level's entries.
+//
+// A count is its bucket's, other values of the bucket included. One point is
+// over-rated by that share of the entries, about 1/Size, and a set by as many
+// of them as it has points: 512 points of a level of distinct values would pass
+// for half of it whatever its size, and eight of 50,000 values for 400 entries.
+// So what a bucket holds of other values (background) is counted once, not for
+// each point. It is taken from the sum and not from each count: of the buckets
+// of absent points some hold more than that and as many less.
+//
+// What is left can be off by the noise of that background, and a set is not
+// rated below it: few entries would be read out of a difference that says
+// nothing, where a few heavy values make the background uneven.
+func (s *IndexSketch) pointEntries(level int, points query.Bounds) float64 {
+	var sum float64
+	for i := range points {
+		sum += float64(s.Estimate(level, points[i].Start))
+	}
+	if n := len(points); n > 1 && sum > 0 {
+		floor, noise := s.background(level, n)
+		sum = max(sum-float64(n-1)*floor, min(max(floor, noise), sum))
+	}
+	if total := s.EntryCount(level); total > 0 {
+		sum = min(sum, float64(total))
+	}
+	return sum
+}
+
+// floorSample is how many buckets background reads at least. Values are hashed
+// into them, so any will do.
+const floorSample = 128
+
+// background is what the buckets of n points hold of the values nobody asks
+// for: floor, the part of one bucket, and noise, how far the sum of n buckets
+// is off n floors (a standard deviation).
+//
+// The floor is the mean of the sampled buckets without the two fullest. A heavy
+// value pulls the mean of all far above what the buckets of the others hold. No
+// count is too high on its own: values of thirty entries each leave most
+// buckets empty and thirty or sixty in the others, and a list meets those as
+// well. More heavy values than two make the floor too high, and the noise with
+// it. A set of points multiplies the error of the floor, so the sample grows
+// with it.
+func (s *IndexSketch) background(level, n int) (floor, noise float64) {
+	if !s.validLevel(level) {
+		return 0, 0
+	}
+	var sum, sumSq float64
+	var most, second uint64
+	sample := min(s.Size, max(n, floorSample))
+	first := level * s.Size
+	for i := range sample {
+		b := atomic.LoadUint64(&s.Buckets[first+i])
+		sum += float64(b)
+		sumSq += float64(b) * float64(b)
+		if b > most {
+			most, second = b, most
+		} else if b > second {
+			second = b
+		}
+	}
+	m, x, y := float64(max(sample-2, 1)), float64(most), float64(second)
+	floor = (sum - x - y) / m
+	return floor, math.Sqrt(max((sumSq-x*x-y*y)/m-floor*floor, 0) * float64(n))
 }
 
 // EntryCount returns the total live entry count at the given level — the honest

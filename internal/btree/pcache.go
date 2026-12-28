@@ -73,7 +73,7 @@ type pcache struct {
 
 	// minFrame is the snapshot's WAL lookup floor (nBackfill+1 for slot 1-4
 	// readers, walMaxFrame+1 for slot-0 readers), captured at BeginRead like
-	// SQLite's pWal->minFrame (wal.c:3239) and refreshed on EVERY BeginRead
+	// SQLite's pWal->minFrame (wal.c:3253) and refreshed on EVERY BeginRead
 	// (not just on clear): a reader re-entering on slot 0 must raise the
 	// floor so a peer's WAL restart cannot serve new-generation frames into
 	// this snapshot. 0 means "fall back to the live frontier" (writer /
