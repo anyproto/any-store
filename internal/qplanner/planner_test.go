@@ -6473,7 +6473,9 @@ func TestRangeFraction_DescendingContinuations(t *testing.T) {
 	}
 	arena := &anyenc.Arena{}
 	const n = 4000
-	for i := range n { // "x" in one of ten, a string that continues it in the others
+	// In random order: entries put in key order fill their leaves, the others
+	// do not, and the estimate takes all leaves for equally full.
+	for _, i := range rand.New(rand.NewSource(1)).Perm(n) { // "x" in one of ten, a string that continues it in the others
 		s := arena.NewString("x")
 		if i%10 != 0 {
 			s = arena.NewString(fmt.Sprintf("x\x00%d", i))
