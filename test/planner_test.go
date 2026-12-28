@@ -3993,6 +3993,34 @@ func planReads(t *testing.T, q func() anystore.Query) (source string, reads uint
 	return source, p.IndexYields + p.FetchYields, rows
 }
 
+// A limited query stops at its last row. Its reader asks once more to learn
+// that the rows ended, and that must not look for another match: here it is
+// the rest of the index away.
+func TestPlanner_LimitReadsNoFurtherRow(t *testing.T) {
+	const n = 5000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "limit")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"m"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		return fmt.Sprintf(`{"id":"d%05d","m":%d,"rare":%v}`, i, i, i == 9 || i == 19)
+	})
+	qplannerEnableCounters(t)
+	for _, tc := range []struct{ offset, limit, reads uint }{
+		{0, 1, 10},
+		{0, 2, 20},
+		{1, 1, 20},
+		{0, 3, n}, // there is no third match: only the end of the index says so
+	} {
+		source, reads, rows := planReads(t, func() anystore.Query {
+			return coll.Find(`{"rare":true}`).Sort("m").Offset(tc.offset).Limit(tc.limit).IndexHint(anystore.IndexHint{IndexName: "m", Boost: 1e9})
+		})
+		require.Equal(t, "IndexScan(m)", source)
+		assert.EqualValues(t, min(tc.limit, 2-tc.offset), rows)
+		assert.EqualValues(t, 2*tc.reads, reads, "index entries and documents, offset %d limit %d", tc.offset, tc.limit)
+	}
+}
+
 // A list of values is rated by all of them: beside a rare first value the
 // heavy second one is most of the collection, and the other index reads
 // twenty documents where the list's reads 18,000.

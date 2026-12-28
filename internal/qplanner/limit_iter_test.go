@@ -94,9 +94,9 @@ func TestLimitIter(t *testing.T) {
 type fakeSkipIter struct {
 	hits      []fakeHit
 	i         int
-	remainder int  // value skipOffset returns
-	skipCalls int  // number of times skipOffset was invoked
-	lastSkipN int  // last n passed to skipOffset
+	remainder int // value skipOffset returns
+	skipCalls int // number of times skipOffset was invoked
+	lastSkipN int // last n passed to skipOffset
 }
 
 func (f *fakeSkipIter) Next() ([]byte, []byte, bool, error) {
@@ -196,4 +196,57 @@ func TestLimitIter_NoFastSkip_PlainSource(t *testing.T) {
 
 	got := limitDrain(t, it)
 	assert.Equal(t, []string{"b", "c"}, got, "plain source uses per-row offset skip")
+}
+
+// pullCounter counts the rows a consumer asks its source for.
+type pullCounter struct {
+	Iterator
+	pulls int
+	// failAt is the pull that fails, 0 for none.
+	failAt int
+}
+
+func (c *pullCounter) Next() ([]byte, []byte, bool, error) {
+	c.pulls++
+	if c.pulls == c.failAt {
+		return nil, nil, false, errors.New("read past the limit")
+	}
+	return c.Iterator.Next()
+}
+
+// TestLimitIter_ReadsNoRowPastLimit: once the limit's rows are yielded the
+// source is not asked again. Behind a filter the next row can be the whole
+// collection away, and reading it can fail a query that has all its rows.
+func TestLimitIter_ReadsNoRowPastLimit(t *testing.T) {
+	a := &anyenc.Arena{}
+	var hits []fakeHit
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		hits = append(hits, fakeHit{docId: anyenc.AppendAnyValue(nil, id), doc: a.NewObject()})
+	}
+	for _, tc := range []struct {
+		name          string
+		offset, limit int
+		want          []string
+		pulls         int
+	}{
+		{"limit", 0, 2, []string{"a", "b"}, 2},
+		{"offset and limit", 1, 2, []string{"b", "c"}, 3},
+		{"limit of all rows", 0, 5, []string{"a", "b", "c", "d", "e"}, 5},
+		{"fewer rows than the limit", 0, 7, []string{"a", "b", "c", "d", "e"}, 6},
+		{"no limit", 3, 0, []string{"d", "e"}, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &pullCounter{Iterator: &fakeIter{hits: hits}}
+			if tc.limit > 0 && tc.pulls == tc.offset+tc.limit {
+				src.failAt = tc.pulls + 1
+			}
+			it := &LimitIter{Source: src, Offset: tc.offset, Limit: tc.limit}
+			assert.Equal(t, tc.want, limitDrain(t, it))
+			assert.Equal(t, tc.pulls, src.pulls)
+			if src.failAt > 0 {
+				assert.Empty(t, limitDrain(t, it), "asked again after its end")
+				assert.Equal(t, tc.pulls, src.pulls)
+			}
+		})
+	}
 }

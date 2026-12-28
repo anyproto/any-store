@@ -2,7 +2,9 @@ package qplanner
 
 import "fmt"
 
-// LimitIter applies offset and limit to the upstream iterator.
+// LimitIter applies offset and limit to the upstream iterator. It reads no row
+// past the limit's last: behind a filter the next match can be the rest of the
+// collection away.
 type LimitIter struct {
 	Source Iterator
 	Offset int
@@ -35,6 +37,9 @@ func (it *LimitIter) Next() (key []byte, docId []byte, multiKey bool, err error)
 		}
 	}
 
+	if it.Limit > 0 && it.count >= it.Limit {
+		return nil, nil, false, nil
+	}
 	for {
 		key, docId, multiKey, err = it.Source.Next()
 		if err != nil || docId == nil {
@@ -46,9 +51,6 @@ func (it *LimitIter) Next() (key []byte, docId []byte, multiKey bool, err error)
 			continue
 		}
 
-		if it.Limit > 0 && it.count >= it.Limit {
-			return nil, nil, false, nil
-		}
 		it.count++
 		return key, docId, multiKey, nil
 	}
