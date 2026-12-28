@@ -186,7 +186,8 @@ type commonTx struct {
 	// iters is the open iterators that hold cursors on the transaction —
 	// pinned pages of its btree tx. The transaction's end trips them
 	// (tripIters) before the btree tx ends: the pages are released with the
-	// transaction, and an iterator closed later touches none of them. SQLite
+	// transaction, and an iterator closed later touches none of them. So
+	// does its failure (txHandle.fail). SQLite
 	// trips the cursors of a transaction it rolls back
 	// (sqlite3BtreeTripAllCursors); a commit with cursors open it refuses,
 	// or turns into a read transaction the cursors go on in. A savepoint's
@@ -250,10 +251,11 @@ func (tx *commonTx) iterClosed(pi *planIterator) {
 
 // tripIters releases the pages the open iterators hold, as the transaction
 // ends or fails: inside the call that ends it, before its btree tx ends, or
-// the one it failed in. Their methods report err.
-func (tx *commonTx) tripIters(err error) {
+// the one it failed in. The iterators of a failed transaction report its
+// error (planIterator.trippedErr).
+func (tx *commonTx) tripIters() {
 	for _, pi := range tx.iters {
-		pi.trip(err)
+		pi.trip(ErrTxIsUsed)
 	}
 	clear(tx.iters)
 	tx.iters = tx.iters[:0]
@@ -382,7 +384,8 @@ var (
 var testHookRollbackToSavepoint func() error
 
 // testHookSavepointRolledBack, when set, runs after the btree rollback of
-// a savepoint, before the state in memory is put back. Tests only.
+// a savepoint, before the btree releases it and the state in memory is put
+// back. Tests only.
 var testHookSavepointRolledBack func()
 
 // release returns the pooled state, with nothing pinned. A log still there
@@ -464,7 +467,7 @@ type txHandle struct {
 // ends with it. Inside a call on the transaction.
 func (h *txHandle) fail(err error) {
 	if h.failed.CompareAndSwap(nil, &err) {
-		h.commonTx.tripIters(err)
+		h.commonTx.tripIters()
 	}
 }
 
@@ -555,7 +558,7 @@ func (r readTx) Commit() error {
 	defer r.exit()
 	if r.commonTx.version.CompareAndSwap(r.version, 0) {
 		defer r.commonTx.release()
-		r.commonTx.tripIters(ErrTxIsUsed)
+		r.commonTx.tripIters()
 		return r.readTx.Rollback()
 	}
 	return nil
@@ -570,7 +573,7 @@ type writeTx struct {
 // discards its pending data in xRollback. Both go before the btree releases
 // the global write lock inside Rollback: the log is writer state.
 func (w writeTx) unwind() error {
-	w.commonTx.tripIters(ErrTxIsUsed)
+	w.commonTx.tripIters()
 	w.db.resetAllFtsPending()
 	w.db.discardLog(&w.commonTx.schema, 0)
 	return w.writeTx.Rollback()
@@ -600,7 +603,7 @@ func (w writeTx) Commit() error {
 
 func (w writeTx) commit() error {
 	if w.commonTx.version.CompareAndSwap(w.version, 0) {
-		w.commonTx.tripIters(ErrTxIsUsed)
+		w.commonTx.tripIters()
 		// The btree commit releases the global write lock before it
 		// returns. A schema-changing commit announces the cookie it
 		// produces (observeCookie), and the announcement of one that
@@ -996,6 +999,9 @@ func (w savepointWrapper) Rollback() error {
 		err = btWtx.RollbackToSavepoint(w.sp.savepointId)
 	}
 	if err == nil {
+		if testHookSavepointRolledBack != nil {
+			testHookSavepointRolledBack()
+		}
 		// The savepoint is gone with its rollback (savepointEnded above):
 		// the btree level it rolled back to is released with it. Left on
 		// the pager's stack, the level would hold a copy of every page
@@ -1006,9 +1012,6 @@ func (w savepointWrapper) Rollback() error {
 	}
 	if err != nil {
 		w.fail(err)
-	}
-	if testHookSavepointRolledBack != nil {
-		testHookSavepointRolledBack()
 	}
 	// The btree state the scope's writes were derived from has just been
 	// reverted: put the sketches the scope wrote back, discard the scope's

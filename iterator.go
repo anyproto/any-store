@@ -55,9 +55,8 @@ import (
 // last moved is rolled back, they fail with ErrIterRolledBack; an iterator
 // that last moved before the savepoint opened goes on. A write that fails
 // rolls back a savepoint of its own: an iterator a query.Modifier moved
-// while the write ran ends with it. If a savepoint can be neither rolled
-// back nor committed, the transaction has failed, and they fail with its
-// error.
+// while the write ran ends with it. If a savepoint cannot be rolled back or
+// committed, the transaction has failed, and they fail with its error.
 type Iterator interface {
 	// Next advances the iterator to the next document.
 	Next() bool
@@ -93,12 +92,13 @@ type planIterator struct {
 	// context carries — for the call each method begins on it (see
 	// commonTx); nil for the iterator's own read transaction. The
 	// transaction knows the iterator (iterOpened) until Close, and trips it
-	// as it ends.
+	// as it ends or fails.
 	shared ReadTx
 	closed bool
-	// tripped: the cursors' pages went with the transaction's end, or with
-	// the rollback of a savepoint the iterator moved inside (trip); the
-	// methods report tripErr, and Close leaves the cursors alone. Atomic:
+	// tripped: the cursors' pages went with the transaction's end or
+	// failure, or with the rollback of a savepoint the iterator moved inside
+	// (trip); the methods report the failure, or else tripErr (trippedErr),
+	// and Close leaves the cursors alone. Atomic:
 	// Doc reads it outside a call when the document is the iterator's own
 	// memory.
 	tripped atomic.Bool
@@ -340,9 +340,10 @@ func (pi *planIterator) String() string {
 	return pi.plan.String()
 }
 
-// trip is the transaction ending, or a savepoint the iterator moved inside
-// being rolled back, inside a call on the transaction (commonTx.tripIters,
-// tripItersFrom): the cursors' pages go with it, and the methods report err.
+// trip is the transaction ending or failing, or a savepoint the iterator
+// moved inside being rolled back, inside a call on the transaction
+// (commonTx.tripIters, tripItersFrom): the cursors' pages go with it, and
+// the methods report err, unless the transaction failed (trippedErr).
 func (pi *planIterator) trip(err error) {
 	pi.releaseCursors()
 	pi.tripErr = err

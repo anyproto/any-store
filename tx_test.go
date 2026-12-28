@@ -2558,6 +2558,8 @@ func TestTx_FailedSavepointRollback(t *testing.T) {
 			assert.ErrorIs(t, it.Err(), rollbackErr)
 			assert.NoError(t, it.Close())
 			assert.ErrorIs(t, tx.Commit(), rollbackErr)
+			_, err = coll.FindId(tx.Context(), 1)
+			assert.ErrorIs(t, err, ErrTxIsUsed, "the transaction has ended")
 
 			for _, id := range []int{2, 3, 4} {
 				_, err = coll.FindId(ctx, id)
@@ -2741,6 +2743,42 @@ func TestTx_FailedSavepointRollback(t *testing.T) {
 		_, err = coll.FindId(tx.Context(), 1)
 		assert.ErrorIs(t, err, btree.ErrInvalidSavepoint)
 		require.ErrorIs(t, tx.Commit(), btree.ErrInvalidSavepoint)
+		holdsOne(t, coll)
+	})
+
+	// The B-tree rolls the savepoint back and has none to release: the test
+	// ended it in between.
+	t.Run("a savepoint that cannot be released after its rollback", func(t *testing.T) {
+		fx, coll, tx := setup(t)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(sp.Context(), anyenc.MustParseJson(`{"id":2}`)))
+		btWtx, id := sp.btreeWriteTx(), sp.(savepointWrapper).sp.savepointId
+		testHookSavepointRolledBack = func() { assert.NoError(t, btWtx.ReleaseSavepoint(id)) }
+		t.Cleanup(func() { testHookSavepointRolledBack = nil })
+		require.ErrorIs(t, sp.Rollback(), btree.ErrInvalidSavepoint)
+		testHookSavepointRolledBack = nil
+
+		_, err = coll.FindId(tx.Context(), 1)
+		assert.ErrorIs(t, err, btree.ErrInvalidSavepoint)
+		require.ErrorIs(t, tx.Commit(), btree.ErrInvalidSavepoint)
+		holdsOne(t, coll)
+	})
+
+	t.Run("a second failure keeps the first error", func(t *testing.T) {
+		fx, coll, tx := setup(t)
+		sp, err := fx.WriteTx(tx.Context())
+		require.NoError(t, err)
+		failInsert(t, sp.Context(), coll)
+		secondErr := errors.New("injected second failure")
+		testHookRollbackToSavepoint = func() error { return secondErr }
+		t.Cleanup(func() { testHookRollbackToSavepoint = nil })
+		require.ErrorIs(t, sp.Rollback(), secondErr)
+		testHookRollbackToSavepoint = nil
+
+		_, err = coll.FindId(tx.Context(), 1)
+		assert.Equal(t, rollbackErr, err)
+		assert.Equal(t, rollbackErr, tx.Commit())
 		holdsOne(t, coll)
 	})
 

@@ -472,9 +472,9 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 	})
 
 	// The scope that buffered the transaction's only postings is rolled
-	// back, and the index leaves the list: the transaction had full-text
-	// state all the same, and a failed savepoint rollback after that, with
-	// no full-text write in between, still dooms it.
+	// back, and the index leaves the list. A failed savepoint rollback after
+	// that, of a write without full-text, fails the transaction for its
+	// full-text reads too.
 	t.Run("a failed savepoint rollback after the list emptied fails the commit", func(t *testing.T) {
 		fx, coll := setup(t)
 		plain, err := fx.CreateCollection(ctx, "plain")
