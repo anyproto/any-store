@@ -170,7 +170,7 @@ func (it *CanonicalKeyDedupIter) elect(cands []*anyenc.Value) {
 			it.keyBuf = item.MarshalTo(it.keyBuf[:0])
 		}
 		it.keyBuf = append(it.keyBuf, 0x01)
-		if !noBounds && !it.Bounds.Contains(it.keyBuf) {
+		if !noBounds && !it.Bounds.ContainsSorted(it.keyBuf) {
 			continue
 		}
 		if len(it.best) == 0 {

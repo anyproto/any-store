@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1489,6 +1490,42 @@ func TestPlanParams_GroupStatMemo(t *testing.T) {
 	first.loc.entries = -1
 	assert.Equal(t, -1.0, first.read(params, idx, 0, 1, 7).entries)
 	assert.Equal(t, 5.0, first.read(params, idx, 0, 1, 3).entries)
+}
+
+// Whether the conditions on a field leave a value is known from the bounds of
+// the query. A list of thousands is not intersected once more for each index.
+func TestBoundsMeet(t *testing.T) {
+	ab := &IndexInfo{Name: "a,b", FieldNames: []string{"a", "b"}, FieldPaths: [][]string{{"a"}, {"b"}}}
+	other := &IndexInfo{Name: "c", FieldNames: []string{"c"}, FieldPaths: [][]string{{"c"}}}
+	idx := &CBOIndex{Info: ab, BoundFields: 2}
+	for filter, want := range map[string]bool{
+		`{"a":1,"b":{"$gt":1}}`:                          true,
+		`{"a":1,"b":{"$gt":1,"$lt":5}}`:                  true,
+		`{"a":1,"b":{"$in":[1,2,3],"$gt":2}}`:            true,
+		`{"a":1,"b":{"$in":[1,2,3],"$gt":3}}`:            false,
+		`{"a":1,"b":{"$gt":5,"$lt":1}}`:                  false,
+		`{"$and":[{"a":1},{"a":2}],"b":1}`:               false,
+		`{"$and":[{"a":1},{"a":{"$in":[1,2]}}],"b":1}`:   true,
+		`{"a":1,"b":1,"$and":[{"c":1},{"c":2}]}`:         true, // not a field of the index
+		`{"$and":[{"a":1},{"a":{"$gt":0}}],"b":[1,"x"]}`: true,
+	} {
+		cond := query.MustParseCondition(filter)
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{ab, other}, cond)
+		assert.Equal(t, want, boundsMeet(&PlanParams{Filter: cond, FieldBounds: br}, idx), filter)
+		assert.Equal(t, want, boundsMeet(&PlanParams{Filter: cond}, idx), "no bounds: %s", filter)
+	}
+
+	list := make([]string, 9000)
+	for i := range list {
+		list[i] = strconv.Itoa(i)
+	}
+	cond := query.MustParseCondition(`{"a":1,"b":{"$in":[` + strings.Join(list, ",") + `],"$gte":8999}}`)
+	br := &BoundsResult{}
+	br.Build([]*IndexInfo{ab}, cond)
+	params := &PlanParams{Filter: cond, FieldBounds: br}
+	require.True(t, boundsMeet(params, idx))
+	assert.Zero(t, testing.AllocsPerRun(10, func() { boundsMeet(params, idx) }))
 }
 
 // On a descending index the entry key is found under that index's own

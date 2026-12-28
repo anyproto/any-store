@@ -2,6 +2,7 @@ package qplanner
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math"
 	"math/rand"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -147,6 +149,7 @@ func TestBuildPlan_SparseIndex_NeUsesIndex(t *testing.T) {
 			// counts are never consulted for a range predicate.
 			sk.Increment(0, []byte{byte(i), byte(i >> 8)})
 		}
+		countDocs(sk, totalDocs)
 		return CBOIndex{
 			Info:        &IndexInfo{Name: "a", FieldNames: []string{"a"}},
 			Sketch:      sk,
@@ -681,18 +684,18 @@ func TestUniqueFullKeyDocs(t *testing.T) {
 		PointLookup: true,
 		BoundFields: 1,
 	}
-	docs, ok := uniqueFullKeyDocs(&uniqueSingle)
+	docs, ok := uniqueFullKeyDocs(&uniqueSingle, 100)
 	assert.True(t, ok)
 	assert.Equal(t, float64(1), docs)
 
 	nonUnique := uniqueSingle
 	nonUnique.Info = &IndexInfo{Name: "a", FieldNames: []string{"a"}}
-	_, ok = uniqueFullKeyDocs(&nonUnique)
+	_, ok = uniqueFullKeyDocs(&nonUnique, 100)
 	assert.False(t, ok)
 
 	rangeLookup := uniqueSingle
 	rangeLookup.PointLookup = false
-	_, ok = uniqueFullKeyDocs(&rangeLookup)
+	_, ok = uniqueFullKeyDocs(&rangeLookup, 100)
 	assert.False(t, ok)
 
 	// Partial prefix on a compound unique index: uniqueness of (a,b) bounds
@@ -700,7 +703,7 @@ func TestUniqueFullKeyDocs(t *testing.T) {
 	partialPrefix := uniqueSingle
 	partialPrefix.Info = &IndexInfo{Name: "ab", FieldNames: []string{"a", "b"}, Unique: true}
 	partialPrefix.BoundFields = 1
-	_, ok = uniqueFullKeyDocs(&partialPrefix)
+	_, ok = uniqueFullKeyDocs(&partialPrefix, 100)
 	assert.False(t, ok)
 }
 
@@ -2353,7 +2356,7 @@ func TestFormatSeekDetails(t *testing.T) {
 // (with and without a limit-optimized marker).
 func TestFormatScanDetails(t *testing.T) {
 	t.Run("no_limit", func(t *testing.T) {
-		s := formatScanDetails(12, CostDocFetch, false)
+		s := formatScanDetails(12, CostDocFetch, 0, false)
 		assert.Contains(t, s, fmt.Sprintf("12×seek(%g)", CostIndexSeek))
 		assert.Contains(t, s, fmt.Sprintf("12×fetch(%g)", CostDocFetch))
 		assert.Contains(t, s, fmt.Sprintf("12×filter(%g)", CostFilter))
@@ -2363,7 +2366,7 @@ func TestFormatScanDetails(t *testing.T) {
 			"unexpected total in %q", s)
 	})
 	t.Run("with_limit", func(t *testing.T) {
-		s := formatScanDetails(12, CostDocFetch, true)
+		s := formatScanDetails(12, CostDocFetch, 0, true)
 		assert.Contains(t, s, "[limit-optimized]")
 		// hasLimit is a display-only flag; the numerical total must not change.
 		total := 12*CostIndexSeek + 12*CostDocFetch + 12*CostFilter
@@ -3071,29 +3074,22 @@ func TestComputeIndexBounds(t *testing.T) {
 }
 
 // TestFormatFullScanDetails covers all branches of formatFullScanDetails:
-// small-table fetch label, large-table scan label (totalDocs > 500), needSort
-// toggle, and idBoundsSeek override (large but still uses fetch). Every total
-// printed must be the cost the plan is chosen by.
+// the fetch and the scan label, and the needSort toggle. Every total printed
+// must be the cost the plan is chosen by.
 func TestFormatFullScanDetails(t *testing.T) {
-	total := func(docs, yield float64, needSort, idSeek bool) string {
-		return fmt.Sprintf("= %.1f", computeFullScanCost(docs, yield, needSort, idSeek, 0))
+	total := func(docs, yield float64, needSort, fetches bool) string {
+		return fmt.Sprintf("= %.1f", computeFullScanCost(docs, yield, needSort, fetches, 0))
 	}
-	t.Run("small_no_sort", func(t *testing.T) {
-		s := formatFullScanDetails(100, 50, false, false, 0)
+	t.Run("fetch_label", func(t *testing.T) {
+		s := formatFullScanDetails(100, 50, false, true, 0)
 		assert.Contains(t, s, fmt.Sprintf("100×fetch(%g)", CostDocFetch))
 		assert.NotContains(t, s, "× sort")
-		assert.True(t, strings.HasSuffix(s, total(100, 50, false, false)), "unexpected total in %q", s)
+		assert.True(t, strings.HasSuffix(s, total(100, 50, false, true)), "unexpected total in %q", s)
 	})
-	t.Run("large_scan_label", func(t *testing.T) {
+	t.Run("scan_label", func(t *testing.T) {
 		s := formatFullScanDetails(1000, 1000, false, false, 0)
-		assert.Contains(t, s, fmt.Sprintf("1000×scan(%g)", CostScanDoc))
+		assert.Contains(t, s, fmt.Sprintf("1×fetch(%g) + 999×scan(%g)", CostDocFetch, CostScanDoc))
 		assert.True(t, strings.HasSuffix(s, total(1000, 1000, false, false)), "unexpected total in %q", s)
-	})
-	t.Run("large_with_idBoundsSeek_keeps_fetch", func(t *testing.T) {
-		s := formatFullScanDetails(1000, 1000, false, true, 0)
-		assert.Contains(t, s, fmt.Sprintf("1000×fetch(%g)", CostDocFetch),
-			"idBoundsSeek=true must override the large-table scan label")
-		assert.True(t, strings.HasSuffix(s, total(1000, 1000, false, true)), "unexpected total in %q", s)
 	})
 	t.Run("with_sort", func(t *testing.T) {
 		s := formatFullScanDetails(100, 50, true, false, 0)
@@ -3101,6 +3097,37 @@ func TestFormatFullScanDetails(t *testing.T) {
 		assert.Contains(t, s, fmt.Sprintf("50×materialize(%g)", CostMaterialize))
 		assert.True(t, strings.HasSuffix(s, total(100, 50, true, false)), "unexpected total in %q", s)
 	})
+}
+
+// A full scan pays a step of its cursor for a document, and a lookup where ids
+// are looked up, in a small collection, and where a LIMIT is expected to end
+// the walk as soon.
+func TestBuildPlan_FullScanDocPrice(t *testing.T) {
+	filter := query.MustParseCondition(`{"v":1}`)
+	details := func(p *PlanParams) string {
+		p.Filter = filter
+		return BuildPlan(p).Explain.Candidates[0].Details()
+	}
+	byID := &query.SortField{Field: "id", Path: []string{"id"}}
+	id := func(b byte) query.Bound {
+		return query.Bound{Start: []byte{1, b}, End: []byte{1, b}, StartInclude: true, EndInclude: true}
+	}
+	assert.Contains(t, details(&PlanParams{TotalDocs: 4000}), "3999×scan(")
+	assert.Contains(t, details(&PlanParams{TotalDocs: 4000, Sorter: byID, Limit: 200}), "799×scan(")
+	assert.Contains(t, details(&PlanParams{TotalDocs: 4000, Sorter: byID, Limit: 10}), "40×fetch(")
+	assert.Contains(t, details(&PlanParams{TotalDocs: 500, Sorter: byID, Limit: 10}), "40×fetch(")
+	assert.Contains(t, details(&PlanParams{TotalDocs: 4000, IDBounds: query.Bounds{id(2), id(3)}}), "2×fetch(")
+
+	// The descent to the first document is a lookup, and 500 documents are the
+	// last collection that is read by lookups alone.
+	for docs, want := range map[int]float64{
+		500:  500 * (CostDocFetch + CostFilter),
+		501:  CostDocFetch + 500*CostScanDoc + 501*CostFilter,
+		4000: CostDocFetch + 3999*CostScanDoc + 4000*CostFilter,
+	} {
+		plan := BuildPlan(&PlanParams{TotalDocs: docs, Filter: filter})
+		assert.Equal(t, want, plan.Explain.Candidates[0].Cost, "%d documents", docs)
+	}
 }
 
 // TestExplainString_WithIndexName covers the `p.IndexName != ""` branch and
@@ -3192,10 +3219,13 @@ func TestCalculateSelectivity(t *testing.T) {
 			Info:   &IndexInfo{Name: "a", FieldNames: []string{"a"}},
 			Sketch: mockSketch(0),
 		}
+		idx.Sketch.docCount.Store(1000)
 		br := &BoundsResult{}
 		br.Build([]*IndexInfo{idx.Info}, f)
-		sel := calculateSelectivity(f, []CBOIndex{idx}, 1000, br)
-		assert.Equal(t, 0.0001, sel)
+		assert.Equal(t, 0.0001, calculateSelectivity(f, []CBOIndex{idx}, 1000, br))
+		// One that has not seen the documents says nothing of the value.
+		idx.Sketch.docCount.Store(1)
+		assert.Equal(t, DefaultRangeSelectivity, calculateSelectivity(f, []CBOIndex{idx}, 1000, br))
 	})
 	t.Run("compound_equality_leading_field_uses_sketch", func(t *testing.T) {
 		// Compound index (a, b) with equality on a only: the leading field (fi=0)
@@ -3312,10 +3342,15 @@ func TestEstimateIndexDocsWithFieldSel(t *testing.T) {
 		assert.Equal(t, 123.0, estimateIndexDocsWithFieldSel(idx, 123, nil))
 	})
 	t.Run("full_sketch_sums", func(t *testing.T) {
+		sk := NewIndexSketch(DefaultSketchSize, 1)
+		for range 7 {
+			sk.Increment(0, []byte{1})
+			sk.Increment(0, []byte{2})
+		}
 		idx := &CBOIndex{
 			Info:        &IndexInfo{FieldNames: []string{"a"}},
 			Bounds:      query.Bounds{{Start: []byte{1}}, {Start: []byte{2}}},
-			Sketch:      mockSketch(7),
+			Sketch:      sk,
 			PointLookup: true,
 			BoundFields: 1,
 		}
@@ -3919,6 +3954,7 @@ func TestCalculateSelectivity_InnerSketchClampPropagates(t *testing.T) {
 		Info:   &IndexInfo{Name: "a", FieldNames: []string{"a"}},
 		Sketch: mockSketch(0),
 	}
+	idxA.Sketch.docCount.Store(1000)
 	idxB := CBOIndex{Info: &IndexInfo{Name: "b", FieldNames: []string{"b"}}}
 	br := &BoundsResult{}
 	br.Build([]*IndexInfo{idxA.Info, idxB.Info}, f)
@@ -4148,8 +4184,8 @@ func TestBuildPlan_FilteredYieldClamp_HighHits(t *testing.T) {
 		"IndexSeek cost must reflect filteredYield clamped to e")
 }
 
-// TestBuildPlan_DeduplicatesIndexFieldsInSelectivity covers the usedFields
-// dedup at planner.go:611-618 in calculateSelectivity: two indexes that share
+// TestBuildPlan_DeduplicatesIndexFieldsInSelectivity covers the field
+// dedup in calculateSelectivity: two indexes that share
 // a field name should not double-count the field's selectivity contribution.
 func TestBuildPlan_DeduplicatesIndexFieldsInSelectivity(t *testing.T) {
 	f := query.MustParseCondition(`{"a": 1}`)
@@ -4730,6 +4766,146 @@ func TestBoundsResult_AllFixed_ZeroBoundsField(t *testing.T) {
 		"AllFixed should not treat a zero-bounds field as fixed")
 }
 
+// One document in fifty thousand has the fields, and each of them leads a sparse
+// index. The lowest rate there is stands above its share: taken out of the rate
+// for each field, the share would make most of the collection out of it.
+func TestSelectivityExcept_SparseIndexOfOneDocument(t *testing.T) {
+	const total = 50000
+	filter := query.MustParseCondition(`{"a":1,"b":1,"c":1,"d":1,"e":1}`)
+	infos := []*IndexInfo{{Name: "a,b,c,d,e", FieldNames: []string{"a", "b", "c", "d", "e"}, Sparse: true}}
+	for _, field := range []string{"b", "c", "d", "e"} {
+		infos = append(infos, &IndexInfo{Name: field + ",x", FieldNames: []string{field, "x"}, Sparse: true})
+	}
+	br := &BoundsResult{}
+	br.Build(infos, filter)
+	var idxs []CBOIndex
+	for _, info := range infos {
+		idx := CBOIndex{Info: info, Sketch: NewIndexSketch(DefaultSketchSize, len(info.FieldNames)), PointLookup: true}
+		countDocs(idx.Sketch, total)
+		var key []byte
+		for level := range info.FieldNames {
+			key = anyenc.AppendAnyValue(key, 1)
+			idx.Sketch.Increment(level, key)
+		}
+		idx.Bounds, idx.BoundFields = ComputeIndexBounds(info, br)
+		idxs = append(idxs, idx)
+	}
+	rate, _, _ := selectivityExcept(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, "")
+	assert.LessOrEqual(t, rate, 0.0001)
+}
+
+// The documents that carry the fields of a sparse index are no more than its
+// entries, also where another index rates one of the fields.
+func TestSelectivityExcept_NoMoreThanSparseIndexHolds(t *testing.T) {
+	const total = 10000
+	for name, tc := range map[string]struct {
+		filter string
+		fields []string // of the sparse index, 50 documents
+		seen   int      // the documents its sketch has seen
+		want   float64
+	}{
+		"presence before":  {`{"a":{"$exists":true},"b":1}`, []string{"a", "b"}, total, 0.005},
+		"presence behind":  {`{"a":{"$exists":true},"b":1}`, []string{"b", "a"}, total, 0.005},
+		"not asked for":    {`{"b":1}`, []string{"a", "b"}, total, 0.5},
+		"null":             {`{"a":null,"b":1}`, []string{"a", "b"}, total, 0.5},
+		"a few writes":     {`{"a":{"$exists":true},"b":1}`, []string{"a", "b"}, 50, 0.5},
+		"it alone, by key": {`{"id":{"$gt":1},"a":{"$exists":true}}`, []string{"a"}, total, 0.005},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		plain := &IndexInfo{Name: "b", FieldNames: []string{"b"}, FieldPaths: [][]string{{"b"}}}
+		sparse := &IndexInfo{Name: "s", FieldNames: tc.fields, Sparse: true}
+		for _, field := range tc.fields {
+			sparse.FieldPaths = append(sparse.FieldPaths, []string{field})
+		}
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{plain, sparse}, filter)
+		half, few := NewIndexSketch(DefaultSketchSize, 1), NewIndexSketch(DefaultSketchSize, len(tc.fields))
+		for i := range total {
+			half.Increment(0, anyenc.AppendAnyValue(nil, i%2))
+		}
+		one := anyenc.AppendAnyValue(nil, 1)
+		for range 50 {
+			for level := range tc.fields {
+				few.Increment(level, bytes.Repeat(one, level+1))
+			}
+		}
+		countDocs(few, tc.seen)
+		idxs := []CBOIndex{{Info: plain, Sketch: half}, {Info: sparse, Sketch: few}}
+		for i := range idxs {
+			idxs[i].Bounds, idxs[i].BoundFields = ComputeIndexBounds(idxs[i].Info, br)
+			idxs[i].PointLookup = AllBoundsFixed(idxs[i].Bounds)
+		}
+		for range 2 {
+			_, least, _ := selectivityExcept(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, "id")
+			assert.InDelta(t, tc.want, least, 1e-9, name)
+			slices.Reverse(idxs)
+		}
+	}
+}
+
+// The points of a unique sparse index are no more than its entries, and it is the
+// number of documents, not that of the points, that says whether the sketch
+// knows those.
+func TestSelectivityForIndex_PointsOfUniqueSparse(t *testing.T) {
+	const total = 1000
+	for name, tc := range map[string]struct {
+		entries, seen, points int
+		want                  float64
+	}{
+		"few points":                    {40, total, 30, 30},
+		"more than its entries":         {40, total, 50, 40},
+		"more than documents":           {40, total, 2500, 40},
+		"more than documents, no entry": {0, total, 2500, 1},
+		"a few writes":                  {3, 3, 5, 5},
+	} {
+		idx := CBOIndex{
+			Info:   &IndexInfo{Name: "a", FieldNames: []string{"a"}, Unique: true, Sparse: true},
+			Sketch: NewIndexSketch(DefaultSketchSize, 1), PointLookup: true, BoundFields: 1,
+		}
+		for i := range tc.entries {
+			idx.Sketch.Increment(0, anyenc.AppendAnyValue(nil, i))
+		}
+		countDocs(idx.Sketch, tc.seen)
+		for i := range tc.points {
+			key := anyenc.AppendAnyValue(nil, i)
+			idx.Bounds = append(idx.Bounds, query.Bound{Start: key, End: key, StartInclude: true, EndInclude: true})
+		}
+		assert.InDelta(t, tc.want/total, selectivityForIndex(&idx, total), 1e-9, name)
+	}
+}
+
+// An empty index is one entry where its sketch has seen the documents. A sketch
+// that has seen the last few writes alone does not say how much an index holds.
+func TestIndexEntries(t *testing.T) {
+	const total = 10000
+	for name, tc := range map[string]struct {
+		entries, docs int
+		want          float64
+	}{
+		"all":                   {total, total, total},
+		"few, in a sparse one":  {40, total, 40},
+		"none, in a sparse one": {0, total, 1},
+		"arrays":                {3 * total, total, 3 * total},
+		"no stored sketch":      {0, 0, total},
+		"and a write":           {1, 1, total},
+		"and a write of arrays": {5, 1, total},
+	} {
+		idx := CBOIndex{Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}, Sparse: true}, Sketch: NewIndexSketch(DefaultSketchSize, 1), BoundFields: 1}
+		for range tc.entries {
+			idx.Sketch.Increment(0, []byte("a"))
+		}
+		countDocs(idx.Sketch, tc.docs)
+		assert.Equal(t, tc.want, indexEntries(&idx, total), name)
+	}
+}
+
+// countDocs lets the sketch see n documents, whatever entries they have.
+func countDocs(sk *IndexSketch, n int) {
+	for range n {
+		sk.IncrementDocCount()
+	}
+}
+
 // The presence cut of overlapping sparse indexes is claimed by the smallest
 // population, whatever order the candidates arrive in.
 func TestCalculateSelectivity_PresenceCutOrderIndependent(t *testing.T) {
@@ -4741,6 +4917,7 @@ func TestCalculateSelectivity_PresenceCutOrderIndependent(t *testing.T) {
 				sk.Increment(level, []byte(fmt.Sprint(i)))
 			}
 		}
+		countDocs(sk, 4000)
 		return CBOIndex{
 			Info:   &IndexInfo{Name: name, FieldNames: fields, Sparse: true},
 			Sketch: sk,
@@ -4753,6 +4930,18 @@ func TestCalculateSelectivity_PresenceCutOrderIndependent(t *testing.T) {
 		b := calculateSelectivity(filter, []CBOIndex{narrow(), wide()}, 4000, nil)
 		assert.Equal(t, a, b, names)
 		assert.InDelta(t, 40.0/4000, a, 1e-9, names)
+	}
+
+	// Of indexes that hold as many documents the name picks: the one between
+	// shares a field with either of the others, whose cuts are two.
+	filter = query.MustParseCondition(`{"p":{"$exists":true},"q":{"$exists":true},"r":{"$exists":true}}`)
+	idxs := []CBOIndex{sparse("b", 40, "p", "q"), sparse("a", 40, "q", "r"), sparse("c", 40, "r", "p")}
+	want := calculateSelectivity(filter, idxs, 4000, nil)
+	assert.InDelta(t, 40.0/4000, want, 1e-9)
+	pairs := []CBOIndex{sparse("a", 40, "p"), sparse("c", 40, "p", "q"), sparse("b", 40, "q")}
+	for range pairs {
+		assert.InDelta(t, 40.0/4000*40.0/4000, calculateSelectivity(filter, pairs, 4000, nil), 1e-9)
+		pairs = append(pairs[1:], pairs[0])
 	}
 }
 
@@ -5004,12 +5193,24 @@ func TestLeadInBound(t *testing.T) {
 	gap, ok := leadInBound(open, pick, true, 3, unrated)
 	require.True(t, ok)
 	assert.Equal(t, hi, []byte(gap.Start), "a reverse scan enters above the pick's End")
+	assert.False(t, gap.StartInclude, "and stops at the entries of 100")
 	assert.Empty(t, gap.End)
 
 	gap, ok = leadInBound(open, pick, false, 3, unrated)
 	require.True(t, ok)
 	assert.Empty(t, gap.Start)
 	assert.Equal(t, lo, []byte(gap.End), "a forward scan enters below the pick's Start")
+	assert.False(t, gap.EndInclude, "and stops at the entries of 10")
+
+	// A pick that leaves its end value out: the walk crosses that value.
+	between, empty := query.TightIndexBounds(query.MustParseCondition(`{"a":{"$gt":10,"$lt":100}}`), "a")
+	require.False(t, empty)
+	gap, ok = leadInBound(open, between, true, 3, unrated)
+	require.True(t, ok)
+	assert.True(t, gap.StartInclude)
+	gap, ok = leadInBound(open, between, false, 3, unrated)
+	require.True(t, ok)
+	assert.True(t, gap.EndInclude)
 
 	// A multi-point pick: the walk crosses the points in scan order and the
 	// gaps between them until their counts add up to need.
@@ -5042,6 +5243,18 @@ func TestLeadInBound(t *testing.T) {
 	gap, ok = leadInBound(open, mustParseBounds("a", `{"a":{"$gte":10}}`), true, 3, unrated)
 	require.True(t, ok)
 	assert.True(t, len(gap.Start) == 1, "the string-bracket edge")
+	// The gap's ends keep their marks: an end that is exact as it stands is
+	// not padded where the gap is measured (rangeFraction).
+	for _, edge := range []bool{false, true} {
+		cut := query.Bounds{query.Bound{Start: lo, End: hi, StartInclude: true}.WithTypeEdges(edge, edge)}
+		scan := query.Bounds{query.Bound{Start: numKey(1), End: numKey(200), StartInclude: true}.WithTypeEdges(!edge, !edge)}
+		gap, ok = leadInBound(scan, cut, true, 3, unrated)
+		require.True(t, ok)
+		assert.Equal(t, [2]bool{edge, !edge}, [2]bool{gap.StartIsTypeEdge(), gap.EndIsTypeEdge()}, "reverse")
+		gap, ok = leadInBound(scan, cut, false, 3, unrated)
+		require.True(t, ok)
+		assert.Equal(t, [2]bool{!edge, edge}, [2]bool{gap.StartIsTypeEdge(), gap.EndIsTypeEdge()}, "forward")
+	}
 	// A pick open on the entry side has nothing to skip.
 	_, ok = leadInBound(open, query.Bounds{{Start: lo, StartInclude: true}}, true, 3, unrated)
 	assert.False(t, ok)
@@ -5335,4 +5548,1043 @@ func TestIndexSortMatchCount(t *testing.T) {
 		assert.Equal(t, tc.start, start, tc.name)
 		assert.Equal(t, tc.matched, matched, tc.name)
 	}
+}
+
+// A set of points is rated by all its points: by the first alone, a set
+// whose first value is rare made the whole lookup look that small.
+func TestSelectivityForIndex_MultiPoint(t *testing.T) {
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	rare, common := mustParseBounds("a", `{"a":1}`)[0].Start, mustParseBounds("a", `{"a":2}`)[0].Start
+	for range 5 {
+		sk.Increment(0, rare)
+	}
+	for range 18000 {
+		sk.Increment(0, common)
+	}
+	idx := CBOIndex{
+		Info: &IndexInfo{Name: "a", FieldNames: []string{"a"}}, Sketch: sk,
+		Bounds: mustParseBounds("a", `{"a":{"$in":[1,2]}}`), PointLookup: true, BoundFields: 1,
+	}
+	assert.InDelta(t, 18005.0/20000, selectivityForIndex(&idx, 20000), 1e-9)
+	fields := collectFieldSelectivity(&PlanParams{Indexes: []CBOIndex{idx}}, 20000, make([]fieldSelEntry, 0, 1))
+	require.Len(t, fields, 1)
+	assert.InDelta(t, 18005.0/20000, fields[0].sel, 1e-9)
+	idx.Bounds = mustParseBounds("a", `{"a":1}`)
+	assert.InDelta(t, 5.0/20000, selectivityForIndex(&idx, 20000), 1e-9)
+
+	// A unique index holds one entry a point. Their rate is one at most, and
+	// their count is not capped.
+	idx.Info = &IndexInfo{Name: "a", FieldNames: []string{"a"}, Unique: true}
+	idx.Bounds = mustParseBounds("a", `{"a":{"$in":[1,2,3,4]}}`)
+	assert.Equal(t, 4.0, estimateIndexDocsWithFieldSel(&idx, 20000, nil))
+	idx.Sketch = nil
+	assert.Equal(t, 4.0, estimateIndexDocsWithFieldSel(&idx, 3, nil))
+	assert.Equal(t, 1.0, selectivityForIndex(&idx, 3))
+	// Without a stored row the sketch is empty, and so is the collection it
+	// counts for, and a write adds one to both: neither says how much the
+	// index holds.
+	idx.Sketch = NewIndexSketch(DefaultSketchSize, 1)
+	assert.Equal(t, 4.0, estimateIndexDocsWithFieldSel(&idx, 1, nil))
+	idx.Sketch.Increment(0, anyenc.AppendAnyValue(nil, 1))
+	assert.Equal(t, 4.0, estimateIndexDocsWithFieldSel(&idx, 1, nil))
+}
+
+// The points of a set are added up once a plan, however many plans ask.
+func TestMeasureRanges_PointSum(t *testing.T) {
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	add := func(v, n int) {
+		for range n {
+			sk.Increment(0, anyenc.AppendAnyValue(nil, v))
+		}
+	}
+	add(1, 30)
+	add(2, 50)
+	info := &IndexInfo{Name: "a", FieldNames: []string{"a"}}
+	set := mustParseBounds("a", `{"a":{"$in":[1,2]}}`)
+	params := &PlanParams{TotalDocs: 1000, Indexes: []CBOIndex{
+		{Info: info, Sketch: sk, Bounds: set, BoundFields: 1, PointLookup: true},
+		{Info: info, Sketch: sk, Bounds: set[:1], BoundFields: 1, PointLookup: true},
+		{Info: &IndexInfo{Name: "u", FieldNames: []string{"a"}, Unique: true}, Sketch: sk, Bounds: set, BoundFields: 1, PointLookup: true},
+	}}
+	measureRanges(params)
+	add(1, 5)
+	assert.Equal(t, 0.08, selectivityForIndex(&params.Indexes[0], 1000), "the sum of the start")
+	assert.Equal(t, 80.0, estimateIndexDocsWithFieldSel(&params.Indexes[0], 1000, nil))
+	assert.Equal(t, 0.035, selectivityForIndex(&params.Indexes[1], 1000), "a single point is read anew")
+	assert.Equal(t, 0.002, selectivityForIndex(&params.Indexes[2], 1000), "one entry a point")
+	assert.Zero(t, params.Indexes[2].rangeSel, "nobody asks for it")
+
+	// None is a sum as well.
+	params.Indexes = []CBOIndex{{Info: info, Sketch: NewIndexSketch(DefaultSketchSize, 1), Bounds: set, BoundFields: 1, PointLookup: true}}
+	measureRanges(params)
+	params.Indexes[0].Sketch = sk
+	assert.Zero(t, estimateIndexDocsWithFieldSel(&params.Indexes[0], 1000, nil), "the sum of the start")
+	assert.Equal(t, 0.0001, selectivityForIndex(&params.Indexes[0], 1000))
+}
+
+// The rate of a filter with its conditions on one field left out: what the
+// scan inside the primary-key bounds meets. An index that holds the field
+// does not rate them; where nothing else is rated the default stands.
+func TestSelectivityExcept(t *testing.T) {
+	const total = 10000
+	sk := NewIndexSketch(DefaultSketchSize, 1)
+	for i := range total {
+		v := 0
+		if i%50 == 0 {
+			v = 1
+		}
+		sk.Increment(0, anyenc.AppendAnyValue(nil, v))
+	}
+	x := &IndexInfo{Name: "x", FieldNames: []string{"x"}}
+	idK := &IndexInfo{Name: "id,k", FieldNames: []string{"id", "k"}}
+	build := func(filter query.Filter) ([]CBOIndex, *BoundsResult) {
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{x, idK}, filter)
+		xb, _, _ := br.Lookup("x")
+		ib, _, _ := br.Lookup("id")
+		return []CBOIndex{
+			{Info: x, Sketch: sk, Bounds: xb, BoundFields: min(len(xb), 1), PointLookup: len(xb) > 0},
+			{Info: idK, Bounds: ib, BoundFields: min(len(ib), 1)},
+		}, br
+	}
+	for name, tc := range map[string]struct {
+		filter string
+		all    float64 // with the key's conditions
+		rest   float64 // without them
+	}{
+		"the key alone":          {`{"id":{"$gte":"d5"}}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		"the key and a point":    {`{"id":{"$gte":"d5"},"x":1}`, DefaultRangeSelectivity * 0.02, 0.02},
+		"a point alone":          {`{"x":1}`, 0.02, 0.02},
+		"an unindexed field":     {`{"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+		"the key and that field": {`{"id":{"$gte":"d5"},"y":1}`, DefaultRangeSelectivity, DefaultRangeSelectivity},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		idxs, br := build(filter)
+		assert.InDelta(t, tc.all, calculateSelectivity(filter, idxs, total, br), tc.all/10, name)
+		rest, _, _ := selectivityExcept(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, "id")
+		assert.InDelta(t, tc.rest, rest, tc.rest/10, name)
+	}
+
+	// Beside rated bounds the two rates differ by the share those admit, and
+	// a filter on the key alone passes every document they do.
+	for _, tc := range []struct {
+		filter          string
+		idDocs          float64
+		inside, overall float64
+	}{
+		{`{"id":{"$gte":"d5"}}`, 100, 1, 0.01},
+		{`{"id":{"$gte":"d5"},"x":1}`, 100, 0.02, 0.0002},
+		{`{"id":{"$gte":"d5"},"y":1}`, 100, DefaultRangeSelectivity, DefaultRangeSelectivity / 100},
+		{`{"id":{"$in":["a","b"]}}`, 2 * total, 1, 1}, // more ids than documents
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		idxs, br := build(filter)
+		rates := rateFilter(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, tc.idDocs, true)
+		assert.InDelta(t, tc.inside, rates.inside, tc.inside/10, tc.filter)
+		assert.InDelta(t, tc.overall, rates.overall, tc.overall/10, tc.filter)
+	}
+	for filter, want := range map[string]bool{
+		`{"id":{"$gte":"a","$lt":"b"}}`:                           true,
+		`{"$and":[{"id":{"$gte":"a"}},{"id":{"$in":["b","c"]}}]}`: true,
+		`{"$or":[{"id":"a"},{"id":{"$gt":"b"}}]}`:                 true,
+		`{"id":"a","x":1}`:                                        false,
+		`{"$or":[{"id":"a"},{"x":1}]}`:                            false,
+		`{"id":{"$gt":"a","$regex":"b$"}}`:                        false,
+		`{"$or":[{"id":"a"},{"$or":[{"id":"b"},{"id":"c"}]}]}`:    false, // not looked into
+		// a branch's bounds are those of its first condition
+		`{"$or":[{"id":{"$gte":"a","$lt":"b"}},{"id":"c"}]}`:                   false,
+		`{"$or":[{"$and":[{"id":{"$gte":"a"}},{"id":{"$lt":"b"}}]},{"id":1}]}`: false,
+	} {
+		cond := query.MustParseCondition(filter)
+		inexact, other := keyResidue(cond, "id")
+		assert.Equal(t, want, !inexact && !other, filter)
+	}
+	// What yields no bounds, or those of another field, is not held by the
+	// key's: lists as long as the query package walks no further, a filter it
+	// does not define, a key inside the key. Keys built in Go are keys as well.
+	const long = 10000
+	in := query.In{Values: map[string]struct{}{}}
+	or := query.Or{}
+	for i := range long + 1 {
+		value := anyenc.AppendAnyValue(nil, i)
+		or = append(or, query.Key{Path: []string{"id"}, Filter: query.NewCompValue(query.CompOpEq, anyenc.MustParseJson(fmt.Sprint(i)))})
+		if i < long {
+			in.Values[string(value)] = struct{}{}
+		}
+	}
+	short := or[:1000]
+	assert.LessOrEqual(t, testing.AllocsPerRun(10, func() { keyResidue(short, "id") }), 2.0, "none for a branch")
+	eq := query.NewCompValue(query.CompOpEq, anyenc.MustParseJson(`1`))
+	key := func(path string, f query.Filter) query.Key { return query.Key{Path: []string{path}, Filter: f} }
+	onX := key("x", eq)
+	betweenX := key("x", query.And{eq, eq})
+	ranged := key("id", query.NewCompValue(query.CompOpGte, anyenc.MustParseJson(`1`)))
+	between := key("id", query.And{ranged.Filter, query.NewCompValue(query.CompOpLt, anyenc.MustParseJson(`9`))})
+	for name, tc := range map[string]struct {
+		filter         query.Filter
+		inexact, other bool
+	}{
+		"a list":                 {query.And{ranged, key("id", query.In{Values: map[string]struct{}{"\x01": {}}})}, false, false},
+		"a list too long":        {query.And{ranged, key("id", in)}, true, false},
+		"too many branches":      {query.And{ranged, or}, true, false},
+		"a filter of a package":  {query.And{ranged, key("id", evenFilter{})}, true, false},
+		"a key inside the key":   {query.And{ranged, key("id", key("id", eq))}, true, false},
+		"a pointer to a key":     {query.And{ranged, &onX}, false, true},
+		"one on the key itself":  {query.And{&ranged}, false, false},
+		"two conditions":         {between, false, false},
+		"a pointer to them":      {&between, true, false}, // the bounds are those of the first
+		"to two of another key":  {query.And{ranged, &betweenX}, false, true},
+		"every document":         {query.And{ranged, query.All{}}, false, false},
+		"a pointer to all":       {query.And{ranged, &query.All{}}, false, false},
+		"no branch":              {query.And{ranged, query.Or{}}, false, true}, // passes no document
+		"as many as have bounds": {query.And{ranged, or[:long]}, false, false},
+	} {
+		inexact, other := keyResidue(tc.filter, "id")
+		assert.Equal(t, [2]bool{tc.inexact, tc.other}, [2]bool{inexact, other}, name)
+	}
+}
+
+// evenFilter is a filter the query package does not define.
+type evenFilter struct{ query.All }
+
+// A sparse index led by the left-out field holds the documents that carry its
+// other fields. Their share is a part of the rate, once, where no other index
+// has rated those fields.
+func TestSelectivityExcept_SparseIndexLedByKey(t *testing.T) {
+	const total = 10000
+	sk := NewIndexSketch(DefaultSketchSize, 2)
+	for i := range total / 100 {
+		key := anyenc.AppendAnyValue(nil, i)
+		sk.Increment(0, key)
+		sk.Increment(1, anyenc.AppendAnyValue(key, 1))
+	}
+	d := NewIndexSketch(DefaultSketchSize, 1)
+	for i := range total / 100 {
+		d.Increment(0, anyenc.AppendAnyValue(nil, i%2))
+	}
+	countDocs(sk, total)
+	countDocs(d, total)
+	idD := &IndexInfo{Name: "id,d", FieldNames: []string{"id", "d"}, FieldPaths: [][]string{{"id"}, {"d"}}, Sparse: true}
+	all := NewIndexSketch(DefaultSketchSize, 2)
+	for i := range total {
+		all.Increment(0, anyenc.AppendAnyValue(nil, i))
+		all.Increment(1, anyenc.AppendAnyValue(nil, i))
+	}
+	onD := &IndexInfo{Name: "d", FieldNames: []string{"d"}, FieldPaths: [][]string{{"d"}}, Sparse: true}
+	idE := &IndexInfo{Name: "id,e", FieldNames: []string{"id", "e"}, FieldPaths: [][]string{{"id"}, {"e"}}, Sparse: true}
+	idDE := &IndexInfo{Name: "id,d,e", FieldNames: []string{"id", "d", "e"}, FieldPaths: [][]string{{"id"}, {"d"}, {"e"}}, Sparse: true}
+	onID := &IndexInfo{Name: "id", FieldNames: []string{"id"}, FieldPaths: [][]string{{"id"}}, Sparse: true}
+	twice := &IndexInfo{Name: "id,-id", FieldNames: []string{"id", "id"}, FieldPaths: [][]string{{"id"}, {"id"}}, Reverse: []bool{false, true}, Sparse: true}
+	xD := &IndexInfo{Name: "x,d", FieldNames: []string{"x", "d"}, FieldPaths: [][]string{{"x"}, {"d"}}}
+	for _, tc := range []struct {
+		filter string
+		infos  []*IndexInfo
+		want   float64
+	}{
+		{`{"id":{"$gte":1},"d":{"$exists":true}}`, []*IndexInfo{idD}, 0.01},
+		{`{"id":{"$gte":1},"d":1}`, []*IndexInfo{idD}, 0.01 * DefaultRangeSelectivity},
+		{`{"id":{"$gte":1},"d":1}`, []*IndexInfo{onD, idD}, 0.005},
+		{`{"id":{"$gte":1},"d":1,"e":1}`, []*IndexInfo{idDE}, 0.01 * DefaultRangeSelectivity * DefaultRangeSelectivity},
+		// d is rated, and the share of the index is that of d again
+		{`{"id":{"$gte":1},"d":1,"e":1}`, []*IndexInfo{onD, idDE}, 0.005 * DefaultRangeSelectivity},
+		{`{"id":{"$gte":1},"d":1,"e":1}`, []*IndexInfo{idD, idDE}, 0.01 * DefaultRangeSelectivity * DefaultRangeSelectivity},
+		{`{"id":{"$gte":1},"d":{"$exists":true}}`, []*IndexInfo{idD, onD}, 0.01},
+		{`{"id":{"$gte":1},"d":{"$exists":false}}`, []*IndexInfo{idD}, DefaultRangeSelectivity},
+		{`{"id":{"$gte":1},"d":{"$ne":5}}`, []*IndexInfo{idD}, DefaultRangeSelectivity}, // true of a document without d
+		{`{"id":{"$gte":1},"d":{"$exists":true},"e":{"$exists":true}}`, []*IndexInfo{idD, idE}, 0.0001},
+		{`{"id":{"$gte":1},"d":1}`, []*IndexInfo{xD, idD}, 0.01 * DefaultRangeSelectivity},
+		{`{"id":{"$gte":1},"y":1}`, []*IndexInfo{onID}, DefaultRangeSelectivity}, // it says nothing of y
+		{`{"id":{"$exists":true},"y":1}`, []*IndexInfo{onID}, DefaultRangeSelectivity},
+		{`{"id":{"$gte":1},"y":1}`, []*IndexInfo{twice}, DefaultRangeSelectivity},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		for range 2 {
+			br := &BoundsResult{}
+			br.Build(tc.infos, filter)
+			var idxs []CBOIndex
+			for _, info := range tc.infos {
+				idx := CBOIndex{Info: info, Sketch: sk}
+				switch info {
+				case onD:
+					idx.Sketch = d
+				case onID, xD, twice:
+					idx.Sketch = all
+				}
+				idx.Bounds, idx.BoundFields = ComputeIndexBounds(info, br)
+				idx.PointLookup = AllBoundsFixed(idx.Bounds)
+				idxs = append(idxs, idx)
+			}
+			done := make(chan float64, 1)
+			go func() {
+				rate, _, _ := selectivityExcept(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, "id")
+				done <- rate
+			}()
+			select {
+			case rate := <-done:
+				assert.InDelta(t, tc.want, rate, tc.want/50, "%s, first of %d: %s", tc.filter, len(idxs), tc.infos[0].Name)
+			case <-time.After(10 * time.Second):
+				require.Fail(t, "the walk does not end", tc.filter)
+			}
+			slices.Reverse(tc.infos) // no other rate in another order
+		}
+	}
+}
+
+// A field is rated by the index it leads, wherever that comes: one that holds
+// it behind another has no count of its values alone.
+// The documents that carry the fields of sparse indexes count once where one of
+// these holds a field that another rates, whatever the order of the indexes.
+// And a rate that is another index's has no such share in it.
+func TestSelectivityExcept_SparseIndexesShareDocuments(t *testing.T) {
+	const total = 10000
+	type index struct {
+		fields  string
+		sparse  bool
+		entries int // that the sketch has seen
+		docs    int // of those, with the value the filter asks for
+	}
+	for name, tc := range map[string]struct {
+		filter  string
+		indexes []index
+		want    float64
+	}{
+		"each other's field": {`{"a":1,"b":1}`, []index{{"a,b", true, 500, 500}, {"b,a", true, 500, 100}}, 0.01},
+		"in a row":           {`{"a":1,"b":1,"c":1}`, []index{{"a,b", true, 500, 500}, {"b,c", true, 500, 500}, {"c,d", true, 500, 500}}, 0.05 * 0.05},
+		"two rate a field":   {`{"a":1,"b":1}`, []index{{"a,b", true, 500, 500}, {"a,c", true, 500, 500}, {"b,x", true, 500, 500}}, 0.05},
+		"other fields":       {`{"a":1,"b":1}`, []index{{"a,x", true, 500, 500}, {"b,y", true, 500, 500}}, 0.05 * 0.05},
+		"rated by others":    {`{"a":1,"b":1}`, []index{{"a,b", true, 500, 500}, {"b,a", true, 500, 500}, {"a", false, total, 2000}, {"b", false, total, 3000}}, 0.2 * 0.3},
+		"a few writes":       {`{"a":1,"b":1}`, []index{{"a,b", false, 200, 200}, {"b,a", false, 200, 200}}, 0.02 * 0.02},
+		"all of them":        {`{"b":1,"z":1}`, []index{{"b", true, 500, 500}, {"z,b", true, 500, 500}}, 0.05},
+		"more of them":       {`{"b":1,"z":1}`, []index{{"b,c", true, 500, 500}, {"z,b", true, 1000, 1000}}, 0.05 * 0.1},
+		"by presence":        {`{"a":{"$exists":true},"b":1}`, []index{{"a,b", true, 500, 500}, {"z", false, total, 0}}, 0.05 * DefaultRangeSelectivity},
+		"and before it":      {`{"b":1,"a":1}`, []index{{"b", true, 500, 500}, {"a,b", true, 500, 500}}, 0.05},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		var infos []*IndexInfo
+		for _, ix := range tc.indexes {
+			info := &IndexInfo{Name: ix.fields, Sparse: ix.sparse, FieldNames: strings.Split(ix.fields, ",")}
+			for _, field := range info.FieldNames {
+				info.FieldPaths = append(info.FieldPaths, []string{field})
+			}
+			infos = append(infos, info)
+		}
+		br := &BoundsResult{}
+		br.Build(infos, filter)
+		var idxs []CBOIndex
+		for i, ix := range tc.indexes {
+			sk := NewIndexSketch(DefaultSketchSize, len(infos[i].FieldNames))
+			for n := range ix.entries {
+				key := anyenc.AppendAnyValue(nil, 1)
+				if n >= ix.docs {
+					key = []byte("other")
+				}
+				for level := range infos[i].FieldNames {
+					sk.Increment(level, key)
+				}
+			}
+			if ix.sparse {
+				countDocs(sk, total)
+			}
+			idx := CBOIndex{Info: infos[i], Sketch: sk}
+			idx.Bounds, idx.BoundFields = ComputeIndexBounds(infos[i], br)
+			idx.PointLookup = AllBoundsFixed(idx.Bounds)
+			idxs = append(idxs, idx)
+		}
+		var inEachOrder func(n int)
+		inEachOrder = func(n int) {
+			if n == len(idxs) {
+				rate, _, _ := selectivityExcept(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, "")
+				assert.InDelta(t, tc.want, rate, tc.want/100, "%s, %s first, then %s", name, idxs[0].Info.Name, idxs[1].Info.Name)
+				return
+			}
+			for i := n; i < len(idxs); i++ {
+				idxs[n], idxs[i] = idxs[i], idxs[n]
+				inEachOrder(n + 1)
+				idxs[n], idxs[i] = idxs[i], idxs[n]
+			}
+		}
+		inEachOrder(0)
+	}
+}
+
+func TestSelectivityExcept_LeadingFieldFirst(t *testing.T) {
+	const total = 10000
+	pair, single := NewIndexSketch(DefaultSketchSize, 2), NewIndexSketch(DefaultSketchSize, 1)
+	for i := range total {
+		b := 0
+		if i%100 == 0 {
+			b = 1
+		}
+		key := anyenc.AppendAnyValue(nil, i%2)
+		pair.Increment(0, key)
+		pair.Increment(1, anyenc.AppendAnyValue(key, b))
+		single.Increment(0, anyenc.AppendAnyValue(nil, b))
+	}
+	few := NewIndexSketch(DefaultSketchSize, 1) // the writes since the index was opened without its sketch
+	few.Increment(0, anyenc.AppendAnyValue(nil, 0))
+	ab := &IndexInfo{Name: "a,b", FieldNames: []string{"a", "b"}, FieldPaths: [][]string{{"a"}, {"b"}}}
+	b := &IndexInfo{Name: "b", FieldNames: []string{"b"}, FieldPaths: [][]string{{"b"}}}
+	filter := query.MustParseCondition(`{"a":0,"b":1}`)
+	br := &BoundsResult{}
+	br.Build([]*IndexInfo{ab, b}, filter)
+	for _, tc := range []struct {
+		sketch      *IndexSketch
+		rate, least float64
+	}{
+		{single, 0.5 * 0.01, 0.01},
+		{few, 0.5 * DefaultRangeSelectivity, 0.5},
+	} {
+		idxs := []CBOIndex{{Info: ab, Sketch: pair}, {Info: b, Sketch: tc.sketch}}
+		for i := range idxs {
+			idxs[i].Bounds, idxs[i].BoundFields = ComputeIndexBounds(idxs[i].Info, br)
+			idxs[i].PointLookup = true
+		}
+		for range 2 {
+			rate, least, rated := selectivityExcept(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, "")
+			assert.InDelta(t, tc.rate, rate, tc.rate/20, "first: %s", idxs[0].Info.Name)
+			assert.InDelta(t, tc.least, least, tc.least/20, "first: %s", idxs[0].Info.Name)
+			assert.True(t, rated)
+			slices.Reverse(idxs)
+		}
+	}
+
+	// A unique field has its document a value, whatever a bucket holds.
+	distinct := NewIndexSketch(DefaultSketchSize, 2)
+	for i := range total {
+		distinct.Increment(0, anyenc.AppendAnyValue(nil, i))
+	}
+	ac := &IndexInfo{Name: "a,c", FieldNames: []string{"a", "c"}, FieldPaths: [][]string{{"a"}, {"c"}}}
+	a := &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}, Unique: true}
+	filter = query.MustParseCondition(`{"a":7}`)
+	for _, idxs := range [][]CBOIndex{
+		{{Info: ac, Sketch: distinct}, {Info: a, Sketch: distinct}},
+		{{Info: a, Sketch: distinct}, {Info: ac, Sketch: distinct}},
+	} {
+		assert.Equal(t, 1.0/total, calculateSelectivity(filter, idxs, total, nil), "first: %s", idxs[0].Info.Name)
+	}
+
+	// Two ends that meet are a point where the index is known to hold no
+	// arrays. The bounds it seeks by are rated, and not each end.
+	filter = query.MustParseCondition(`{"b":{"$gte":1,"$lte":1}}`)
+	br = &BoundsResult{}
+	br.Build([]*IndexInfo{b}, filter)
+	idx := CBOIndex{Info: b, Sketch: single, ScalarProven: true, PointLookup: true}
+	idx.Bounds, idx.BoundFields = ComputeIndexBoundsTight(b, br)
+	require.True(t, AllBoundsFixed(idx.Bounds))
+	assert.InDelta(t, 0.01, calculateSelectivity(filter, []CBOIndex{idx}, total, br), 0.001)
+}
+
+// Of the indexes that lead with a field the lowest count rates it, one that can
+// miss documents only where no other does, and then the highest. The order of
+// the indexes is no matter.
+func TestLeadingRate(t *testing.T) {
+	const total = 10000
+	type index struct {
+		fields   string // "-" before one that descends
+		sparse   bool
+		unique   bool
+		docs     int     // that hold the values the filter asks for
+		seen     int     // the documents the sketch has seen, 0 for all
+		arrays   bool    // in the last field
+		fraction float64 // of a range
+		left     string  // what another condition leaves of the bounds
+		proven   bool    // it holds no arrays
+	}
+	for name, tc := range map[string]struct {
+		filter      string
+		indexes     []index
+		rate, least float64
+	}{
+		"the lowest":                        {`{"b":0}`, []index{{fields: "b", docs: 3000}, {fields: "-b,c", docs: 1000}, {fields: "a,b", docs: 1}}, 0.1, 0.1},
+		"each direction once":               {`{"b":0,"c":1}`, []index{{fields: "-b,c", docs: 3000}, {fields: "b,c", docs: 1000}}, 0.1, 0.1},
+		"a sparse one lacks documents":      {`{"b":0,"z":1}`, []index{{fields: "b,z", sparse: true, docs: 100}, {fields: "b", docs: 2000}}, 0.2, 0.01},
+		"before the whole count":            {`{"b":0,"z":1}`, []index{{fields: "b,z", sparse: true, docs: 100}, {fields: "b,c", docs: 2000}, {fields: "b,z,c", docs: 2000}}, 0.2, 0.01},
+		"sparse ones alone":                 {`{"b":0,"y":1,"z":1}`, []index{{fields: "b,z", sparse: true, docs: 100}, {fields: "b,y", sparse: true, docs: 300}, {fields: "b,y,z", sparse: true, docs: 50}}, 0.03, 0.005},
+		"one that lacks some of the rows":   {`{"b":0}`, []index{{fields: "b,z", sparse: true, docs: 100}}, 0.01, 1},
+		"it stands behind the others":       {`{"b":0}`, []index{{fields: "b,z", sparse: true, docs: 100}, {fields: "b,c", docs: 2000}}, 0.2, 0.2},
+		"a few writes":                      {`{"b":0}`, []index{{fields: "b", docs: 100, seen: 200}, {fields: "b,c", docs: 2000}}, 0.2, 0.2},
+		"a few writes and another field":    {`{"b":0,"c":1}`, []index{{fields: "b", docs: 100, seen: 200}, {fields: "b,c", docs: 2000}}, 0.2, 0.2},
+		"a few writes on two fields":        {`{"b":0,"c":1,"d":1}`, []index{{fields: "b,c", docs: 100, seen: 200}, {fields: "b,d", docs: 2000}}, 0.2, 0.2},
+		"a few writes alone":                {`{"b":0}`, []index{{fields: "b", docs: 100, seen: 200}, {fields: "b,c", docs: 50, seen: 200}}, 0.01, 1},
+		"a few writes, none of the value":   {`{"b":0}`, []index{{fields: "b", seen: 200}}, 0, 1},
+		"none of the value":                 {`{"b":0}`, []index{{fields: "b"}}, 0.0001, 0.0001},
+		"a list cut short":                  {`{"b":{"$in":[0,5]}}`, []index{{fields: "b", docs: 2000, left: `{"b":5}`}}, 0.0001, 0.0001},
+		"and another field":                 {`{"b":{"$in":[0,5]},"c":1}`, []index{{fields: "b,c", docs: 2000, left: `{"b":5}`}}, 0.0001, 0.0001},
+		"sparse, cut short":                 {`{"b":{"$in":[0,5]},"c":1}`, []index{{fields: "b,c", sparse: true, docs: 2000, left: `{"b":5}`}}, 0.2, 0.2},
+		"sparse and proven, cut short":      {`{"b":{"$in":[0,5]},"c":1}`, []index{{fields: "b,c", sparse: true, docs: 2000, left: `{"b":5}`, proven: true}}, 0.0001, 0.0001},
+		"a list and a range":                {`{"b":{"$in":[0,5]}}`, []index{{fields: "b", docs: 2000, left: `{"b":{"$gt":3}}`}}, 0.2, 0.2},
+		"of a unique field":                 {`{"b":{"$in":[0,5,6]}}`, []index{{fields: "b", unique: true, docs: 2000, left: `{"b":5}`}}, 0.0001, 0.0001},
+		"of a unique field, a range":        {`{"b":{"$in":[0,5,6]}}`, []index{{fields: "b", unique: true, docs: 2000, left: `{"b":{"$gt":3}}`}}, 0.0003, 0.0003},
+		"of a unique field, sought by less": {`{"b":{"$in":[0,5,6],"$lte":0}}`, []index{{fields: "b", unique: true, docs: 2000, proven: true}}, 0.0001, 0.0001},
+		"of a unique field, a range first":  {`{"b":{"$lte":0,"$in":[0,5,6]}}`, []index{{fields: "b", unique: true, docs: 2000, proven: true}}, 0.0001, 0.0001},
+		"arrays, with as many entries":      {`{"b":0,"c":1}`, []index{{fields: "b,c", docs: 2000, seen: total + 1}, {fields: "b,d", docs: 3000, seen: total + 1}}, 0.2, 0.2},
+		"of a unique field, a range in one": {`{"b":{"$gte":0,"$lte":0}}`, []index{{fields: "b", unique: true, docs: 2000, left: `{"b":0}`}}, 0.0001, 0.0001},
+		"a range that meets in one value":   {`{"b":{"$gte":0,"$lte":0},"c":1}`, []index{{fields: "b,c", docs: 2000, left: `{"b":0}`}}, 0.2, 0.2},
+		"null, sparse without the missing":  {`{"b":null,"z":1}`, []index{{fields: "b,x", sparse: true, docs: 0}}, 0, 1},
+		"more entries than another":         {`{"b":0,"c":1}`, []index{{fields: "b,c", docs: 3000, seen: total + 1}, {fields: "b,d", docs: 2000}}, 0.2, 0.2},
+		"a range":                           {`{"b":{"$gt":0}}`, []index{{fields: "b", fraction: 0.3}, {fields: "b,c", fraction: 0.2}}, 0.2, 0.2},
+		"a range beside arrays":             {`{"b":{"$gt":0}}`, []index{{fields: "b,c", arrays: true, fraction: 0.1}, {fields: "b", fraction: 0.3}}, 0.3, 0.3},
+		"a range beside arrays alone":       {`{"b":{"$gt":0}}`, []index{{fields: "b,c", arrays: true, fraction: 0.1}}, 0.1, 1},
+		"one value and a range behind it":   {`{"b":{"$gte":0,"$lte":0},"c":{"$gt":1}}`, []index{{fields: "b,c", fraction: 0.01, proven: true}}, 0, 1},
+		"a range nothing measured":          {`{"b":{"$gt":0}}`, []index{{fields: "b"}}, 0, 1},
+		"an index led by another field":     {`{"b":0}`, []index{{fields: "a,b", docs: 100}}, 0, 1},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		var infos []*IndexInfo
+		for _, ix := range tc.indexes {
+			info := &IndexInfo{Name: ix.fields, Sparse: ix.sparse, Unique: ix.unique}
+			for _, field := range strings.Split(ix.fields, ",") {
+				field, down := strings.CutPrefix(field, "-")
+				info.FieldNames = append(info.FieldNames, field)
+				info.FieldPaths = append(info.FieldPaths, []string{field})
+				info.Reverse = append(info.Reverse, down)
+			}
+			infos = append(infos, info)
+		}
+		br := &BoundsResult{}
+		br.Build(infos, filter)
+		var idxs []CBOIndex
+		for i, ix := range tc.indexes {
+			info := infos[i]
+			sk := NewIndexSketch(DefaultSketchSize, len(info.FieldNames))
+			value := anyenc.AppendAnyValue(nil, 0)
+			if info.Reverse[0] {
+				for i := range value {
+					value[i] = ^value[i]
+				}
+			}
+			seen := cmp.Or(ix.seen, total)
+			for i := range seen {
+				key := value
+				if i >= ix.docs { // the others are in one bucket, and the value in another
+					key = []byte("other")
+				}
+				for level := range info.FieldNames {
+					sk.Increment(level, key)
+					if ix.arrays && level == len(info.FieldNames)-1 {
+						sk.Increment(level, key)
+					}
+				}
+			}
+			require.EqualValues(t, ix.docs, sk.Estimate(0, value), name)
+			idx := CBOIndex{Info: info, Sketch: sk, ScalarProven: ix.proven}
+			if ix.left != "" {
+				idx.EstBounds = mustParseBounds("b", ix.left)
+			}
+			idx.Bounds, idx.BoundFields = ComputeIndexBounds(info, br)
+			if ix.proven {
+				idx.Bounds, idx.BoundFields = ComputeIndexBoundsTight(info, br)
+			}
+			if idx.PointLookup = AllBoundsFixed(idx.Bounds); !idx.PointLookup {
+				idx.rangeSel, idx.rangeSelTight = ix.fraction, ix.fraction
+			}
+			idxs = append(idxs, idx)
+		}
+		for range 2 {
+			rate, least, _ := leadingRate(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, "b", total)
+			assert.InDelta(t, tc.rate, rate, 1e-9, name)
+			assert.InDelta(t, tc.least, least, 1e-9, name)
+			slices.Reverse(idxs)
+		}
+	}
+}
+
+// Which bounds rate the filter, and that they rate it no higher than what else
+// is known of it.
+func TestRateFilter_JointRateIsKnownAndCapped(t *testing.T) {
+	const total = 10000
+	ab := func(n, a, b int) *IndexSketch { // n entries, a values of a and b of b
+		sk := NewIndexSketch(DefaultSketchSize, 2)
+		for i := range n {
+			key := anyenc.AppendAnyValue(nil, i%a)
+			sk.Increment(0, key)
+			sk.Increment(1, anyenc.AppendAnyValue(key, i%b))
+		}
+		return sk
+	}
+	seen := ab(total/100, 10, 10) // of all the documents
+	seen.docCount.Store(total)
+	whole := ab(total, 100, 100)
+	whole.docCount.Store(total)
+	single := NewIndexSketch(DefaultSketchSize, 1)
+	for i := range total {
+		single.Increment(0, anyenc.AppendAnyValue(nil, i%100))
+	}
+	infoAB := &IndexInfo{Name: "a,b", FieldNames: []string{"a", "b"}, FieldPaths: [][]string{{"a"}, {"b"}}}
+	infoA := &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}}
+	infoID := &IndexInfo{Name: "id,b", FieldNames: []string{"id", "b"}, FieldPaths: [][]string{{"id"}, {"b"}}}
+	infoSparse := &IndexInfo{Name: "a,b", FieldNames: infoAB.FieldNames, FieldPaths: infoAB.FieldPaths, Sparse: true}
+	infoUnique := &IndexInfo{Name: "a,b", FieldNames: infoAB.FieldNames, FieldPaths: infoAB.FieldPaths, Unique: true}
+	list := func(n int) string {
+		var s []string
+		for i := range n {
+			s = append(s, fmt.Sprint(i))
+		}
+		return strings.Join(s, ",")
+	}
+	few := NewIndexSketch(DefaultSketchSize, 1) // the writes since the index was opened without its sketch
+	for i := range 50 {
+		few.Increment(0, anyenc.AppendAnyValue(nil, i%2))
+	}
+	infoB := &IndexInfo{Name: "b", FieldNames: []string{"b"}, FieldPaths: [][]string{{"b"}}}
+	const byDefault = 0.01 * DefaultRangeSelectivity // a by its index, b by the default
+	for name, tc := range map[string]struct {
+		filter string
+		info   *IndexInfo
+		sketch *IndexSketch
+		proven bool
+		ids    float64
+		other  CBOIndex // an index of one field; that of a otherwise
+		rng    float64  // the measured fraction of a range
+		want   float64
+	}{
+		"one field, a few writes":      {filter: `{"a":1,"b":1}`, info: infoAB, sketch: ab(total, 100, 100), other: CBOIndex{Info: infoA, Sketch: few}, want: 0.01},
+		"one range":                    {filter: `{"a":1,"b":{"$gt":1}}`, info: infoAB, sketch: ab(total, 5, 100), other: CBOIndex{Info: infoB}, rng: 0.1, want: 0.1},
+		"one range, a few writes":      {filter: `{"a":1,"b":{"$gt":1}}`, info: infoAB, sketch: ab(total, 5, 100), other: CBOIndex{Info: infoB, Sketch: few}, rng: 0.1, want: 0.1},
+		"rated":                        {filter: `{"a":1,"b":1}`, info: infoAB, sketch: ab(total, 100, 1000), want: 0.001},
+		"no statistics":                {filter: `{"a":1,"b":1}`, info: infoAB, want: byDefault},
+		"an empty sketch":              {filter: `{"a":1,"b":1}`, info: infoAB, sketch: ab(0, 1, 1), want: byDefault},
+		"a sketch of a few writes":     {filter: `{"a":1,"b":1}`, info: infoAB, sketch: ab(50, 1, 1), want: byDefault},
+		"a range nothing measured":     {filter: `{"a":1,"b":{"$gt":1}}`, info: infoAB, sketch: ab(total, 100, 1000), want: byDefault},
+		"no more than one field":       {filter: `{"a":1,"b":1}`, info: infoAB, sketch: ab(total, 66, 66), want: 0.01},
+		"a heavy pair in the bucket":   {filter: `{"a":1,"b":1}`, info: infoAB, sketch: ab(total, 5, 5), want: byDefault},
+		"one in a unique pair's":       {filter: `{"a":1,"b":1}`, info: infoUnique, sketch: ab(total, 5, 5), want: 1.0 / total},
+		"one of a unique pair, alone":  {filter: `{"a":1,"b":1}`, info: infoUnique, want: 1.0 / total},
+		"one in a list's buckets":      {filter: `{"a":1,"b":{"$in":[1,2,3]}}`, info: infoAB, sketch: ab(total, 5, 5), want: byDefault},
+		"no more than its points":      {filter: `{"a":1,"b":{"$in":[1,2,3]}}`, info: infoUnique, sketch: ab(total, 5, 5), want: 3.0 / total},
+		"no more than the ids":         {filter: `{"id":{"$in":[1,2]},"b":{"$in":[` + list(4000) + `]}}`, info: infoID, sketch: ab(total, total, total), ids: 2, want: 0.0002},
+		"a list over arrays":           {filter: `{"a":{"$in":[1,2]},"b":1}`, info: infoAB, sketch: ab(2*total, 100, 100), want: 0.02 * DefaultRangeSelectivity},
+		"a list, one entry a document": {filter: `{"a":{"$in":[1,2]},"b":1}`, info: infoAB, sketch: ab(total, 100, 100), want: 0.009},
+		"few documents, sparse":        {filter: `{"a":1,"b":1}`, info: infoSparse, sketch: seen, want: 0.001},
+		"a few writes, sparse":         {filter: `{"a":1,"b":1}`, info: infoSparse, sketch: ab(total/100, 10, 10), want: byDefault},
+		"a list, sparse":               {filter: `{"a":{"$in":[1,2]},"b":1}`, info: infoSparse, sketch: ab(total, 100, 100), want: 0.02 * DefaultRangeSelectivity},
+		"a list, sparse and proven":    {filter: `{"a":{"$in":[1,2]},"b":1}`, info: infoSparse, sketch: whole, proven: true, want: 0.009},
+		"values that exclude another":  {filter: `{"a":1,"$and":[{"b":1},{"b":2}]}`, info: infoAB, sketch: ab(total, 100, 100), proven: true, want: byDefault},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		if tc.other.Info == nil {
+			tc.other = CBOIndex{Info: infoA, Sketch: single}
+		}
+		infos := []*IndexInfo{tc.other.Info, tc.info}
+		br := &BoundsResult{}
+		br.Build(infos, filter)
+		idxs := []CBOIndex{tc.other, {Info: tc.info, Sketch: tc.sketch, ScalarProven: tc.proven}}
+		for i := range idxs {
+			idx := &idxs[i]
+			idx.Bounds, idx.BoundFields = ComputeIndexBounds(idx.Info, br)
+			if idx.PointLookup = AllBoundsFixed(idx.Bounds); !idx.PointLookup {
+				idx.rangeSel, idx.rangeSelTight = tc.rng, tc.rng
+			}
+		}
+		idDocs := float64(total)
+		if tc.ids > 0 {
+			idDocs = tc.ids
+		}
+		rates := rateFilter(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, idDocs, tc.ids > 0)
+		assert.InDelta(t, tc.want, rates.overall, tc.want/10, name)
+		assert.LessOrEqual(t, rates.inside, 1.0, name)
+	}
+}
+
+// The entries of a long list are counted with those of the other values in its
+// buckets, a hundred times as many here. Such a count says less than the
+// conditions one by one, and a unique index holds an entry a point at most.
+func TestRateFilter_LongListOnPair(t *testing.T) {
+	const total, listed = 20000, 1000
+	pair, sparse := NewIndexSketch(DefaultSketchSize, 2), NewIndexSketch(DefaultSketchSize, 2)
+	single, one := NewIndexSketch(DefaultSketchSize, 1), NewIndexSketch(DefaultSketchSize, 2)
+	var ids []string
+	for i := range total {
+		a := anyenc.AppendAnyValue(nil, i%10)
+		single.Increment(0, a)
+		pair.Increment(0, a)
+		pair.Increment(1, anyenc.AppendAnyValue(a, i))
+		one.Increment(0, a)
+		one.Increment(1, anyenc.AppendAnyValue(a, 7))
+		sparse.IncrementDocCount()
+		if i%400 == 0 {
+			id := anyenc.AppendAnyValue(nil, i)
+			sparse.Increment(0, id)
+			sparse.Increment(1, anyenc.AppendAnyValue(id, 1))
+		}
+		if i < listed {
+			ids = append(ids, fmt.Sprint(i))
+		}
+	}
+	a := &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}}
+	for name, tc := range map[string]struct {
+		filter   string // LIST is the ids
+		info     *IndexInfo
+		sketch   *IndexSketch
+		low, top float64 // documents
+	}{
+		"ids":                         {`{"a":1,"id":{"$in":[LIST]}}`, &IndexInfo{FieldNames: []string{"a", "id"}}, pair, 80, 130},
+		"ids, unique":                 {`{"a":1,"id":{"$in":[LIST]}}`, &IndexInfo{FieldNames: []string{"a", "id"}, Unique: true}, pair, 80, 130},
+		"ids, unique, no statistics":  {`{"a":1,"id":{"$in":[LIST]}}`, &IndexInfo{FieldNames: []string{"a", "id"}, Unique: true}, nil, 95, 105},
+		"ids, unique, fifty entries":  {`{"id":{"$in":[LIST]},"d":1}`, &IndexInfo{FieldNames: []string{"id", "d"}, Unique: true, Sparse: true}, sparse, 0, 50},
+		"an entry a point, unique":    {`{"a":{"$in":[1,2,3,4,5]},"b":10001}`, &IndexInfo{FieldNames: []string{"a", "b"}, Unique: true}, pair, 0, 5},
+		"empty buckets for all pairs": {`{"a":1,"b":{"$in":[4,5,6]}}`, &IndexInfo{FieldNames: []string{"a", "b"}}, one, 0, 20},
+	} {
+		tc.info.Name = "pair"
+		for _, f := range tc.info.FieldNames {
+			tc.info.FieldPaths = append(tc.info.FieldPaths, []string{f})
+		}
+		filter := query.MustParseCondition(strings.Replace(tc.filter, "LIST", strings.Join(ids, ","), 1))
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{a, tc.info}, filter)
+		idxs := []CBOIndex{{Info: a, Sketch: single}, {Info: tc.info, Sketch: tc.sketch, ScalarProven: true}}
+		for i := range idxs {
+			idxs[i].Bounds, idxs[i].BoundFields = ComputeIndexBounds(idxs[i].Info, br)
+			idxs[i].PointLookup = AllBoundsFixed(idxs[i].Bounds)
+		}
+		rated, idDocs := strings.Contains(tc.filter, "LIST"), float64(total)
+		if rated {
+			idDocs = listed
+		}
+		docs := total * rateFilter(&PlanParams{Filter: filter, Indexes: idxs, FieldBounds: br}, total, idDocs, rated).overall
+		assert.GreaterOrEqual(t, docs, tc.low, name)
+		assert.LessOrEqual(t, docs, tc.top, name)
+	}
+}
+
+// The share of the entries inside an index's bounds that pass the filter: all
+// of them where bounds on several fields are the whole of it, and otherwise the
+// filter's rate, the share of the ids in it, over the bounds' own.
+func TestFilterRates_WithinBounds(t *testing.T) {
+	const total = 10000
+	sk := NewIndexSketch(DefaultSketchSize, 2) // a=1,b=1 in one of ten; a=1 in one of five
+	for i := range total {
+		key := anyenc.AppendAnyValue(nil, i%5)
+		sk.Increment(0, key)
+		sk.Increment(1, anyenc.AppendAnyValue(key, i%10))
+	}
+	ab := &IndexInfo{Name: "a,b", FieldNames: []string{"a", "b"}, FieldPaths: [][]string{{"a"}, {"b"}}}
+	for _, tc := range []struct {
+		filter      string
+		boundFields int
+		want        float64
+	}{
+		{`{"a":1,"b":6}`, 2, 1}, // the bounds are the filter
+		{`{"a":1,"b":{"$gt":3}}`, 2, 1},
+		// Else the rate is the filter's over the bounds' own: 0.2 times the default over 0.1.
+		{`{"a":1,"b":6,"y":1}`, 2, 0.5},
+		{`{"a":1,"b":6,"id":{"$gte":"d5"}}`, 2, 0.05},
+		{`{"a":1,"b":{"$gt":3,"$lt":9}}`, 2, 0.5},
+		{`{"a":1,"b":{"$in":[6,7],"$gt":6}}`, 2, 0.5},
+		{`{"a":1,"b":6,"$or":[{"b":6},{"b":7}]}`, 2, 0.5},
+		{`{"a":1,"b":{"$gt":3,"$not":{"$gt":5}}}`, 2, 0.5},
+		{`{"a":1}`, 1, 1},
+		{`{"a":1,"id":{"$gte":"d5"}}`, 1, 0.1},
+	} {
+		filter := query.MustParseCondition(tc.filter)
+		br := &BoundsResult{}
+		br.Build([]*IndexInfo{ab}, filter)
+		bounds, fields := ComputeIndexBounds(ab, br)
+		require.Equal(t, tc.boundFields, fields, tc.filter)
+		idx := CBOIndex{Info: ab, Sketch: sk, Bounds: bounds, BoundFields: fields, PointLookup: AllBoundsFixed(bounds)}
+		if !idx.PointLookup {
+			idx.rangeSel, idx.rangeSelTight = 0.1, 0.1
+		}
+		params := &PlanParams{Filter: filter, Indexes: []CBOIndex{idx}, FieldBounds: br}
+		rated, idDocs := strings.Contains(tc.filter, `"id"`), float64(total)
+		if rated {
+			idDocs = total / 10
+		}
+		rates := rateFilter(params, total, idDocs, rated)
+		assert.InDelta(t, tc.want, rates.withinBounds(selectivityForIndex(&idx, total)), 0.005, tc.filter)
+		if tc.want == 1 { // every plan expects the rows the bounds hold
+			assert.InDelta(t, selectivityForIndex(&idx, total), rates.overall, 1e-9, tc.filter)
+		}
+	}
+
+	// Arrays behind the bound fields: the scan reads several entries of a
+	// document for one row, and the bounds that are the filter pass for no
+	// more than the rate says.
+	deep := NewIndexSketch(DefaultSketchSize, 3)
+	for i := range total {
+		key := anyenc.AppendAnyValue(nil, i%5)
+		deep.Increment(0, key)
+		key = anyenc.AppendAnyValue(key, i%10)
+		deep.Increment(1, key)
+		for k := range 3 {
+			deep.Increment(2, anyenc.AppendAnyValue(key, i+k))
+		}
+	}
+	abc := &IndexInfo{Name: "a,b,c", FieldNames: []string{"a", "b", "c"}, FieldPaths: [][]string{{"a"}, {"b"}, {"c"}}}
+	filter := query.MustParseCondition(`{"a":1,"b":6}`)
+	br := &BoundsResult{}
+	br.Build([]*IndexInfo{abc}, filter)
+	bounds, fields := ComputeIndexBounds(abc, br)
+	idx := CBOIndex{Info: abc, Sketch: deep, Bounds: bounds, BoundFields: fields, PointLookup: true}
+	params := &PlanParams{Filter: filter, Indexes: []CBOIndex{idx}, FieldBounds: br}
+	rates := rateFilter(params, total, total, false)
+	assert.InDelta(t, 0.5, rates.withinBounds(selectivityForIndex(&idx, total)), 0.005)
+
+	// Two indexes rate the filter: it is one rate, whatever order they come in.
+	ranged := func(name string, sel float64) CBOIndex {
+		info := &IndexInfo{Name: name, FieldNames: []string{"a", "b"}, FieldPaths: [][]string{{"a"}, {"b"}}}
+		filter = query.MustParseCondition(`{"a":1,"b":{"$gt":3}}`)
+		br = &BoundsResult{}
+		br.Build([]*IndexInfo{info}, filter)
+		bounds, fields := ComputeIndexBounds(info, br)
+		return CBOIndex{Info: info, Bounds: bounds, BoundFields: fields, rangeSel: sel, rangeSelTight: sel}
+	}
+	x, y := ranged("x", 0.1), ranged("y", 0.12)
+	for _, indexes := range [][]CBOIndex{{x, y}, {y, x}} {
+		rates := rateFilter(&PlanParams{Filter: filter, Indexes: indexes, FieldBounds: br}, total, total, false)
+		assert.InDelta(t, 0.1, rates.overall, 1e-9)
+	}
+
+	// A sparse index that lacks documents of the filter does not rate it: a is
+	// rated by its own index, and b by the default.
+	some := NewIndexSketch(DefaultSketchSize, 3) // c in one document of a hundred
+	for i := range total / 100 {
+		key := anyenc.AppendAnyValue(nil, 1)
+		some.Increment(0, key)
+		key = anyenc.AppendAnyValue(key, 6)
+		some.Increment(1, key)
+		some.Increment(2, anyenc.AppendAnyValue(key, i))
+	}
+	some.docCount.Store(total) // has seen the documents, and holds the few
+	a := &IndexInfo{Name: "a", FieldNames: []string{"a"}, FieldPaths: [][]string{{"a"}}}
+	sparse := &IndexInfo{Name: "sparse", FieldNames: abc.FieldNames, FieldPaths: abc.FieldPaths, Sparse: true}
+	filter = query.MustParseCondition(`{"a":1,"b":6}`)
+	br = &BoundsResult{}
+	br.Build([]*IndexInfo{a, sparse}, filter)
+	indexes := []CBOIndex{{Info: a, Sketch: sk}, {Info: sparse, Sketch: some}}
+	for i := range indexes {
+		idx := &indexes[i]
+		idx.Bounds, idx.BoundFields = ComputeIndexBounds(idx.Info, br)
+		idx.PointLookup = true
+	}
+	rates = rateFilter(&PlanParams{Filter: filter, Indexes: indexes, FieldBounds: br}, total, total, false)
+	assert.InDelta(t, 0.05, rates.overall, 1e-9)
+
+	// A field's own rate caps what a scan of the ids meets as well, where the
+	// ids are the whole collection.
+	filter = query.MustParseCondition(`{"a":1,"c":{"$exists":true}}`)
+	few := &IndexInfo{Name: "a,c", FieldNames: []string{"a", "c"}, FieldPaths: [][]string{{"a"}, {"c"}}, Sparse: true}
+	br = &BoundsResult{}
+	br.Build([]*IndexInfo{a, few}, filter)
+	indexes = []CBOIndex{{Info: a, Sketch: sk}, {Info: few, Sketch: some}}
+	for i := range indexes {
+		idx := &indexes[i]
+		idx.Bounds, idx.BoundFields = ComputeIndexBounds(idx.Info, br)
+		idx.PointLookup = true
+	}
+	rates = rateFilter(&PlanParams{Filter: filter, Indexes: indexes, FieldBounds: br}, total, total, false)
+	assert.InDelta(t, 0.01, rates.overall, 1e-9)
+	assert.InDelta(t, 0.01, rates.inside, 1e-9)
+
+	// A rare combination keeps its rate: raised to one in 10,000 it promised
+	// a match within 10,000 entries of a collection that has none.
+	rates = filterRates{inside: 4e-6, overall: 4e-6}
+	assert.Equal(t, 4e-6, rates.withinBounds(selectivityForIndex(&CBOIndex{Info: &IndexInfo{Name: "m", FieldNames: []string{"m"}}}, 250000)))
+}
+
+// A sparse index of no fields holds no document: it is complete for no filter,
+// and the walk over the presence indexes passes it by.
+func TestSparseIndexComplete_IndexOfNoFields(t *testing.T) {
+	filter := query.MustParseCondition(`{"a":1,"b":{"$exists":true}}`)
+	none := CBOIndex{Info: &IndexInfo{Name: "none", Sparse: true}}
+	assert.False(t, sparseIndexComplete(&none, filter))
+	assert.False(t, PresenceScan(&none, filter))
+	assert.False(t, sparseIndexComplete(&none, nil))
+	done := make(chan float64, 1)
+	go func() { done <- calculateSelectivity(filter, []CBOIndex{none}, 100, nil) }()
+	select {
+	case rate := <-done:
+		assert.Equal(t, DefaultRangeSelectivity, rate)
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "the walk does not end")
+	}
+}
+
+// A range's end takes the entries of its value in or leaves them out, as the
+// operator says: an index continues the value with the docId, so the bare
+// value ranks before all of them.
+func TestRangeFraction_Ends(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "ends.db"), btree.Options{PageSize: 4096, CacheSize: 256, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	a := &IndexInfo{Name: "a", FieldNames: []string{"a"}, Reverse: []bool{false}}
+	desc := &IndexInfo{Name: "-a", FieldNames: []string{"a"}, Reverse: []bool{true}}
+	ns := map[*IndexInfo]*btree.Namespace{}
+	for _, info := range []*IndexInfo{a, desc} {
+		ns[info], err = wtx.CreateNamespace(info.Name)
+		require.NoError(t, err)
+	}
+	// 10 holds nine tenths of 5000 entries, 0..9 and 11..20 the rest.
+	arena := &anyenc.Arena{}
+	for i := range 5000 {
+		v := 10
+		if i%10 == 0 {
+			if v = i / 10 % 20; v >= 10 {
+				v++
+			}
+		}
+		id := arena.NewString(fmt.Sprintf("d%05d", i))
+		require.NoError(t, wtx.Put(ns[a], anyenc.Tuple(nil).Append(arena.NewNumberInt(v)).Append(id), IndexValueScalar))
+		require.NoError(t, wtx.Put(ns[desc], anyenc.Tuple(nil).AppendInverted(arena.NewNumberInt(v)).Append(id), IndexValueScalar))
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	for filter, want := range map[string]float64{
+		`{"a":{"$lt":10}}`:                                0.05,
+		`{"a":{"$lte":10}}`:                               0.95,
+		`{"a":{"$gt":10}}`:                                0.05,
+		`{"a":{"$gte":10}}`:                               0.95,
+		`{"a":{"$ne":10}}`:                                0.10,
+		`{"$or":[{"a":10},{"a":{"$gt":15}}]}`:             0.925,
+		`{"$or":[{"a":{"$lt":10}},{"a":{"$gt":10}}]}`:     0.10,
+		`{"$or":[{"a":{"$in":[3,10]}},{"a":{"$gt":19}}]}`: 0.91,
+	} {
+		for _, info := range []*IndexInfo{a, desc} {
+			cur := rtx.NewCursor(ns[info])
+			f := rangeFraction(cur, ComputeSingleFieldBounds(info, mustParseBounds("a", filter)), info.Reverse[0])
+			cur.Close()
+			assert.InDelta(t, want, f, 0.02, "%s on %s", filter, info.Name)
+		}
+	}
+}
+
+// A string that continues a bound's value behind a zero byte is another value,
+// and on a descending index its entries sort before the value's own: the ends
+// rank as the scan pads them there.
+func TestRangeFraction_DescendingContinuations(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "ends.db"), btree.Options{PageSize: 4096, CacheSize: 256, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	infos := []*IndexInfo{
+		{Name: "s", FieldNames: []string{"s"}, Reverse: []bool{false}},
+		{Name: "-s", FieldNames: []string{"s"}, Reverse: []bool{true}},
+		{Name: "g,-s", FieldNames: []string{"g", "s"}, Reverse: []bool{false, true}},
+	}
+	ns := map[*IndexInfo]*btree.Namespace{}
+	for _, info := range infos {
+		ns[info], err = wtx.CreateNamespace(info.Name)
+		require.NoError(t, err)
+	}
+	arena := &anyenc.Arena{}
+	const n = 4000
+	for i := range n { // "x" in one of ten, a string that continues it in the others
+		s := arena.NewString("x")
+		if i%10 != 0 {
+			s = arena.NewString(fmt.Sprintf("x\x00%d", i))
+		}
+		id := arena.NewString(fmt.Sprintf("d%05d", i))
+		require.NoError(t, wtx.Put(ns[infos[0]], anyenc.Tuple(nil).Append(s).Append(id), IndexValueScalar))
+		require.NoError(t, wtx.Put(ns[infos[1]], anyenc.Tuple(nil).AppendInverted(s).Append(id), IndexValueScalar))
+		require.NoError(t, wtx.Put(ns[infos[2]], anyenc.Tuple(nil).Append(arena.NewNumberInt(1)).AppendInverted(s).Append(id), IndexValueScalar))
+	}
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	for cond, want := range map[string]float64{
+		`{"$gt":"x"}`:            0.9,
+		`{"$gte":"x"}`:           1,
+		`{"$lte":"x"}`:           0.1,
+		`{"$lt":"x"}`:            0,
+		`{"$ne":"x"}`:            0.9,
+		`{"$in":["x"],"$gt":""}`: 0.1,
+	} {
+		for _, info := range infos {
+			br := &BoundsResult{}
+			br.Build([]*IndexInfo{info}, query.MustParseCondition(`{"g":1,"s":`+cond+`}`))
+			bounds, fields := ComputeIndexBounds(info, br)
+			require.Equal(t, len(info.FieldNames), fields)
+			idx := &CBOIndex{Info: info, Ns: ns[info], Reverse: info.Reverse, Bounds: bounds, BoundFields: fields}
+			f, _ := interpolateRangeSels(rtx, idx)
+			assert.InDelta(t, want, f, 0.05, "%s on %s", cond, info.Name)
+		}
+	}
+	// A cursor over one field rates its bounds the same way.
+	cur := rtx.NewCursor(ns[infos[1]])
+	defer cur.Close()
+	est, ok := EstimateFieldEntries(cur, infos[1], nil, n, mustParseBounds("s", `{"s":{"$gt":"x"}}`))
+	require.True(t, ok)
+	assert.InDelta(t, 0.9*n, est, 0.05*n)
+}
+
+// The ends of a long list are padded in one buffer each.
+func TestRangeFraction_Allocs(t *testing.T) {
+	db, err := btree.Open(filepath.Join(t.TempDir(), "allocs.db"), btree.Options{PageSize: 4096, CacheSize: 256, InMemory: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := wtx.CreateNamespace("a")
+	require.NoError(t, err)
+	require.NoError(t, wtx.Put(ns, []byte{1}, IndexValueScalar))
+	require.NoError(t, wtx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	bounds := func(n int) (bs query.Bounds) {
+		for i := range n {
+			bs = append(bs, query.Bound{Start: bytes.Repeat([]byte{byte(i)}, 200), End: bytes.Repeat([]byte{byte(i + 1)}, 200), EndInclude: true})
+		}
+		return bs
+	}
+	cur := rtx.NewCursor(ns)
+	defer cur.Close()
+	allocs := func(bs query.Bounds) float64 {
+		return testing.AllocsPerRun(20, func() { rangeFraction(cur, bs, false) })
+	}
+	assert.LessOrEqual(t, allocs(bounds(100)), allocs(bounds(1)))
+}
+
+// On a descending index a string that continues another behind a zero byte is
+// stored before it, and the points come in that order: the walk ends at the
+// first of them, as it does with the values apart.
+func TestLeadInBound_DescendingContinuation(t *testing.T) {
+	info := &IndexInfo{Name: "-s", FieldNames: []string{"s"}, Reverse: []bool{true}}
+	one := func(query.Bound) (float64, bool) { return 1, true }
+	pick := ComputeSingleFieldBounds(info, mustParseBounds("s", `{"s":{"$in":["x","x\u0000z"]}}`))
+	require.Len(t, pick, 2)
+	for i, reverse := range []bool{false, true} {
+		gap, ok := leadInBound(query.Bounds{{}}, pick, reverse, 1, one)
+		require.True(t, ok)
+		if reverse {
+			assert.Equal(t, pick[i].End, gap.Start, "the scan enters from the end")
+			continue
+		}
+		assert.Equal(t, pick[i].Start, gap.End)
+	}
+}
+
+// A residual list is rated once for the filter, not for every candidate whose
+// bounds hold the other fields.
+func TestBuildPlan_ResidualListRatedOnce(t *testing.T) {
+	var in []string
+	for i := range 500 {
+		in = append(in, fmt.Sprint(i))
+	}
+	filter := query.MustParseCondition(`{"a":1,"b":1,"v":{"$in":[` + strings.Join(in, ",") + `]}}`)
+	allocs := func(n int) float64 {
+		infos := []*IndexInfo{{Name: "-v", FieldNames: []string{"v"}, FieldPaths: [][]string{{"v"}}, Reverse: []bool{true}}}
+		for i := range n {
+			c := fmt.Sprint("c", i)
+			infos = append(infos, &IndexInfo{Name: "ab" + c, FieldNames: []string{"a", "b", c}, FieldPaths: [][]string{{"a"}, {"b"}, {c}}})
+		}
+		br := &BoundsResult{}
+		br.Build(infos, filter)
+		sk := mockSketch(10)
+		idxs := make([]CBOIndex, len(infos))
+		return testing.AllocsPerRun(5, func() {
+			for i, info := range infos {
+				bounds, fields := ComputeIndexBounds(info, br)
+				idxs[i] = CBOIndex{Info: info, Sketch: sk, Bounds: bounds, BoundFields: fields, PointLookup: true, Reverse: info.Reverse}
+			}
+			BuildPlan(&PlanParams{TotalDocs: 10000, Filter: filter, Indexes: idxs, FieldBounds: br, Limit: 10})
+		})
+	}
+	assert.Less(t, allocs(8), allocs(1)+500)
 }

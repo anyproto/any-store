@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	anystore "github.com/anyproto/any-store/v2"
 	"github.com/anyproto/any-store/v2/anyenc"
 	"github.com/anyproto/any-store/v2/internal/pipeperf"
+	"github.com/anyproto/any-store/v2/internal/qplanner"
 	"github.com/anyproto/any-store/v2/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -3963,4 +3965,1910 @@ func TestPlanner_CompoundOpenEnd_NoNulLeakOrDroppedEdge(t *testing.T) {
 			assert.Equal(t, wantCnt, gotCnt, cond)
 		}
 	})
+}
+
+// estimateFill inserts n documents, doc(i) each.
+func estimateFill(t *testing.T, coll anystore.Collection, n int, doc func(i int) string) {
+	t.Helper()
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < min(start+1000, n); i++ {
+			vals = append(vals, anyenc.MustParseJson(doc(i)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+}
+
+// planReads returns what a query's iterator chain reads from, without the
+// bounds, and the index entries and the documents by key the run reads.
+func planReads(t *testing.T, q func() anystore.Query) (source string, reads uint64, rows int) {
+	t.Helper()
+	ex, err := q().Explain(ctx)
+	require.NoError(t, err)
+	source, _, _ = strings.Cut(iteratorLine(t, ex), " -> ")
+	source, _, _ = strings.Cut(source, "[")
+	pipeperf.Reset()
+	rows = len(collectIdsString(t, q()))
+	p := qplannerSnapshot().Planner
+	return source, p.IndexYields + p.FetchYields, rows
+}
+
+// A list of values is rated by all of them: beside a rare first value the
+// heavy second one is most of the collection, and the other index reads
+// twenty documents where the list's reads 18,000.
+func TestPlanner_ListRatedByAllPoints(t *testing.T) {
+	const n = 20000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "points")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"a"}},
+		anystore.IndexInfo{Fields: []string{"b"}},
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		a := 2
+		if i%4000 == 0 {
+			a = 1
+		} else if i%10 == 0 {
+			a = 3
+		}
+		return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"body":"alpha"}`, i, a, i%1000)
+	})
+	qplannerEnableCounters(t)
+	for name, q := range map[string]func() anystore.Query{
+		"sort":        func() anystore.Query { return coll.Find(`{"a":{"$in":[1,2]},"b":7}`).Sort("a") },
+		"sort, limit": func() anystore.Query { return coll.Find(`{"a":{"$in":[1,2]},"b":7}`).Sort("a").Limit(50) },
+		"$or":         func() anystore.Query { return coll.Find(`{"$or":[{"a":1},{"a":2}],"b":7}`).Sort("a").Limit(50) },
+		"$text": func() anystore.Query {
+			return coll.Find(`{"$text":{"$search":"alpha"},"a":{"$in":[1,2]},"b":7}`).Sort("a").Limit(50)
+		},
+	} {
+		source, reads, rows := planReads(t, q)
+		assert.Equal(t, "IndexScan(b)", source, name)
+		assert.Equal(t, 20, rows, name)
+		assert.LessOrEqual(t, reads, uint64(40), name)
+	}
+
+	// The count of a value is its bucket's in the sketch, a thousandth of the
+	// index for a value of one document. That is counted once: eight values of
+	// one document each are fewer than the 160 documents of the other index.
+	short, err := fx.CreateCollection(ctx, "short")
+	require.NoError(t, err)
+	require.NoError(t, short.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}, anystore.IndexInfo{Fields: []string{"b"}}))
+	estimateFill(t, short, n, func(i int) string {
+		return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%t}`, i, i, i == 7 || i >= 100 && i < 259)
+	})
+	for _, sort := range []string{"a", "-a", "b"} {
+		source, reads, rows := planReads(t, func() anystore.Query {
+			return short.Find(`{"a":{"$in":[0,1,2,3,4,5,6,7]},"b":true}`).Sort(sort)
+		})
+		assert.True(t, strings.HasPrefix(source, "IndexScan(a)"), "sort %q: %s", sort, source)
+		assert.Equal(t, 1, rows, "sort %q", sort)
+		assert.LessOrEqual(t, reads, uint64(20), "sort %q", sort)
+	}
+
+	// A list of 900 ids is not taken for most of the collection either.
+	ids, err := fx.CreateCollection(ctx, "ids")
+	require.NoError(t, err)
+	require.NoError(t, ids.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	estimateFill(t, ids, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":%d}`, i, i*7919%n) })
+	var in []string
+	for i := range 900 {
+		in = append(in, fmt.Sprint(i*20))
+	}
+	for _, sort := range []string{"a", "-a", ""} {
+		source, reads, rows := planReads(t, func() anystore.Query {
+			q := ids.Find(`{"a":{"$in":[` + strings.Join(in, ",") + `]}}`)
+			if sort != "" {
+				q = q.Sort(sort)
+			}
+			return q
+		})
+		assert.True(t, strings.HasPrefix(source, "IndexScan(a)"), "sort %q: %s", sort, source)
+		assert.Equal(t, 900, rows, "sort %q", sort)
+		assert.LessOrEqual(t, reads, uint64(1800), "sort %q", sort)
+	}
+}
+
+// A range that ends at a value held by nearly all of the documents takes
+// them in or leaves them out as its operator says, on an index of either
+// direction and on a compound one.
+func TestPlanner_RangeEndsAtHeavyValue(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	for _, field := range []string{"e", "-e", "e,x", "-e,x", "g,e"} {
+		coll, err := fx.CreateCollection(ctx, "ends "+field)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx,
+			anystore.IndexInfo{Name: "ends", Fields: strings.Split(field, ",")},
+			anystore.IndexInfo{Name: "b", Fields: []string{"b"}}))
+		estimateFill(t, coll, n, func(i int) string { // zero in 99 of 100, 50 above it and 50 below
+			e := 0
+			if i%100 == 0 {
+				e = 1 + i
+				if i%200 == 0 {
+					e = -e
+				}
+			}
+			return fmt.Sprintf(`{"id":"d%05d","e":%d,"b":%d,"g":1,"x":%d}`, i, e, i%1000, i%3)
+		})
+		qplannerEnableCounters(t)
+		for _, tc := range []struct {
+			filter, source string
+			rows           int
+			reads          uint64
+		}{
+			{`{"g":1,"e":{"$gt":0}}`, "IndexScan(ends)", 50, 100},
+			{`{"g":1,"e":{"$lt":0}}`, "IndexScan(ends)", 50, 100},
+			{`{"g":1,"e":{"$ne":0}}`, "IndexScan(ends)", 100, 200},
+			{`{"g":1,"e":{"$lte":0}}`, "FullScan(filtered)", 9950, 0},
+			{`{"g":1,"e":{"$gte":0}}`, "FullScan(filtered)", 9950, 0},
+			{`{"g":1,"e":{"$lte":0},"b":7}`, "IndexScan(b)", 10, 20},
+			{`{"g":1,"e":{"$gte":0},"b":7}`, "IndexScan(b)", 10, 20},
+			{`{"g":1,"$or":[{"e":0},{"e":{"$gt":9900}}],"b":7}`, "IndexScan(b)", 10, 20},
+		} {
+			name := field + " " + tc.filter
+			source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter) })
+			assert.Equal(t, tc.source, source, name)
+			assert.Equal(t, tc.rows, rows, name)
+			assert.LessOrEqual(t, reads, tc.reads, name)
+		}
+	}
+}
+
+// The matches of a filter need not be spread over the keys. In a queue they lie
+// behind the finished documents, all of which a walk by primary key passes
+// first; the index holds the matches in key order and reads the limit alone.
+func TestPlanner_LimitedKeyWalkOfQueue(t *testing.T) {
+	const n, limit = 4000, 64
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for _, finished := range []int{1000, 1900, 3000} {
+		coll, err := fx.CreateCollection(ctx, fmt.Sprintf("queue%d", finished))
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"pending"}, Sparse: true}))
+		estimateFill(t, coll, n, func(i int) string {
+			if i < finished {
+				return fmt.Sprintf(`{"id":"d%05d"}`, i)
+			}
+			return fmt.Sprintf(`{"id":"d%05d","pending":1}`, i)
+		})
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(`{"pending":1}`).Sort("id").Limit(limit) })
+		assert.Equal(t, "IndexScan(pending)", source, finished)
+		assert.Equal(t, limit, rows, finished)
+		assert.LessOrEqual(t, reads, uint64(2*limit+10), finished)
+	}
+}
+
+// Conditions on the primary key beside an index of another field. The
+// documents of a range are read in sequence and cost less than the fetches of
+// the index, ids are looked up one by one and cost as much, and a pattern the
+// bounds do not hold takes its share of the documents in them.
+func TestPlanner_PrimaryKeyBesideIndex(t *testing.T) {
+	const n = 4000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "keys")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"v"}}, anystore.IndexInfo{Fields: []string{"x"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		return fmt.Sprintf(`{"id":"d%05d","v":%d,"x":%t}`, i, i*1777%n, i%2 == 0)
+	})
+	var ids []string
+	for i := range 400 {
+		ids = append(ids, fmt.Sprintf(`"d%05d"`, i*10))
+	}
+	qplannerEnableCounters(t)
+	for _, tc := range []struct{ filter, source string }{
+		{`{"id":{"$gte":"d03550"},"v":{"$lt":300}}`, "FullScan"},
+		{`{"id":{"$in":[` + strings.Join(ids, ",") + `]},"v":{"$lt":300}}`, "IndexScan(v)"},
+	} {
+		source, _, _ := planReads(t, func() anystore.Query { return coll.Find(tc.filter) })
+		assert.Equal(t, tc.source, source, "%.40s", tc.filter)
+	}
+	ex, err := coll.Find(`{"id":{"$gte":"d00100","$regex":"7$"},"x":true}`).Sort("id").Limit(10).Explain(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 80, candidateNumber(t, ex, "FullScan", "est_rows="), 5, ex.Plan) // 10 rows, half of the documents, a default of 1/4
+}
+
+// The part of the sketch's buckets that a list's values share counts once in
+// the rate of the filter too: a hundred of 20,000 values are no tenth of the
+// documents, and a walk by primary key does not meet ten of them in a hundred.
+func TestPlanner_LimitedKeyWalkForList(t *testing.T) {
+	const n = 20000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "walk")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":%d}`, i, i) })
+	var in []string
+	for i := range 100 {
+		in = append(in, fmt.Sprint(n-1-i*100))
+	}
+	qplannerEnableCounters(t)
+	source, reads, rows := planReads(t, func() anystore.Query {
+		return coll.Find(`{"a":{"$in":[` + strings.Join(in, ",") + `]}}`).Sort("id").Limit(10)
+	})
+	assert.Equal(t, "IndexScan(a)", source)
+	assert.Equal(t, 10, rows)
+	assert.LessOrEqual(t, reads, uint64(200))
+}
+
+// Bounds on three fields that are the whole filter rate it for every plan. The
+// full scan met a default for each field no index leads with and expected 700
+// rows to sort where the index expected the 11,200 there are.
+func TestPlanner_CompoundBoundsRateFullScan(t *testing.T) {
+	const n = 40000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "three")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a", "b", "c"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		return fmt.Sprintf(`{"id":"d%05d","a":%t,"b":true,"c":false,"d":%d}`, i, i%25 < 7, i*7919%n)
+	})
+	qplannerEnableCounters(t)
+	source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(`{"a":true,"b":true,"c":false}`).Sort("d") })
+	assert.Equal(t, "IndexScan(a,b,c)", source)
+	assert.Equal(t, 11200, rows)
+	assert.LessOrEqual(t, reads, uint64(2*rows))
+}
+
+// The bounds of an index that are the whole filter say how many rows there
+// are at most, where every field before the last holds one value a document
+// and the statistics know the index. Another index that expects fewer is right.
+// The matches lie last in the order of the sort: a plan that takes them for
+// many walks the index on m to its end.
+func TestPlanner_CompoundBoundsRateNoMoreThanTheirFields(t *testing.T) {
+	const n = 8000
+	list := func(k int, f func(i int) string) string {
+		vals := make([]string, k)
+		for i := range vals {
+			vals[i] = f(i)
+		}
+		return strings.Join(vals, ",")
+	}
+	long := strings.Repeat("x", 1100)
+	twenty := list(20, func(i int) string { return fmt.Sprint(i + 1) })
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for name, tc := range map[string]struct {
+		indexes []anystore.IndexInfo
+		doc     func(i int) string
+		filter  string
+		whole   bool // sorted by the index's own fields, without a limit
+		source  string
+		rows    int
+		reads   uint64
+	}{
+		"an array in the first field": { // twenty entries of the bounds for one row
+			indexes: []anystore.IndexInfo{{Fields: []string{"b"}}, {Fields: []string{"a", "b"}}},
+			doc: func(i int) string {
+				if i >= n-80 {
+					return fmt.Sprintf(`{"id":"d%05d","a":[%s],"b":1,"m":%d}`, i, twenty, i)
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, 1000+i%500, 2+i%50, i)
+			},
+			filter: `{"a":{"$in":[` + twenty + `]},"b":1}`,
+			source: "IndexScan(b)", rows: 10, reads: 160,
+		},
+		"a long list on a unique pair": { // one entry a value at most, and most have none
+			indexes: []anystore.IndexInfo{{Fields: []string{"b"}}, {Fields: []string{"a", "b"}, Unique: true}},
+			doc: func(i int) string {
+				b := 2 + i%300
+				if i >= n-200 && i%4 == 0 {
+					b = 1
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, i, b, i)
+			},
+			filter: `{"a":{"$in":[` + list(n/4, func(i int) string { return fmt.Sprint(i * 4) }) + `]},"b":1}`,
+			source: "IndexScan(b)", rows: 10, reads: 100,
+		},
+		"a long list behind a rare value": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"a"}}, {Fields: []string{"a", "b"}}},
+			doc: func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, i%100, i, i)
+			},
+			filter: `{"a":10,"b":{"$in":[` + list(800, func(i int) string { return fmt.Sprint(i*10 + 9) }) + `]}}`,
+			source: "IndexScan(a)", rows: 0, reads: 160,
+		},
+		"a value longer than a kilobyte": { // every fortieth document is above the end
+			indexes: []anystore.IndexInfo{{Fields: []string{"long", "b"}}},
+			doc: func(i int) string {
+				b := 0
+				if i%40 == 0 {
+					b = 5
+				} else if i%45 == 1 {
+					b = -1
+				}
+				return fmt.Sprintf(`{"id":"d%05d","long":"%s","b":%d,"m":%d}`, i, long, b, i)
+			},
+			filter: `{"long":"` + long + `","b":{"$lte":0}}`,
+			source: "IndexScan(m)", rows: 10, reads: 30,
+		},
+		"conditions that exclude one another": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"a", "b"}}},
+			doc: func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","a":1,"b":%d,"m":%d}`, i, 1+i%2000/1999, i)
+			},
+			filter: `{"a":1,"$and":[{"b":1},{"b":2}]}`, whole: true,
+			source: "FullScan(filtered)", rows: 0, reads: 0,
+		},
+		"a long list on a sparse unique pair": { // fifty entries for all the ids
+			indexes: []anystore.IndexInfo{{Fields: []string{"id", "b"}, Unique: true, Sparse: true}},
+			doc: func(i int) string {
+				if i >= n-200 && i%4 == 0 {
+					return fmt.Sprintf(`{"id":"d%05d","b":1,"m":%d}`, i, i)
+				}
+				return fmt.Sprintf(`{"id":"d%05d","m":%d}`, i, i)
+			},
+			filter: `{"id":{"$in":[` + list(n/5, func(i int) string { return fmt.Sprintf(`"d%05d"`, i*5) }) + `]},"b":1}`,
+			source: "CoverLookup(id,b)", rows: 10, reads: 20,
+		},
+		"a list whose buckets hold other pairs": { // two of its fifty pairs exist
+			indexes: []anystore.IndexInfo{{Fields: []string{"b"}}, {Fields: []string{"a"}}, {Fields: []string{"a", "b"}}},
+			doc: func(i int) string {
+				a := i % 400
+				b := 100 + a%25
+				if a%25 == 0 {
+					b = 7
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, a, b, i*7919%n)
+			},
+			filter: `{"a":{"$in":[` + list(50, func(i int) string { return fmt.Sprint(i) }) + `]},"b":7}`,
+			source: "IndexScan(a,b)", rows: 10, reads: 80,
+		},
+	} {
+		for _, turned := range []bool{false, true} { // as after a reopen, which lists the indexes by name
+			name := fmt.Sprintf("%s, turned %t", name, turned)
+			indexes := append(slices.Clone(tc.indexes), anystore.IndexInfo{Fields: []string{"m"}})
+			if turned {
+				slices.Reverse(indexes)
+			}
+			coll, err := fx.CreateCollection(ctx, name)
+			require.NoError(t, err)
+			require.NoError(t, coll.EnsureIndex(ctx, indexes...))
+			estimateFill(t, coll, n, tc.doc)
+			q := func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(10) }
+			if tc.whole {
+				q = func() anystore.Query { return coll.Find(tc.filter).Sort("a", "b") }
+			}
+			source, reads, rows := planReads(t, q)
+			assert.Equal(t, tc.source, source, name)
+			assert.Equal(t, tc.rows, rows, name)
+			assert.LessOrEqual(t, reads, tc.reads, name)
+		}
+	}
+}
+
+// A conjunction that is a point where every document holds one value rates the
+// field it stands on alone. The ranges of the field behind it meet in a
+// different element each, so no entry lies between them.
+func TestPlanner_ArrayBehindTightField(t *testing.T) {
+	const n = 8000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "behind")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a", "b"}}, anystore.IndexInfo{Fields: []string{"m"}}))
+	estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":1,"b":[0,100],"m":%d}`, i, i) })
+	qplannerEnableCounters(t)
+	source, reads, rows := planReads(t, func() anystore.Query {
+		return coll.Find(`{"a":{"$gte":1,"$lte":1},"b":{"$gt":10,"$lt":90}}`).Sort("m").Limit(20)
+	})
+	assert.Equal(t, "IndexScan(m)", source)
+	assert.Equal(t, 20, rows)
+	assert.LessOrEqual(t, reads, uint64(200))
+}
+
+// numbers is a list of n numbers from a value on, step apart.
+func numbers(from, n, step int) string {
+	vals := make([]string, n)
+	for i := range vals {
+		vals[i] = fmt.Sprint(from + i*step)
+	}
+	return strings.Join(vals, ",")
+}
+
+// The buckets of a sketch hold other values as well, and their part of a list's
+// count is an estimate itself. Beside a few heavy values it can be far too high,
+// and what is left of the list then passes for a few entries.
+func TestPlanner_ListBesideHeavyValues(t *testing.T) {
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for name, tc := range map[string]struct {
+		n     int
+		a     func(i int) int
+		b     int // one document in so many
+		list  string
+		rows  int
+		reads uint64
+	}{
+		"rare values beside twenty heavy ones": {41000, func(i int) int {
+			if i < 40000 {
+				return i % 20
+			}
+			return 1000 + i%100
+		}, 410, numbers(1000, 100, 1), 2, 200},
+		"small values beside forty heavy ones": {30000, func(i int) int {
+			if i < 27000 {
+				return i % 40
+			}
+			return 40 + i%200
+		}, 150, numbers(40, 200, 1), 20, 400},
+		"small values beside two heavy ones": {30000, func(i int) int {
+			if i < 27000 {
+				return 3 + i/15000*12
+			}
+			return 40 + i%200
+		}, 150, numbers(40, 200, 1), 20, 400},
+		"sixteen heavy values and 484 absent ones": {50000, func(i int) int { return i % 40 }, 251, numbers(24, 500, 1), 80, 400},
+		"two heavy values and thirty absent ones":  {50000, func(i int) int { return i % 40 }, 251, numbers(38, 32, 1), 10, 400},
+	} {
+		coll, err := fx.CreateCollection(ctx, name)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}, anystore.IndexInfo{Fields: []string{"b"}}))
+		estimateFill(t, coll, tc.n, func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%t}`, i, tc.a(i), i%tc.b == 0)
+		})
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(`{"a":{"$in":[` + tc.list + `]},"b":true}`) })
+		assert.Equal(t, "IndexScan(b)", source, name)
+		assert.Equal(t, tc.rows, rows, name)
+		assert.LessOrEqual(t, reads, tc.reads, name)
+	}
+}
+
+// Of the indexes that lead with a field, one that lacks documents of the filter
+// does not rate it, nor one whose bucket for the value holds a heavy one too
+// while another's does not. The order of the indexes picks neither.
+func TestPlanner_FieldRatedByTheBestLeadingIndex(t *testing.T) {
+	const n = 20000
+	// A value that shares its bucket with 0 in a descending index, not in an
+	// ascending one.
+	down := qplanner.NewIndexSketch(qplanner.DefaultSketchSize, 1)
+	stored := func(v int) []byte {
+		key := anyenc.AppendAnyValue(nil, v)
+		for i := range key {
+			key[i] = ^key[i]
+		}
+		return key
+	}
+	down.Increment(0, stored(0))
+	owner := 1
+	for down.Estimate(0, stored(owner)) == 0 {
+		owner++
+	}
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for name, tc := range map[string]struct {
+		indexes []anystore.IndexInfo
+		doc     func(i int) string
+		filter  string
+		source  string
+		rows    int
+		reads   uint64
+	}{
+		"a sparse index that lacks documents": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"a", "b"}}, {Fields: []string{"b", "z"}, Sparse: true}, {Fields: []string{"b"}}},
+			doc: func(i int) string {
+				z := ""
+				if i%1000 < 5 {
+					z = `,"z":1`
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d%s}`, i, i%2, i/2%5, i, z)
+			},
+			filter: `{"a":0,"b":1}`,
+			source: "IndexScan(m)", rows: 10, reads: 210,
+		},
+		"one that lacks them alone": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"b", "z"}, Sparse: true}, {Fields: []string{"b"}}},
+			doc: func(i int) string {
+				z := ""
+				if i%1000 == 0 {
+					z = `,"z":1`
+				}
+				return fmt.Sprintf(`{"id":"d%05d","b":%d,"m":%d%s}`, i, i%5, i, z)
+			},
+			filter: `{"b":0}`,
+			source: "IndexScan(m)", rows: 10, reads: 120,
+		},
+		"one that lacks them, and no other": { // its count is too low, and closer than a default
+			indexes: []anystore.IndexInfo{{Fields: []string{"b", "z"}, Sparse: true}},
+			doc: func(i int) string {
+				z := ""
+				if i%2 == 0 {
+					z = `,"z":1`
+				}
+				return fmt.Sprintf(`{"id":"d%05d","b":%d,"m":%d%s}`, i, i/2%2000, i, z)
+			},
+			filter: `{"b":1}`,
+			source: "FullScan(filtered)", rows: 10, reads: 0,
+		},
+		"a descending one alone": { // counts the values as it stores them
+			indexes: []anystore.IndexInfo{{Fields: []string{"-a", "b"}}},
+			doc:     func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, i%5, i%5, i) },
+			filter:  `{"a":1,"b":1}`,
+			source:  "IndexScan(m)", rows: 10, reads: 120,
+		},
+		"a heavy value in the bucket": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"a"}}, {Fields: []string{"-a", "b"}}},
+			doc: func(i int) string {
+				a := 0
+				if i >= n-30 {
+					a = owner
+				} else if i%3 == 0 {
+					a = owner + 1 + i%128
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, a, i%5, i)
+			},
+			filter: fmt.Sprintf(`{"a":%d}`, owner),
+			source: "IndexScan(a)", rows: 10, reads: 60,
+		},
+		"a heavy value in the bucket, in a list": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"a"}}, {Fields: []string{"-a", "b"}}},
+			doc: func(i int) string {
+				a := 0
+				if i >= n-30 {
+					a = owner
+				} else if i%3 == 0 {
+					a = owner + 1 + i%128
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, a, i%5, i)
+			},
+			filter: fmt.Sprintf(`{"a":{"$in":[%d,-7]}}`, owner),
+			source: "IndexScan(a)", rows: 10, reads: 60,
+		},
+	} {
+		for _, turned := range []bool{false, true} { // as after a reopen, which lists the indexes by name
+			name := fmt.Sprintf("%s, turned %t", name, turned)
+			indexes := append(slices.Clone(tc.indexes), anystore.IndexInfo{Fields: []string{"m"}})
+			if turned {
+				slices.Reverse(indexes)
+			}
+			coll, err := fx.CreateCollection(ctx, name)
+			require.NoError(t, err)
+			require.NoError(t, coll.EnsureIndex(ctx, indexes...))
+			estimateFill(t, coll, n, tc.doc)
+			source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(10) })
+			assert.Equal(t, tc.source, source, name)
+			assert.Equal(t, tc.rows, rows, name)
+			assert.LessOrEqual(t, reads, tc.reads, name)
+		}
+	}
+}
+
+// The count of a pair is its bucket's. One far above that of a field alone is a
+// heavy pair's in the same bucket, and says nothing. The count of a long list of
+// pairs stands out from the other pairs in its buckets when all of them are there.
+func TestPlanner_PairsInSharedBuckets(t *testing.T) {
+	const n = 40000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for name, tc := range map[string]struct {
+		unique bool
+		doc    func(i int) string
+		filter string
+		limit  int
+		source string
+		reads  uint64
+	}{
+		"a heavy pair": { // (0,0), half of the documents, shares the bucket of (6,5)
+			doc: func(i int) string {
+				a, b := 0, 0
+				if i%2 == 0 {
+					a, b = i/2%20, i/40%20
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, a, b, i)
+			},
+			filter: `{"a":6,"b":5}`, limit: 10,
+			source: "IndexScan(a,b)", reads: 100,
+		},
+		"a pair of fewer entries than either field": { // the bucket of (6,5) again, 25 of its 850 entries
+			doc: func(i int) string {
+				a, b := 1+i%40, 1+i/40%40
+				if i%50 == 0 {
+					a, b = 0, 0
+				}
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, a, b, i*7919%n)
+			},
+			filter: `{"a":6,"b":5}`, limit: 5,
+			source: "IndexScan(a,b)", reads: 50,
+		},
+		"a long list": {
+			doc: func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, i%40, i, i*7919%n)
+			},
+			filter: `{"a":1,"b":{"$in":[` + numbers(1, 1000, 40) + `]}}`, limit: 4,
+			source: "IndexScan(m)", reads: 400,
+		},
+		"a long list, unique": {
+			unique: true,
+			doc: func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"m":%d}`, i, i%40, i, i*7919%n)
+			},
+			filter: `{"a":1,"b":{"$in":[` + numbers(1, 1000, 40) + `]}}`, limit: 4,
+			source: "IndexScan(m)", reads: 400,
+		},
+	} {
+		coll, err := fx.CreateCollection(ctx, name)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}, anystore.IndexInfo{Fields: []string{"b"}},
+			anystore.IndexInfo{Fields: []string{"a", "b"}, Unique: tc.unique}, anystore.IndexInfo{Fields: []string{"m"}}))
+		estimateFill(t, coll, n, tc.doc)
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(uint(tc.limit)) })
+		assert.Equal(t, tc.source, source, name)
+		assert.Equal(t, tc.limit, rows, name)
+		assert.LessOrEqual(t, reads, tc.reads, name)
+	}
+}
+
+// A list and a range on one field meet in one of the list's values. An index
+// that has held an array is seeked by the whole list, and the filter is rated
+// by the value.
+func TestPlanner_ListAndRangeWithoutProof(t *testing.T) {
+	const n = 20000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	coll, err := fx.CreateCollection(ctx, "meet")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}, anystore.IndexInfo{Fields: []string{"b"}}, anystore.IndexInfo{Fields: []string{"m"}}))
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"array","a":[0,1]}`)))
+	require.NoError(t, coll.DeleteId(ctx, "array"))
+	estimateFill(t, coll, n, func(i int) string {
+		a := 3
+		if r := i % 100; r < 10 {
+			a = 0
+		} else if r == 10 {
+			a = 1
+		} else if r < 70 {
+			a = 2
+		}
+		return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%t,"m":%d}`, i, a, i%19 == 0, i)
+	})
+	source, reads, rows := planReads(t, func() anystore.Query {
+		return coll.Find(`{"a":{"$in":[1,3],"$lte":2},"b":true}`).Sort("m").Limit(5)
+	})
+	assert.Equal(t, "IndexScan(b)", source)
+	assert.Equal(t, 5, rows)
+	assert.LessOrEqual(t, reads, uint64(2110))
+}
+
+// The same on an index that goes on with another field, one that holds arrays
+// or none, and on a unique index. In a sparse index the arrays cannot be told
+// from its numbers, and a document can meet the two conditions in two elements.
+func TestPlanner_ListAndRangeOfLeadingField(t *testing.T) {
+	const n = 20000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	some := func(i int) int { // 1 in one of a hundred, 2 and 3 in most
+		switch r := i % 100; {
+		case r < 10:
+			return 0
+		case r == 10:
+			return 1
+		case r < 70:
+			return 2
+		}
+		return 3
+	}
+	for name, tc := range map[string]struct {
+		index  anystore.IndexInfo
+		doc    func(i int) string
+		filter string
+		limit  int
+		source string
+		rows   int
+		reads  uint64
+		scalar bool // only while the index has not held an array
+	}{
+		"arrays behind it": {
+			index:  anystore.IndexInfo{Fields: []string{"a", "b", "tags"}},
+			doc:    func(i int) string { return fmt.Sprintf(`"a":%d,"b":%t,"tags":[2,3]`, some(i), i%19 == 0) },
+			filter: `{"a":{"$in":[1,3],"$lte":2},"b":true}`, limit: 10,
+			source: "IndexScan(a,b,tags)", rows: 10, reads: 1400,
+		},
+		"no arrays": {
+			index:  anystore.IndexInfo{Fields: []string{"a", "b"}},
+			doc:    func(i int) string { return fmt.Sprintf(`"a":%d,"b":%t,"c":%t`, some(i), i%19 == 0, i%2 == 0) },
+			filter: `{"a":{"$in":[1,3],"$lte":2},"b":true,"c":true}`, limit: 10,
+			source: "IndexScan(a,b)", rows: 10, reads: 700, // all of 1 and 3 where it has held an array
+		},
+		"no arrays, and a condition on no index": { // what is left of the list says that the walk along m is long
+			index: anystore.IndexInfo{Fields: []string{"a", "b"}},
+			doc: func(i int) string {
+				a := 2
+				if i%20 == 0 {
+					a = 1
+				} else if i%20 < 10 {
+					a = 3
+				}
+				return fmt.Sprintf(`"a":%d,"b":true,"c":%t`, a, i%200 == 0)
+			},
+			filter: `{"a":{"$in":[1,3],"$lte":2},"b":true,"c":true}`, limit: 20,
+			source: "IndexScan(a,b)", rows: 20, reads: 2000, scalar: true,
+		},
+		"unique": {
+			index:  anystore.IndexInfo{Fields: []string{"a"}, Unique: true},
+			doc:    func(i int) string { return fmt.Sprintf(`"a":%d`, i) },
+			filter: `{"a":{"$in":[` + numbers(0, 1000, 1) + `],"$gte":995}}`, limit: 10,
+			source: "CoverLookup(a)", rows: 5, reads: 1000,
+		},
+		"sparse, two elements": {
+			index: anystore.IndexInfo{Fields: []string{"a"}, Sparse: true},
+			doc: func(i int) string {
+				if i%10 == 0 {
+					return `"a":[1,3]`
+				} else if i%10 == 1 {
+					return `"a":1`
+				}
+				return `"c":1`
+			},
+			filter: `{"a":{"$in":[2,3],"$lte":2}}`, limit: 10,
+			source: "IndexScan(m)", rows: 10, reads: 250,
+		},
+	} {
+		for _, held := range []bool{false, true} { // the index has held an array
+			if held && tc.scalar {
+				continue
+			}
+			coll, err := fx.CreateCollection(ctx, fmt.Sprint(name, held))
+			require.NoError(t, err)
+			require.NoError(t, coll.EnsureIndex(ctx, tc.index, anystore.IndexInfo{Fields: []string{"m"}}))
+			if held {
+				require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"array","a":[-1,-2]}`)))
+				require.NoError(t, coll.DeleteId(ctx, "array"))
+			}
+			estimateFill(t, coll, n, func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","m":%d,%s}`, i, i*7919%n, tc.doc(i))
+			})
+			source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(uint(tc.limit)) })
+			assert.Equal(t, tc.source, source, "%s, held %t", name, held)
+			assert.Equal(t, tc.rows, rows, "%s, held %t", name, held)
+			assert.LessOrEqual(t, reads, tc.reads, "%s, held %t", name, held)
+		}
+	}
+}
+
+// A reopen lists the indexes by name instead of by age. Two that count a value
+// differently rate it the same in either order: one that descends has other
+// buckets, and one with a field of an array of objects behind the value holds
+// a document more than once.
+func TestPlanner_ReopenKeepsThePlan(t *testing.T) {
+	skipIfInMemory(t, "the test reopens the database")
+	qplannerEnableCounters(t)
+	down := qplanner.NewIndexSketch(qplanner.DefaultSketchSize, 1)
+	stored := func(a int) []byte {
+		key := anyenc.AppendAnyValue(nil, a)
+		for i := range key {
+			key[i] = ^key[i]
+		}
+		return key
+	}
+	down.Increment(0, stored(0))
+	shared := 1 // in the bucket of 0 where the index descends
+	for down.Estimate(0, stored(shared)) == 0 {
+		shared++
+	}
+	for name, tc := range map[string]struct {
+		indexes []anystore.IndexInfo // the names turn their order around
+		doc     func(i int) string
+		filter  string
+		source  string
+	}{
+		"a covered field": {
+			indexes: []anystore.IndexInfo{{Name: "z", Fields: []string{"-a"}}, {Name: "y", Fields: []string{"a"}}, {Name: "m", Fields: []string{"m", "a"}}},
+			doc: func(i int) string {
+				if i%50 == 0 {
+					return fmt.Sprintf(`"a":%d`, shared)
+				}
+				return `"a":0`
+			},
+			filter: fmt.Sprintf(`{"a":%d}`, shared),
+			source: "IndexScan(m)",
+		},
+		"an array of objects": {
+			indexes: []anystore.IndexInfo{{Name: "z", Fields: []string{"x.y", "w", "x.z"}}, {Name: "y", Fields: []string{"x.y", "w"}}, {Name: "m", Fields: []string{"m"}}},
+			doc: func(i int) string {
+				if i%10 == 0 {
+					return `"w":1,"extra":true,"x":[{"y":1,"z":1},{"y":2,"z":0},{"y":1,"z":2}]`
+				}
+				return `"w":1,"extra":true,"x":[{"y":2,"z":0}]`
+			},
+			filter: `{"x.y":1,"w":1,"extra":true}`,
+		},
+	} {
+		dir := t.TempDir()
+		fx := newFixturePath(t, dir)
+		coll, err := fx.CreateCollection(ctx, "order")
+		require.NoError(t, err)
+		for _, info := range tc.indexes {
+			require.NoError(t, coll.EnsureIndex(ctx, info))
+		}
+		const n = 10000
+		estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","m":%d,%s}`, i, i*7919%n, tc.doc(i)) })
+		q := func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(15) }
+		plan := func() string {
+			ex, err := q().Explain(ctx)
+			require.NoError(t, err)
+			return ex.Plan
+		}
+		before, names := plan(), plannerIndexNames(coll)
+		require.NoError(t, fx.Close())
+		fx = newFixturePath(t, dir)
+		coll, err = fx.OpenCollection(ctx, "order")
+		require.NoError(t, err)
+		require.NotEqual(t, names, plannerIndexNames(coll), name)
+		assert.Equal(t, before, plan(), name)
+		if tc.source != "" {
+			source, _, _ := planReads(t, q)
+			assert.Equal(t, tc.source, source, name)
+		}
+	}
+}
+
+// A walk along the values of a list seeks each of them, those the index does
+// not hold as well: 150 entries for 8,000 values cost more than the other index.
+func TestPlanner_ListOfAbsentValuesSeeksThemAll(t *testing.T) {
+	const n = 60000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "absent")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}, Unique: true, Sparse: true}, anystore.IndexInfo{Fields: []string{"b"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		if i%400 == 0 {
+			return fmt.Sprintf(`{"id":"d%05d","b":%d,"a":%d}`, i, i%283, i/8)
+		}
+		return fmt.Sprintf(`{"id":"d%05d","b":%d}`, i, i%283)
+	})
+	for limit, want := range map[uint]string{0: "IndexScan(b)", 1: "IndexScan(b)"} {
+		ex, err := coll.Find(`{"a":{"$in":[` + numbers(0, 8000, 1) + `]},"b":0}`).Sort("a").Limit(limit).Explain(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, iteratorLine(t, ex), want, "limit %d", limit)
+		assert.GreaterOrEqual(t, candidateNumber(t, ex, "IndexScan(a)", "cost="), 4000.0, "limit %d", limit)
+	}
+}
+
+// The candidates of a text search that an index bounds meet its own conditions,
+// so a walk in the sort order ends after the few that miss the others; and all
+// that pass are sorted, whichever side they come from.
+func TestPlanner_TextPassRateInsideBounds(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	coll, err := fx.CreateCollection(ctx, "textpass")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a", "m"}}, anystore.IndexInfo{Fields: []string{"b"}},
+		anystore.IndexInfo{Fields: []string{"c"}}, anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		return fmt.Sprintf(`{"id":"d%05d","a":%d,"m":%d,"b":%d,"c":%t,"body":"alpha"}`, i, i%10, i, i/10%50, i%10 < 7)
+	})
+	ex, err := coll.Find(`{"$text":{"$search":"alpha"},"a":1,"b":3}`).Sort("m").Limit(1).Explain(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 325, candidateNumber(t, ex, "FtsProbeScan(a,m)", "cost="), 10) // 50 entries, not 500
+	assert.Contains(t, ex.Plan, "Plan: FtsProbeScan(a,m)")
+	ex, err = coll.Find(`{"$text":{"$search":"alpha"},"c":true}`).Sort("m").Explain(ctx)
+	require.NoError(t, err)
+	assert.Greater(t, candidateNumber(t, ex, "FtsProbeSeek(c)", "cost="), candidateNumber(t, ex, "FtsSearch", "cost="))
+}
+
+// A value too long to pad at the end of a range (maxRatedPad) ranks before its
+// own entries: a range that ends with it is rated without them, and one that
+// starts behind it with them.
+func TestPlanner_RangeEndsAtLongValue(t *testing.T) {
+	const n = 40
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "long")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	short, long := strings.Repeat("x", 1000), strings.Repeat("x", 64<<10)
+	for value, want := range map[string]map[string]float64{short: {"$gt": 1, "$lte": n}, long: {"$gt": n, "$lte": 1}} {
+		_, err := coll.Find(nil).Delete(ctx)
+		require.NoError(t, err)
+		estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":%q}`, i, value) })
+		for op, rows := range want {
+			ex, err := coll.Find(fmt.Sprintf(`{"a":{%q:%q}}`, op, value)).Explain(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, rows, candidateNumber(t, ex, "IndexSeek(a)", "est_rows="), "%s, %d bytes", op, len(value))
+		}
+	}
+}
+
+// The place in the tree of a value too long to pad says nothing of its entries:
+// the pair keeps the count of the sketch.
+func TestPlanner_PairWithLongValue(t *testing.T) {
+	const n = 1000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "long pair")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}, anystore.IndexInfo{Fields: []string{"a", "b"}}))
+	long := strings.Repeat("x", 64<<10)
+	estimateFill(t, coll, n, func(i int) string {
+		if i%10 == 0 {
+			return fmt.Sprintf(`{"id":"d%05d","a":1,"b":%q}`, i, long)
+		}
+		return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":"x"}`, i, i)
+	})
+	ex, err := coll.Find(fmt.Sprintf(`{"a":1,"b":%q}`, long)).Explain(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, ex.Plan, "Selectivity: 0.10 (")
+}
+
+// Each of these queries has an index that finds its rows in a few reads. One
+// estimate that is off by the kind of the index, or by the shape of the
+// condition, sends it along the index of the sort instead.
+func TestPlanner_FewRowsBesideTheSortIndex(t *testing.T) {
+	const n = 10000
+	var ids, numbers []string
+	for i := range 500 {
+		ids = append(ids, fmt.Sprintf(`"d%05d"`, i*20))
+		numbers = append(numbers, fmt.Sprint(i))
+	}
+	plain := func(fields ...string) anystore.IndexInfo { return anystore.IndexInfo{Fields: fields} }
+	sparse := func(fields ...string) anystore.IndexInfo { return anystore.IndexInfo{Fields: fields, Sparse: true} }
+	pairs := func(i int) string { return fmt.Sprintf(`"a":%d,"b":true,"c":%t`, i%50, i >= n-500) }
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for name, tc := range map[string]struct {
+		indexes []anystore.IndexInfo
+		doc     func(i int) string // the fields beside id and m
+		filter  string
+		limit   uint
+		rows    int
+		source  string
+		reads   uint64
+	}{
+		"a range of one value": {
+			indexes: []anystore.IndexInfo{plain("a", "b")}, doc: pairs,
+			filter: `{"a":{"$gte":1,"$lte":1},"b":true,"c":true}`, limit: 10, rows: 10, source: "IndexScan(a,b)", reads: 400,
+		},
+		"a range of one value, descending": {
+			indexes: []anystore.IndexInfo{plain("-a", "b")}, doc: pairs,
+			filter: `{"a":{"$gte":1,"$lte":1},"b":true,"c":true}`, limit: 10, rows: 10, source: "IndexScan(-a,b)(reverse)", reads: 400,
+		},
+		"null, and a sparse index of the others": {
+			indexes: []anystore.IndexInfo{plain("a"), sparse("a"), plain("b"), plain("m", "a")},
+			doc: func(i int) string {
+				b := i >= n*86/100 && i < n*90/100
+				if i < n*90/100 {
+					return fmt.Sprintf(`"b":%t`, b)
+				}
+				return fmt.Sprintf(`"a":%d,"b":%t`, i, b)
+			},
+			filter: `{"a":null,"b":true}`, limit: 20, rows: 20, source: "IndexScan(b)", reads: 800,
+		},
+		"presence behind a value": {
+			indexes: []anystore.IndexInfo{plain("a"), sparse("a", "c")},
+			doc: func(i int) string {
+				if i >= n-50 {
+					return fmt.Sprintf(`"a":%d,"c":1`, i%2)
+				}
+				return fmt.Sprintf(`"a":%d`, i%2)
+			},
+			filter: `{"a":1,"c":{"$exists":true}}`, limit: 10, rows: 10, source: "IndexScan(a,c)", reads: 50,
+		},
+		"presence before a value": {
+			indexes: []anystore.IndexInfo{sparse("a", "b")},
+			doc: func(i int) string {
+				if i >= n-50 {
+					return `"a":1,"b":1`
+				}
+				return `"e":1`
+			},
+			filter: `{"a":{"$exists":true},"b":1}`, limit: 10, rows: 10, source: "IndexScan(a,b)", reads: 100,
+		},
+		"presence behind a value, the fields the other way around": {
+			indexes: []anystore.IndexInfo{plain("a"), sparse("c", "a")},
+			doc: func(i int) string {
+				if i >= n-50 {
+					return fmt.Sprintf(`"a":%d,"c":1`, i%2)
+				}
+				return fmt.Sprintf(`"a":%d`, i%2)
+			},
+			filter: `{"a":1,"c":{"$exists":true}}`, limit: 10, rows: 10, source: "IndexScan(c,a)", reads: 100,
+		},
+		"presence before a value that has an index": {
+			indexes: []anystore.IndexInfo{plain("b"), sparse("a", "b")},
+			doc: func(i int) string {
+				if i >= n-50 {
+					return `"a":1,"b":1`
+				}
+				return fmt.Sprintf(`"b":%d`, i%2)
+			},
+			filter: `{"a":{"$exists":true},"b":1}`, limit: 10, rows: 10, source: "IndexScan(a,b)", reads: 100,
+		},
+		"presence in no document": {
+			indexes: []anystore.IndexInfo{sparse("d")},
+			doc:     func(int) string { return `"e":1` },
+			filter:  `{"d":{"$exists":true}}`, limit: 10, source: "IndexScan(d)",
+		},
+		"a long list on an index of no document": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"id", "d"}, Sparse: true, Unique: true}},
+			doc:     func(int) string { return `"e":1` },
+			filter:  `{"id":{"$in":[` + strings.Join(ids, ",") + `]},"d":1}`, limit: 10, source: "CoverLookup(id,d)",
+		},
+		"more points than documents on an index of no document": {
+			indexes: []anystore.IndexInfo{{Fields: []string{"id", "d"}, Sparse: true, Unique: true}},
+			doc:     func(int) string { return `"e":1` },
+			filter:  `{"id":{"$in":[` + strings.Join(ids, ",") + `]},"d":{"$in":[` + strings.Join(numbers[:50], ",") + `]}}`, limit: 10, source: "FullScan",
+		},
+	} {
+		coll, err := fx.CreateCollection(ctx, name)
+		require.NoError(t, err)
+		for i, info := range append(tc.indexes, plain("m")) {
+			if i > 0 && slices.Equal(info.Fields, tc.indexes[0].Fields) {
+				info.Name = "others"
+			}
+			require.NoError(t, coll.EnsureIndex(ctx, info))
+		}
+		estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","m":%d,%s}`, i, i, tc.doc(i)) })
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(tc.limit) })
+		assert.Equal(t, tc.source, source, name)
+		assert.Equal(t, tc.rows, rows, name)
+		assert.LessOrEqual(t, reads, tc.reads, name)
+	}
+}
+
+// The entries of a sparse index do not show that it holds arrays, whose
+// elements meet the two ends of a range one each: a rate by both ends would
+// make half the collection look like nothing.
+func TestPlanner_ArraysInSparseIndex(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	coll, err := fx.CreateCollection(ctx, "arrays")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}, Sparse: true}, anystore.IndexInfo{Fields: []string{"m"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		a := ""
+		if i%20 < 5 {
+			a = `,"a":[1,100]`
+		} else if i%20 == 5 {
+			a = `,"a":101`
+		}
+		return fmt.Sprintf(`{"id":"d%05d","m":%d%s}`, i, i, a)
+	})
+	for _, filter := range []string{`{"a":{"$gt":10,"$lt":90}}`, `{"a":{"$in":[50,100,101],"$lte":50}}`} {
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(filter).Sort("m").Limit(10) })
+		assert.Equal(t, "IndexScan(m)", source, filter)
+		assert.Equal(t, 10, rows, filter)
+		assert.LessOrEqual(t, reads, uint64(100), filter)
+	}
+}
+
+// Two sparse indexes led by the key hold much the same documents. Their share
+// is counted once.
+func TestPlanner_SparseIndexesLedByKeyOverlap(t *testing.T) {
+	const n = 40000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for _, turned := range []bool{false, true} {
+		coll, err := fx.CreateCollection(ctx, fmt.Sprintf("overlap %t", turned))
+		require.NoError(t, err)
+		indexes := []anystore.IndexInfo{{Fields: []string{"id", "d", "e"}, Sparse: true}, {Fields: []string{"id", "d"}, Sparse: true}, {Fields: []string{"m"}}}
+		if turned {
+			slices.Reverse(indexes)
+		}
+		require.NoError(t, coll.EnsureIndex(ctx, indexes...))
+		estimateFill(t, coll, n, func(i int) string {
+			more := ""
+			if i%10 == 0 {
+				more = fmt.Sprintf(`,"d":%d,"e":%d`, i/10%4, i/40%4)
+			} else if i%50 == 1 {
+				more = `,"d":2`
+			}
+			return fmt.Sprintf(`{"id":"d%05d","m":%d%s}`, i, i*7919%n, more)
+		})
+		source, reads, rows := planReads(t, func() anystore.Query {
+			return coll.Find(`{"id":{"$gte":"d"},"d":1,"e":1}`).Sort("m").Limit(5)
+		})
+		assert.Equal(t, "IndexScan(m)", source, "turned %t", turned)
+		assert.Equal(t, 5, rows, "turned %t", turned)
+		assert.LessOrEqual(t, reads, uint64(2000), "turned %t", turned)
+	}
+}
+
+// Two sparse indexes on the same two fields, each led by another, hold the same
+// documents: the share of those that have the fields counts once, not in the
+// rate of either range. And one on another field takes its own share.
+func TestPlanner_SparseIndexesOnTheSameFields(t *testing.T) {
+	const n = 20000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for _, turned := range []bool{false, true} {
+		coll, err := fx.CreateCollection(ctx, fmt.Sprintf("same %t", turned))
+		require.NoError(t, err)
+		indexes := []anystore.IndexInfo{{Fields: []string{"a", "b"}, Sparse: true}, {Fields: []string{"b", "a"}, Sparse: true},
+			{Fields: []string{"c"}, Sparse: true}, {Fields: []string{"d", "c"}, Sparse: true}, {Fields: []string{"m"}}}
+		if turned {
+			slices.Reverse(indexes)
+		}
+		require.NoError(t, coll.EnsureIndex(ctx, indexes...))
+		estimateFill(t, coll, n, func(i int) string {
+			more := ""
+			if i%20 == 0 {
+				more = fmt.Sprintf(`,"a":%d,"b":%d`, i+1, i+101)
+			}
+			if i%5 == 0 {
+				more += fmt.Sprintf(`,"c":%d`, i)
+			}
+			if i%10 == 0 {
+				more += fmt.Sprintf(`,"d":%d`, i)
+			}
+			return fmt.Sprintf(`{"id":"d%05d","m":%d%s}`, i, i*7919%n, more)
+		})
+		q := func() anystore.Query { return coll.Find(`{"a":{"$gt":0},"b":{"$gt":0}}`).Sort("m").Limit(20) }
+		source, reads, rows := planReads(t, q)
+		assert.Equal(t, "IndexScan(m)", source, "turned %t", turned)
+		assert.Equal(t, 20, rows, "turned %t", turned)
+		assert.LessOrEqual(t, reads, uint64(900), "turned %t", turned)
+		for filter, docs := range map[string]float64{
+			`{"a":{"$gt":0},"b":{"$gt":0}}`:                1000,
+			`{"a":{"$gt":10000},"b":{"$gt":0}}`:            500,
+			`{"a":{"$gt":0},"b":{"$gt":0},"c":{"$gte":0}}`: 200, // as if c had nothing to do with a and b
+			`{"c":{"$gte":0},"d":{"$gte":0}}`:              2000,
+			`{"c":{"$gte":0},"d":{"$gte":10000}}`:          1000,
+		} {
+			ex, err := coll.Find(filter).Explain(ctx)
+			require.NoError(t, err)
+			_, share, _ := strings.Cut(ex.Plan, "Selectivity: ")
+			_, share, _ = strings.Cut(share, "(")
+			var got float64
+			_, err = fmt.Sscanf(share, "%f", &got)
+			require.NoError(t, err)
+			assert.InDelta(t, docs, got, docs/5, "%s, turned %t", filter, turned)
+		}
+	}
+}
+
+// An index that has held an array is read from one end of a range to the end of
+// the index, and the filter is rated by both ends: a walk along another index
+// does not meet its ten rows in twenty.
+func TestPlanner_TwoSidedRangeWithoutProof(t *testing.T) {
+	const n = 8000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for _, fields := range []string{"a", "a,b"} {
+		coll, err := fx.CreateCollection(ctx, "sides "+fields)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: strings.Split(fields, ",")}, anystore.IndexInfo{Fields: []string{"m"}}))
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"array","a":[0],"b":1,"m":0}`)))
+		require.NoError(t, coll.DeleteId(ctx, "array"))
+		estimateFill(t, coll, n, func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":1,"m":%d}`, i, i, i*7919%n)
+		})
+		source, _, rows := planReads(t, func() anystore.Query {
+			return coll.Find(`{"a":{"$gte":4000,"$lt":4020}}`).Sort("m").Limit(10)
+		})
+		assert.NotEqual(t, "IndexScan(m)", source, fields)
+		assert.Equal(t, 10, rows, fields)
+	}
+}
+
+// A range that ends at a heavy value of a descending field, behind an equality
+// and in front of it. Its entries lie before those of the smaller values there,
+// and the bound's end takes them in or leaves them out as the scan does.
+func TestPlanner_CompoundRangeDescending(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for _, fields := range [][]string{{"n", "-v"}, {"-v", "n"}} {
+		index := strings.Join(fields, ",")
+		coll, err := fx.CreateCollection(ctx, index)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: fields}, anystore.IndexInfo{Fields: []string{"m"}}))
+		estimateFill(t, coll, n, func(i int) string { // "b" in six of ten, 40 before it and the others behind
+			v := fmt.Sprintf("c%05d", i)
+			if i%10 < 6 {
+				v = "b"
+			} else if i%250 == 7 {
+				v = fmt.Sprintf("a%05d", i)
+			}
+			return fmt.Sprintf(`{"id":"d%05d","n":7,"v":"%s","m":%d}`, i, v, i)
+		})
+		for _, tc := range []struct {
+			filter, source string
+			reads          uint64
+		}{
+			{`{"n":7,"v":{"$lt":"b"}}`, "IndexScan(" + index + ")", 80},
+			{`{"n":7,"v":{"$lte":"b"}}`, "IndexScan(m)", 60},
+		} {
+			source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter).Sort("m").Limit(10) })
+			assert.Equal(t, tc.source, strings.TrimSuffix(source, "(reverse)"), "%s on %s", tc.filter, index)
+			assert.Equal(t, 10, rows, "%s on %s", tc.filter, index)
+			assert.LessOrEqual(t, reads, tc.reads, "%s on %s", tc.filter, index)
+		}
+	}
+}
+
+// A sparse index without fields holds no document, and no plan reads it.
+func TestPlanner_SparseIndexWithoutFields(t *testing.T) {
+	const n = 120
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "none")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "none", Sparse: true}))
+	estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%03d","a":%d,"z":%d}`, i, i, i%7) })
+	for name, q := range map[string]func() anystore.Query{
+		"every document": func() anystore.Query { return coll.Find(nil).Sort("z", "id") },
+		"presence":       func() anystore.Query { return coll.Find(`{"a":{"$exists":true}}`).Sort("z", "id") },
+		"hinted": func() anystore.Query {
+			return coll.Find(nil).IndexHint(anystore.IndexHint{IndexName: "none", Boost: 1000000})
+		},
+	} {
+		assert.Len(t, collectIdsString(t, q()), n, name)
+		count, err := q().Count(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, n, count, name)
+	}
+}
+
+// Conditions on two fields of an index that runs its fields in different
+// directions. The index held an array once: it is seeked by the first condition,
+// and rates that one alone, in the direction of its field.
+func TestPlanner_EstimateOfMixedDirections(t *testing.T) {
+	const n = 4000
+	fx := newFixture(t)
+	qplannerEnableCounters(t)
+	for _, fields := range [][]string{{"a", "b"}, {"-a", "b"}, {"a", "-b"}, {"-a", "-b"}} {
+		name := strings.Join(fields, ",")
+		coll, err := fx.CreateCollection(ctx, name)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: fields}, anystore.IndexInfo{Fields: []string{"m"}}))
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":"array","a":[1,2],"b":["a","c"],"m":0}`)))
+		estimateFill(t, coll, n, func(i int) string {
+			b := "a"
+			if i%20 == 0 {
+				b = "z"
+			}
+			return fmt.Sprintf(`{"id":"d%05d","a":1,"b":"%s","m":%d}`, i, b, i*7919%n)
+		})
+		require.NoError(t, coll.DeleteId(ctx, "array"))
+		source, reads, rows := planReads(t, func() anystore.Query {
+			return coll.Find(`{"a":{"$gte":1,"$lte":1},"b":{"$regex":"^a"}}`).Sort("m").Limit(10)
+		})
+		assert.Equal(t, "IndexScan(m)", source, name)
+		assert.Equal(t, 10, rows, name)
+		assert.LessOrEqual(t, reads, uint64(40), name)
+	}
+}
+
+// The walk along a descending index to the first string a prefix admits: the
+// strings the prefix begins are not passed on the way.
+func TestPlanner_LeadInToPrefixDescending(t *testing.T) {
+	const n = 8000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "lead")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"-s"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		if i == 7 {
+			return fmt.Sprintf(`{"id":"d%05d","s":["c","d"]}`, i)
+		}
+		if i%20 == 0 {
+			return fmt.Sprintf(`{"id":"d%05d","s":"b"}`, i)
+		}
+		return fmt.Sprintf(`{"id":"d%05d","s":"a\u0000x"}`, i)
+	})
+	qplannerEnableCounters(t)
+	source, reads, rows := planReads(t, func() anystore.Query {
+		return coll.Find(`{"s":{"$gte":"0","$regex":"^a\\x00"}}`).Sort("-s").Limit(10)
+	})
+	assert.Equal(t, "IndexScan(-s)", source)
+	assert.Equal(t, 10, rows)
+	assert.LessOrEqual(t, reads, uint64(n/10+50))
+
+	// The scan opens the upper end of its bounds to keep the order, and the
+	// range is rated by the ends it had: every string there continues "a".
+	ex, err := coll.Find(`{"s":{"$gt":"a"}}`).Sort("-s").Limit(10).Explain(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 10, candidateNumber(t, ex, "IndexScan(-s)", "est_rows="), 1, ex.Plan)
+}
+
+// A sparse index led by the primary key holds the documents that carry its
+// other fields. Their share counts where the key's conditions are rated apart.
+func TestPlanner_SparseIndexLedByKey(t *testing.T) {
+	const n = 8000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "sparse")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"id", "d"}, Sparse: true}, anystore.IndexInfo{Fields: []string{"m"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		if i%100 == 0 {
+			return fmt.Sprintf(`{"id":"d%05d","d":1,"m":%d}`, i, n-i)
+		}
+		return fmt.Sprintf(`{"id":"d%05d","m":%d}`, i, n-i)
+	})
+	qplannerEnableCounters(t)
+	for _, filter := range []string{
+		`{"d":{"$exists":true},"id":{"$gte":"d00000"}}`,
+		`{"d":1,"id":{"$gte":"d00000"}}`,
+	} {
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(filter).Sort("m").Limit(5) })
+		assert.Equal(t, "IndexScan(id,d)", source, filter)
+		assert.Equal(t, 5, rows, filter)
+		assert.LessOrEqual(t, reads, uint64(160), filter)
+	}
+}
+
+// The primary-key bounds are conjuncts of the filter. An index that orders
+// the sort is priced by how few of its entries they pass: ten ids out of
+// 3,000 are ten lookups by key, not a scan of the index for the first match.
+func TestPlanner_PrimaryKeyBoundsCapSelectivity(t *testing.T) {
+	const n = 3000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkcap")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"m"}}))
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","m":%d}`, i, i)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	var ids []string
+	for i := n - 10; i < n; i++ {
+		ids = append(ids, fmt.Sprintf(`"d%04d"`, i))
+	}
+	qplannerEnableCounters(t)
+	for _, filter := range []string{
+		fmt.Sprintf(`{"id":{"$in":[%s]}}`, strings.Join(ids, ",")),
+		fmt.Sprintf(`{"id":{"$gte":"d%04d"}}`, n-10),
+	} {
+		q := coll.Find(filter).Sort("m").Limit(1)
+		ex, err := q.Explain(ctx)
+		require.NoError(t, err)
+		assert.Contains(t, ex.Plan, "Plan: FullScan", filter)
+		pipeperf.Reset()
+		assert.Equal(t, []string{fmt.Sprintf("d%04d", n-10)}, collectIdsString(t, q), filter)
+		assert.Zero(t, qplannerSnapshot().Planner.IndexYields, filter)
+	}
+}
+
+// A scan inside the primary-key bounds reads only what they hold, and the
+// rest of the filter passes there at its own rate: the first row behind a
+// range's start, not the walk of an index for it.
+func TestPlanner_PrimaryKeyScanInsideBounds(t *testing.T) {
+	const n = 6000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkinside")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"x"}}))
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","x":%t}`, i, i%12 != 0)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	var spread []string
+	for i := 30; i < n; i += 60 {
+		spread = append(spread, fmt.Sprintf(`"d%04d"`, i))
+	}
+	qplannerEnableCounters(t)
+	for _, tc := range []struct {
+		name string
+		mk   func() anystore.Query
+		want string
+	}{
+		{"a range", func() anystore.Query { return coll.Find(`{"id":{"$gte":"d5900"},"x":true}`).Sort("id").Limit(1) }, "d5900"},
+		{"a range, no sort", func() anystore.Query { return coll.Find(`{"id":{"$gte":"d5900"},"x":true}`).Limit(1) }, "d5900"},
+		{"ids", func() anystore.Query {
+			return coll.Find(`{"id":{"$in":[` + strings.Join(spread, ",") + `]},"x":true}`).Sort("id").Limit(1)
+		}, "d0030"},
+	} {
+		ex, err := tc.mk().Explain(ctx)
+		require.NoError(t, err, tc.name)
+		assert.Contains(t, ex.Plan, "Plan: FullScan", "%s: %s", tc.name, ex.Plan)
+		pipeperf.Reset()
+		assert.Equal(t, []string{tc.want}, collectIdsString(t, tc.mk()), tc.name)
+		assert.Zero(t, qplannerSnapshot().Planner.IndexYields, tc.name)
+	}
+}
+
+// Fixed ids are conjuncts of a $text query's residual too: a probe along an
+// index that orders the sort passes no larger share of its entries than
+// they admit, and ten ids are ten lookups.
+func TestPlanner_TextFixedIdsCapTheProbeScan(t *testing.T) {
+	const n = 6000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "textids")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"m"}}))
+	var last []string
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","m":%d,"k":%d,"body":"alpha"}`, i, i, n-i)))
+			if i >= n-10 {
+				last = append(last, fmt.Sprintf(`"d%04d"`, i))
+			}
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	qplannerEnableCounters(t)
+	for _, sort := range [][]any{{"m"}, {"m", "k"}} {
+		mk := func() anystore.Query {
+			return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$in":[` + strings.Join(last, ",") + `]}}`).Sort(sort...).Limit(1)
+		}
+		pipeperf.Reset()
+		assert.Equal(t, []string{fmt.Sprintf("d%04d", n-10)}, collectIdsString(t, mk()), "%v", sort)
+		p := qplannerSnapshot().Planner
+		assert.LessOrEqual(t, p.IndexYields+p.FetchYields, uint64(40), "%v", sort)
+	}
+}
+
+// candidateNumber reads a number of a candidate's line in an Explain: what
+// follows key on the first line that names the candidate.
+func candidateNumber(t testing.TB, ex anystore.Explain, candidate, key string) float64 {
+	t.Helper()
+	for line := range strings.SplitSeq(ex.Plan, "\n") {
+		if _, rest, ok := strings.Cut(line, key); ok && strings.Contains(line, candidate) {
+			var n float64
+			_, err := fmt.Sscanf(rest, "%f", &n)
+			require.NoError(t, err, line)
+			return n
+		}
+	}
+	require.Failf(t, "no such candidate", "%s %s in:\n%s", candidate, key, ex.Plan)
+	return 0
+}
+
+// The filter has two rates beside primary-key bounds. Inside the bounds the
+// rest of it passes at its own rate, its conditions on the key left out: an
+// index that holds the key does not rate them again. Over the collection
+// the two rates multiply, as any two conditions do, for a plan that does
+// not seek by the bounds.
+func TestPlanner_PrimaryKeyRates(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkrates")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"m"}},
+		anystore.IndexInfo{Fields: []string{"x"}},
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	keyed, err := fx.CreateCollection(ctx, "pkrates_keyed")
+	require.NoError(t, err)
+	require.NoError(t, keyed.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{"id", "k"}},
+		anystore.IndexInfo{Fields: []string{"x"}}))
+	var ids []string
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			// x holds for one row in fifty, the ids asked for are one in
+			// forty-nine: five rows are both.
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%05d","m":%d,"x":%t,"k":%d,"body":"alpha"}`, i, i, i%50 == 1, n-i)))
+			if i%49 == 1 {
+				ids = append(ids, fmt.Sprintf(`"d%05d"`, i))
+			}
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+		require.NoError(t, keyed.Insert(ctx, vals...))
+	}
+	qplannerEnableCounters(t)
+	in := `"id":{"$in":[` + strings.Join(ids, ",") + `]}`
+
+	// Two measured conditions: the index that orders the sort passes one
+	// entry in 2,450, not one in 50.
+	both := func() anystore.Query { return coll.Find(`{` + in + `,"x":true}`).Sort("-m").Limit(1) }
+	ex, err := both().Explain(ctx)
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, candidateNumber(t, ex, "IndexScan(m)", "est_rows="), 1000.0, ex.Plan)
+	pipeperf.Reset()
+	assert.Equal(t, []string{"d09801"}, collectIdsString(t, both()))
+	p := qplannerSnapshot().Planner
+	assert.LessOrEqual(t, p.IndexYields+p.FetchYields, uint64(450), ex.Plan)
+
+	// An index that holds the key rates the key's range, one row in a
+	// hundred here; the scan inside the range is not charged for it again.
+	inside := keyed.Find(`{"id":{"$gte":"d09900"}}`).Sort("id").Limit(1)
+	ex, err = inside.Explain(ctx)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, candidateNumber(t, ex, "FullScan", "est_rows="), 5.0, ex.Plan)
+	// Nor beside another condition: one row in fifty passes that one.
+	inside = keyed.Find(`{"id":{"$gte":"d05900"},"x":true}`).Sort("id").Limit(1)
+	ex, err = inside.Explain(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 50, candidateNumber(t, ex, "FullScan", "est_rows="), 10, ex.Plan)
+
+	// A range of the key under $text: the search's candidates are gated by
+	// it before they are fetched, one of 10,000 here, and no index is
+	// walked for the first of them.
+	for _, sort := range [][]any{{"m"}, {"m", "k"}} {
+		ranged := func() anystore.Query {
+			return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$gte":"d09999"}}`).Sort(sort...).Limit(1)
+		}
+		pipeperf.Reset()
+		assert.Equal(t, []string{"d09999"}, collectIdsString(t, ranged()), "%v", sort)
+		p = qplannerSnapshot().Planner
+		assert.LessOrEqual(t, p.IndexYields+p.FetchYields, uint64(50), "%v", sort)
+	}
+}
+
+// The two rates of a collection whose key has another name. A scan in the order
+// of the key ends at the tenth row inside the bounds, and an expression on the
+// key that they do not hold passes one document in four.
+func TestPlanner_CustomKeyRates(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "custom", anystore.CollectionOptions{PrimaryKey: "uuid"})
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"uuid", "a"}},
+		anystore.IndexInfo{Fields: []string{"a", "uuid"}}, anystore.IndexInfo{Fields: []string{"m"}}))
+	estimateFill(t, coll, n, func(i int) string {
+		return fmt.Sprintf(`{"uuid":"d%05d","id":"x%05d","a":%d,"m":%d}`, i, i, i%2, i)
+	})
+	for filter, want := range map[string]float64{
+		`{"uuid":{"$gte":"d09000"}}`:                     10,
+		`{"uuid":{"$gte":"d09000"},"a":0}`:               20,
+		`{"uuid":{"$gte":"d09000","$regex":"^d09.*5$"}}`: 40,
+	} {
+		ex, err := coll.Find(filter).Sort("uuid").Limit(10).Explain(ctx)
+		require.NoError(t, err)
+		assert.InDelta(t, want, candidateNumber(t, ex, "FullScan", "est_rows="), 2, "%s\n%s", filter, ex.Plan)
+	}
+}
+
+// The probe of the listed ids reads no other documents: the share of the ids in
+// the collection does not lengthen its walk to the rows of a limit.
+func TestPlanner_TextListedIDs(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "textids")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","body":"alpha"}`, i) })
+	ids := make([]string, 1000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf(`"d%05d"`, i)
+	}
+	q := coll.Find(`{"$text":{"$search":"alpha"},"id":{"$in":[` + strings.Join(ids, ",") + `]}}`).Limit(100)
+	ex, err := q.Explain(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, ex.Plan, "Plan: FtsProbeIds")
+	assert.Less(t, candidateNumber(t, ex, "FtsProbeIds", "cost="), 4000.0, ex.Plan)
+}
+
+// A $text residual that is the key's range alone passes every candidate the
+// range admits: a probe along the index that orders the sort is priced by
+// the range's share and the matches', and meets its first row within a few
+// dozen entries.
+func TestPlanner_TextKeyRangeAlone(t *testing.T) {
+	const n = 6000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "textrange")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}},
+		anystore.IndexInfo{Fields: []string{"m"}}))
+	for start := 0; start < n; start += 1000 {
+		var vals []*anyenc.Value
+		for i := start; i < start+1000; i++ {
+			body := "beta"
+			if i%10 == 3 {
+				body = "alpha"
+			}
+			vals = append(vals, anyenc.MustParseJson(fmt.Sprintf(`{"id":"d%04d","m":%d,"body":%q}`, i, (i*7)%n, body)))
+		}
+		require.NoError(t, coll.Insert(ctx, vals...))
+	}
+	qplannerEnableCounters(t)
+	mk := func() anystore.Query {
+		return coll.Find(`{"$text":{"$search":"alpha"},"id":{"$lt":"d1000"}}`).Sort("m").Limit(1)
+	}
+	ex, err := mk().Explain(ctx)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(iteratorLine(t, ex), "IndexScan(m) -> FtsProbe"), ex.Plan)
+	pipeperf.Reset()
+	require.Len(t, collectIdsString(t, mk()), 1)
+	assert.LessOrEqual(t, qplannerSnapshot().Planner.IndexYields, uint64(600), ex.Plan)
+}
+
+// Bounds on several fields that are the whole of the filter yield nothing but
+// its rows. These are not rated by the conditions once more, by a default for a
+// field the index does not lead with: a limit ends the scan where it is reached.
+func TestPlanner_CompoundBoundsRatedOnce(t *testing.T) {
+	const n = 16000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "compound")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx,
+		anystore.IndexInfo{Name: "abc", Fields: []string{"a", "b", "c"}},
+		anystore.IndexInfo{Kind: anystore.IndexKindFulltext, Fields: []string{"body"}}))
+	estimateFill(t, coll, n, func(i int) string { // 1 in one of 32, 2 in the others
+		a := 2
+		if i%32 == 0 {
+			a = 1
+		}
+		return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":true,"c":false,"d":%d,"body":"alpha"}`, i, a, i%2)
+	})
+	qplannerEnableCounters(t)
+	for _, filter := range []string{`{"a":{"$in":[1,2]},"b":true,"c":false}`, `{"a":2,"b":true,"c":false}`} {
+		q := func() anystore.Query { return coll.Find(filter).Sort("a").Limit(1000) }
+		ex, err := q().Explain(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1000.0, candidateNumber(t, ex, "IndexSeek(abc)", "est_rows="), "%s\n%s", filter, ex.Plan)
+		assert.Equal(t, 1000.0, candidateNumber(t, ex, "IndexScan(abc)", "est_rows="), "%s\n%s", filter, ex.Plan)
+		source, reads, rows := planReads(t, q)
+		assert.Equal(t, "IndexScan(abc)", source, filter)
+		assert.Equal(t, 1000, rows, filter)
+		assert.LessOrEqual(t, reads, uint64(2010), filter)
+	}
+	// With a condition the bounds do not hold, the defaults of b and c count.
+	for filter, rows := range map[string]float64{
+		`{"a":{"$gt":0},"b":true,"c":false}`: 1600, // bounds on the first field alone
+		`{"a":2,"b":true,"c":false,"d":1}`:   1600,
+	} {
+		ex, err := coll.Find(filter).Sort("a").Limit(100).Explain(ctx)
+		require.NoError(t, err)
+		assert.InDelta(t, rows, candidateNumber(t, ex, "IndexSeek(abc)", "est_rows="), rows/4, "%s\n%s", filter, ex.Plan)
+	}
+	// Under $text the probe along the index passes what the search does.
+	source, reads, rows := planReads(t, func() anystore.Query {
+		return coll.Find(`{"$text":{"$search":"alpha"},"a":{"$in":[1,2]},"b":true,"c":false}`).Sort("a").Limit(1000)
+	})
+	assert.Equal(t, "IndexScan(abc)", source)
+	assert.Equal(t, 1000, rows)
+	assert.LessOrEqual(t, reads, uint64(2010))
+	ex, err := coll.Find(`{"$text":{"$search":"alpha"},"a":1,"b":true,"c":false}`).Limit(10).Explain(ctx)
+	require.NoError(t, err)
+	assert.Less(t, candidateNumber(t, ex, "FtsProbeSeek(abc)", "cost="), 2000.0, "every match is a row\n%s", ex.Plan)
+
+	// A sort in groups ends with the group that fills the limit: ten rows of a
+	// hundred small groups, not a part of the heavy one behind them.
+	groups, err := fx.CreateCollection(ctx, "compound groups")
+	require.NoError(t, err)
+	require.NoError(t, groups.EnsureIndex(ctx, anystore.IndexInfo{Name: "abc", Fields: []string{"a", "b", "c"}}))
+	estimateFill(t, groups, 1000, func(i int) string {
+		c := 0
+		if i%10 == 0 {
+			c = -1 - i/10
+		}
+		return fmt.Sprintf(`{"id":"d%05d","a":true,"b":false,"c":%d,"name":%d}`, i, c, i*7%1000)
+	})
+	source, reads, rows = planReads(t, func() anystore.Query {
+		return groups.Find(`{"a":true,"b":false,"c":{"$lte":0}}`).Sort("c", "name").Limit(10)
+	})
+	assert.Equal(t, "IndexScan(abc)", source)
+	assert.Equal(t, 10, rows)
+	assert.LessOrEqual(t, reads, uint64(30))
+}
+
+// The bounds of an index hold one conjunct on a field where a disjunction is
+// the other: the documents of its values are few among the entries, and a limit
+// is not reached with the first ones.
+func TestPlanner_DisjunctionBesideCompoundBounds(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "beside")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "ab", Fields: []string{"a", "b"}}, anystore.IndexInfo{Name: "aid", Fields: []string{"a", "id"}}))
+	estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":true,"b":%d}`, i, i%100) })
+	var or []string
+	for i := 99; i < n; i += 100 {
+		or = append(or, fmt.Sprintf(`{"id":"d%05d"}`, i))
+	}
+	qplannerEnableCounters(t)
+	for _, tc := range []struct {
+		filter, sort string
+		limit        uint
+		rows         int
+	}{
+		{`{"a":true,"b":{"$gte":0},"$or":[{"b":0},{"b":49}],"id":{"$lt":"d01000"}}`, "b", 30, 20},
+		{`{"a":true,"id":{"$gte":""},"$or":[` + strings.Join(or, ",") + `]}`, "id", 100, 100},
+	} {
+		source, reads, rows := planReads(t, func() anystore.Query { return coll.Find(tc.filter).Sort("a", tc.sort).Limit(tc.limit) })
+		assert.Equal(t, "FullScan", source, tc.filter)
+		assert.Equal(t, tc.rows, rows, tc.filter)
+		assert.Zero(t, reads, tc.filter)
+	}
+}
+
+// The bounds of a disjunction take one condition of each branch: a branch with
+// two on the key, a range of both ends, admits more than it passes, and the
+// scan inside the bounds is not taken to yield all that it reads.
+func TestPlanner_PrimaryKeyRangesUnderOr(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "pkor")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"m"}}))
+	estimateFill(t, coll, n, func(i int) string { return fmt.Sprintf(`{"id":"d%05d","m":%d}`, i, i*7919%n) })
+	qplannerEnableCounters(t)
+	source, reads, rows := planReads(t, func() anystore.Query {
+		return coll.Find(`{"$or":[{"id":{"$gte":"d00000","$lt":"d00050"}},{"id":{"$gte":"d05000","$lt":"d05050"}}]}`).Sort("m")
+	})
+	assert.Equal(t, "FullScan", source)
+	assert.Equal(t, 100, rows)
+	assert.Zero(t, reads, "the index is not read whole for a hundred documents")
+
+	// An id beside a range is one lookup, whether or not a document has it.
+	or := []string{`{"id":{"$gte":"d09990"}}`}
+	for i := range 300 {
+		or = append(or, fmt.Sprintf(`{"id":"b%05d"}`, i))
+	}
+	ex, err := coll.Find(`{"$or":[` + strings.Join(or, ",") + `]}`).Sort("m").Explain(ctx)
+	require.NoError(t, err)
+	assert.InDelta(t, 310, candidateNumber(t, ex, "FullScan", "est_rows="), 5, ex.Plan)
+}
+
+// The walk of an ordered candidate up to the rows a list of values admits is
+// rated by the values' own counts: beside a value that fills the index the
+// others are few, not none, and the walk ends at the first of them, not behind
+// the last.
+func TestPlanner_OrderedLeadInOfList(t *testing.T) {
+	const n, distinct, listed = 20000, 2000, 600
+	const heavy = 10718 // shares no bucket of the sketch with a listed value
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "leadin")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"a"}}))
+	estimateFill(t, coll, n, func(i int) string { // the array keeps the bounds of the two conditions apart
+		switch {
+		case i < distinct:
+			return fmt.Sprintf(`{"id":"d%05d","a":%d}`, i, i)
+		case i == n-1:
+			return fmt.Sprintf(`{"id":"d%05d","a":[%d]}`, i, heavy)
+		}
+		return fmt.Sprintf(`{"id":"d%05d","a":%d}`, i, heavy)
+	})
+	var in []string
+	for i := range listed {
+		in = append(in, fmt.Sprint(i))
+	}
+	q := func() anystore.Query {
+		return coll.Find(fmt.Sprintf(`{"a":{"$in":[%s],"$lte":%d}}`, strings.Join(in, ","), heavy)).Sort("a").Limit(10)
+	}
+	ex, err := q().Explain(ctx)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, candidateNumber(t, ex, "IndexSeek(a)[ordered]", "est_rows="), 500.0,
+		"some 380 entries hold ten of the listed values where they are spread evenly, and the walk to them is short\n%s", ex.Plan)
+	qplannerEnableCounters(t)
+	_, reads, rows := planReads(t, q)
+	assert.Equal(t, 10, rows)
+	assert.LessOrEqual(t, reads, uint64(40), "the list's entries are not all read and sorted")
+
+	// The walk ends at the entries of a listed value that fills the index, it
+	// does not cross them, whichever way the index stores the value.
+	const total = 10000
+	for _, tc := range []struct{ index, filter, sort string }{
+		{"a", `{"a":{"$in":[1,5],"$gte":-10000}}`, "-a"},
+		{"-a", `{"a":{"$in":[5,7],"$lte":100000}}`, "a"},
+	} {
+		coll, err := fx.CreateCollection(ctx, "leadin to "+tc.index)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Name: "a", Fields: []string{tc.index}}))
+		estimateFill(t, coll, total, func(i int) string { // 5 but for one in fifty above it and one below
+			a := "5"
+			switch {
+			case i == 0:
+				a = "[5]"
+			case i%50 == 0:
+				a = fmt.Sprint(i)
+			case i%50 == 1:
+				a = fmt.Sprint(-i)
+			}
+			return fmt.Sprintf(`{"id":"d%05d","a":%s}`, i, a)
+		})
+		q := func() anystore.Query { return coll.Find(tc.filter).Sort(tc.sort).Limit(10) }
+		ex, err := q().Explain(ctx)
+		require.NoError(t, err)
+		assert.InDelta(t, 270, candidateNumber(t, ex, "IndexSeek(a)[ordered]", "est_rows="), 100, "%s\n%s", tc.index, ex.Plan)
+		_, reads, rows := planReads(t, q)
+		assert.Equal(t, 10, rows, tc.index)
+		assert.LessOrEqual(t, reads, uint64(500), tc.index)
+	}
+}
+
+// What a filter asks beyond the bounds of a compound index is still rated: a
+// limit is not taken to end the walk of the index at once, and an index that
+// holds the rare condition is read instead.
+func TestPlanner_ResidualOfCompoundBounds(t *testing.T) {
+	const n = 10000
+	fx := newFixture(t)
+	index := func(name string, sparse bool, fields ...string) anystore.IndexInfo {
+		return anystore.IndexInfo{Name: name, Fields: fields, Sparse: sparse}
+	}
+	rare := func(i, of int, field string) string {
+		if i%of != of/2 {
+			return ""
+		}
+		return fmt.Sprintf(`,"%s":%d`, field, i)
+	}
+	ranked := func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":true,"b":%d,"c":%t}`, i, i, i%25 == 0) }
+	rankedBy := []anystore.IndexInfo{index("ab", false, "a", "b"), index("c", false, "c")}
+	tenth := func(i int) string { return fmt.Sprintf(`{"id":"d%05d","a":true,"b":%t}`, i, i%10 == 9) }
+	var nine []anystore.IndexInfo
+	for _, field := range strings.Split("a,b,c,d,e,f,g,h,z", ",") {
+		nine = append(nine, index(field, false, field))
+	}
+	qplannerEnableCounters(t)
+	for _, tc := range []struct {
+		name    string
+		indexes []anystore.IndexInfo
+		doc     func(i int) string
+		filter  string
+		sort    []any
+		limit   uint
+		source  string
+		reads   uint64
+	}{
+		{"the ninth rated field", append(nine, index("abm", false, "a", "b", "m")), func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":true,"b":true,"c":true,"d":true,"e":true,"f":true,"g":true,"h":true,"z":%t,"m":%d}`, i, i%1000 == 500, i)
+		}, `{"a":true,"b":true,"c":true,"d":true,"e":true,"f":true,"g":true,"h":true,"z":true}`, []any{"m"}, 1, "IndexScan(z)", 40},
+		{"presence of a field beside one the index holds",
+			[]anystore.IndexInfo{index("abc", true, "a", "b", "c"), index("cd", true, "c", "d")}, func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","a":true,"b":true,"c":%d%s}`, i, i, rare(i, 2500, "d"))
+			}, `{"a":true,"b":true,"c":{"$exists":true},"d":{"$exists":true}}`, []any{"c"}, 1, "IndexScan(cd)", 10},
+		{"presence of a field beside the key",
+			[]anystore.IndexInfo{index("abm", false, "a", "b", "m"), index("cid", true, "c", "id")}, func(i int) string {
+				return fmt.Sprintf(`{"id":"d%05d","a":true,"b":true,"m":%d%s}`, i, i, rare(i, 500, "c"))
+			}, `{"a":true,"b":true,"id":{"$gte":"d"},"c":{"$exists":true}}`, []any{"m"}, 3, "IndexScan(cid)", 50},
+		{"a negated range", rankedBy, ranked, `{"a":true,"b":{"$gte":0,"$not":{"$gte":10}},"c":true}`, []any{"b"}, 8, "IndexScan(c)", 800},
+		{"$nor", rankedBy, ranked, `{"a":true,"b":{"$gte":0},"$nor":[{"b":{"$gte":10}}],"c":true}`, []any{"b"}, 8, "IndexScan(c)", 800},
+		{"branches of two ends", rankedBy, ranked,
+			`{"a":true,"$or":[{"b":{"$gte":0,"$lt":10}},{"b":{"$gte":10,"$lt":20}}],"c":true}`, []any{"b"}, 8, "IndexScan(c)", 800},
+		{"$ne over arrays", rankedBy[:1], func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":true,"b":[0,1,2,3,4,5,6]}`, i)
+		}, `{"a":true,"b":{"$ne":0}}`, nil, 1, "FullScan(filtered)", 0},
+		{"$or across the fields", []anystore.IndexInfo{index("abc", false, "a", "b", "c")}, func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":%d,"b":%d,"c":%d}`, i, 1+i%2, 1+i/2%2, 1+i/4%2)
+		}, `{"a":{"$in":[1,2]},"b":{"$in":[1,2]},"c":{"$in":[1,2]},"$or":[{"a":1},{"b":1},{"c":1}]}`, []any{"a", "b", "c", "id"}, 100, "IndexScan(abc)", 250},
+		{"$or of conditions on all of the fields", rankedBy[:1], func(i int) string {
+			b := "closed"
+			if i%20 == 9 {
+				b = "open"
+			} else if i%20 == 19 {
+				b = "pending"
+			}
+			return fmt.Sprintf(`{"id":"d%05d","a":true,"b":"%s"}`, i, b)
+		}, `{"$or":[{"a":true,"b":"open"},{"a":true,"b":"pending"}]}`, nil, 200, "IndexScan(ab)", 410},
+		{"$or of $elemMatch", []anystore.IndexInfo{index("ax", false, "a", "items.x"), rankedBy[1]}, func(i int) string {
+			items := fmt.Sprintf(`{"x":%d}`, 1+max(0, 1-i%10))
+			if i%2500 == 0 {
+				items = "[" + items + "]"
+			}
+			return fmt.Sprintf(`{"id":"d%05d","a":true,"items":%s,"c":%t}`, i, items, i%25 == 0)
+		}, `{"a":true,"c":true,"$or":[{"items":{"$elemMatch":{"x":1}}},{"items":{"$elemMatch":{"x":2}}}]}`, []any{"items.x"}, 8, "IndexScan(c)", 800},
+		{"presence beside a value", rankedBy[:1], tenth, `{"a":true,"b":{"$eq":true,"$exists":true}}`, []any{"id"}, 200, "IndexScan(ab)", 410},
+		// One element of an array is not all of them, nor one in both ranges.
+		{"$ne over arrays of a sparse index", []anystore.IndexInfo{index("ab", true, "a", "b"), rankedBy[1]}, func(i int) string {
+			b := ""
+			if i%10 == 0 {
+				b = `,"b":[0,1,2,3,4,5,6]`
+			}
+			return fmt.Sprintf(`{"id":"d%05d","a":true,"c":%t%s}`, i, i%20 == 0, b)
+		}, `{"a":true,"b":{"$exists":true,"$ne":0},"c":true}`, nil, 1, "IndexScan(c)", 1000},
+		{"a range of two ends over arrays", rankedBy[:1], func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":%t,"b":[0,100]}`, i, i%10 == 9)
+		}, `{"a":true,"b":{"$gte":30,"$lt":70}}`, nil, 3, "IndexScan(ab)", 10},
+		{"arrays behind the bound fields", []anystore.IndexInfo{index("abm", false, "a", "b", "m")}, func(i int) string {
+			return fmt.Sprintf(`{"id":"d%05d","a":true,"b":true,"m":[%d,%d,%d]}`, i, i, i+1, i+2)
+		}, `{"a":true,"b":true}`, nil, 200, "FullScan(filtered)", 0},
+		{"presence beside a field every document has",
+			[]anystore.IndexInfo{index("abc", true, "a", "b", "c"), index("cd", true, "c", "d")}, func(i int) string {
+				a := ""
+				if i%20 == 15 {
+					a = `,"a":true`
+				}
+				return fmt.Sprintf(`{"id":"d%05d","b":true,"c":%d%s%s}`, i, i, a, rare(i, 251, "d"))
+			}, `{"a":true,"b":true,"c":{"$exists":true},"d":{"$exists":true}}`, []any{"c"}, 1, "IndexScan(cd)", 70},
+		{"a pattern on the key", []anystore.IndexInfo{index("abid", false, "a", "b", "id")}, tenth,
+			`{"a":true,"b":true,"id":{"$regex":"^d..[02468][0-4].$"}}`, []any{"id"}, 200, "IndexScan(abid)", 1700},
+	} {
+		coll, err := fx.CreateCollection(ctx, tc.name)
+		require.NoError(t, err)
+		require.NoError(t, coll.EnsureIndex(ctx, tc.indexes...))
+		estimateFill(t, coll, n, tc.doc)
+		source, reads, _ := planReads(t, func() anystore.Query {
+			q := coll.Find(tc.filter).Limit(tc.limit)
+			if len(tc.sort) > 0 {
+				q = q.Sort(tc.sort...)
+			}
+			return q
+		})
+		assert.Equal(t, tc.source, source, tc.name)
+		assert.LessOrEqual(t, reads, tc.reads, tc.name)
+	}
 }

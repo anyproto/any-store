@@ -791,12 +791,9 @@ func (e In) IndexBounds(fieldName string, bs Bounds) (bounds Bounds) {
 	return result.SortAndMerge()
 }
 
-// inBoundBytes aliases a map key string's bytes for use as a read-only bound.
-// Bound bytes are never written in place downstream, and unsafe.Slice yields
-// cap == len, so even the planner's bound-extension appends are forced to
-// reallocate rather than scribble over the string.
-func inBoundBytes(val string) []byte {
-	return unsafe.Slice(unsafe.StringData(val), len(val))
+// HasBounds reports whether IndexBounds yields bounds, without building them.
+func (e In) HasBounds() bool {
+	return len(e.Values) > 0 && len(e.Values) < orExpressionLimit
 }
 
 func (e In) String() string {
@@ -811,6 +808,14 @@ func (e In) String() string {
 		i++
 	}
 	return fmt.Sprintf(`{"$in":[%s]}`, strings.Join(subS, ", "))
+}
+
+// inBoundBytes aliases a map key string's bytes for use as a read-only bound.
+// Bound bytes are never written in place downstream, and unsafe.Slice yields
+// cap == len, so even the planner's bound-extension appends are forced to
+// reallocate rather than scribble over the string.
+func inBoundBytes(val string) []byte {
+	return unsafe.Slice(unsafe.StringData(val), len(val))
 }
 
 type Or []Filter

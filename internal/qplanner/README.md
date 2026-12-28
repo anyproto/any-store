@@ -44,53 +44,112 @@ costs 1.3–1.6× on small documents and nothing on 1 KB ones.
 #### Selectivity Estimation
 
 - **Equality** (`a = 1`): `P = sketch.Estimate(encodedValue) / TotalDocs`
+- **Several points** (`a $in [...]`): the sum of the points' counts, no more
+  than the index's entries (`IndexSketch.pointEntries`). A count is that of a
+  hash bucket, about 1/1024 of the entries even for a value the index does not
+  hold, so that shared part (`background`) is counted once instead of for each
+  point: it is the mean of 128 buckets, or of as many as there are points, without
+  the two fullest, which hold the heavy values. What is left is not rated below
+  the noise of the background, its standard deviation times the root of the number
+  of points.
 - **Range** (`a > 5`): `f = Cursor.RangeFraction(bounds)` — the fraction of the
   index's entries inside the bounds, interpolated from the live index B-tree
   (one descent per endpoint; a range the index holds nothing of measures as
-  `1e-6`, not as unmeasured). The seek is priced at `f × EntryCount` entries:
+  `1e-6`, not as unmeasured). An endpoint is ranked before or after all the
+  entries of its value, as its operator leaves them out or takes them in:
+  `e <= 0` over a field that is zero in 99% of the documents is 99% of the
+  index, and `e > 0` the rest. (One longer than 64 KiB ranks before its own
+  entries: they do not count where the range ends with it, and do where it
+  starts behind it.) The seek is priced at `f × EntryCount` entries:
   a multikey index holds one entry per array element plus the whole-array
   entry, a single-field chain fetches once per in-range entry and a compound
   chain dedups by document before the fetch, so entries bound it from above.
   The documents matched are `min(f × EntryCount, TotalDocs)`. An index whose
   entries outnumber the documents is rated on its wide seek bounds, never on
   a conjunction's intersection: a document can satisfy each conjunct through
-  a different element. `DefaultRangeSelectivity` applies only when nothing
-  was measured. The `$text` and `$knn` planners measure the same way.
-- **Primary-key range** (`id > cursor`): the fraction of the data B-tree the
-  range covers, measured the same way; the full scan reads only that part.
-- **Combined** (AND): `P_total = P(a) * P(b)` (independence assumption)
+  a different element. For the same reason an index not proven free of arrays
+  rates its first field alone by the intersection, and a sparse one, whose
+  entries do not tell, rates a list by all of it.
+  `DefaultRangeSelectivity` applies only when nothing
+  was measured. The `$text` and `$knn` planners measure ranges the same way.
+- **Primary key**: one document for each id of a list, for a range
+  (`id > cursor`) the fraction of the data B-tree it covers, measured the same
+  way; the full scan reads only that part. The rest of the filter is rated
+  without the key's conditions, `P_inside`: the rate the full scan meets among
+  the documents it reads. An index plan, which does not seek by those bounds,
+  meets the filter at `P_total = P_inside × idDocs / TotalDocs`. Without
+  primary-key bounds the two are equal. The `$knn` planner does not tell them
+  apart: it rates every condition by the indexes, and prices `KnnProbeIds` by the
+  number of ids.
+- **Combined** (AND): `P_total = P(a) * P(b)` (independence assumption), with
+  the default for a field no index leads with. A field is rated by all the
+  indexes that lead with it (`leadingRate`), and the lowest rate counts: a
+  bucket with a heavy value in it rates its other values too high. An index that
+  can count too few is asked only where no other rates the field: a sparse one,
+  one whose statistics have not seen the documents, and for a range one with
+  arrays behind the field. A condition that a missing field meets (`null`) is
+  not rated by a sparse index at all: it holds none of those documents. So the
+  rate does not depend on the order of the indexes, which a reopen changes.
+  Where two fields are rated by sparse indexes and one of these holds both, the
+  share of the documents that carry them counts once. A sparse index whose
+  fields the filter asks for, one of them by presence alone
+  (`{a: {$exists: true}, b: 1}`), adds its share where nothing has rated them.
+  Where the bounds of an index on several fields are the whole filter
+  (`boundsRateFilter`), their joint rate is `P_total` instead, for every plan
+  but those of `$knn` (`jointRate`). A joint count far above `P(a) * P(b)` is
+  that of conditions that go together, or of a heavy value in the same bucket.
+  For one point the tree tells which (`measuredPoint`, two descents, where the
+  count is more than twice the product), and its answer is the count of the seek
+  as well. For several, `P(a) * P(b)` stands in for a count above twice the rate
+  of a condition alone, and makes up the share
+  `(max(background, its noise) / count)²` of the rate below that: the closer the
+  count is to the background of its buckets, the less it says. No rate of the
+  whole filter is above that of a condition measured alone, the primary key's
+  share, or the share of the documents a sparse index holds, where the filter
+  asks for all its fields. Left out of the joint rate are an index nothing has
+  measured, one that holds arrays from its last bound field on (an entry says
+  nothing of an array's other elements, and the scan reads several of them for
+  one row), and, under several values for a field, one that may hold arrays at
+  all: a document has an entry for each of them.
+- **Within an index's bounds**, `P_within`: the share of the entries in them
+  that pass the filter: `P_total / idxSel`, at most one
+  (`filterRates.withinBounds`).
 
 #### Plan Cost Formulas
 
 **Plan A: Full Collection Scan**
 ```
-Cost = (EffectiveDocs × CostScanDoc) + (EffectiveDocs × CostFilter)
+Cost = CostDocFetch + (EffectiveDocs - 1) × CostScanDoc + (EffectiveDocs × CostFilter)
      [+ sortCost(EstimatedYield) + EstimatedYield × CostMaterialize   when the scan must sort]
 ```
 `EffectiveDocs` is the collection, the fraction a primary-key range covers, or
-the point lookups of fixed primary-key bounds. At 500 effective documents or
-fewer the read is priced at `CostDocFetch` (shallow tree, no sequential
-advantage).
-When idBounds are present (point lookups on the primary key), `EffectiveDocs` is replaced with `len(idBounds)`.
+the point lookups of fixed primary-key bounds (`len(idBounds)`). The first
+document of a walk costs a lookup, the descent to it. Fixed-key lookups, and
+every read of a collection of 500 documents or fewer (shallow tree, no
+sequential advantage), are priced at `CostDocFetch`. So is a walk that a LIMIT
+is expected to end within 500 documents: that takes the matches for spread
+evenly over the keys, and in a queue they all lie behind the finished ones. The
+range of a walk that no LIMIT is expected to end is measured, and its documents
+are priced as steps however few they are.
 
 **primary-key-sort optimization**: Sorting by the primary key (asc or desc) is free — FullScan naturally reads in primary-key order. When the sort is primary-key-only, `fullScanNeedSort` is false and no SortIter is created. The `Reverse` flag on FullScanIter handles descending order. This works with or without a filter. (The primary key is the collection's configured key field, default `id`.)
 
 **Limit-aware FullScan**: When the plan is FullScan with primary-key-sort (no sort needed) and a LIMIT is present:
 ```
-EffectiveDocs = min(TotalDocs, (LIMIT + OFFSET) / selectivity)
+EffectiveDocs = min(EffectiveDocs, (LIMIT + OFFSET) / P_inside)
 ```
 This accounts for early termination — e.g. `Find({"a":5}).Sort("id").Limit(10)` with 1% selectivity only needs to scan ~1000 docs, not the full collection.
 
 **Plan B: Index Seek (Filtering Priority)**
 ```
-E = sketch.Estimate(value)  // equality: estimated matching docs; range: f × EntryCount fetched entries
+E = pointEntries(points)  // points: estimated matching entries; range: f × EntryCount fetched entries
 Cost = nSeeks × CostIndexSeek + (E × CostDocFetch) + (E × CostFilter) + sortCost(FilteredYield)
 ```
 Sort cost is zero if the index covers the sort order.
 
 **Limit-aware IndexSeek**: When the index covers the sort order (`ExactSort`) and a LIMIT is present:
 ```
-scanSel = P_total / idxSel   // fraction of index-matched docs that pass remaining filters
+scanSel = P_within           // fraction of index-matched docs that pass remaining filters
 S = min(E, (LIMIT + OFFSET) / scanSel)
 Cost = nSeeks × CostIndexSeek + (S × CostDocFetch) + (S × CostFilter)
 ```
@@ -98,14 +157,16 @@ This avoids charging for fetching all E docs when only a few are needed.
 
 **Plan C: Index Scan (Sorting Priority)**
 ```
-scanSel = P_total / idxSel            // fraction of the index range that passes the residual
+scanSel = P_within                    // fraction of the index range that passes the residual
 Population = max(TotalDocs × idxSel, entries in the range)
 With LIMIT: S = min((LIMIT + OFFSET) / scanSel × entriesPerDoc, Population)
 Without LIMIT: S = Population
 Cost = (S × CostIndexSeek) + (S × CostDocFetch) + (S × CostFilter)
 ```
 No sort cost since the index provides order. With covering filter fields the
-seek term becomes `S × CostSeqRead` and only `S × coverSel` rows are fetched.
+seek term becomes `S × CostSeqRead` and only `S × coverSel` rows are fetched. A
+list of more values than the range has entries costs a seek for each of the
+others too, `CostIndexSeek`, those of the part the walk covers.
 
 **Group-wise sort (an index that orders a sort prefix, under a LIMIT)**:
 `Sort(m, name).Limit(n)` over an index on `m` is a partial match: the scan
@@ -132,8 +193,9 @@ sorted whole:
   candidate that may win), it is not sparse over a path through objects, a
   sparse index holds every document the filter can match, and the
   candidate is neither a lookup of points nor the `[ordered]` second
-  candidate of its index. Several points (a cover lookup among them) are
-  rated by the first of them. One point that pins every grouping field
+  candidate of its index. A cover lookup yields several points in bound
+  order, and the others keep the plan that sorts them whole. One point that
+  pins every grouping field
   leaves one group, and bounds that reach a field behind the grouping ones
   lie inside one group each: their sort is the whole sort;
 - the candidate's bounds are one range or two (the pieces of a `$ne`, a range
@@ -524,6 +586,12 @@ individually. Both produce bit-identical matches and scores; when relevance
 order is observable, `FtsProbeIter` runs in rank mode and re-emits matches in
 the driver's `(score desc, IntDocID asc)` order. A `Count` whose residual is
 covered by the probe's driver fetches no documents.
+
+A list of ids has a probe form, a range of them has none. An ordered index scan
+expects to pass the documents outside the range first, so under a narrow range
+the driver is chosen, and its cost is that of all the postings however few
+documents are in the range. Where the sort follows the ids (the newest ids by the
+newest timestamp) the scan would have ended at once.
 
 A `$knn` clause means "the K nearest among filter-passing documents". The ANN
 driver (`VectorIter`) approximates this: it filters the candidates of a search,
