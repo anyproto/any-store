@@ -414,10 +414,44 @@ func (f endsOnMatch) Ok(v *anyenc.Value, buf *syncpool.DocBuffer) bool {
 
 // A write reads its rows, then changes them. A context that ended while it
 // read changes nothing, also when it ended at the last row: a plan that reads
-// a few rows polls its context nowhere after its start.
+// a few rows polls its context nowhere after its start. Each case ends its
+// read before the scan leaves a page, where it would poll.
 func TestCtxScan_WriteEndsAfterItsRead(t *testing.T) {
 	fx, coll := newScanFixture(t)
 	const limit = 3
+	verbs := []struct {
+		name  string
+		write func(context.Context, anystore.Query) (anystore.ModifyResult, error)
+	}{
+		{"update", func(ctx context.Context, q anystore.Query) (anystore.ModifyResult, error) {
+			return q.Update(ctx, `{"$set":{"changed":true}}`)
+		}},
+		{"delete", func(ctx context.Context, q anystore.Query) (anystore.ModifyResult, error) {
+			return q.Delete(ctx)
+		}},
+	}
+	// check runs the write with a context that ends at the limit's last row.
+	check := func(t *testing.T, parent context.Context, filter string, sort []any, write func(context.Context, anystore.Query) (anystore.ModifyResult, error)) {
+		count := func(filter any) int {
+			n, err := coll.Find(filter).Count(parent)
+			require.NoError(t, err)
+			return n
+		}
+		docs, changed := count(nil), count(`{"changed":true}`)
+		cctx, cancel := context.WithCancel(parent)
+		defer cancel()
+		left := limit
+		q := coll.Find(endsOnMatch{query.MustParseCondition(filter), cancel, &left}).Limit(limit)
+		if sort != nil {
+			q = q.Sort(sort...)
+		}
+		res, err := write(cctx, q)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, res)
+		require.Zero(t, left, "the context ended at the last row")
+		require.Equal(t, docs, count(nil))
+		require.Equal(t, changed, count(`{"changed":true}`))
+	}
 	for _, tc := range []struct {
 		name, filter string
 		sort         []any
@@ -426,38 +460,27 @@ func TestCtxScan_WriteEndsAfterItsRead(t *testing.T) {
 		{"rows far apart", `{"a":7}`, nil},
 		{"the last rows of the collection", `{"id":{"$gte":29997}}`, nil},
 		{"sorted", `{"a":7}`, []any{"-id"}},
-		{"sorted in memory", `{"a":7}`, []any{"b"}},
+		{"sorted in memory", `{"id":{"$lt":3}}`, []any{"b"}},
 	} {
-		for verb, write := range map[string]func(context.Context, anystore.Query) error{
-			"update": func(ctx context.Context, q anystore.Query) error {
-				_, err := q.Update(ctx, `{"$set":{"changed":true}}`)
-				return err
-			},
-			"delete": func(ctx context.Context, q anystore.Query) error {
-				_, err := q.Delete(ctx)
-				return err
-			},
-		} {
-			t.Run(tc.name+"/"+verb, func(t *testing.T) {
-				cctx, cancel := context.WithCancel(ctx)
-				defer cancel()
-				left := limit
-				count := func(filter any) int {
-					n, err := coll.Find(filter).Count(ctx)
-					require.NoError(t, err)
-					return n
-				}
-				docs, changed := count(nil), count(`{"changed":true}`)
-				q := coll.Find(endsOnMatch{query.MustParseCondition(tc.filter), cancel, &left}).Limit(limit)
-				if tc.sort != nil {
-					q = q.Sort(tc.sort...)
-				}
-				require.ErrorIs(t, write(cctx, q), context.Canceled)
-				require.LessOrEqual(t, left, 0, "the context ended at a row")
-				require.Equal(t, docs, count(nil))
-				require.Equal(t, changed, count(`{"changed":true}`))
+		for _, verb := range verbs {
+			t.Run(tc.name+"/"+verb.name, func(t *testing.T) {
+				check(t, ctx, tc.filter, tc.sort, verb.write)
 			})
 		}
+	}
+	for _, verb := range verbs {
+		t.Run("in a transaction/"+verb.name, func(t *testing.T) {
+			tx, err := fx.WriteTx(ctx)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }() // also when a check fails: Close waits for it
+			_, err = coll.Find(`{"id":5}`).Update(tx.Context(), `{"$set":{"changed":true}}`)
+			require.NoError(t, err)
+			check(t, tx.Context(), `{"a":{"$gte":0}}`, nil, verb.write)
+			// The transaction stays open and keeps what it wrote before.
+			n, err := coll.Find(`{"changed":true}`).Count(tx.Context())
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+		})
 	}
 	slotFree(t, fx)
 }

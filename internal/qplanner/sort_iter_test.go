@@ -880,7 +880,7 @@ func TestSortIter_Group_MatchesFullSort(t *testing.T) {
 				wantPulls = read + 1
 			}
 			assert.Equal(t, wantPulls, src.pulls, name)
-			// The pull a LimitIter makes past its last row reads nothing.
+			// A pull past the last row reads nothing.
 			_, docId, _, err := it.Next()
 			require.NoError(t, err)
 			assert.Nil(t, docId, name)

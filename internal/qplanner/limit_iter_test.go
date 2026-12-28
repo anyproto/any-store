@@ -158,6 +158,7 @@ func TestLimitIter_FastSkip_FullyAbsorbed(t *testing.T) {
 	assert.Equal(t, 2, src.lastSkipN, "skipOffset called with the full offset")
 	assert.Equal(t, []string{"c", "d"}, got,
 		"offset fully absorbed at cursor → limit window starts at row 2")
+	assert.Equal(t, 4, src.i, "no row is read past the limit's last")
 }
 
 // TestLimitIter_FastSkip_PartialFallback verifies that when the source can
@@ -180,6 +181,7 @@ func TestLimitIter_FastSkip_PartialFallback(t *testing.T) {
 	assert.Equal(t, 1, src.skipCalls)
 	assert.Equal(t, []string{"d", "e"}, got,
 		"1 row absorbed at cursor + 2 skipped per-row = offset 3, window starts at row 3")
+	assert.Equal(t, 5, src.i, "no row is read past the limit's last")
 }
 
 // TestLimitIter_NoFastSkip_PlainSource verifies that a source WITHOUT the
