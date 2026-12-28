@@ -197,7 +197,7 @@ func replaceWithCopy(ctx context.Context, db DB, path string, config *Config, cr
 	return newDB, nil
 }
 
-// exampleSyncDir is the guide's directory sync: the directory is fsynced
+// exampleSyncDir is the guide's directory sync: the directory is synced
 // on Unix, and not on Windows, where NTFS journals the names.
 func exampleSyncDir(dir string) error {
 	if runtime.GOOS == "windows" {

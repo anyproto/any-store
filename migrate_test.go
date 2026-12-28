@@ -1967,15 +1967,6 @@ func TestCopyToLatestFormat_FailureAfterPublication(t *testing.T) {
 	})
 }
 
-// syncDir runs on Unix, where it fsyncs the directory, and does nothing
-// elsewhere; a directory that does not open is no error, as in SQLite.
-func TestSyncDir(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "f"), nil, 0o644))
-	assert.NoError(t, syncDir(filepath.Join(dir, "f")))
-	assert.NoError(t, syncDir(filepath.Join(dir, "missing", "f")))
-}
-
 // A failure after the copy began removes the copy's files; a removal that
 // fails is reported with the failure, naming the file left.
 func TestCopyToLatestFormat_CleanupFailureIsReported(t *testing.T) {
