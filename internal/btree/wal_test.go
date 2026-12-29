@@ -1913,6 +1913,77 @@ func TestCheckpoint_PhysicalTruncateAfterShrink(t *testing.T) {
 	require.Less(t, gotSize, bigFileSize, "file must be physically smaller after the shrinking checkpoint")
 }
 
+// The same for a database in memory: the pages that were dropped leave its
+// store, though not while a reader has them, and a truncate gives the log's
+// memory back.
+func TestCheckpoint_InMemoryShrink(t *testing.T) {
+	opts := Options{InMemory: true, DisableAutoCheckpoint: true}
+	open := func(rows int) *DB {
+		db, err := testOpen(t, "", opts)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		ns, err := tx.CreateNamespace("data")
+		require.NoError(t, err)
+		for i := range rows {
+			require.NoError(t, tx.Put(ns, fmt.Appendf(nil, "%05d", i), make([]byte, 1000)))
+		}
+		require.NoError(t, tx.Commit())
+		require.NoError(t, db.Checkpoint(CheckpointFull))
+		return db
+	}
+	src, dst := open(100), open(1500)
+	store, full := dst.pager.master, dst.DatabaseSize()
+	require.Len(t, store.pages, int(full))
+
+	commit := func(key string) {
+		tx, err := dst.BeginWrite()
+		require.NoError(t, err)
+		ns, err := tx.GetNamespace("data")
+		require.NoError(t, err)
+		require.NoError(t, tx.Put(ns, []byte(key), []byte("v")))
+		require.NoError(t, tx.Commit())
+		require.NoError(t, dst.IntegrityCheck())
+	}
+	commit("w") // for the first checkpoint, which the reader lets copy it
+	b, err := dst.BackupInit(src)
+	require.NoError(t, err)
+	old, err := dst.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = old.Rollback() }()
+	require.ErrorIs(t, b.Step(t.Context(), -1), ErrBackupDone)
+	require.NoError(t, b.Finish())
+	size := dst.DatabaseSize()
+	require.Less(t, 5*size, full)
+	require.NoError(t, dst.Checkpoint(CheckpointPassive))
+	require.Len(t, store.pages, int(full))
+	require.NoError(t, old.IntegrityCheck())
+	require.NoError(t, old.Rollback())
+
+	require.NoError(t, dst.Checkpoint(CheckpointFull))
+	require.Len(t, store.pages, int(size))
+	require.Equal(t, size, store.last)
+
+	log := dst.pager.wal
+	frames := cap(log.memFrames)
+	commit("x") // starts the log over, in the memory it has
+	require.Less(t, len(log.memFrames), 10)
+	require.Equal(t, frames, cap(log.memFrames))
+	require.Greater(t, len(log.memArena), log.leastArena())
+	require.NoError(t, dst.Checkpoint(CheckpointTruncate))
+	require.Nil(t, log.memFrames)
+	require.Nil(t, log.memArena)
+	require.NoError(t, dst.IntegrityCheck())
+
+	commit("y") // one arena of the least size stays for the next commit
+	arena := &log.memArena[0]
+	require.NoError(t, dst.Checkpoint(CheckpointTruncate))
+	require.Nil(t, log.memFrames)
+	commit("z")
+	require.Same(t, arena, &log.memArena[0])
+}
+
 // TestCheckpoint_NoTruncateWithOlderSnapshotReader asserts that the
 // full-backfill truncate is SKIPPED while a concurrent reader is pinned to an
 // older (pre-shrink) snapshot, then performed once that reader closes.

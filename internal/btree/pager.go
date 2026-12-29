@@ -46,6 +46,7 @@ const (
 type masterStore struct {
 	mu    sync.RWMutex
 	pages map[uint32][]byte // pgno -> page data copy
+	last  uint32            // no page above it is in pages
 }
 
 // readPageInto copies the page data for pgno into dst. Returns true if found.
@@ -68,8 +69,20 @@ func (ms *masterStore) writePage(pgno uint32, src []byte) {
 		data := make([]byte, len(src))
 		copy(data, src)
 		ms.pages[pgno] = data
+		ms.last = max(ms.last, pgno)
 	}
 	ms.mu.Unlock()
+}
+
+// truncate drops the pages above nPage (~ the truncate of a checkpoint,
+// wal.c:2322-2325). Nobody reads them any more.
+// DRIFT: an in-memory database gives the pages it no longer has back at a checkpoint; SQLite drops them as the transaction ends (pager.c:2134). See docs/btree/NOTES.md#drift-122-inmemory-masterstore-disk-emulation-undocumented
+func (ms *masterStore) truncate(nPage uint32) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for ; ms.last > nPage; ms.last-- {
+		delete(ms.pages, ms.last)
+	}
 }
 
 // pager manages database pages, cache, and WAL interaction.

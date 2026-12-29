@@ -1933,6 +1933,12 @@
     "sqlite": [],
     "note": "InMemory mode backing store; emulates VFS disk reads"
   },
+  "pager.go:*masterStore.truncate": {
+    "sqlite": [
+      "wal.c:walCheckpoint"
+    ],
+    "note": "the truncate of the database file (wal.c:2322-2325) for an in-memory database"
+  },
   "pager.go:*masterStore.writePage": {
     "sqlite": [],
     "note": "InMemory mode backing store; emulates VFS disk writes"
@@ -3269,6 +3275,10 @@
   "wal.go:*wal.initHeaderStateLocked": {
     "sqlite": [],
     "note": "lazy WAL header init without disk write; returns the wal-index header's publication error"
+  },
+  "wal.go:*wal.leastArena": {
+    "sqlite": [],
+    "note": "InMemory mode: the log's frames are kept in arenas of this size"
   },
   "wal.go:*wal.open": {
     "sqlite": [

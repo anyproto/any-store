@@ -4476,6 +4476,8 @@ real file VFS with no SQLite analogue, and it is entirely undocumented in NOTES.
 maintainer tracing where checkpointed pages physically land for an InMemory DB has no documentation pointing at the
 map-backed "disk", and any reasoning about durability or post-checkpoint page state must reverse-engineer this layer.
 
+A checkpoint that would truncate the file (`wal.c:2322-2325`) drops the same pages from the map (`masterStore.truncate`), under the same condition: the whole log is copied, so no reader needs them. A `CheckpointTruncate`, which would cut the log file to nothing, gives back the memory of the log, all but one arena of the least size (256 pages, 1 MB at least), which the next commit would make again: without it a database that is checkpointed after each commit cleared a new megabyte each time (61 us against 4 us for a commit and its checkpoint). Every other restart of the log keeps the memory for the next frames, as the file keeps its size. Test: `TestCheckpoint_InMemoryShrink` (wal_test.go).
+
 <a id="drift-123-process-global-page-buffer-pool-single-page-size-constraint"></a>
 ### Drift: Process Global Page Buffer Pool Single Page Size Constraint
 - **Category:** changed-logic  -  **Severity:** low
