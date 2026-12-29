@@ -299,8 +299,8 @@ func TestBuildImage_NewestRows(t *testing.T) {
 			var highest float64
 			for n := 5000; n < 47000; n += 3500 {
 				rnd := rand.New(rand.NewSource(int64(n)))
-				main, _ := openTempOf(t, Options{InMemory: true})
-				m, c := newTree(t, main)
+				main, m := newImage(t, Options{InMemory: true})
+				c := newNamespace(t, m, "t")
 				keys := make([][]byte, n)
 				for i := range keys {
 					keys[i] = slices.Concat(treeFileKey(i), randomBytes(rnd, size))[:size]
@@ -789,6 +789,7 @@ func TestBuildImage_DamagedTree(t *testing.T) {
 	tempFilesIn(t)
 	for name, f := range map[string]*treeFile{"namespace": newTreeFile(t), "master": newMasterTreeFile(t)} {
 		db := f.open(t)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
 		_, err := buildOf(t, beginRead(t, db), nil, noTempPoll)
 		require.NoError(t, err)
 		for _, damage := range f.damages() {

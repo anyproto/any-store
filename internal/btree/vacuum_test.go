@@ -171,27 +171,29 @@ func TestImage_AppendRow(t *testing.T) {
 	tempFilesIn(t)
 	for _, format := range []uint32{5, 6} {
 		for _, shape := range rowShapes {
-			var cells *image
-			for _, every := range []int{0, 1, 3} { // how many of the rows are no cells
-				_, m := newImage(t, Options{PageSize: 512, SchemaFormat: format})
-				c := newNamespace(t, m, "t")
-				rows := rowsOf(rand.New(rand.NewSource(1)), shape, m.tx.pager.usableSize(), 500)
-				for i, r := range rows {
-					if every != 0 && i%every == 0 {
-						require.NoError(t, m.appendRow(c, r.key, r.value))
-					} else {
-						require.NoError(t, m.appendCell(c, cellOf(t, m, r)))
+			t.Run(fmt.Sprintf("format %d, %s", format, shape.name), func(t *testing.T) {
+				var cells *image
+				for _, every := range []int{0, 1, 3} { // how many of the rows are no cells
+					_, m := newImage(t, Options{PageSize: 512, SchemaFormat: format})
+					c := newNamespace(t, m, "t")
+					rows := rowsOf(rand.New(rand.NewSource(1)), shape, m.tx.pager.usableSize(), 500)
+					for i, r := range rows {
+						if every != 0 && i%every == 0 {
+							require.NoError(t, m.appendRow(c, r.key, r.value))
+						} else {
+							require.NoError(t, m.appendCell(c, cellOf(t, m, r)))
+						}
 					}
+					requireCacheUnpinned(t, m.tx.pager.writerCache, "the image")
+					if cells == nil {
+						cells = m
+					}
+					requireSamePages(t, cells, m)
+					tx := beginRead(t, openImage(t, m, Options{}))
+					require.NoError(t, tx.IntegrityCheck())
+					requireRows(t, tx, "t", rows)
 				}
-				requireCacheUnpinned(t, m.tx.pager.writerCache, "the image")
-				if cells == nil {
-					cells = m
-				}
-				requireSamePages(t, cells, m)
-				tx := beginRead(t, openImage(t, m, Options{}))
-				require.NoError(t, tx.IntegrityCheck(), shape.name)
-				requireRows(t, tx, "t", rows)
-			}
+			})
 		}
 	}
 }

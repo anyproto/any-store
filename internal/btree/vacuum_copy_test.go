@@ -1336,6 +1336,8 @@ func TestVacuum_CancelAndClose(t *testing.T) {
 			switch {
 			case at == 0:
 				require.NoError(t, err)
+				require.NoError(t, tx.Rollback())
+				require.NoError(t, db.Close())
 				return looks
 			case closes:
 				require.ErrorIs(t, err, ErrClosed)

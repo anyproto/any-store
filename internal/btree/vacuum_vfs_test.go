@@ -352,6 +352,7 @@ func TestVacuumFault_RootsAndNames(t *testing.T) {
 	fs.install(t)
 	db, err := testOpen(t, path, opts)
 	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
 
 	for _, into := range []bool{false, true} {
 		run := func(kind callFS) (out string, err error) {

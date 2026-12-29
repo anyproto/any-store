@@ -620,6 +620,7 @@ func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
 				}
 				var second error
 				var wg sync.WaitGroup
+				defer wg.Wait()
 				testOpenStageHook = func(_ *pager, stage string) {
 					if stage != at {
 						return
@@ -693,6 +694,7 @@ func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
 	var second error
 	var wg sync.WaitGroup
+	defer wg.Wait()
 	waits := make(chan struct{})
 	var once sync.Once
 	fakeVolume(t, "a.db", func(s *stallingFile) {

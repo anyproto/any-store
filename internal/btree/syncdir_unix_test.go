@@ -149,7 +149,7 @@ func TestSyncDir_NoDescriptorLeft(t *testing.T) {
 	low := limit
 	low.Cur = 0
 	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low))
+	defer func() { require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit)) }()
 	_, err := syncDir(dir, true)
-	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
 	require.ErrorIs(t, err, syscall.EMFILE)
 }

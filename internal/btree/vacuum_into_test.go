@@ -154,6 +154,7 @@ func TestVacuumInto_Copy(t *testing.T) {
 					// it is a database like any other
 					out, err := testOpen(t, path, db.BackupDestinationOptions())
 					require.NoError(t, err)
+					defer func() { require.NoError(t, out.Close()) }()
 					putRows(t, out, "a", lastRows(40, 3000)...)
 					requireReopened(t, out, db.BackupDestinationOptions(), want.with("a", lastRows(40, 3000)...))
 				})
@@ -219,6 +220,7 @@ func TestVacuumInto_FreePages(t *testing.T) {
 					require.Zero(t, h.TotalFreelistPgs)
 					out, err := testOpen(t, path, db.BackupDestinationOptions())
 					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, out.Close()) })
 					requireInOnePiece(t, beginRead(t, out), names)
 				})
 			}
