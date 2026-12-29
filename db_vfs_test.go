@@ -3,6 +3,9 @@
 package anystore
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -69,4 +72,44 @@ func TestReadFault_IntegrityCheck(t *testing.T) {
 		}
 	})
 	require.NotZero(t, listReads, "no run failed a read of the catalog listing")
+}
+
+// The new file is removed before the call has created a database in it. The call
+// fails, creates nothing, and succeeds when it is made again.
+func TestOpenAndBackup_FileMoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a file has no identity there")
+	}
+	source := newFixture(t)
+	for name, call := range map[string]func(path string) error{
+		"Open": func(path string) error {
+			db, err := Open(ctx, path, nil)
+			if err != nil {
+				return err
+			}
+			return db.Close()
+		},
+		"Backup": func(path string) error { return source.Backup(ctx, path) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "new.db")
+			removed := false
+			SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+				f, err := os.OpenFile(name, flag, perm)
+				if err == nil && name == path && flag&os.O_CREATE != 0 && !removed {
+					removed = true
+					err = os.Remove(name)
+				}
+				return f, err
+			}})
+			defer ResetVFS()
+			err := call(path)
+			require.ErrorIs(t, err, ErrDatabaseMoved)
+			require.NotErrorIs(t, err, ErrCorrupt)
+			files, err := os.ReadDir(filepath.Dir(path))
+			require.NoError(t, err)
+			require.Empty(t, files)
+			require.NoError(t, call(path))
+		})
+	}
 }
