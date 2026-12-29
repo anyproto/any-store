@@ -4987,11 +4987,11 @@ func (w *wal) doResetWAL(truncate bool) error {
 		return err
 	}
 	if w.inMemory {
+		clear(w.memFrames) // the old frames hold the arenas before the last one
 		w.memFrames = w.memFrames[:0]
 		if truncate {
-			// The log's memory is given back, as its file is below: the
-			// frames are all that holds the arenas before the last one. That
-			// one stays for the next commit when it has the least size.
+			// The log's memory is given back, as its file is below. The last
+			// arena stays for the next commit when it has the least size.
 			w.memFrames = nil
 			if len(w.memArena) > w.leastArena() {
 				w.memArena = nil

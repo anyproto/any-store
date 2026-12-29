@@ -1970,6 +1970,9 @@ func TestCheckpoint_InMemoryShrink(t *testing.T) {
 	commit("x") // starts the log over, in the memory it has
 	require.Less(t, len(log.memFrames), 10)
 	require.Equal(t, frames, cap(log.memFrames))
+	for _, f := range log.memFrames[len(log.memFrames):frames] {
+		require.True(t, f.data == nil, "a frame of the old log keeps its memory")
+	}
 	require.Greater(t, len(log.memArena), log.leastArena())
 	require.NoError(t, dst.Checkpoint(CheckpointTruncate))
 	require.Nil(t, log.memFrames)
