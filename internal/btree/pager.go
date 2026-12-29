@@ -2863,11 +2863,17 @@ func (p *pager) hasFreelist() bool {
 // The pages are fetched and checked before the list is changed: if the
 // allocation fails, the list is as it was. SQLite counts down first and leaves
 // the rest to its statement journal.
+//
+// A count of free pages that does not fit the trunk is refused as well. After the
+// allocation it would be 0 beside a trunk, or not 0 without one, and no further
+// page could be allocated or freed.
+// DRIFT: SQLite does not compare the count with the trunk. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: only BTALLOC_ANY; EXACT/LE absent (any-store has no auto-vacuum, their sole consumer) See docs/btree/NOTES.md#old-drift-no-btalloc-exact-le-modes
 func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	trunkPgno, dbSize := p.header.FirstFreelistPg, p.dbSize.Load()
+	total := p.header.TotalFreelistPgs
 	// btree.c:6522. A count of 0 here is one beside a trunk page.
-	if n := p.header.TotalFreelistPgs; n == 0 || n >= dbSize {
+	if total == 0 || total >= dbSize {
 		return nil, ErrCorrupt
 	}
 	// Page 1 is not always pinned here.
@@ -2879,7 +2885,8 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 		return nil, err
 	}
 	leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
-	if leafCount < 0 || leafCount > p.freelistMaxLeaves() {
+	// The trunk itself is counted too.
+	if leafCount < 0 || leafCount > p.freelistMaxLeaves() || uint32(leafCount) >= total {
 		p.releasePage(trunkPg)
 		return nil, ErrCorrupt
 	}
@@ -2887,7 +2894,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	if leafCount == 0 {
 		// The trunk page itself is taken (btree.c:6591-6605).
 		nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4]) // 0 at the end of the list
-		if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > dbSize {
+		if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > dbSize || (nextTrunk == 0) != (total == 1) {
 			p.releasePage(trunkPg)
 			return nil, ErrCorrupt
 		}

@@ -3469,6 +3469,13 @@ file, a free starts a new list, and the pages of the old one are lost. any-store
 release writes such a header: the count and the trunk change together, and v2.5.0 to v2.7.0 refuse it at the
 allocation after the one that would take the count below 0.
 
+An allocation compares the count with the trunk it reads, and SQLite does not (`btree.c:6522-6606`). `ErrCorrupt` is a
+count that is not above the number of leaves, because the trunk is counted too, and at a trunk without leaves a count of
+1 beside a next trunk or a higher one at the end of the list. SQLite takes the page, counts down and is left with one of
+the headers above. Here every allocation and every free after that one would be refused, so it is refused itself, while
+the file is as it was. Any other wrong count is found when the list or the count comes to its end. In the files that
+v2.5.0 to v2.7.0 write the count is the number of trunks and leaves.
+
 An allocation fetches and checks the pages before it changes the trunk page or the header, and SQLite counts down
 first (`btree.c:6555-6557`), because its statement journal undoes the statement. Here a write that fails without a
 savepoint would leave a page on no list.

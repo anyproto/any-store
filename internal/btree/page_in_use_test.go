@@ -164,9 +164,9 @@ func TestAllocate_PageInUse(t *testing.T) {
 	}
 }
 
-// TestFreelist_Damage: a trunk that names itself or page 1, a count of no free
-// pages beside a trunk, and a chain whose page names itself end with
-// ErrCorrupt before a page is allocated or freed.
+// TestFreelist_Damage: a trunk that names itself or page 1, a count of free
+// pages that does not fit the trunk, and a chain whose page names itself end
+// with ErrCorrupt before a page is allocated or freed.
 func TestFreelist_Damage(t *testing.T) {
 	put := func(t *testing.T, p *pager, pgno uint32, off int, v uint32) {
 		pg, err := p.getWritablePage(pgno)
@@ -188,6 +188,12 @@ func TestFreelist_Damage(t *testing.T) {
 		{"trunk is page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, alloc},
 		{"count is zero", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 0 }, alloc},
 		{"count without a trunk", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 0 }, alloc},
+		{"count is one beside a next trunk", func(t *testing.T, p *pager, trunk, chain uint32) { put(t, p, trunk, 0, chain) }, alloc},
+		{"count is two, the last trunk is empty", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 2 }, alloc},
+		{"count is the number of leaves", func(t *testing.T, p *pager, trunk, chain uint32) {
+			put(t, p, trunk, 4, 1)
+			put(t, p, trunk, 8, chain)
+		}, alloc},
 		{"free beside a count of zero", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 0 }, (*pager).freePage},
 		{"free beside a count without a trunk", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 0 }, (*pager).freePage},
 		{"free the trunk", func(_ *testing.T, p *pager, _, chain uint32) { p.header.FirstFreelistPg = chain }, (*pager).freePage},
@@ -213,12 +219,14 @@ func TestFreelist_Damage(t *testing.T) {
 			require.Equal(t, trunk, p.header.FirstFreelistPg)
 			tc.damage(t, p, trunk, chain)
 			first, total := p.header.FirstFreelistPg, p.header.TotalFreelistPgs
+			before := bytes.Clone(p.writerCache.hashFind(trunk).data)
 
 			// when
 			err = tc.do(p, chain)
 
 			// then
 			require.ErrorIs(t, err, ErrCorrupt)
+			require.Equal(t, before, p.writerCache.hashFind(trunk).data)
 			require.Equal(t, first, p.header.FirstFreelistPg)
 			require.Equal(t, total, p.header.TotalFreelistPgs)
 			requireNoPins(t, p)
