@@ -289,7 +289,6 @@ func TestWrite_DamagedTree(t *testing.T) {
 		{name: "leaf with content at 0", leaf: true, off: 5, b: []byte{0, 0}, balance: true},
 		{name: "leaf with content in the pointers", leaf: true, off: 5, b: []byte{0, 9}, balance: true},
 		{name: "leaf with content past the page", leaf: true, off: 5, b: []byte{2, 1}, balance: true},
-		{name: "leaf with more fragment bytes than content", leaf: true, off: 5, b: []byte{1, 0xfe, 3}, balance: true},
 		{name: "interior page zeroed", b: make([]byte, treeFilePageSize)},
 		{name: "interior page of type 7", b: []byte{7}},
 		{name: "interior page of type 5", b: []byte{pageTypeIntTbl}},

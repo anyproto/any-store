@@ -1502,6 +1502,11 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	// btree.c:1743-1745, 1768-1770), as in Delete. This is decided before the old
 	// chain is freed, so that the new chain is written once.
 	waste := oldCellSize - newCellSize
+	if waste != 0 { // SQLite overwrites a cell of the same size without it (btree.c:9531-9543)
+		if _, err := pg.nFree(lim.usable); err != nil { // btree.c:9552
+			return nil, err
+		}
+	}
 	newFrag := int(pg.header.fragBytes) + waste
 	if waste == 0 || waste > 0 && newFrag <= 60 {
 		// A cell outside the content area (btree.c:9622-9627).
@@ -1653,6 +1658,9 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 		return ErrKeyNotFound
 	}
 	usable, lim := bt.usablePageSize(), bt.leafLimits()
+	if _, err := pg.nFree(usable); err != nil { // btree.c:9862
+		return err
+	}
 	contentOff, err := pg.contentAreaOffset(usable)
 	if err != nil {
 		return err

@@ -105,6 +105,10 @@ func (s *balanceScratch) add(cell []byte) cellRef {
 // gather adds the cells of a page, with its overflow cells among them, and
 // returns the space they would take on it. ov is nil for a page without any.
 func (s *balanceScratch) gather(pg *page, ov *overflowCells, lim payloadLimits) (int, error) {
+	// Too many fragment bytes are refused as well (btree.c:8325-8331).
+	if _, err := pg.nFree(lim.usable); err != nil {
+		return 0, err
+	}
 	contentOff, err := pg.contentAreaOffset(lim.usable)
 	if err != nil {
 		return 0, err
@@ -254,6 +258,9 @@ func (bt *btree) balance(pg *page, path []pathEntry, ov *overflowCells) error {
 		}
 		parent, idx := path[len(path)-1].pg, path[len(path)-1].idx
 		err := p.makeWritable(parent)
+		if err == nil {
+			_, err = parent.nFree(usable) // btree.c:9165-9167
+		}
 		if err != nil {
 			return err
 		}

@@ -2051,6 +2051,13 @@ An insert that rebuilds its leaf compares the free bytes with those the header g
 `defragmentPage` does (`btree.c:1721`). An update and a delete that rebuild theirs add up the cells
 and do not compare: a wrong fragment count on a damaged leaf is put right there and not reported.
 
+Of `btreeComputeFreeSpace` (`btree.c:2091-2167`) this leaves the check of the content start and of the
+fragment bytes behind it, `page.nFree`. It is made where SQLite calls the function: for a leaf that a record is
+added to or taken from, or whose record gets another size (`btree.c:9552`, `9862`), and for the parent and the siblings of a balance (`btree.c:9165-9167`, `8325-8331`). For the
+page copied into the root (`btree.c:8175`) the content start is enough, because the balance has just written that
+page. The first-freeblock field, which no release writes, is not looked at. A fragment count that is too high but
+fits the page passes, as it does there.
+
 ### Freelist
 
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>
