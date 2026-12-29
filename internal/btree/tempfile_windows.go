@@ -12,6 +12,7 @@ const tempInMemory = false
 // (os_win.c:5425-5432), because Windows does not remove an open one. The os
 // package passes the file flags in the open flags on to CreateFile, but no
 // attributes: FILE_ATTRIBUTE_TEMPORARY and _HIDDEN are missing.
+// DRIFT: these two attributes. See docs/btree/NOTES.md#drift-2026-12-25-1-vacuum-temporary-file
 const tempFileFlags = 0x04000000
 
 // systemTempDirs are the directories a temporary file is looked for a place

@@ -65,6 +65,7 @@ func (s *tempStore) writePage(pgno uint32, data []byte) error {
 // readPage reads a page writePage has written into buf. A page that is not
 // there in full is an error: every page of a temporary database is written
 // before the cache lets it go.
+// DRIFT: readDbPage fills what the file does not hold with zeros. See docs/btree/NOTES.md#drift-2026-12-25-1-vacuum-temporary-file
 func (s *tempStore) readPage(pgno uint32, buf []byte) error {
 	if s.file == nil {
 		return fmt.Errorf("btree: page %d is not in the temporary file", pgno)

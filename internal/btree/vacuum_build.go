@@ -418,6 +418,7 @@ func buildImage(m *image, src *ReadTx, rec *VacuumRecord, poll func() error) err
 // out of order, a sound copy could be made, as SQLite does for two tables. But
 // only damage leaves them, and the copy would hide it: the rows of one namespace
 // would be there under both names, or a name no search has found would be found.
+// DRIFT: names out of order and a shared root are refused. See docs/btree/NOTES.md#drift-2026-12-25-2-vacuum-recreates-trees-in-root-page-order
 func sourceTrees(src *ReadTx, poll func() error) ([]sourceTree, error) {
 	nPage, err := src.DatabaseSize()
 	if err != nil {

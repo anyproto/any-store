@@ -2491,11 +2491,10 @@ func (p *pager) getPageReader(pgno, walMaxFrame uint32, cache *pcache) (*page, e
 	return pg, nil
 }
 
-// getPageNoContent returns a page without reading from disk/WAL (fix 5.4).
-// If the page is already in cache, it's returned as-is (matching SQLite's
-// behavior where PAGER_GET_NOCONTENT still returns cached pages). If not in
-// cache, a new blank page is created. This is used when allocating pages from
-// the freelist or growing the database, where the old content is irrelevant.
+// getPageNoContent returns a page of zeros without reading from disk/WAL
+// (fix 5.4), also when the cache has the page. It is for pages whose old content
+// is irrelevant: those allocated from the freelist or by growing the database,
+// and those that the copy back of a vacuum replaces.
 // Modeled after SQLite's PAGER_GET_NOCONTENT flag in pager.c:5507.
 // DRIFT: no mxPgno / SQLITE_FULL max-page-count guard in page getters See docs/btree/NOTES.md#drift-8-max-page-count-sqlite-full-enforcement-absent
 func (p *pager) getPageNoContent(pgno uint32) (*page, error) {

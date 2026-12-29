@@ -47,7 +47,7 @@
   },
   "pager.c:2303-2315": {
     "code": [],
-    "note": "sqlite3PagerAlignReserve gives the database a VACUUM copies to the reserved bytes of the other. No port: the only such pair here is a database and the temporary one of its vacuum, which openTemp (tempdb.go) opens with the same page size and codec, so that both reserve the same. Drift, intentional."
+    "note": "sqlite3PagerAlignReserve gives the database a VACUUM copies to the reserved bytes of the other. No port: the only such pair here is a database and the temporary one of its vacuum, or the output of its VACUUM INTO, which are opened with the same page size and kind of codec (openTemp in tempdb.go, BackupDestinationOptions), so that both reserve the same. Drift, intentional."
   },
   "pager.c:2370-2374": {
     "code": [],
@@ -152,7 +152,7 @@
   },
   "vacuum.c:262-272": {
     "code": [],
-    "note": "sqlite3RunVacuum — calls sqlite3PagerAlignReserve on the temp DB so its reserved-bytes match the source. No port: openTemp (tempdb.go) opens the temporary database with the page size and codec of the source."
+    "note": "sqlite3RunVacuum — calls sqlite3PagerAlignReserve on the temp DB so its reserved-bytes match the source. No port: openTemp (tempdb.go) opens the temporary database with the page size and codec of the source, and the output of a VACUUM INTO has the source's page size and kind of codec (BackupDestinationOptions)."
   },
   "util.c:1891-1912": {
     "code": [],

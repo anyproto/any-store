@@ -151,9 +151,12 @@ type Config struct {
 	// Default (false) is the safe choice: corrupt pages cause reads to
 	// fail, callers see the error, app halts or recovers. Enable only
 	// for forensic dumps where you'd rather read garbage than not be
-	// able to read at all. A page whose bytes no longer look like a page of
-	// a tree still ends a read with ErrCorrupt: an ascending and a descending
-	// scan each return the documents before it.
+	// able to read at all, and on a copy of the files: a write to a damaged
+	// page, and Open can make one, gives the page a valid checksum, and the
+	// damage may never be found. Documents can be missing without an error.
+	// A page whose bytes no longer look like a page of a tree still ends a
+	// read with ErrCorrupt: an ascending and a descending scan each return
+	// the documents before it.
 	//
 	// Honored only in checksum mode. AEAD-encrypted databases ignore
 	// this flag (disabling AEAD verification would return unauthenticated

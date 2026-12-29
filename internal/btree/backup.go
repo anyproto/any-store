@@ -613,8 +613,8 @@ func (b *Backup) finalize(nSrcPage uint32) error {
 
 	// 2. Set dst's logical page count to nSrcPage. ~ sqlite3PagerTruncateImage
 	// (backup.c:530). In SQLite the destination pager's dbSize is grown as each
-	// page is written through sqlite3PagerWrite; here onePage copies pages via
-	// getWritablePage, which does NOT grow p.dbSize (only allocatePage does).
+	// page is written through sqlite3PagerWrite; here onePage gets its pages from
+	// destPage, which does NOT grow p.dbSize (only allocatePage does).
 	// So after copying a source larger than the dst's prior size, p.dbSize is
 	// still stale (e.g. 1 for a fresh dst) even though nSrcPage physical pages
 	// were written. Commit serializes p.header.DatabaseSize = p.dbSize.Load()

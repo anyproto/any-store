@@ -1190,8 +1190,8 @@ file shrinks by a vacuum, `WriteTx.Vacuum` (vacuum.go), a port of `sqlite3RunVac
 root package exports as `DB.Vacuum`: it builds a compact copy of the database in a temporary
 one and copies that back page by page. The next checkpoint that copies the whole log
 truncates the file. `ReadTx.VacuumInto` (`DB.VacuumInto`) is `VACUUM INTO`: it builds the copy
-in a new database file and leaves this one as it is. The drifts of both are drift-2026-12-25-1 to -7,
-from [here](#drift-2026-12-25-1-vacuum-temporary-file) on.
+in a new database file and leaves this one as it is. The drifts of both are the entries from
+[here](#drift-2026-12-25-1-vacuum-temporary-file) on.
 
 ---
 
@@ -1688,7 +1688,7 @@ breaking the WAL checksum chain there. Invisible in the live process (the page m
 self-heals as later writes re-register the hot page) but **fatal on crash
 recovery**: `recoverLocked`'s chain walk stops at the break, silently discarding
 every later committed transaction. Caught only under cache-spill pressure by
-`TestStressRecovery_CrashedWriterDuringOverflowAlloc` (R-5, `CacheSize=10`); the
+`TestStressRecovery_CrashedWriterDuringOverflowAlloc` (`CacheSize=10`); the
 5000-page default rarely spills, which is why it stayed latent. **Fix:** record
 the appended set inline in the write loop (≡ SQLite's `PGHDR_WAL_APPEND`), never
 re-derive; plus the `maxFrame < nFrame` invariant guard above. This was a drift

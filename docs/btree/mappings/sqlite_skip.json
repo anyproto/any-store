@@ -580,10 +580,6 @@
       },
       {
         "file": "btree.c",
-        "func": "btreePagecount"
-      },
-      {
-        "file": "btree.c",
         "func": "btreeParseCellAdjustSizeForOverflow"
       },
       {
@@ -744,10 +740,6 @@
     "category": "legacy",
     "reason": "schema-cookie / version-counter / header-size surface used by SQLite's VDBE; any-store stores schema metadata at the anystore layer instead of in btree meta slots.",
     "funcs": [
-      {
-        "file": "btree.c",
-        "func": "sqlite3BtreeGetMeta"
-      },
       {
         "file": "btree.c",
         "func": "sqlite3BtreeNewDb",
@@ -1255,10 +1247,6 @@
       {
         "file": "pager.c",
         "func": "pager_write_changecounter"
-      },
-      {
-        "file": "pager.c",
-        "func": "pager_write_pagelist"
       },
       {
         "file": "pager.c",
