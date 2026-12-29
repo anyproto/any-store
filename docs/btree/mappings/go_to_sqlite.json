@@ -2028,6 +2028,12 @@
     ],
     "note": "page 1 is written after the creation journal and its directory are synced and before the journal's delete commits the creation, as a PGHDR_NEED_SYNC page is"
   },
+  "pager.go:*pager.databaseIsUnmoved": {
+    "sqlite": [
+      "pager.c:databaseIsUnmoved"
+    ],
+    "note": "asked at close, as in sqlite3PagerClose"
+  },
   "pager.go:*pager.dbFileReadErr": {
     "sqlite": [
       "pager.c:readDbPage"
@@ -2244,6 +2250,10 @@
       "pager.c:pager_wait_on_lock"
     ],
     "note": "shared DB-file flock, repeated through the busy handler; ErrBusy when it gives up"
+  },
+  "pager.go:*pager.lockUnstable": {
+    "sqlite": [],
+    "note": "unstableOpenMu for an open that is about to empty its file, see rekeyRegistry (drift-2026-10-15-1)"
   },
   "pager.go:*pager.makeWritable": {
     "sqlite": [
@@ -2482,8 +2492,8 @@
   },
   "pager.go:*pager.unmovedAtCreate": {
     "sqlite": [
-      "pager.c:databaseIsUnmoved",
-      "os_unix.c:fileHasMoved"
+      "os_unix.c:fileHasMoved",
+      "pager.c:databaseIsUnmoved"
     ],
     "note": "before a creation touches the journal or the WAL, for an empty file too; DRIFT: SQLite asks before it opens a journal to write, and not for a database of zero pages"
   },

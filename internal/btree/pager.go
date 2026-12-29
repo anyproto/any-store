@@ -240,6 +240,7 @@ type pager struct {
 	registryKey    string
 	registryPath   string
 	unstableLocked bool
+	unstableVolume bool // emptyFileInodeUnstable of the file
 
 	// noCommitSync skips fdatasync on WAL commit (deferred durability)
 	noCommitSync bool
@@ -616,16 +617,18 @@ func (p *pager) open() (err error) {
 	// rekeyRegistry moves it to the inode — after the create/existing decision
 	// below, when the file holds a page 1, before any WAL open. Every
 	// open on such a volume takes unstableOpenMu for its key stat and store,
-	// and a path-keyed handle keeps it until its re-key, so the move from
-	// path to inode is atomic to the others: an opener that stats after the
+	// and one that may empty the file or write its first byte keeps it until
+	// its re-key: a path-keyed handle, and one that sees a dead creator's
+	// journal, whose playback gives the file another inode. So the move of the
+	// entry is atomic to the others: an opener that stats after the
 	// creator wrote page 1 waits for the re-key and is refused by inode.
 	// DRIFT: SQLite writes a byte before its fstat on such volumes ('S' opens its header, os_unix.c:1553-1576, and unixFileSize reads a size of 1 as 0, os_unix.c:4029); any-store's header does not start that way and a 1-byte file would not read as empty, so the empty file is keyed by path under a mutex instead. See docs/btree/NOTES.md#drift-2026-10-15-1-empty-file-registry-key-is-the-path
 	abs, err := filepath.Abs(p.path)
 	if err != nil {
 		return fmt.Errorf("btree: cannot resolve path: %w", err)
 	}
-	unstable := emptyFileInodeUnstable(f)
-	if unstable {
+	p.unstableVolume = emptyFileInodeUnstable(f)
+	if p.unstableVolume {
 		unstableOpenMu.Lock()
 		p.unstableLocked = true
 		defer p.releaseUnstable()
@@ -634,13 +637,18 @@ func (p *pager) open() (err error) {
 	if err != nil {
 		return err
 	}
-	key := registryKey(fi, abs, unstable)
+	key := registryKey(fi, abs, p.unstableVolume)
 	if _, loaded := openDBs.LoadOrStore(key, p); loaded {
 		return ErrDatabaseOpen
 	}
 	p.registryKey, p.registryPath = key, abs
-	if key != abs {
-		p.releaseUnstable()
+	if p.unstableVolume && key != abs {
+		// This look is unlocked. If its answer is out of date, the mutex is taken
+		// again before the file is emptied (createIfEmpty), and the entry follows
+		// the file (rekeyRegistry). An error comes again under the lock.
+		if _, pending, err := p.creationPending(f); err == nil && !pending {
+			p.releaseUnstable()
+		}
 	}
 
 	// Initialize the optional mmap reader. No syscalls here — the
@@ -717,7 +725,8 @@ func (p *pager) open() (err error) {
 	}
 
 	// A path-keyed handle whose file has content by now (this open or another
-	// process created it) joins it by inode here, before the WAL opens.
+	// process created it) joins it by inode here, before the WAL opens, and one
+	// whose file was emptied and written again by its new inode.
 	if err := p.rekeyRegistry(); err != nil {
 		return err
 	}
@@ -1432,6 +1441,7 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 			return false, err
 		}
 	}
+	p.lockUnstable()
 	// Exclusive, and creationPending held under it: the file is empty, or
 	// it has content and a hot journal, a dead creator's page 1 that may
 	// never have been synced. That one is rolled back to an empty file,
@@ -1444,7 +1454,7 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	}
 	// Asked after the look that found the creation pending: a journal that is
 	// another file's was made after this one had lost the name.
-	if err := p.unmovedAtCreate(f, info); err != nil {
+	if err := p.unmovedAtCreate(info); err != nil {
 		return false, err
 	}
 	if info.Size() != 0 {
@@ -1480,16 +1490,16 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 }
 
 // unmovedAtCreate returns ErrDatabaseMoved unless the file at the path is
-// still f, whose FileInfo is info. The journal and the WAL are found by name:
+// still the open one, whose FileInfo is info. The journal and the WAL are found by name:
 // beside a file that has lost it they are another database's, perhaps one that
 // is being created. ~ databaseIsUnmoved (pager.c:4142-4159), fileHasMoved
 // (os_unix.c:1623-1632), which take any error of the stat for a move; here only
 // a missing file is one, and another error fails the open too. Without an inode
 // the file counts as unmoved, as where SQLITE_FCNTL_HAS_MOVED is not implemented.
-// On a volume that reports a wrong inode for an empty file it does while the file
-// at the path is empty too.
+// On a volume that reports a wrong inode for an empty file it does while an empty
+// file is at the path.
 // DRIFT: SQLite asks this before it opens a journal to write, not before it plays one back or deletes it, and not for a database of zero pages (pager.c:4147, 5867-5869). See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
-func (p *pager) unmovedAtCreate(f fileHandle, info os.FileInfo) error {
+func (p *pager) unmovedAtCreate(info os.FileInfo) error {
 	dev, ino, ok := statIdentity(info)
 	if !ok {
 		return nil
@@ -1501,8 +1511,8 @@ func (p *pager) unmovedAtCreate(f fileHandle, info os.FileInfo) error {
 	if err != nil {
 		return err
 	}
-	if info.Size() == 0 && emptyFileInodeUnstable(f) {
-		if named.Size() != 0 {
+	if info.Size() == 0 && p.unstableVolume {
+		if named.Size() != 0 || !named.Mode().IsRegular() {
 			return ErrDatabaseMoved
 		}
 		return nil
@@ -1732,12 +1742,14 @@ func (p *pager) initNewDB() error {
 }
 
 // rekeyRegistry moves a path-keyed handle's openDBs entry to the identity
-// its fd reports once the file has content (see open); a no-op for a handle
-// keyed by inode. It runs before the WAL opens, so a refusal here has
+// its fd reports once the file has content (see open). A handle keyed by inode
+// keeps its key, except on a volume where an empty file has none: there the file
+// has another one after a creation in it was rolled back, by this open or by
+// another process. It runs before the WAL opens, so a refusal here has
 // attached nothing. On a refusal the entry under the path stays for the
 // deferred cleanup to remove; the inode entry belongs to the other opener.
 func (p *pager) rekeyRegistry() error {
-	if p.registryKey == "" || p.registryKey != p.registryPath || p.file == nil {
+	if p.registryKey == "" || p.registryKey != p.registryPath && !p.unstableVolume || p.file == nil {
 		return nil
 	}
 	fi, err := p.file.Stat()
@@ -1754,6 +1766,19 @@ func (p *pager) rekeyRegistry() error {
 	openDBs.CompareAndDelete(p.registryKey, p)
 	p.registryKey = key
 	return nil
+}
+
+// lockUnstable takes unstableOpenMu again for an open that let go of it and is about
+// to empty its file or to create a database in it: the file loses the inode it is
+// registered by, and another open would not find it until the entry follows
+// (rekeyRegistry). The open has the DB-file lock by now, and the holder of the mutex
+// can be waiting for that one, if it found the file empty before. Each wait under the
+// mutex ends with its busy handler, so neither waits for good.
+func (p *pager) lockUnstable() {
+	if p.unstableVolume && !p.unstableLocked {
+		unstableOpenMu.Lock()
+		p.unstableLocked = true
+	}
 }
 
 // releaseUnstable lets go of unstableOpenMu if this open holds it.

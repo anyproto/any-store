@@ -3,6 +3,7 @@
 package btree
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,9 +17,24 @@ import (
 )
 
 // emptyFileFakeIno reports one fixed, wrong inode for every zero-size file,
-// the way macOS msdos volumes do (SQLite ticket #3260). Tests that use it
+// the way macOS msdos volumes do (SQLite ticket #3260), and another inode than
+// before for one that was emptied and has content again. Tests that use it
 // also call modelUnstableEmptyInode, as the real detection is fstatfs.
 type emptyFileFakeIno struct{ *os.File }
+
+var fakeInoEmptied sync.Map // of a real inode, how many times the file was emptied
+
+func (f emptyFileFakeIno) Truncate(size int64) error {
+	info, err := f.File.Stat()
+	if err != nil {
+		return err
+	}
+	if size == 0 && info.Size() != 0 {
+		n, _ := fakeInoEmptied.LoadOrStore(info.Sys().(*syscall.Stat_t).Ino, new(atomic.Uint64))
+		n.(*atomic.Uint64).Add(1)
+	}
+	return f.File.Truncate(size)
+}
 
 const fakeEmptyIno = 999999999
 
@@ -31,11 +47,15 @@ func (i fakeInoInfo) Sys() any { return i.sys }
 
 func (f emptyFileFakeIno) Stat() (os.FileInfo, error) {
 	info, err := f.File.Stat()
-	if err != nil || info.Size() != 0 {
+	if err != nil {
 		return info, err
 	}
 	st := *info.Sys().(*syscall.Stat_t)
-	st.Ino = fakeEmptyIno
+	if info.Size() == 0 {
+		st.Ino = fakeEmptyIno
+	} else if n, ok := fakeInoEmptied.Load(st.Ino); ok {
+		st.Ino += n.(*atomic.Uint64).Load() << 40
+	}
 	return fakeInoInfo{FileInfo: info, sys: &st}, nil
 }
 
@@ -134,6 +154,62 @@ func TestOpen_RegistryFollowsInodeOfNewFile(t *testing.T) {
 	require.False(t, held, "the entry outlived its handle")
 }
 
+// A creation that is rolled back gives the file another inode, and the entry
+// follows it. While that goes on, a second open of the database, by its name or
+// through a symbolic link, waits and is refused, in in-process mode with the same
+// error, and another new database on the volume can be opened.
+func TestOpen_RegistryFollowsInodeOfRolledBackFile(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		for _, stage := range []string{"journal-playback", "journal-opened", "before-page1-sync", "after-page1-sync"} {
+			t.Run(fmt.Sprintf("in-process %v, %s", inProcess, stage), func(t *testing.T) {
+				dir := t.TempDir()
+				path, link := filepath.Join(dir, "a.db"), filepath.Join(dir, "s.db")
+				require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+				require.NoError(t, os.WriteFile(path+creationJournalSuffix, creationJournalHdr(4096), 0o600))
+				require.NoError(t, os.Symlink(path, link))
+				fakeVolume(t, "", nil)
+				opts := Options{InProcess: inProcess}
+				var wg sync.WaitGroup
+				var errs [3]error
+				started := false
+				testOpenStageHook = func(p *pager, s string) {
+					if s != stage || p.path != path || started {
+						return
+					}
+					started = true
+					for i, name := range []string{path, link, filepath.Join(dir, "b.db")} {
+						wg.Go(func() {
+							db, err := Open(name, opts)
+							if errs[i] = err; err == nil {
+								errs[i] = db.Close()
+							}
+						})
+					}
+					time.Sleep(20 * time.Millisecond) // the opens above wait
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+
+				db, err := Open(path, opts)
+				closeIfOpen(t, db)
+				wg.Wait()
+				testOpenStageHook = nil
+
+				require.NoError(t, err)
+				require.ErrorIs(t, errs[0], ErrDatabaseOpen)
+				require.ErrorIs(t, errs[1], ErrDatabaseOpen)
+				require.NoError(t, errs[2])
+				_, err = Open(path, opts)
+				require.ErrorIs(t, err, ErrDatabaseOpen)
+				require.NoError(t, db.Close())
+				openDBs.Range(func(key, p any) bool {
+					require.NotSame(t, db.pager, p, "the entry %v outlived its handle", key)
+					return true
+				})
+			})
+		}
+	}
+}
+
 // changingIno reports another inode with every stat of an empty file.
 type changingIno struct {
 	emptyFileFakeIno
@@ -142,7 +218,7 @@ type changingIno struct {
 
 func (f changingIno) Stat() (os.FileInfo, error) {
 	info, err := f.emptyFileFakeIno.Stat()
-	if fake, ok := info.(fakeInoInfo); ok {
+	if fake, ok := info.(fakeInoInfo); ok && info.Size() == 0 {
 		fake.sys.Ino += f.stats.Add(1)
 	}
 	return info, err
@@ -196,6 +272,20 @@ func TestOpen_EmptyFileReplacedWhereItsInodeSaysNothing(t *testing.T) {
 	db, err := testOpen(t, path, DefaultOptions())
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
+}
+
+// Nor does it take something that is not a file for its own.
+func TestOpen_EmptyFileReplacedByADevice(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "a.db")
+	require.NoError(t, os.Symlink(os.DevNull, link))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "empty"), nil, 0o600))
+	info, err := os.Stat(filepath.Join(dir, "empty"))
+	require.NoError(t, err)
+	p := &pager{path: link, unstableVolume: true}
+	require.ErrorIs(t, p.unmovedAtCreate(info), ErrDatabaseMoved)
+	p.path = filepath.Join(dir, "empty")
+	require.NoError(t, p.unmovedAtCreate(info))
 }
 
 // Opens on such a volume serialize on the creator: while it holds the mutex
@@ -309,4 +399,81 @@ func TestOpen_TwoSpellingsSettleBeforeWAL(t *testing.T) {
 	require.NoError(t, err, "the surviving handle's WAL sits next to its spelling")
 	_, err = os.Stat(link + "-wal")
 	require.True(t, os.IsNotExist(err), "the refused spelling opened a WAL")
+}
+
+// The first look of an open finds a database, and lets go of the mutex. By the time it
+// has its lock the file is what a dead creator left. It empties the file, which gets
+// another inode, and an open that comes before it is registered by that one waits.
+func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		for _, at := range []string{"journal-playback", "before-page1-sync", "after-page1-sync"} {
+			t.Run(fmt.Sprintf("in-process %v, %s", inProcess, at), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "a.db")
+				require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+				fakeVolume(t, "", nil)
+				looks, open := 0, osOpenFile
+				osOpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
+					f, err := open(name, flag, perm)
+					if name == path+creationJournalSuffix && flag == os.O_RDONLY {
+						if looks++; looks == 1 {
+							require.ErrorIs(t, err, os.ErrNotExist)
+							require.NoError(t, os.WriteFile(name, creationJournalHdr(4096), 0o600))
+						}
+					}
+					return f, err
+				}
+				var second error
+				var wg sync.WaitGroup
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage != at {
+						return
+					}
+					testOpenStageHook = nil
+					wg.Go(func() { _, second = Open(path, Options{InProcess: inProcess}) })
+					time.Sleep(20 * time.Millisecond)
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+				db, err := Open(path, Options{InProcess: inProcess})
+				wg.Wait()
+				require.NoError(t, err)
+				require.NoError(t, db.Close())
+				require.ErrorIs(t, second, ErrDatabaseOpen)
+			})
+		}
+	}
+}
+
+// The open that takes the mutex again has the lock on the file, and the one that has
+// the mutex waits for that lock, because another process had emptied the file when it
+// came. Its busy handler ends that wait, and the first one creates the database.
+func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+	var second error
+	var wg sync.WaitGroup
+	waits := make(chan struct{})
+	var once sync.Once
+	fakeVolume(t, "a.db", func(s *stallingFile) {
+		s.onStat = func(n int32) {
+			switch n {
+			case 2: // the first look, which lets go of the mutex
+				require.NoError(t, os.Truncate(path, 0))
+			case 4: // the look under the exclusive lock
+				wg.Go(func() { _, second = Open(path, Options{}) })
+				<-waits
+			}
+		}
+	})
+	testOpenStageHook = func(_ *pager, stage string) {
+		if stage == "db-lock-busy" {
+			once.Do(func() { close(waits) })
+		}
+	}
+	t.Cleanup(func() { testOpenStageHook = nil })
+	db, err := Open(path, Options{})
+	wg.Wait()
+	require.NoError(t, err)
+	require.ErrorIs(t, second, ErrBusy)
+	createPutRow(t, db, "x")
+	require.NoError(t, db.Close())
 }

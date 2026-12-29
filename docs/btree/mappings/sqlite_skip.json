@@ -631,11 +631,6 @@
       },
       {
         "file": "pager.c",
-        "func": "databaseIsUnmoved",
-        "reason": "detects file rename via VFS fileControl; any-store does not detect file-moves at close."
-      },
-      {
-        "file": "pager.c",
         "func": "getPageError",
         "reason": "stub getter installed after a fatal pager error; any-store has no getter switch: getPageWriter tests pager.errCode before every fetch and returns it, and the write operations test the state."
       },
