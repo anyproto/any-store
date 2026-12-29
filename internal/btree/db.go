@@ -2528,7 +2528,10 @@ func (tx *ReadTx) CountContext(ctx context.Context, ns *Namespace) (int, error) 
 // writer's live page count, which beginWrite derived by the same rule and
 // which matches sqlite3BtreeLastPage's pBt->nPage for the writing connection.
 func (tx *ReadTx) DatabaseSize() (uint32, error) {
-	if tx.cache == nil {
+	if tx.closed {
+		return 0, ErrTxClosed
+	}
+	if tx.writable {
 		// Once DB.Close has ended the transaction the count is one of a
 		// transaction that was rolled back.
 		if tx.pager.wgate.closed() {
@@ -2541,6 +2544,36 @@ func (tx *ReadTx) DatabaseSize() (uint32, error) {
 		return 0, err
 	}
 	return lockBtreePageCount(&h, tx.pager.readerDbSizeBound(tx.cache))
+}
+
+// FreelistCount returns the number of free pages of the database as of this
+// transaction's snapshot, sqlite3BtreeGetMeta of BTREE_FREE_PAGE_COUNT
+// (btree.c:10427): the pages a commit has released and none has taken since,
+// which are part of DatabaseSize. For a write transaction it is the live count,
+// its own changes included. A count that is not below DatabaseSize is ErrCorrupt, as
+// for the write that would take a free page (btree.c:6522-6524): page 1 is not free.
+func (tx *ReadTx) FreelistCount() (free uint32, err error) {
+	pages, err := tx.DatabaseSize()
+	if err != nil {
+		return 0, err
+	}
+	if tx.writable {
+		if err = tx.pager.wgate.enter(); err != nil {
+			return 0, err
+		}
+		defer tx.pager.wgate.leave()
+		free = tx.pager.header.TotalFreelistPgs
+	} else {
+		h, err := tx.snapshotHeader()
+		if err != nil {
+			return 0, err
+		}
+		free = h.TotalFreelistPgs
+	}
+	if free > 0 && free >= pages {
+		return 0, fmt.Errorf("%w: %d free pages in a database of %d", ErrCorrupt, free, pages)
+	}
+	return free, nil
 }
 
 // snapshotHeader is the header on page 1 of a read transaction's snapshot.

@@ -221,11 +221,23 @@ type DBStats struct {
 	// IndexesCount is the total number of indexes across all collections in the database.
 	IndexesCount int
 
-	// TotalSizeBytes is the total size of the database in bytes.
+	// TotalSizeBytes is the size of the database file, 0 for an in-memory
+	// database. The WAL is not part of it: while commits are in the WAL only
+	// it can be smaller than the data, and it stays as it was after pages
+	// have gone, until a checkpoint cuts the file.
 	TotalSizeBytes int
 
-	// DataSizeBytes is the total size of the data stored in the database in bytes, excluding free space.
+	// DataSizeBytes is the size of the pages in use, in the database file or
+	// the WAL, without the free ones: (PageCount - FreePageCount) * PageSize.
 	DataSizeBytes int
+
+	// PageCount is the number of pages of the database, FreePageCount how
+	// many of them are free: deletes and drops leave these, later writes use
+	// them, and until then they are part of the file. In a transaction both
+	// are those of its view.
+	PageCount, FreePageCount int
+	// PageSize is the size of a page in bytes.
+	PageSize int
 
 	DirtyOnOpen             bool          // indicates we have sentinel file on open
 	DirtyQuickCheckDuration time.Duration // time spent in quickcheck if dirty
@@ -1425,13 +1437,22 @@ func (db *db) Stats(ctx context.Context) (stats DBStats, err error) {
 			// the last one, with a nil error.
 			return err
 		}
+		pages, err := tx.DatabaseSize()
+		if err != nil {
+			return err
+		}
+		free, err := tx.FreelistCount()
+		if err != nil {
+			return err
+		}
+		stats.PageCount, stats.FreePageCount = int(pages), int(free)
+		stats.PageSize = int(db.btreeDB.PageSize())
+		stats.DataSizeBytes = (stats.PageCount - stats.FreePageCount) * stats.PageSize
 		return nil
 	})
 
-	// Get file size for TotalSizeBytes
 	if fi, fErr := osStat(db.btreeDB.Path()); fErr == nil {
 		stats.TotalSizeBytes = int(fi.Size())
-		stats.DataSizeBytes = stats.TotalSizeBytes
 	}
 
 	stats.DirtyOnOpen = db.dirtyOnOpen

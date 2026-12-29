@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -2015,6 +2016,65 @@ func TestGetNamespace_RootPastPage1sCountIsCorrupt(t *testing.T) {
 	_, err = wtx.GetNamespace("y")
 	require.NoError(t, wtx.Rollback())
 	require.ErrorIs(t, err, ErrCorrupt)
+}
+
+// The count of free pages is the snapshot's in a read transaction and the live
+// one in a write transaction, as the count of pages.
+func TestReadTx_FreelistCount(t *testing.T) {
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "test.db"), Options{})
+	require.NoError(t, err)
+	defer db.Close()
+	free := func(tx *ReadTx) uint32 {
+		n, err := tx.FreelistCount()
+		require.NoError(t, err)
+		return n
+	}
+	begin := func() (*ReadTx, func() error) {
+		tx, err := db.BeginRead()
+		require.NoError(t, err)
+		return tx, sync.OnceValue(tx.Rollback)
+	}
+	createNS(t, db, "a")
+	putN(t, db, "a", 500, 300)
+	old, endOld := begin()
+	defer endOld() // Close waits for a reader
+
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	require.Zero(t, free(&wtx.ReadTx))
+	require.NoError(t, wtx.DeleteNamespace("a"))
+	freed := free(&wtx.ReadTx)
+	require.Greater(t, freed, uint32(30))
+	require.NoError(t, wtx.Commit())
+
+	require.Zero(t, free(old))
+	require.NoError(t, endOld())
+	for _, tx := range []*ReadTx{old, &wtx.ReadTx} {
+		_, err = tx.FreelistCount()
+		require.ErrorIs(t, err, ErrTxClosed)
+		_, err = tx.DatabaseSize()
+		require.ErrorIs(t, err, ErrTxClosed)
+	}
+	now, endNow := begin()
+	defer endNow()
+	require.Equal(t, freed, free(now))
+	pages, err := now.DatabaseSize()
+	require.NoError(t, err)
+
+	// A count on page 1 that the database cannot have.
+	for _, n := range []uint32{pages - 1, pages, math.MaxUint32} {
+		wtx, err := db.BeginWrite()
+		require.NoError(t, err)
+		db.pager.header.TotalFreelistPgs = n
+		got, err := wtx.FreelistCount()
+		if n < pages {
+			require.NoError(t, err)
+			require.Equal(t, n, got)
+		} else {
+			require.ErrorIs(t, err, ErrCorrupt)
+		}
+		require.NoError(t, wtx.Rollback())
+	}
 }
 
 // === Cover BeginWrite pager.beginWrite error (lines 254-259) ===

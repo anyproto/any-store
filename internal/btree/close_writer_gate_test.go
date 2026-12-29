@@ -912,6 +912,8 @@ func TestClose_KeepsBackTheLeavesCursorsLent(t *testing.T) {
 			require.Nil(t, p.cursors)
 			_, err = tx.DatabaseSize()
 			require.ErrorIs(t, err, ErrClosed)
+			_, err = tx.FreelistCount()
+			require.ErrorIs(t, err, ErrClosed)
 			require.NoError(t, tx.Rollback())
 		})
 	}
