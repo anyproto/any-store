@@ -36,7 +36,7 @@ any-store-tests `results/dist-runs/`, findings in PERF-1..3.
    filter-heavy query shapes.
 
 2. **Recall trade is real but tunable.** recall@10 = 0.944 vs 0.990 (HNSW-i8)
-   on real 768-dim embeddings at NProbe=32; 0.81 on adversarial uniform data.
+   on real 768-dim embeddings at NProbe=32; 0.81 on hard-case uniform data.
    TODO: document an NProbe-vs-recall curve on a real corpus so apps can pick;
    consider a higher default NProbe when nlist is small.
 

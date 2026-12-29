@@ -7,7 +7,7 @@ any-store ships a no-encryption page-checksum codec that stamps an
 read. The user-facing API (`anystore.IntegrityConfig`) is uniform
 across two distinct on-disk mechanisms:
 
-| Mode | Trailer (16 B / page) | Detection | Bypass-able |
+| Mode | Trailer (16 B / page) | Detection | Rewritten page passes the check |
 |---|---|---|---|
 | Plain (no codec) | — | — | — |
 | Checksum (`cksumCodec`) | XXH3-128 of body | hash recompute + compare | yes (rewriting page recomputes) |
@@ -29,7 +29,7 @@ cksumvfs uses an 8-byte Fletcher-style sum at byte offset
   - ~30 GB/s SSE2/NEON throughput vs Fletcher's ~3-5 GB/s; effectively
     free at typical write rates.
   - Passes the SMHasher quality suite; 128-bit collision resistance is
-    overkill for non-adversarial bit-rot detection.
+    overkill for accidental bit-rot detection (not authentication).
   - SIMD-accelerated assembly for amd64/arm64; pure-Go fallback exists.
 
 We are not bit-compatible with stock cksumvfs. The format-compat
@@ -60,7 +60,7 @@ and only passes `src[100:]` to the codec. So:
 checksum.** SQLite-format invariants there (magic bytes, page-size
 sanity, salt, etc.) are validated separately by `dbHeader.deserialize`
 at open time, so corruption of those bytes surfaces as `ErrCorrupt`
-rather than `ErrCodecTamper`. Bit-rot on the rest of the page is
+rather than `ErrPageIntegrity`. Bit-rot on the rest of the page is
 covered.
 
 ## On-disk marker scheme
@@ -107,16 +107,16 @@ plain DBs simply stay plain.
 | SQLite cksumvfs | any-store equivalent |
 |---|---|
 | `PRAGMA file_control reserve_bytes 8; VACUUM` | (none — automatic on every new non-encrypted DB) |
-| `PRAGMA checksum_verification = ON` (default) | default — corrupt reads fail with `ErrCodecTamper` |
+| `PRAGMA checksum_verification = ON` (default) | default — corrupt reads fail with `ErrPageIntegrity` |
 | `PRAGMA checksum_verification = OFF` (forensic) | `Config.ContinueOnIntegrityError = true` (cksum mode only) |
 | `SELECT count(*), verify_checksum(data) FROM sqlite_dbpage GROUP BY 2` | `(*DB).VerifyIntegrity(ctx) (IntegrityReport, error)` |
 | `verify_checksum(BLOB)` SQL function | none exported (`btree.VerifyPageChecksum` inside the module); `VerifyIntegrity` checks every page in checksum and AEAD modes, and reports `IntegrityNone`, with no page scanned, for a plain or in-memory database |
 | auto-enable on open with reserve_bytes==8 | automatic: `IntegrityMode()` reports state |
-| `SQLITE_IOERR_DATA` on read | `ErrCodecTamper` returned + `OnIntegrityError` callback fires |
+| `SQLITE_IOERR_DATA` on read | `ErrPageIntegrity` returned + `OnIntegrityError` callback fires |
 
 `ContinueOnIntegrityError` is honored only in cksum mode. AEAD mode
-ignores it because disabling AEAD verification would return attacker-
-controlled plaintext.
+ignores it because disabling AEAD verification would return unauthenticated
+plaintext.
 
 Direct btree callers can subscribe to per-page failures via
 `btree.Options.OnIntegrityError` (one hook for every codec, and for this
@@ -126,8 +126,8 @@ database's failures only).
 
 cksumvfs's "verify off" is a forensic affordance — let me read the
 page anyway and inspect it. Disabling AEAD verification would return
-**attacker-controlled plaintext** (the cipher's Poly1305/GCM tag is
-the only thing standing between the user and a chosen-ciphertext
+**unauthenticated plaintext** (the cipher's Poly1305/GCM tag is
+the only authentication of the page against a chosen-ciphertext
 attack). We refuse and return `ErrAEADIntegrityVerifyMandatory`.
 
 ## How `OnIntegrityError` works

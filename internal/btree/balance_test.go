@@ -55,7 +55,7 @@ func TestBalanceNonroot_FillFactor(t *testing.T) {
 			requireNonroot: true,
 		},
 		{
-			// Descending keys = always leftmost insert: the adversarial case for
+			// Descending keys = always leftmost insert: the worst case for
 			// any left-biased B-tree. Even SQLite (WITHOUT ROWID index btree, same
 			// params) packs this to only ~42.5% payload across 831 leaves — the
 			// leftmost leaf repeatedly re-splits and its right neighbours never

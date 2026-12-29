@@ -20,7 +20,7 @@ import (
 // TestFtsResidual_NoTextSurvives mirrors TestKnnResidual_NoKnnSurvives: the
 // residual handed to the FilterIter must never contain the Text node, in any
 // $and nesting — detection (findTextInAnd) recurses, so the strip must too.
-// A leaked Text fails open (Text.Ok returns true), so the leak is invisible
+// A leftover Text matches every row (Text.Ok returns true), so the mistake is invisible
 // in results; this test pins the structural post-condition instead.
 func TestFtsResidual_NoTextSurvives(t *testing.T) {
 	td := `{"$text":{"$search":"x"}}`
@@ -95,7 +95,7 @@ func TestFtsPlacementRejections(t *testing.T) {
 // TestFtsPointerFilterForms pins detection symmetry for programmatic filters
 // (ParseCondition passes a query.Filter through verbatim): pointer-built
 // nodes must behave exactly like their value forms — a *Text is a real $text
-// (searched, not silently ignored fail-open), and a Text inside a pointer
+// (searched, not silently ignored), and a Text inside a pointer
 // composite is a placement error, not a match-all.
 func TestFtsPointerFilterForms(t *testing.T) {
 	fx, coll := ftsPipelineColl(t)

@@ -6454,7 +6454,7 @@ func TestWalRecover_InvalidHeaderTruncateAndRewrite(t *testing.T) {
 // This requires os.File.Stat() to fail after OpenFile succeeds.
 // Very hard to trigger; would need to remove the file between open and stat.
 func TestCov2_PagerOpen_StatError(t *testing.T) {
-	t.Skip("BUG: L134-136 requires f.Stat() to fail after OpenFile succeeds - needs race condition between open and stat")
+	t.Skip("not covered: L134-136 requires f.Stat() to fail after OpenFile succeeds - needs race condition between open and stat")
 }
 
 // --- pager.go L238-240: file.Sync() error in initNewDB ---
@@ -6462,24 +6462,24 @@ func TestCov2_PagerInitNewDB_SyncError(t *testing.T) {
 	// Create a pager with a read-only file descriptor. initNewDB writes
 	// then syncs. If we can create a scenario where WriteAt succeeds but
 	// Sync fails, we'd cover this. Very hard without mocking.
-	t.Skip("BUG: L238-240 requires file.Sync() to fail after WriteAt succeeds - needs filesystem error injection")
+	t.Skip("not covered: L238-240 requires file.Sync() to fail after WriteAt succeeds - needs filesystem error injection")
 }
 
 // --- pager.go L573-576: getPageNoContent error in allocatePage ---
 // getPageNoContent only errors for pgno==0, but pgno comes from dbSize.Add(1)
 // which is always >= 2, so this branch is unreachable.
 func TestCov2_AllocatePage_GetPageNoContentError(t *testing.T) {
-	t.Skip("BUG: L573-576 unreachable - pgno from dbSize.Add(1) is always >= 2, getPageNoContent only fails for pgno==0")
+	t.Skip("not covered: L573-576 unreachable - pgno from dbSize.Add(1) is always >= 2, getPageNoContent only fails for pgno==0")
 }
 
 // --- pager.go L627-629: getWritablePage error in freePage (trunk path) ---
 func TestCov2_FreePage_GetWritablePageError(t *testing.T) {
-	t.Skip("BUG: L627-629 requires getWritablePage(trunkPgno) to fail - defensive I/O error path")
+	t.Skip("not covered: L627-629 requires getWritablePage(trunkPgno) to fail - defensive I/O error path")
 }
 
 // --- pager.go L668-675: freePage getWritablePage fails with savepoints active ---
 func TestCov2_FreePage_SavepointWritablePageError(t *testing.T) {
-	t.Skip("BUG: L668-675 requires getWritablePage to fail during freePage with savepoints - defensive error path")
+	t.Skip("not covered: L668-675 requires getWritablePage to fail during freePage with savepoints - defensive error path")
 }
 
 // --- pager.go L677-680: freePage fallback to cache.create when no savepoints ---
@@ -6488,28 +6488,28 @@ func TestCov2_FreePage_SavepointWritablePageError(t *testing.T) {
 // already checks for writer state at L607. So this needs getPage to fail inside
 // getWritablePage, which needs I/O errors.
 func TestCov2_FreePage_CacheCreateFallback(t *testing.T) {
-	t.Skip("BUG: L677-680 requires getWritablePage to fail for a non-cached page without savepoints - defensive I/O error path")
+	t.Skip("not covered: L677-680 requires getWritablePage to fail for a non-cached page without savepoints - defensive I/O error path")
 }
 
 // --- pager.go L707-709: getWritablePage error in allocateFromFreelist ---
 func TestCov2_AllocateFromFreelist_GetWritablePageError(t *testing.T) {
-	t.Skip("BUG: L707-709 requires getWritablePage(trunkPgno) to fail in allocateFromFreelist - defensive I/O error path")
+	t.Skip("not covered: L707-709 requires getWritablePage(trunkPgno) to fail in allocateFromFreelist - defensive I/O error path")
 }
 
 // --- pager.go L750-752: getWritablePage error in allocateFromFreelist (hasContent path) ---
 func TestCov2_AllocateFromFreelist_HasContentWritableError(t *testing.T) {
-	t.Skip("BUG: L750-752 requires getWritablePage to fail when hasContent=true - defensive I/O error path")
+	t.Skip("not covered: L750-752 requires getWritablePage to fail when hasContent=true - defensive I/O error path")
 }
 
 // --- pager.go L769-771: getWritablePage error in allocateFromFreelist (savepoints path) ---
 func TestCov2_AllocateFromFreelist_SavepointWritableError(t *testing.T) {
-	t.Skip("BUG: L769-771 requires getWritablePage to fail when savepoints active - defensive I/O error path")
+	t.Skip("not covered: L769-771 requires getWritablePage to fail when savepoints active - defensive I/O error path")
 }
 
 // --- pager.go L782-784: getPageNoContent error in allocateFromFreelist ---
 // getPageNoContent only fails for pgno==0, and leafPgno is validated >= 2 at L725.
 func TestCov2_AllocateFromFreelist_GetPageNoContentError(t *testing.T) {
-	t.Skip("BUG: L782-784 unreachable - leafPgno is validated >= 2 at L725, getPageNoContent only fails for pgno==0")
+	t.Skip("not covered: L782-784 unreachable - leafPgno is validated >= 2 at L725, getPageNoContent only fails for pgno==0")
 }
 
 // --- pager.go L1045-1048: getWritablePage(1) error in commit ---
@@ -6517,7 +6517,7 @@ func TestCov2_AllocateFromFreelist_GetPageNoContentError(t *testing.T) {
 // Page 1 is always in cache (master btree root), so this shouldn't fail
 // under normal conditions.
 func TestCov2_Commit_GetWritablePage1Error(t *testing.T) {
-	t.Skip("BUG: L1045-1048 requires getWritablePage(1) to fail during commit - page 1 always in cache")
+	t.Skip("not covered: L1045-1048 requires getWritablePage(1) to fail during commit - page 1 always in cache")
 }
 
 // --- pager.go L1306-1308: allocatePage error in writeOverflowChain ---
@@ -6525,7 +6525,7 @@ func TestCov2_Commit_GetWritablePage1Error(t *testing.T) {
 // Requires the freelist to be exhausted and getPageNoContent to fail,
 // which is hard to trigger.
 func TestCov2_WriteOverflowChain_AllocatePageError(t *testing.T) {
-	t.Skip("BUG: L1306-1308 requires allocatePage to fail during overflow chain write - defensive I/O error path")
+	t.Skip("not covered: L1306-1308 requires allocatePage to fail during overflow chain write - defensive I/O error path")
 }
 
 // --- pager.go L1375-1377: max iteration error in readOverflowChainAt ---
@@ -6535,7 +6535,7 @@ func TestCov2_WriteOverflowChain_AllocatePageError(t *testing.T) {
 // fills the buffer before maxIter is reached. This makes L1375-1377
 // structurally unreachable.
 func TestCov2_ReadOverflowChain_CircularChain(t *testing.T) {
-	t.Skip("BUG: L1375-1377 structurally unreachable - loop fills buffer before maxIter")
+	t.Skip("not covered: L1375-1377 structurally unreachable - loop fills buffer before maxIter")
 }
 
 // --- pager.go L1422-1424: max iteration error in freeOverflowChain ---
@@ -6545,26 +6545,26 @@ func TestCov2_ReadOverflowChain_CircularChain(t *testing.T) {
 // pointer to the old FirstFreelistPg (usually 0), terminating the loop.
 // This makes L1422-1424 very hard to trigger through normal code paths.
 func TestCov2_FreeOverflowChain_CircularChain(t *testing.T) {
-	t.Skip("BUG: L1422-1424 freePage modifies page data, breaking circular chains before maxIter")
+	t.Skip("not covered: L1422-1424 freePage modifies page data, breaking circular chains before maxIter")
 }
 
 // --- pager.go L1427-1429: getPage error in freeOverflowChain ---
 // This would require getPage to fail on a valid page number, which needs I/O errors.
 func TestCov2_FreeOverflowChain_GetPageError(t *testing.T) {
-	t.Skip("BUG: L1427-1429 requires getPage to fail on a valid page - defensive I/O error path")
+	t.Skip("not covered: L1427-1429 requires getPage to fail on a valid page - defensive I/O error path")
 }
 
 // --- wal.go L647-649: len(region) < walIndexHdrSize*2 in readHeader ---
 // The shm region is always shmRegionSize (32768 bytes), so this check can never fire
 // with our implementations.
 func TestCov2_WalIndex_ReadHeader_RegionTooSmall(t *testing.T) {
-	t.Skip("BUG: L647-649 unreachable - shm region is always 32768 bytes, well above walIndexHdrSize*2=96")
+	t.Skip("not covered: L647-649 unreachable - shm region is always 32768 bytes, well above walIndexHdrSize*2=96")
 }
 
 // --- wal.go L945-947: walIndex creation error in wal.open (inMemory path) ---
 // newWalIndex for inMemory always uses newHeapShm which never fails.
 func TestCov2_WalOpen_InMemoryIndexError(t *testing.T) {
-	t.Skip("BUG: L945-947 unreachable - newWalIndex with inProcess=true uses newHeapShm which never fails")
+	t.Skip("not covered: L945-947 unreachable - newWalIndex with inProcess=true uses newHeapShm which never fails")
 }
 
 // --- wal.go L971-973: lockCheckpoint error in wal.open ---
@@ -6599,22 +6599,22 @@ func TestCov2_WalOpen_LockRecoverError(t *testing.T) {
 
 	_ = idx.unlock(lockRecover, lockExclusive)
 	idx.close(false)
-	t.Skip("BUG: L976-978 requires lock conflict which only works with mmap shm")
+	t.Skip("not covered: L976-978 requires lock conflict which only works with mmap shm")
 }
 
 // --- wal.go L982-984: stat error in wal.open ---
 func TestCov2_WalOpen_StatError(t *testing.T) {
-	t.Skip("BUG: L982-984 requires f.Stat() to fail after OpenFile succeeds")
+	t.Skip("not covered: L982-984 requires f.Stat() to fail after OpenFile succeeds")
 }
 
 // --- wal.go L1034-1036: file.Sync() error in flushHeader ---
 func TestCov2_WalFlushHeader_SyncError(t *testing.T) {
-	t.Skip("BUG: L1034-1036 requires file.Sync() to fail - needs filesystem error injection")
+	t.Skip("not covered: L1034-1036 requires file.Sync() to fail - needs filesystem error injection")
 }
 
 // --- wal.go L1058-1060: file.Sync() error in writeHeader ---
 func TestCov2_WalWriteHeader_SyncError(t *testing.T) {
-	t.Skip("BUG: L1058-1060 requires file.Sync() to fail - needs filesystem error injection")
+	t.Skip("not covered: L1058-1060 requires file.Sync() to fail - needs filesystem error injection")
 }
 
 // --- wal.go L1081-1083: ReadAt error in recover ---
@@ -6649,12 +6649,12 @@ func TestCov2_WalRecover_ReadAtError(t *testing.T) {
 // The path: ReadAt succeeds but deserialize fails -> truncate -> writeHeader.
 // To trigger the truncate error, we need file.Truncate to fail.
 func TestCov2_WalRecover_TruncateError(t *testing.T) {
-	t.Skip("BUG: L1086-1088 requires file.Truncate(0) to fail after deserialize fails - needs filesystem error injection")
+	t.Skip("not covered: L1086-1088 requires file.Truncate(0) to fail after deserialize fails - needs filesystem error injection")
 }
 
 // --- wal.go L1105-1107: stat error in recover ---
 func TestCov2_WalRecover_StatError(t *testing.T) {
-	t.Skip("BUG: L1105-1107 requires f.Stat() to fail during recover - needs filesystem error injection")
+	t.Skip("not covered: L1105-1107 requires f.Stat() to fail during recover - needs filesystem error injection")
 }
 
 // --- wal.go L1118-1119: ReadAt frame header error in recover ---
@@ -6747,7 +6747,7 @@ func TestCov2_WalRecover_RebuildReadError(t *testing.T) {
 	// This happens when: first pass reads frames successfully, identifies
 	// committed frames, then second pass (rebuild) re-reads them.
 	// If the file becomes truncated between passes, ReadAt fails.
-	t.Skip("BUG: L1161-1163 requires file to become corrupted between recovery passes - needs race condition")
+	t.Skip("not covered: L1161-1163 requires file to become corrupted between recovery passes - needs race condition")
 }
 
 // --- wal.go L1275-1277: fdatasync error in writeFrames ---
@@ -6757,14 +6757,14 @@ func TestCov2_WalWriteFrames_FdatasyncError(t *testing.T) {
 	// Already covered by TestWalWriteFrames_FdatasyncError.
 	// That test makes the WAL file read-only.
 	// This test is a duplicate check; the original covers L1275-1277.
-	t.Skip("BUG: Already covered by TestWalWriteFrames_FdatasyncError")
+	t.Skip("already covered by TestWalWriteFrames_FdatasyncError")
 }
 
 // --- wal.go L1702-1705: fdatasync dbFile error in checkpointWithMode ---
 // Already covered by TestCheckpointWithMode_FdatasyncDbFileError_Precise.
 func TestCov2_CheckpointWithMode_FdatasyncError(t *testing.T) {
 	// Already covered by existing test.
-	t.Skip("BUG: Already covered by TestCheckpointWithMode_FdatasyncDbFileError_Precise")
+	t.Skip("already covered by TestCheckpointWithMode_FdatasyncDbFileError_Precise")
 }
 
 // --- wal.go L954-956: file open error in wal.open ---
@@ -6786,19 +6786,19 @@ func TestCov2_WalOpen_LockCheckpointError_Mmap(t *testing.T) {
 	// fcntl locks on Linux are per-process+inode, not per-fd.
 	// Two fds in the same process cannot conflict with each other.
 	// This test requires multi-process lock contention.
-	t.Skip("BUG: L971-973 requires cross-process lock contention - fcntl locks are per-process on Linux")
+	t.Skip("not covered: L971-973 requires cross-process lock contention - fcntl locks are per-process on Linux")
 }
 
 func TestCov2_WalOpen_LockRecoverError_Mmap(t *testing.T) {
 	// Same as above: fcntl locks cannot conflict within same process.
-	t.Skip("BUG: L976-978 requires cross-process lock contention - fcntl locks are per-process on Linux")
+	t.Skip("not covered: L976-978 requires cross-process lock contention - fcntl locks are per-process on Linux")
 }
 
 // --- wal.go L982-984: stat error in wal.open ---
 // After file is opened and locks acquired, f.Stat() fails.
 // This is nearly impossible to trigger. We'll try by closing the file fd.
 func TestCov2_WalOpen_StatAfterLock(t *testing.T) {
-	t.Skip("BUG: L982-984 requires f.Stat() to fail after locks acquired - race condition needed")
+	t.Skip("not covered: L982-984 requires f.Stat() to fail after locks acquired - race condition needed")
 }
 
 // --- wal.go L1034-1036: Sync error in flushHeader ---
@@ -7963,7 +7963,7 @@ func TestP3_3_VersionValidForMismatchRejected(t *testing.T) {
 	require.NoError(t, db.Checkpoint(CheckpointFull))
 	require.NoError(t, db.Close())
 
-	// Tamper: set VersionValidFor (offset 92) to something that is
+	// Damage the header: set VersionValidFor (offset 92) to something that is
 	// both non-zero AND != the on-disk FileChangeCount.
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)

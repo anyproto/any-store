@@ -2868,7 +2868,7 @@ func TestCursorFirstEmptyInterior(t *testing.T) {
 // =============================================================================
 
 func TestInteriorCellKeyNegativeKeyLen(t *testing.T) {
-	// Craft data where keyLen varint decodes to a value that makes
+	// Build data where keyLen varint decodes to a value that makes
 	// keyEnd > dataLen
 	data := make([]byte, 20)
 	binary.BigEndian.PutUint32(data[0:4], 10) // leftChild

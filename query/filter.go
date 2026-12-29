@@ -1124,8 +1124,8 @@ func jsonQuoteBytes(s string) string {
 //
 // FAIL-CLOSED IS LOAD-BEARING IN TWO PLACES, both of which must be kept in sync:
 //   - ContainsKnn must walk Not/Nor: Not{Knn}.Ok == !false == MATCH-ALL. A $knn
-//     that reaches a Not is a mass delete through the front door, reachable from
-//     Query.Delete.
+//     that reaches a Not matches every document, so Query.Delete would remove the
+//     whole collection.
 //   - GuaranteesPresence must special-case Knn: it calls the inner filter's Ok
 //     DIRECTLY and reads !Ok(nil) && !Ok(null) as "guarantees presence" — so a
 //     fail-closed Ok yields TRUE, the AGGRESSIVE answer.
@@ -1227,7 +1227,7 @@ func NewKnn(vec []float32, k int, opts ...KnnOpt) Knn {
 // pointer-built &Not{…}/&Key{…}/&Or{…} satisfies Filter too, and a walker that
 // switches only on value types silently skips such nodes. That is not a
 // stylistic gap — ContainsKnn is a mass-delete guard (see Knn), and a missed
-// node is a guard bypass.
+// node escapes the guard's check.
 func FilterTreeAny(f Filter, pred func(Filter) bool) bool {
 	if f == nil {
 		return false

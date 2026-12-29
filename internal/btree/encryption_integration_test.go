@@ -453,7 +453,7 @@ func TestEncryption_TamperDetected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Flip a byte well past the plaintext header (>= 200) so the tampered
+	// Flip a byte well past the plaintext header (>= 200) so the modified
 	// region is ciphertext.
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -462,7 +462,7 @@ func TestEncryption_TamperDetected(t *testing.T) {
 	if len(data) < int(opts.PageSize)+200 {
 		t.Fatalf("file too small: %d bytes", len(data))
 	}
-	// Tamper inside page 2's ciphertext body.
+	// Change one byte inside page 2's ciphertext body.
 	off := int(opts.PageSize) + 200
 	data[off] ^= 0x01
 	if err := os.WriteFile(path, data, 0644); err != nil {
@@ -496,7 +496,7 @@ func TestEncryption_TamperDetected(t *testing.T) {
 		}
 	}
 	if !sawError {
-		t.Fatalf("no error observed after tampering page 2 body")
+		t.Fatalf("no error observed after modifying page 2 ciphertext")
 	}
 }
 

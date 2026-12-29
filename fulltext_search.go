@@ -1266,8 +1266,8 @@ func (q *collQuery) detectFtsQuery(s *collSchema) (*qplanner.FtsQuerySpec, query
 	}
 	residual := ftsResidualFilter(q.cond)
 	// HARD post-condition, mirroring detectKnnQuery's ContainsKnn assert: a
-	// Text leaking into the residual FilterIter fails OPEN (Text.Ok returns
-	// true unconditionally), so today a leak only wastes a predicate — but
+	// Text left in the residual FilterIter matches every row (Text.Ok returns
+	// true unconditionally), so today it only wastes a predicate — but
 	// any future fail-closed Text.Ok, or a residual evaluated against
 	// non-candidates, would turn it into silent 0-row results on every verb.
 	if query.ContainsText(residual) {
@@ -1304,7 +1304,7 @@ func ftsSorter(s query.Sort) query.Sort {
 // contract as query.FilterTreeAny: programmatic filters (ParseCondition
 // passes a query.Filter through verbatim) legally build pointer nodes, and a
 // detection walk narrower than the strip/post-condition walk would either
-// silently skip the $text (fail-open: Text.Ok returns true) or trip the
+// silently skip the $text (Text.Ok returns true for every row) or trip the
 // residual assert on shapes detection accepted.
 func findTextFilter(f query.Filter) (query.Text, bool, error) {
 	switch ft := f.(type) {

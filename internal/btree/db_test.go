@@ -2099,7 +2099,7 @@ func TestOpen_InitReadHeaderCountersError(t *testing.T) {
 
 	// Corrupt page 1 of the db file (first 100 bytes are the header).
 	// The WAL still has frames. beginRead should succeed (WAL intact),
-	// but readHeaderCountersAt may fail if we corrupt the right bytes.
+	// but readHeaderCountersAt may fail, depending on which header bytes are invalid.
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	if len(data) >= 100 {

@@ -2408,7 +2408,7 @@ that EnsureIndex can rebuild a corrupted index from scratch.
 // --- Category 1: Stale Index Entries ---
 
 // TestIndex_Corruption_StaleIndexEntry creates an index, then directly deletes
-// a document from the data namespace (bypassing index cleanup). The index
+// a document from the data namespace (without index cleanup). The index
 // still has an entry pointing to the deleted doc. A query via index may
 // return fewer results than expected. EnsureIndex rebuild fixes it.
 // Inspired by corruptI.test section 7 (missing metadata causes stale references).
@@ -2429,7 +2429,7 @@ func TestIndex_Corruption_StaleIndexEntry(t *testing.T) {
 	idx := c.loadIndexes()[0]
 	assertIndexLen(t, idx, 10)
 
-	// Directly delete doc id=5 from the data namespace, bypassing index cleanup.
+	// Directly delete doc id=5 from the data namespace, without index cleanup.
 	// This leaves a stale entry in the index for a=50/docId=5.
 	idKey := anyenc.Tuple(nil)
 	idKey = anyenc.AppendAnyValue(idKey, 5)
@@ -2823,7 +2823,7 @@ func TestIndex_Corruption_CompoundIndexMissingEntry(t *testing.T) {
 // --- Category 6: Unique Index Corruption and Recovery ---
 
 // TestIndex_Corruption_UniqueIndexDuplicateEntries inserts a duplicate key
-// directly into a unique index namespace (bypassing constraint check).
+// directly into a unique index namespace (without the constraint check).
 // After rebuild, the correct unique constraint should be restored.
 func TestIndex_Corruption_UniqueIndexDuplicateEntries(t *testing.T) {
 	fx := newFixture(t)

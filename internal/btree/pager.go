@@ -601,7 +601,7 @@ func (p *pager) open() (err error) {
 	// refused here, before a DB-file lock, the WAL open and the shm attach:
 	// record locks are per process, so a second attacher would win the
 	// election against the live handle, truncate its wal-index and, on
-	// closing its shm fd, drop every record lock this process holds on it.
+	// closing its shm fd, release every record lock this process holds on it.
 	// The refusal leaves p.registryKey empty: the entry belongs to the live
 	// handle, and the deferred cleanup must not remove it. An open still in
 	// progress holds its entry too, so a concurrent same-process open is
@@ -2940,7 +2940,7 @@ func (p *pager) acquireTempPage() *page {
 }
 
 // testRecycleTempPageHook, when non-nil, sees a temp page's buffer right
-// before it returns to the slab or pool. Tests poison it so a read of page
+// before it returns to the slab or pool. Tests overwrite it so a read of page
 // bytes after releasePage fails deterministically, without the race detector.
 var testRecycleTempPageHook func(data []byte)
 
@@ -4857,7 +4857,7 @@ func (p *pager) close() error {
 							trace("close: TRUNCATING WAL (cpErr=nil isLastClient=true) nBackfill=%d mxFrame=%d",
 								p.wal.index.liveNBackfill(), p.wal.authoritativeMxFrame())
 						}
-						// Forensic aid: BTREE_KEEP_WAL_ON_CLOSE=1 keeps the exact WAL
+						// Debugging aid: BTREE_KEEP_WAL_ON_CLOSE=1 keeps the exact WAL
 						// bytes the close-time checkpoint consumed, so a post-mortem can
 						// replay the backfill decision after truncation. Deliberately NOT
 						// tied to debugtrace: trace logging serializes the hot paths
@@ -4963,7 +4963,7 @@ type lentPage struct {
 // the leaf a cursor pins (Cursor.Key, Cursor.Value); a read or an in-leaf
 // step of a cursor that stands on its leaf can also be running, outside
 // the gate (Cursor.readsPinnedLeaf). Such a leaf is lent: its buffer
-// returned to the pool or to the slab now would be another database's
+// returned to the pool or to the slab now could be reused by another database
 // while its borrower reads it.
 //
 // So the leaves the transaction's cursors pin are taken out of the cache

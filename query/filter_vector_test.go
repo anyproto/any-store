@@ -15,7 +15,7 @@ import (
 // anyenc resolves cross-type comparisons on the type tag, and TypeVectorF32 (10)
 // sorts above every scalar tag (null=1 .. compressedObjectS2=9). That made every
 // ordering op against a vector — on either side — true for every document, so
-// Find({"anyField":{"$lt":{"$vector":[0]}}}).Delete(ctx) emptied any collection
+// Find({"anyField":{"$lt":{"$vector":[0]}}}).Delete(ctx) matched, and so deleted, every document
 // with err=nil, no vector index required anywhere.
 func TestComp_VectorIsNotOrdered(t *testing.T) {
 	doc := anyenc.MustParseJson(`{"n":5,"s":"abc","tags":[1,2],"v":{"$vector":[1,2,3]}}`)

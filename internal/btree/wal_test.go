@@ -333,7 +333,7 @@ func TestWALRecoveryStopsAtPgnoZeroFrame(t *testing.T) {
 	s1, s2 = walChecksum(frame0[0:8], s1, s2)
 	s1, s2 = walChecksum(frame0[walFrameSize:], s1, s2)
 
-	// Hand-craft a second frame with pgno==0 but a matching salt and a checksum
+	// Hand-build a second frame with pgno==0 but a matching salt and a checksum
 	// that correctly continues the chain — so only the pgno==0 guard can reject
 	// it. dbSize is set as a commit marker to prove recovery still stops here.
 	var hdr [walFrameSize]byte
@@ -1408,7 +1408,7 @@ func TestRollbackCleanupAcrossSegments(t *testing.T) {
 // re-advances back into that same (now-reused) segment, hash reads must be
 // exactly correct.
 //
-// The adversarial shape that distinguishes eager-scrub from a no-op is a
+// The case that distinguishes eager-scrub from a no-op is a
 // PARTIAL re-advance: gen2 re-advances mxFrame far enough to make a stale gen1
 // slot's frame fall back within [minFrame, maxFrame], but writes FEWER frames
 // than gen1, so it does NOT overwrite the trailing gen1 aPgno[idx]. Without the
@@ -1552,7 +1552,7 @@ func TestIndexReadHdr_BusyWhenRecoverLockHeld(t *testing.T) {
 }
 
 // buildWalHeader builds a serialized WAL header with configurable fields.
-// Callers override the defaults to craft malformed inputs.
+// Callers override the defaults to build headers with invalid fields.
 func buildWalHeader(t *testing.T, version, pageSize uint32) []byte {
 	t.Helper()
 	buf := make([]byte, walHeaderSize)
@@ -2533,7 +2533,7 @@ func TestWALReaderSlotReuseSucceedsWhenStateStable(t *testing.T) {
 // (and, fed into a write tx, make the regression durable).
 //
 // The "benign WAL-reset between lookup and read" race the old fallthrough was
-// built for (the TRUNCATE-checkpoint vs readFrame TOCTOU race, commit
+// built for (the TRUNCATE-checkpoint vs readFrame lookup-then-read race, commit
 // 1e2cec7) is structurally excluded:
 //
 //	(1) A reader holds its WAL read-mark slot for the whole transaction, so

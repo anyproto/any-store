@@ -1069,7 +1069,7 @@ func TestClosedHandleOpsFail(t *testing.T) {
 // discards the transaction's schema changes, and no handle survives over a
 // reverted (freed) catalog entry.
 
-// The corruption sequence: create a collection inside an ambient tx, roll
+// The regression case: create a collection inside an ambient tx, roll
 // the outer tx back, let a later collection reuse the freed root page, then
 // use the original name again. Pre-fix, the stale handle stayed registered and
 // a write through it landed inside the OTHER collection while IntegrityCheck

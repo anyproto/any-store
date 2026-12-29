@@ -1053,7 +1053,7 @@ func resolveKnnIndex(vidxs []*vectorIndex, field, indexName string) (*vectorInde
 
 // rejectLegacyVectorClause errors on the pre-$knn ANN spelling: an equality of
 // a plain dim-sized numeric ARRAY against a vector-indexed field, anywhere in
-// the tree (full walk — Or/Nor/Not/Key included, so no placement smuggles one
+// the tree (full walk — Or/Nor/Not/Key included, so no placement lets one
 // past). Scoped to TypeArray only, NEVER TypeVectorF32: $eq against a packed
 // {"$vector":[…]} literal is ordinary byte equality (Rule V defines it), and
 // catching it would make exact-vector equality unexpressible. The == dim

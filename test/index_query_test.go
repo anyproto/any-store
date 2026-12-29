@@ -1102,11 +1102,11 @@ func TestIndex_EdgeCases_EmptyCollection(t *testing.T) {
 	assertIndexLen(t, coll.GetIndexes()[0], 0)
 }
 
-// TestIndex_EdgeCases_LargeKeyPanic reproduces a panic in btree.rebuildLeafPage
+// TestIndex_EdgeCases_LargeKeyPanic is a regression test for a panic in btree.rebuildLeafPage
 // when a non-unique index key exceeds the page's local payload capacity (~1002 bytes
 // for a 4096-byte page). The index key for non-unique indexes is Tuple(field_value, doc_id),
 // so large field values produce keys that don't fit on a single page.
-// Bug: contentOff goes negative → slice bounds out of range [-N:]
+// contentOff once went negative there: slice bounds out of range [-N:]
 func TestIndex_EdgeCases_LargeKeyPanic(t *testing.T) {
 	fx := newFixture(t)
 	coll, err := fx.CreateCollection(ctx, "testcoll")

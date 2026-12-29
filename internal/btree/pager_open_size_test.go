@@ -173,7 +173,7 @@ func runOpenSizeChild(t *testing.T, testName, path, mode string, expect uint32) 
 	require.NoError(t, err, "child (%s) failed:\n%s", mode, out)
 }
 
-// patchNewestPage1Frame overwrites 4 bytes of the page-1 header carried by
+// patchNewestPage1Frame sets a 4-byte field in the page-1 header carried by
 // the newest page-1 frame of the WAL file at walPath, then re-derives the
 // checksum chain from the start so the WAL still recovers in full.
 func patchNewestPage1Frame(t *testing.T, walPath string, pageSize uint32, off int, v uint32) {

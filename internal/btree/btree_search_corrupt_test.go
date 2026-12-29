@@ -44,7 +44,7 @@ func TestSearchCorrupt_SearchLeaf_MultiByteValLenEndBeyondData(t *testing.T) {
 	err = bt.rebuildLeafPage(pg, []cellData{{key: []byte("a"), value: bytes.Repeat([]byte("v"), 200)}})
 	require.NoError(t, err)
 
-	// Craft cell near page end: [keyLen=50] [valLen=2-byte varint(200)]
+	// Build a cell near page end: [keyLen=50] [valLen=2-byte varint(200)]
 	// keyStart = newOff+3, end = newOff+53 > dataLen when newOff = dataLen-5.
 	dataLen := len(pg.data)
 	newOff := dataLen - 5
@@ -156,7 +156,7 @@ func TestSearchCorrupt_SearchLeafWithOverflow_KeyFitsLocallyEndBeyondData(t *tes
 	err = bt.rebuildLeafPage(pg, []cellData{{key: shortKey, value: bigVal}})
 	require.NoError(t, err)
 
-	// Craft cell near page end: valid varints, but payloadStart + keyLen > dataLen.
+	// Build a cell near page end: valid varints, but payloadStart + keyLen > dataLen.
 	// varint(keyLen=10) = 1 byte, varint(valLen) = 2 bytes (since valLen > 127).
 	// payloadStart = newOff + 3. Need newOff + 3 + 10 > dataLen => newOff > dataLen - 13.
 	dataLen := len(pg.data)
@@ -189,7 +189,7 @@ func TestSearchCorrupt_SearchLeafWithOverflow_LeafFullKeyError(t *testing.T) {
 	err = bt.rebuildLeafPage(pg, []cellData{{key: bigKey, value: val}})
 	require.NoError(t, err)
 
-	// Now craft the cell near page end so that searchLeafWithOverflow reads
+	// Now build the cell near page end so that searchLeafWithOverflow reads
 	// the varints and prefix OK, but leafFullKey fails because
 	// pos+nLocal+4 > dataLen (L831 in leafFullKey).
 	// nLocal = localPayloadSize(totalPayload, usableSize).
@@ -280,7 +280,7 @@ func TestSearchCorrupt_LeafFullKey_OverflowKeyFitsLocallyBeyondData(t *testing.T
 	keyLen := 10
 	valLen := maxLocal + 200
 
-	// Craft cell near page end: varints valid, pos+keyLen > dataLen.
+	// Build a cell near page end: varints valid, pos+keyLen > dataLen.
 	// varint(10) = 1 byte, varint(valLen) needs 2+ bytes.
 	dataLen := len(pg.data)
 
@@ -327,7 +327,7 @@ func TestSearchCorrupt_SearchInteriorPage_CpBaseBeyondData(t *testing.T) {
 
 // TestSearchCorrupt_SearchInteriorPage_Lo0CpOff: cellCount=0 on a non-page-1 interior now trips the 0-cell gate
 // (moveToRoot's page-1-only virtual root, btree.c:5610) before any cell-pointer
-// read; the crafted layout below is kept as extra hostile input.
+// read; the hand-built layout below is kept as an additional malformed-page input.
 func TestSearchCorrupt_SearchInteriorPage_Lo0CpOff(t *testing.T) {
 	p := tempPager(t)
 	pg, err := p.allocatePage()
@@ -346,7 +346,7 @@ func TestSearchCorrupt_SearchInteriorPage_Lo0CpOff(t *testing.T) {
 
 // TestSearchCorrupt_SearchInteriorPage_Lo0InteriorCellKeyError: cellCount=0 on a non-page-1 interior now trips the 0-cell gate
 // (moveToRoot's page-1-only virtual root, btree.c:5610) before any cell-pointer
-// read; the crafted layout below is kept as extra hostile input.
+// read; the hand-built layout below is kept as an additional malformed-page input.
 func TestSearchCorrupt_SearchInteriorPage_Lo0InteriorCellKeyError(t *testing.T) {
 	p := tempPager(t)
 	pg, err := p.allocatePage()
@@ -463,7 +463,7 @@ func TestSearchCorrupt_SearchInteriorWithOverflow_CpBaseBeyondData(t *testing.T)
 
 // TestSearchCorrupt_SearchInteriorWithOverflow_Lo0CpOff: cellCount=0 on a non-page-1 interior now trips the 0-cell gate
 // (moveToRoot's page-1-only virtual root, btree.c:5610) before any cell-pointer
-// read; the crafted layout below is kept as extra hostile input.
+// read; the hand-built layout below is kept as an additional malformed-page input.
 func TestSearchCorrupt_SearchInteriorWithOverflow_Lo0CpOff(t *testing.T) {
 	p := tempPager(t)
 	pg, err := p.allocatePage()
@@ -482,7 +482,7 @@ func TestSearchCorrupt_SearchInteriorWithOverflow_Lo0CpOff(t *testing.T) {
 
 // TestSearchCorrupt_SearchInteriorWithOverflow_Lo0OffPlus4: cellCount=0 on a non-page-1 interior now trips the 0-cell gate
 // (moveToRoot's page-1-only virtual root, btree.c:5610) before any cell-pointer
-// read; the crafted layout below is kept as extra hostile input.
+// read; the hand-built layout below is kept as an additional malformed-page input.
 func TestSearchCorrupt_SearchInteriorWithOverflow_Lo0OffPlus4(t *testing.T) {
 	p := tempPager(t)
 	pg, err := p.allocatePage()
@@ -576,7 +576,7 @@ func TestSearchCorrupt_SearchInteriorWithOverflow_LoLtN_OffPlus4(t *testing.T) {
 
 // TestSearchCorrupt_BtSearchInterior_Lo0CpOff: cellCount=0 on a non-page-1 interior now trips the 0-cell gate
 // (moveToRoot's page-1-only virtual root, btree.c:5610) before any cell-pointer
-// read; the crafted layout below is kept as extra hostile input.
+// read; the hand-built layout below is kept as an additional malformed-page input.
 func TestSearchCorrupt_BtSearchInterior_Lo0CpOff(t *testing.T) {
 	p := tempPager(t)
 	pg, err := p.allocatePage()
@@ -595,7 +595,7 @@ func TestSearchCorrupt_BtSearchInterior_Lo0CpOff(t *testing.T) {
 
 // TestSearchCorrupt_BtSearchInterior_Lo0InteriorCellFullKeyError: cellCount=0 on a non-page-1 interior now trips the 0-cell gate
 // (moveToRoot's page-1-only virtual root, btree.c:5610) before any cell-pointer
-// read; the crafted layout below is kept as extra hostile input.
+// read; the hand-built layout below is kept as an additional malformed-page input.
 func TestSearchCorrupt_BtSearchInterior_Lo0InteriorCellFullKeyError(t *testing.T) {
 	p := tempPager(t)
 	pg, err := p.allocatePage()

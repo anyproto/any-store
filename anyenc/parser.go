@@ -11,7 +11,7 @@ import (
 )
 
 // maxParseDepth bounds container nesting during parse. Without it, corrupt
-// bytes (e.g. a long run of array tags) drive unbounded recursion and kill
+// bytes (e.g. a long run of array tags) cause unbounded recursion and end
 // the process with an unrecoverable stack overflow.
 const maxParseDepth = 512
 

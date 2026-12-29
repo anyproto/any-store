@@ -1834,7 +1834,7 @@ func TestDelCurCov_DirectCursorSeekExactKeyError(t *testing.T) {
 // released pages. This mirrors SQLite's btreeReleaseAllCursorPages setting
 // pCur->iPage = -1 (btree.c:697): releasing the pinned pages must also logically
 // empty the stack, otherwise the invalid-with-empty-stack guard in Next/Previous
-// fails open and the leaf frame (now pg==nil) is misclassified as interior,
+// does not apply and the leaf frame (now pg==nil) is misclassified as interior,
 // re-pinning a possibly-repurposed page. A writer's cursor is refused before
 // that guard, as it is off the writer's list.
 func TestDelCurCov_CursorCloseClearsStackNoRepin(t *testing.T) {

@@ -55,7 +55,7 @@ func TestSearchInsideWriteTxSeesOwnInsert(t *testing.T) {
 // Hybrid-mode regression: a search inside a write tx that later rolls back must
 // not feed the process-wide vector tier / l0 mirror with uncommitted labels or
 // gens — a committed re-user of the same label would otherwise be served the
-// rolled-back ghost vector forever.
+// rolled-back vector forever.
 func TestHybridRollbackDoesNotPoisonCaches(t *testing.T) {
 	const dim = 8
 	db, err := btree.Open(":memory:", btree.Options{InMemory: true})
@@ -101,12 +101,12 @@ func TestHybridRollbackDoesNotPoisonCaches(t *testing.T) {
 	require.NoError(t, err)
 	defer rtx.Rollback()
 
-	// The real vector must be its own nearest neighbour at ~0 distance; with a
-	// poisoned tier its distance is computed from the ghost bytes instead.
+	// The real vector must be its own nearest neighbour at ~0 distance; a tier
+	// that kept the rolled-back bytes would compute the distance from those.
 	cands, err := ix.SearchCandidates(rtx, realVec, 5)
 	require.NoError(t, err)
 	require.NotEmpty(t, cands)
-	require.Equal(t, rbID(1000), cands[0].DocID, "committed reader served rolled-back ghost vector")
+	require.Equal(t, rbID(1000), cands[0].DocID, "committed reader served the rolled-back vector")
 	require.Less(t, cands[0].Distance, float32(0.01))
 
 	// And the ghost query must not surface the real doc.

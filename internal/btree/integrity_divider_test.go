@@ -66,7 +66,7 @@ func pageSizeDependentBig(pageSize uint32) int {
 
 // findInteriorPageWithCell walks the namespace tree and returns the page number
 // of the first interior page that has >= 1 cell, along with that page's first
-// divider key and its left child's largest key. Used to plant a precise
+// divider key and its left child's largest key. Used to set up a precise
 // divider-range violation.
 func findFirstInterior(t *testing.T, bt *btree, pgno uint32) (interiorPgno uint32, ok bool) {
 	t.Helper()

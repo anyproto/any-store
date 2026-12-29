@@ -274,7 +274,7 @@ func TestWALDecryptFailurePropagatesFromReadFrame(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, wf.Close())
 
-	// A fresh-cache read of the tampered page must fail with the decrypt
+	// A fresh-cache read of the damaged page must fail with the decrypt
 	// error — not fall through to the stale DB-file plaintext.
 	cache := newPcache(int(pager.pageSize), db.readerCacheSize, true)
 	_, err = pager.getPageReader(targetPgno, walMaxFrame, cache)

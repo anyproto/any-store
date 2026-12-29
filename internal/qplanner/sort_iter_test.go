@@ -279,7 +279,7 @@ func referenceWindow(t *testing.T, srt query.Sort, docs []*anyenc.Value, docIds 
 
 // TestSortIter_TopK_ArenaBounding_VarLen is the core correctness test for the
 // arena-bounding fix. It drives SortIter with VARIABLE-LENGTH packed keys and
-// docIds across several adversarial upstream orders, and asserts the emitted
+// docIds across several worst-case upstream orders, and asserts the emitted
 // window matches an independent full-sort oracle. The variable lengths exercise
 // every new code path: exact-size free-slot reuse, append-on-miss, and (in the
 // strictly-descending all-distinct-length case at scale) the compaction guard.

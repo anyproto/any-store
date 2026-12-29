@@ -600,7 +600,7 @@ func TestSpillFault_RootSplitStoppedHalfWay(t *testing.T) {
 // The cursors of a transaction in the error state are ended when the call
 // that met the error returns, and again by its rollback, before the cache
 // they pin is discarded: a cursor left open on another tree would otherwise
-// step on through its leaf, keep pointers into the discarded cache and
+// step on through its leaf, keep references to pages of the discarded cache and
 // unpin, at its Close, pages the next transaction holds. The commit of such
 // a transaction rolls it back the same way.
 func TestSpillFault_RollbackTripsCursors(t *testing.T) {
