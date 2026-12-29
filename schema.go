@@ -146,7 +146,8 @@ type schemaEpoch struct {
 
 // observeCookie brings the epoch up to the snapshot a transaction begins at:
 // a cookie past known that this process is not committing right now is
-// another process's schema change.
+// another process's schema change, or a vacuum's of this one, which announces
+// nothing (db.Vacuum).
 //
 // The cookie this process announced is its commit becoming visible: the
 // heads it changed are installed, the registry settled and known moved

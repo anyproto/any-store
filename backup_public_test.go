@@ -187,6 +187,58 @@ func TestBackupPublic_EveryBusyMatchesErrBusy(t *testing.T) {
 	})
 }
 
+// So does every busy error of a Vacuum: a snapshot that other processes'
+// commits kept overtaking, and a wal-index that one of them is rebuilding.
+func TestVacuumPublic_EveryBusyMatchesErrBusy(t *testing.T) {
+	ctx := context.Background()
+	open := func(t *testing.T) (anystore.DB, btree.TestSeam) {
+		db := openPublicDB(t, nil)
+		seam := anystore.BtreeOf(db).TestSeam()
+		seam.SetBusyTimeout(budget)
+		return db, seam
+	}
+
+	t.Run("overtaken", func(t *testing.T) {
+		db, _ := open(t)
+		btree.SetTestBeforeBeginWriteHook(func(s btree.TestSeam) { s.PeerPublish() })
+		defer btree.SetTestBeforeBeginWriteHook(nil)
+		err := db.Vacuum(ctx)
+		btree.SetTestBeforeBeginWriteHook(nil)
+		require.ErrorIs(t, err, btree.ErrBusySnapshot)
+		require.ErrorIs(t, err, anystore.ErrBusy)
+		require.NoError(t, db.Vacuum(ctx))
+	})
+
+	t.Run("recovery", func(t *testing.T) {
+		db, seam := open(t)
+		restore := seam.TearHeader()
+		unlockWrite, err := seam.Lock("write")
+		require.NoError(t, err)
+		unlockRecover, err := seam.Lock("recover")
+		require.NoError(t, err)
+		err = db.Vacuum(ctx)
+		restore()
+		unlockRecover()
+		unlockWrite()
+		require.ErrorIs(t, err, btree.ErrBusyRecovery)
+		require.ErrorIs(t, err, anystore.ErrBusy)
+		require.NoError(t, db.Vacuum(ctx))
+	})
+}
+
+// A process of another build that repairs a torn wal-index publishes one of its
+// own version. The begin of a Vacuum refuses it, as Open does.
+func TestVacuumPublic_WalIndexVersion(t *testing.T) {
+	for _, delta := range []int{1, -1} {
+		db := openPublicDB(t, nil)
+		anystore.BtreeOf(db).TestSeam().PublishIndexVersion(delta)
+		err := db.Vacuum(context.Background())
+		require.ErrorIs(t, err, btree.ErrWALVersion)
+		require.ErrorIs(t, err, anystore.ErrIncompatibleVersion)
+		require.NotErrorIs(t, err, anystore.ErrCorrupt)
+	}
+}
+
 // A publisher in another process is between the two copies of the source's
 // wal-index header. A pause shorter than the WAL protocol's allowance is
 // waited out inside the copy, and Backup succeeds; a longer one ends it with

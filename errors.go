@@ -161,12 +161,13 @@ var (
 
 	// ErrBusy is returned when a lock stayed held past the busy timeout:
 	// another process's writer or checkpoint, or, for Backup, a write
-	// transaction of this process. The operation can be tried again. Match
-	// it with errors.Is. Open, Backup and IntegrityCheck return every busy
-	// error of the storage layer as one that matches it: a lock that stayed
-	// held, a snapshot that another process's commit overtook, a recovery of
-	// the write-ahead log that another process is running, no free reader
-	// slot. The begin of a transaction does not (ReadTx, WriteTx, and the
+	// transaction of this process. DB.Vacuum is such a writer for as long as
+	// it runs. The operation can be tried again. Match it with errors.Is.
+	// Open, Backup, Vacuum and IntegrityCheck return every busy error of the
+	// storage layer as one that matches it: a lock that stayed held, a
+	// snapshot that another process's commit overtook, a recovery of the
+	// write-ahead log that another process is running, no free reader slot.
+	// The begin of a transaction does not (ReadTx, WriteTx, and the
 	// transaction an operation begins for itself): it returns this error for
 	// a lock that stayed held, and the storage layer's other busy errors as
 	// they are. What a Backup that returned it has done is described at
@@ -220,10 +221,10 @@ var (
 	// type of the caller's own that implements the interface.
 	ErrUnsupportedDB = errors.New("any-store: database was not opened by this package")
 
-	// ErrTxInContext is returned by CopyToLatestFormat when its ctx carries a
-	// transaction, read or write: the copy reads its source in a transaction
-	// of its own, and SQLite refuses VACUUM inside a transaction the same
-	// way. Pass a ctx without one.
+	// ErrTxInContext is returned by DB.Vacuum and CopyToLatestFormat when
+	// their ctx carries a transaction, read or write, of any database: each
+	// works in a transaction of its own, and SQLite refuses VACUUM inside a
+	// transaction the same way. Pass a ctx without one.
 	ErrTxInContext = errors.New("any-store: cannot run inside a transaction")
 
 	// ErrDestinationExists is returned (possibly wrapped) by
@@ -292,9 +293,9 @@ var (
 	// index of the log (path+"-wal-shm") of a version this release does not use. The files are
 	// left unchanged; open them with the release that wrote them. It does not match ErrCorrupt.
 	//
-	// Whatever uses a collection returns it too when the catalog has no valid id for the
-	// collection, which only a pre-release version or damage leaves: its documents may be
-	// intact, and CopyToLatestFormat copies them.
+	// DB.Vacuum returns it for such an index too. And whatever uses a collection returns it when
+	// the catalog has no valid id for the collection, which only a pre-release version or damage
+	// leaves: its documents may be intact, and CopyToLatestFormat copies them.
 	ErrIncompatibleVersion = errors.New("any-store: incompatible version")
 
 	// ErrV1Database is returned by Open when the file was created by any-store
@@ -362,11 +363,13 @@ var (
 	//
 	//	if errors.Is(err, anystore.ErrCorrupt) { ... }
 	//
+	// The README, "Integrity", says how to save what is sound before.
+	//
 	// It means damage that is in the files and will be there at the next Open: of the database
 	// the call read. Backup reads two, and can return it, or ErrHeaderCorrupt, for a damaged
 	// file at its path while the database it copies is sound (see DB.Backup): rule that out
-	// before discarding the source. It is not returned for a state that passes or that the
-	// caller can change:
+	// before discarding the source. DB.Vacuum writes a temporary file: an error of that file does
+	// not match it. It is not returned for a state that passes or that the caller can change:
 	//
 	//   - a wrong encryption key (ErrWrongKey), or a Config.Encryption that does not fit the
 	//     file (ErrEncryptionKeyRequired, ErrNotEncrypted);
@@ -388,8 +391,9 @@ var (
 	// Known: a file written by v2.0.0-v2.2.1 can hold a freed page whose bytes were never
 	// written. Backup and VerifyIntegrity, which read every page, report it as ErrCorrupt (before
 	// the file's next checkpoint) or, in a checksummed or encrypted file, as ErrPageIntegrity
-	// (after it) until a write reuses the page; IntegrityCheck passes. For such a file, don't
-	// discard it on the result of those two calls alone.
+	// (after it) until a write reuses the page or DB.Vacuum, which does not read it, removes it;
+	// IntegrityCheck passes. For such a file, don't discard it on the result of those two calls
+	// alone.
 	ErrCorrupt = btree.ErrCorrupt
 
 	// ErrHeaderCorrupt is returned (wrapped) by Open when the file header is unusable: a file cut

@@ -56,8 +56,8 @@ type DB interface {
 	// Returns a slice of collection names or an error if there is an issue retrieving the names.
 	GetCollectionNames(ctx context.Context) ([]string, error)
 
-	// Stats returns the statistics of the database.
-	// Returns a DBStats struct containing the database statistics or an error if there is an issue retrieving the stats.
+	// Stats returns the size of the database, how many of its pages are free,
+	// which a Vacuum gives back, and how many collections and indexes it has.
 	Stats(ctx context.Context) (DBStats, error)
 
 	// QuickCheck performs a quick integrity check. If result not ok returns error.
@@ -142,7 +142,8 @@ type DB interface {
 	// file at path that is damaged can give an error that matches
 	// ErrCorrupt while this database is sound. Rule that out before
 	// discarding this database. A file at path encrypted with another key
-	// is ErrWrongKey, as at Open.
+	// is ErrWrongKey, as at Open, and one that is renamed or removed while
+	// Backup opens it ErrDatabaseMoved.
 	//
 	// Backup never removes the file at path. A rollback before commit leaves
 	// an existing destination as it was and a new destination empty. The
@@ -150,6 +151,46 @@ type DB interface {
 	// transaction committed. An I/O error committing or closing the
 	// destination can leave the persistence of the copy uncertain.
 	Backup(ctx context.Context, path string) (err error)
+
+	// Vacuum writes the database anew without its free pages, one
+	// collection or index after the other, so that its file can get smaller:
+	// SQLite's VACUUM. With long keys, in ids or indexes, the new one can have
+	// a few free pages, or be larger; with thousands of collections it can be a
+	// few pages larger. The file keeps its format; CopyToLatestFormat writes a
+	// copy in the latest one. The package never calls Vacuum by itself.
+	//
+	// After an error, or a crash before the commit, the database is as it
+	// was. Only after an I/O error of the commit can the next Open find the
+	// new one, with the same documents.
+	//
+	// It is one write transaction. Writers wait until it is done, seconds for
+	// a large database: those of this process until their ctx ends, those of
+	// another process for 5 seconds, then they get ErrBusy. Vacuum waits in
+	// the same way for a write transaction that is open when it is called. If
+	// the caller holds that one itself, it waits until ctx ends, or for ever.
+	// Readers go on.
+	//
+	// Open collections, iterators and read transactions stay usable.
+	// GetIndexes can list the indexes in another order afterwards, and a query
+	// its rows where its sort leaves the order open.
+	//
+	// The file gets smaller at a checkpoint, not before:
+	// Flush(ctx, 0, FlushModeCheckpointTruncate) runs one at once, empties
+	// the WAL too and returns the error if it fails. The README, "Reclaiming
+	// space", says when one runs without that, and how much disk space and
+	// memory the vacuum needs.
+	//
+	// In a database with checksums or encryption every page is verified
+	// before it is copied, whatever Config.ContinueOnIntegrityError says.
+	// Damage ends the call with an error that matches ErrCorrupt; the README,
+	// "Integrity", says how to save the documents then. Damage that breaks no
+	// checksum is copied as it is, and IntegrityCheck may not find it
+	// afterwards: check a database in doubt before.
+	//
+	// A ctx that carries a transaction is refused with ErrTxInContext. The
+	// end of ctx or Close ends the call soon, unless it has reached its
+	// commit.
+	Vacuum(ctx context.Context) error
 
 	// ReadTx starts a new read-only transaction.
 	// Returns a ReadTx or an error if there is an issue starting the transaction.
@@ -179,11 +220,11 @@ type DB interface {
 	//
 	// Close does not wait for a write transaction to end. It waits for the
 	// one step of storage work the transaction is in, however long that
-	// step is (a count walks its whole tree), and then rolls the
-	// transaction back: what it wrote is discarded, an operation that was
-	// running ends with ErrDBIsClosed unless it was already in or past its
-	// last step, every later one fails with ErrDBIsClosed and so does an
-	// iterator opened in the transaction that reads through it, its Commit
+	// step is (a count walks its whole tree; a Vacuum ends soon), and then
+	// rolls the transaction back: what it wrote is discarded, an operation
+	// that was running ends with ErrDBIsClosed unless it was already in or
+	// past its last step, every later one fails with ErrDBIsClosed and so does
+	// an iterator opened in the transaction that reads through it, its Commit
 	// fails with ErrDBIsClosed and its Rollback returns nil; the Rollback
 	// of a WriteTx opened inside it returns ErrDBIsClosed. A Commit that
 	// runs while Close does may commit the transaction or fail with
@@ -252,6 +293,9 @@ type DBStats struct {
 // are named from it. On Unix a relative path is joined to the working
 // directory, on Windows the name is GetFullPathNameW's, and on js/wasm and
 // wasip1 it is the path as given.
+//
+// When the file is renamed or removed while Open waits for it, or runs, the
+// error is ErrDatabaseMoved.
 func Open(ctx context.Context, path string, config *Config) (DB, error) {
 	ds, err := open(ctx, path, config, 0)
 	if err != nil {
@@ -706,7 +750,8 @@ func validateIndexName(name string) error {
 // a write transaction, so an open does not wait behind another process's
 // write transaction (nor fail with ErrBusy when that one outlasts the busy
 // timeout). A connection is opened without the write lock in SQLite too; a
-// handle here needs only the namespace's root, which no commit moves.
+// handle here needs only the namespace's root, which no commit moves, a
+// vacuum's included (systemRoot).
 //
 // Only when the read finds none does init take a write transaction, and it
 // looks again inside it: another process that opened the same new file may

@@ -989,7 +989,7 @@ func TestLoadSchema_NoValidID(t *testing.T) {
 			a, err = fx.OpenCollection(ctx, "a")
 			require.NoError(t, err)
 			look()
-			vacuumBtree(t, fx)
+			require.NoError(t, fx.Vacuum(ctx))
 			look()
 
 			_, err = CopyToLatestFormat(ctx, fx.DB, filepath.Join(dir, "copy.db"), nil)

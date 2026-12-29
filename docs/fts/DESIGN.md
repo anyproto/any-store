@@ -370,7 +370,7 @@ cross-process WAL write lock), so two processes never collide. (Verified by
 **Stable `IntDocID` delta updates.** An update keeps the document's `IntDocID`
 and diffs old vs new token streams: removed terms drop the id from their chunk,
 added terms insert it, unchanged terms do nothing. The `IntDocID` is reused, so
-chunks never accrete tombstones (no vacuum is ever needed) and `maxIntDocID` grows
+chunks never accrete tombstones (the index never needs compacting) and `maxIntDocID` grows
 with documents indexed, not with edits. (A document that loses all its text leaves
 the index, and gets a new id if it gains text again.) The diff is also the
 write-throughput win: delete+insert would rewrite the chunks of every term.
@@ -529,7 +529,7 @@ Lock these three; everything else can evolve in later versions:
    is never reused for a *different* document. A chunk's postings are
    delta-encoded ascending by `IntDocID`; keeping the id stable preserves a
    document's position in its chunk across edits and prevents tombstone
-   accretion (so no vacuum is ever needed).
+   accretion (so the index never needs compacting).
 
 Changing any of these requires a blocking, multi-minute re-index on upgrade.
 

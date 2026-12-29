@@ -206,7 +206,7 @@ defer res.Close()
 
 ## Multi-process
 
-On Linux (Android included) and Darwin (macOS, iOS), on amd64 and arm64, the database file behaves like SQLite in WAL mode: any process may open it at any moment and read or write concurrently. Coordination runs through file locks and a shared-memory WAL index; a snapshot read is not blocked by a writer or a checkpoint, and writers serialize. A lock another process holds, where a transaction's begin, `Open`, or a `Full`, `Restart` or `Truncate` checkpoint waits for one, is retried by the busy handler, with SQLite's backoff, for a fixed 5 seconds before it returns a busy error; there is no option to change it. `Open`, `Backup` and `IntegrityCheck` return every busy error as one that matches `ErrBusy`. A transaction's begin (`ReadTx`, `WriteTx`, and the transaction an operation begins for itself) returns `ErrBusy` when another process's writer or checkpoint held the lock, and the storage layer's other busy errors as they are: that of a begin that waited out another process's rebuild of the shared-memory index after a crash, and that of a write begin whose snapshot other processes' commits kept overtaking. Not every lock goes through the busy handler, as in SQLite: a passive checkpoint waits for none, a checkpoint (`Flush`) that finds another process checkpointing returns `ErrBusy` at once, and an `Open` that finds another process setting up the shared-memory index retries for about a second. A read waits too, as in SQLite, when it begins while another process rebuilds the shared-memory index after a crash: through the busy handler, and it fails with that rebuild's busy error once the 5 seconds pass. DDL from a peer process (created/dropped collections and indexes) is reconciled automatically on the next transaction.
+On Linux (Android included) and Darwin (macOS, iOS), on amd64 and arm64, the database file behaves like SQLite in WAL mode: any process may open it at any moment and read or write concurrently. Coordination runs through file locks and a shared-memory WAL index; a snapshot read is not blocked by a writer or a checkpoint, and writers serialize. A lock another process holds, where a transaction's begin, `Open`, or a `Full`, `Restart` or `Truncate` checkpoint waits for one, is retried by the busy handler, with SQLite's backoff, for a fixed 5 seconds before it returns a busy error; there is no option to change it. `Open`, `Backup`, `Vacuum` and `IntegrityCheck` return every busy error as one that matches `ErrBusy`. A transaction's begin (`ReadTx`, `WriteTx`, and the transaction an operation begins for itself) returns `ErrBusy` when another process's writer or checkpoint held the lock, and the storage layer's other busy errors as they are: that of a begin that waited out another process's rebuild of the shared-memory index after a crash, and that of a write begin whose snapshot other processes' commits kept overtaking. Not every lock goes through the busy handler, as in SQLite: a passive checkpoint waits for none, a checkpoint (`Flush`) that finds another process checkpointing returns `ErrBusy` at once, and an `Open` that finds another process setting up the shared-memory index retries for about a second. A read waits too, as in SQLite, when it begins while another process rebuilds the shared-memory index after a crash: through the busy handler, and it fails with that rebuild's busy error once the 5 seconds pass. DDL from a peer process (created/dropped collections and indexes), and a peer's `Vacuum`, is reconciled automatically on the next transaction.
 
 Every other target runs a database in one process at a time, with its WAL index in that process's memory. On Windows and the other Unix systems — FreeBSD and the other BSDs, illumos, and Linux on other architectures, 32-bit ones included — the process that opens the file first holds an exclusive lock on it, and another process's `Open` fails. On `js/wasm`, `wasip1` and Plan 9 any-store takes no lock: it does not stop a second process, or a second browser tab, from opening the file. The file system can: the OPFS file system of the [wasm](wasm) example opens a file through an exclusive sync access handle, which the browser refuses to a second opener. Where the file system does not, the application has to prevent it. AIX and Solaris are not supported: their `syscall` package has no `flock`, and the library does not build there.
 
@@ -250,6 +250,37 @@ With `Durability.Sentinel` enabled, a file-backed database uses a shared `.lock`
 
 **Lifetime:** the idle flush runs until `Close`. It is not bound to the context passed to `Open`, which only bounds the open itself; a DB that is never closed keeps the flush goroutine alive.
 
+## Reclaiming space
+
+Deleted documents and dropped collections and indexes leave free pages. Later writes use them, and the file keeps its size. `Vacuum` gives them back: like SQLite's `VACUUM`, it writes the database anew without them, one collection or index after the other, its data pages filled in turn. `db.Stats(ctx)` returns how many pages are free: `FreePageCount` of `PageCount`. A vacuum can save more than these, because inserts in random order and deletes also leave pages that are in use and partly empty. With long keys, in ids or indexes, the new file can have a few free pages, or be larger than the old one; with thousands of collections it can be a few pages larger.
+
+```go
+// Only when the WAL is large: empty it first, the new database goes there.
+if err := db.Flush(ctx, 0, anystore.FlushModeCheckpointTruncate); err != nil {
+    return err // ErrBusy: vacuum later
+}
+if err := db.Vacuum(ctx); err != nil {
+    return err // the data is as it was
+}
+// The new database is in the WAL now. This checkpoint copies it into the
+// file, which gets its new size, and empties the WAL.
+if err := db.Flush(ctx, 0, anystore.FlushModeCheckpointTruncate); err != nil {
+    log.Printf("flush: %v", err)
+}
+```
+
+The package never vacuums by itself. Call it outside a transaction (a context that carries one gives `ErrTxInContext`), when many pages are free that no write will need soon, at a moment when writes can wait:
+
+- **Writers wait until it is done**, seconds for a large database: those of this process until their context ends, those of another process for 5 seconds, then they get `ErrBusy`, and so does this process's `Backup`. `Vacuum` waits in the same way for a write transaction that is open when it is called.
+- **Readers go on**, and see the old database until they begin again. Open collections, iterators and read transactions stay usable.
+- **An error or a crash loses no document.** What the next `Open` finds is the old database or the new one, with the same documents. For a power loss see [Durability](#durability).
+- **Queries can return rows in another order** where their sort leaves it open, and so a limit can keep other rows; an approximate `$knn` with a filter can find other documents. The planner may choose another plan, as after any larger change of the data.
+- **The file gets smaller at a checkpoint**, not before. The second `Flush` above runs one at once, empties the WAL too, and returns the error if it fails. Without it, `Vacuum` runs one at its end if the new database has about 40 MB or more (`Config.AutoCheckpointAfter` pages); for a smaller one a later commit or the last `Close` does, unless the `Config` turns these off. A read transaction from before the vacuum holds back each of them.
+- **It needs disk space**, up to the size of the new database twice: for a temporary file, and in the WAL (there 24 bytes a page more). When the WAL is large already, call `Flush` before `Vacuum` too: otherwise the new database is written behind what the WAL holds. With 118 MB in the file, 118 MB in the WAL and a new database of 71 MB, up to 335 MB of the disk were in use without that `Flush`, and 221 MB with it. If it returns `ErrBusy`, usually because a read transaction is open, vacuum later. The temporary file goes into the first of these directories where it can be created: `$TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, the database's own; on Windows, the system's directory for temporary files, then the database's. If that disk is too small, the call fails and tries no other: set `TMPDIR` to a directory with room. The system removes the file however the process ends, and that of an encrypted database is encrypted. After a failure the WAL keeps the size it has reached until a `Flush` as above, or the last `Close`.
+- **It needs memory** for up to three page caches (`Config.CacheSize`). An in-memory database, and any on `js/wasm`, has the temporary database in memory too. An in-memory database gives back all the memory of its old pages and its WAL only with the `Flush` above.
+
+For scale, on an Apple M2 with the default `Config`: a file of 507 MB, 400,000 documents of which a fifth was deleted, 8% of its pages free, became one of 350 MB in 2.0 s. The temporary file took 330 MB, the WAL 350 MB, and the heap went from 22 MB to 68 MB at its peak.
+
 ## Integrity
 
 Every non-encrypted database carries an XXH3-128 page-trailer checksum (16 bytes/page) by default — corruption is caught on read. There is no opt-out; the cost is <1% on writes and effectively zero on reads. Encrypted databases derive integrity from the cipher's AEAD tag instead. File state is authoritative on reopen — existing plain databases stay plain, existing checksum databases keep their checksums, whatever the caller's config. An in-memory database has no checksums: its `Backup` is a plain file, or an encrypted one when the database was opened with `Encryption`. `Backup` copies a database as the kind of file it is, and returns an error, leaving the destination as it was, when the file at the destination path is a database of another kind (plain, checksummed, encrypted).
@@ -272,13 +303,25 @@ rep, _ := db.VerifyIntegrity(ctx)
 fmt.Printf("scanned %d pages, %d errors\n", rep.Pages, len(rep.Errors))
 ```
 
-With `ContinueOnIntegrityError`, a page whose bytes no longer look like a page of a tree still ends a read with `ErrCorrupt`: an ascending and a descending scan each return the documents before it.
+`Vacuum` checks the checksum, or the encryption tag, of every page it copies, also with `ContinueOnIntegrityError`, and fails at a damaged one with an error that matches `ErrCorrupt`: the copy would give the damage a valid checksum.
+
+To save the documents of such a database, first copy its file and its `-wal` while no process has it open. Keep the originals and work on the copy, with `ContinueOnIntegrityError` off:
+
+1. **Call `CopyToLatestFormat`**, with the `Encryption` settings for the new file if you want it encrypted. It reads the documents and builds the indexes anew. If it succeeds, the damage was in an index or a free page, and nothing is lost.
+2. **If it fails, read what is sound** and insert it into a new database. Read each collection by its primary key until the error, with `Sort("id")`, and if there was one, also with `Sort("-id")`. All that you get is right. Between two damaged pages there can be many more sound documents. To get them, begin at an id `x` between the last ones of the two scans: `{"id": {"$gte": x}}` with `Sort("id")`, and `{"id": {"$lt": x}}` with `Sort("-id")`. No document needs to have the id `x`. A collection whose vector index is damaged too may not open at all.
+3. **What is still missing is on a damaged page, or below one.** Without encryption, `ContinueOnIntegrityError` can show more of it, but what you read then can be wrong, and documents can be missing without an error. Use it on another copy of the files, never on the originals: every write to a damaged page, and `Open` can make one, gives the page a valid checksum, and the damage may never be found again.
+
+A database that you have filled yourself has a `-wal` too: call `Flush` with `FlushModeCheckpointTruncate`, look at its error, and close the database before you move its file.
+
+In a file without checksums or encryption, nothing tells a wrong document from a right one in any of these steps.
+
+A damaged free page does not stop a vacuum, and is gone afterwards. Damage that breaks no checksum is copied as it is, and `IntegrityCheck` may not find it in the copy: a page that belongs to two collections, for example, or most damage in a file without checksums or encryption. So run `IntegrityCheck` before you vacuum a database in doubt.
 
 The page-1 DB header (first 100 bytes) is outside the per-page hash; its invariants are validated separately at open. Full design: [docs/btree/specs/integrity.md](docs/btree/specs/integrity.md).
 
 ### Corruption errors
 
-`ErrCorrupt` means damage that is in the files and will still be there at the next `Open`; a caller may discard and rebuild the database on it. Match it with `errors.Is`. The damage is in the database the call read: `Backup` also reads the file at its path, and can return `ErrCorrupt` or `ErrHeaderCorrupt` for a damaged destination while the source is sound, so rule that out before discarding the source. The kinds of damage match it too:
+`ErrCorrupt` means damage that is in the files and will still be there at the next `Open`; a caller may discard and rebuild the database on it. Match it with `errors.Is`. The damage is in the database the call read: `Backup` also reads the file at its path, and can return `ErrCorrupt` or `ErrHeaderCorrupt` for a damaged destination while the source is sound, so rule that out before discarding the source. An error of the temporary file of a `Vacuum` never matches it. The kinds of damage match it too:
 
 | Error | When |
 |---|---|

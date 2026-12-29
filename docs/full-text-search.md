@@ -356,7 +356,7 @@ moves the words behind it, those of later indexed fields included, and their
 postings are rewritten too. (A document whose first indexed words follow a string
 without words in the same array is always rewritten whole.) The document keeps its
 internal id while it has indexed text, so the index never accumulates tombstones
-(no compaction or vacuum is ever needed).
+(the index never needs compacting).
 
 `$text` is a first-class query, so it works across every operation, not just
 `Iter`:
