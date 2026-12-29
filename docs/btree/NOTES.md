@@ -3414,7 +3414,7 @@ directory sync at the first sync of each journal and WAL descriptor, and none af
   `creation_journal.go:*creationJournal.sync`, `creation_journal.go:*creationJournal.commit`,
   `creation_journal.go:*creationJournal.commitFilled`, `creation_journal.go:*creationJournal.remove`,
   `creation_journal.go:*creationJournal.rollback`, `creation_journal.go:*creationJournal.named`,
-  `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`, `pager.go:*pager.createFilled`,
+  `creation_journal.go:hasName`, `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`, `pager.go:*pager.createFilled`,
   `syncdir_unix.go:*dirSync.removed`, `syncdir_unix.go:noDirSync`, `syncdir_unix.go:syncDir`,
   `fullfsync_darwin.go:fullFsync`, `remove.go:removeJournal`.
 
@@ -3531,10 +3531,16 @@ point. It differs from `pager.c` in these points.
    when it is deleted already, the complete copy stays. A journal is closed before its delete, on
    every platform, so one whose delete has failed can no longer be emptied: a second delete is tried,
    and if that fails too it stays, hot, beside the empty file, where the next open deletes it.
-   The file or the journal can have lost its name to another creation by then. Both are asked for
-   before anything is truncated (`unmovedNow`, `creationJournal.named`), because an empty file can have
-   no inode to tell it by. The other one's journal stays, and this one's is emptied and removed only
-   if the name is still its own (`disown`).
+   The file or the journal can have lost its name to another creation by then. Each is asked for
+   before it is truncated (`unmovedNow`, `creationJournal.named`), because an empty file can have
+   no inode to tell it by. The other one's journal stays, and this one's is removed only if the name
+   is known to be still its own. The two answers are kept apart. A journal is given up (`disown`) when
+   the file has lost its name, and only a missing file or another one there says that. As long as the
+   file has it, or the look at it fails, the journal stays hot until the file is empty, whatever has
+   become of the journal's own name: without it a part of a copy would be taken for a database.
+   `fileHasMoved` takes any error of its stat for a move (`os_unix.c:1623-1632`), which is asked before a
+   journal is opened there and costs a refused write. The close of a database, which skips its
+   checkpoint then, still does (`dbFileUnmoved`).
    SQLite does it for an error of the last writes and syncs (`pager_playback`, `pager.c:6799`). Not
    for one of the journal's delete or the directory's sync (`pager.c:6738-6739`), nor for a write that
    failed while the cache spilled (`pagerStress`, `pager.c:4680`): each puts the pager into its error
@@ -3548,8 +3554,9 @@ Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_JournalBesideEmptyFileIsDeleted`, `_DeleteIsTriedAgain`, `_OtherDeletesAreTriedAgain`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
 (`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`, `_HeaderCutDuringTheLook`
 (`creation_journal_vfs_test.go`), `TestSyncDir_FileSystemHasNone`, `TestSyncDir_Errors`,
-`TestSyncDir_NoDescriptorLeft` (`syncdir_unix_test.go`), `TestVacuumInto_UnstableVolumeNextJournal`
-(`openregistry_vfs_test.go`), and the process-kill and power-loss tests listed under drift-63.
+`TestSyncDir_NoDescriptorLeft` (`syncdir_unix_test.go`), `TestVacuumInto_UnstableVolumeNextJournal`,
+`TestOpen_PlaybackLooksForItsJournalThroughTheVFS` (`openregistry_vfs_test.go`),
+`TestVacuumInto_RollbackFails`, `_RollbackWithoutALookAtTheNames` (`vacuum_into_vfs_test.go`), and the process-kill and power-loss tests listed under drift-63.
 
 <a id="drift-68-pageslab-and-configpagecache-idempotent-versus-reconfigurabl"></a>
 ### Drift: pageSlab And ConfigPageCache Idempotent Versus Reconfigurable Setup
@@ -5689,7 +5696,7 @@ Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` 
   - An error of the output never matches `ErrCorrupt`, as one of the temporary database does not ([drift-2026-12-25-1](#drift-2026-12-25-1-vacuum-temporary-file)) and for the same reason.
   - An empty path is an error of `DB.VacuumInto`. SQLite takes it for a temporary database and succeeds, and the copy is gone when the statement ends.
 
-Tests: `TestVacuum_Refusals`, `TestVacuum_WritesAfterInTransaction`, `TestVacuum_ChangesAfter`, `TestVacuum_FailedCopyBack`, `TestVacuum_FailedBeforeCopyBack`, `TestVacuum_Panic`, `TestVacuum_CancelAndClose`, `TestVacuum_Header`, `TestVacuum_BackupAttached` (vacuum_copy_test.go), `TestVacuumFault_EveryCall` (vacuum_vfs_test.go), `TestVacuum_PowerLoss`, `TestVacuumInto_PowerLoss`, `TestVacuumInto_PowerLossOfAFailedCall`, `TestVacuumInto_PowerLossAfterAKilledCommit` (vacuum_power_vfs_test.go), `TestVacuumCrash_Killed`, `TestVacuumInto_Killed`, `TestVacuum_PeerProcess`, `TestVacuumInto_PeerWrites` (vacuum_crash_test.go), `TestVacuumInto_Copy`, `TestVacuumInto_FreePages`, `TestVacuumInto_WritersGoOn`, `TestVacuumInto_Refusals`, `TestVacuumInto_StopsAnywhere`, `TestVacuumInto_StopsBeforeTheFile`, `TestVacuumInto_StopsInTheLastWrites`, `TestVacuumInto_DamagedSource`, `TestVacuumInto_FileMovedMeanwhile`, `TestVacuumInto_LeavesTheNextJournal`, `TestVacuumInto_DeadCopyMovedMeanwhile`, `TestWouldCreate` (vacuum_into_test.go), `TestVacuumIntoFault_EveryCall`, `TestVacuumInto_DirectoryDoesNotOpen`, `TestVacuumInto_RollbackFails`, `TestVacuumInto_OutputErrorIsNoDamage` (vacuum_into_vfs_test.go); in the root package `TestLoadSchema_MovedRootReloads`, `TestLoadSchema_MovedRootOfAnotherCollection`, `TestVacuum_OldRootsAnywhere`, `TestVacuum_IndexMovedInPart`, `TestVacuum_RolledBack`, `TestVacuum_SettledRecord`, `TestVacuum_SystemRootMoved` (vacuum_test.go), `TestVacuumPublic_EveryBusyMatchesErrBusy`, `TestVacuumPublic_WalIndexVersion` (backup_public_test.go), `TestVacuumInto_FileAlone`, `TestVacuumInto_DestinationExists`, `TestVacuumInto_SourceFiles`, `TestVacuumInto_LinkToSourceFile`, `TestVacuumInto_SourceRenamed`, `TestVacuumInto_BesideAnother`, `TestVacuumInto_NotSourceFiles`, `TestVacuumInto_WorkingDirectoryChanges`, `TestVacuumInto_WaitsForNoOther`, `TestVacuumInto_ClosedSource`, `TestVacuumInto_LookFails`, `TestVacuumInto_NamesAlone`, `TestVacuumInto_SourceFolderLocked`, `TestVacuumInto_TakenAfterTheLook`, `TestVacuumInto_TwoCallers`, `TestVacuumInto_FailureAndRetry`, `TestVacuumInto_Close` (vacuum_into_test.go), `TestVacuumIntoPublic_TwoProcesses`, `TestVacuumIntoPublic_NamedPipe`, `TestVacuumIntoPublic_PeerOpensTheOutput`, `TestVacuumIntoPublic_BusyAndVersion` (vacuum_into_public_test.go), `TestVacuumInto_RemovedUnderTheOpen`, `TestVacuumInto_BusyOpen`, `TestVacuumInto_Syncs`, `TestVacuumInto_OutputFault`, `TestVacuumInto_VFS` (vacuum_into_vfs_test.go), and the suite over the exported API (test/vacuum_test.go, test/vacuum_into_test.go, test/vacuum_peer_test.go).
+Tests: `TestVacuum_Refusals`, `TestVacuum_WritesAfterInTransaction`, `TestVacuum_ChangesAfter`, `TestVacuum_FailedCopyBack`, `TestVacuum_FailedBeforeCopyBack`, `TestVacuum_Panic`, `TestVacuum_CancelAndClose`, `TestVacuum_Header`, `TestVacuum_BackupAttached` (vacuum_copy_test.go), `TestVacuumFault_EveryCall` (vacuum_vfs_test.go), `TestVacuum_PowerLoss`, `TestVacuumInto_PowerLoss`, `TestVacuumInto_PowerLossOfAFailedCall`, `TestVacuumInto_PowerLossAfterAKilledCommit` (vacuum_power_vfs_test.go), `TestVacuumCrash_Killed`, `TestVacuumInto_Killed`, `TestVacuum_PeerProcess`, `TestVacuumInto_PeerWrites` (vacuum_crash_test.go), `TestVacuumInto_Copy`, `TestVacuumInto_FreePages`, `TestVacuumInto_WritersGoOn`, `TestVacuumInto_Refusals`, `TestVacuumInto_StopsAnywhere`, `TestVacuumInto_StopsBeforeTheFile`, `TestVacuumInto_StopsInTheLastWrites`, `TestVacuumInto_DamagedSource`, `TestVacuumInto_FileMovedMeanwhile`, `TestVacuumInto_LeavesTheNextJournal`, `TestVacuumInto_DeadCopyMovedMeanwhile`, `TestWouldCreate` (vacuum_into_test.go), `TestVacuumIntoFault_EveryCall`, `TestVacuumInto_DirectoryDoesNotOpen`, `TestVacuumInto_RollbackFails`, `TestVacuumInto_RollbackWithoutALookAtTheNames`, `TestVacuumInto_OutputErrorIsNoDamage` (vacuum_into_vfs_test.go); in the root package `TestLoadSchema_MovedRootReloads`, `TestLoadSchema_MovedRootOfAnotherCollection`, `TestVacuum_OldRootsAnywhere`, `TestVacuum_IndexMovedInPart`, `TestVacuum_RolledBack`, `TestVacuum_SettledRecord`, `TestVacuum_SystemRootMoved` (vacuum_test.go), `TestVacuumPublic_EveryBusyMatchesErrBusy`, `TestVacuumPublic_WalIndexVersion` (backup_public_test.go), `TestVacuumInto_FileAlone`, `TestVacuumInto_DestinationExists`, `TestVacuumInto_SourceFiles`, `TestVacuumInto_LinkToSourceFile`, `TestVacuumInto_SourceRenamed`, `TestVacuumInto_BesideAnother`, `TestVacuumInto_NotSourceFiles`, `TestVacuumInto_WorkingDirectoryChanges`, `TestVacuumInto_WaitsForNoOther`, `TestVacuumInto_ClosedSource`, `TestVacuumInto_LookFails`, `TestVacuumInto_NamesAlone`, `TestVacuumInto_SourceFolderLocked`, `TestVacuumInto_TakenAfterTheLook`, `TestVacuumInto_TwoCallers`, `TestVacuumInto_FailureAndRetry`, `TestVacuumInto_Close` (vacuum_into_test.go), `TestVacuumIntoPublic_TwoProcesses`, `TestVacuumIntoPublic_NamedPipe`, `TestVacuumIntoPublic_PeerOpensTheOutput`, `TestVacuumIntoPublic_BusyAndVersion` (vacuum_into_public_test.go), `TestVacuumInto_RemovedUnderTheOpen`, `TestVacuumInto_BusyOpen`, `TestVacuumInto_Syncs`, `TestVacuumInto_OutputFault`, `TestVacuumInto_VFS` (vacuum_into_vfs_test.go), and the suite over the exported API (test/vacuum_test.go, test/vacuum_into_test.go, test/vacuum_peer_test.go).
 
 <a id="drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces"></a>
 ### Drift: The Copy Back Of A Vacuum Does Not Read The Pages It Replaces

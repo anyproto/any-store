@@ -554,43 +554,46 @@ func TestVacuumInto_UnstableVolumeNextJournal(t *testing.T) {
 }
 
 // A copy that fails empties its file, which loses its inode with that. An open of the
-// path meanwhile waits: it is refused as one of a file that is open, or, when all is
-// over, makes a database there.
+// path meanwhile waits until the file is closed and its entry is gone, and makes a
+// database there, also if the file of the copy has been renamed.
 func TestVacuumInto_UnstableVolumeOpenDuringTheRollback(t *testing.T) {
 	db, _ := holedFile(t, Options{InMemory: true}, 10)
 	for _, inProcess := range []bool{false, true} {
-		t.Run(fmt.Sprintf("in-process %v", inProcess), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "a.db")
-			opts := Options{InProcess: inProcess}
-			var other *DB
-			var openErr error
-			var done chan struct{}
-			failing := false
-			fakeVolume(t, "", nil, func(f File) error {
-				if info, err := f.Stat(); failing && done == nil && err == nil && info.Size() == 0 {
-					done = make(chan struct{})
-					go func() {
-						defer close(done)
-						other, openErr = Open(path, opts)
-					}()
-					time.Sleep(20 * time.Millisecond)
-				}
-				return nil
+		for _, renamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("in-process %v, renamed %v", inProcess, renamed), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "a.db")
+				opts := Options{InProcess: inProcess}
+				var other *DB
+				var openErr error
+				var done chan struct{}
+				failing := false
+				fakeVolume(t, "a.db", func(s *stallingFile) {
+					s.onClose = func() { time.Sleep(20 * time.Millisecond) }
+				}, func(f File) error {
+					if info, err := f.Stat(); failing && done == nil && err == nil && info.Size() == 0 {
+						done = make(chan struct{})
+						go func() {
+							defer close(done)
+							other, openErr = Open(path, opts)
+						}()
+						time.Sleep(20 * time.Millisecond)
+					}
+					return nil
+				})
+				err := vacuumInto(beginRead(t, db), path, nil, func(int) error {
+					failing = true
+					if renamed {
+						require.NoError(t, os.Rename(path, path+".moved"))
+					}
+					return errInjectedFault
+				})
+				require.ErrorIs(t, err, errInjectedFault)
+				require.NotNil(t, done)
+				<-done
+				require.NoError(t, openErr)
+				require.NoError(t, other.Close())
 			})
-			err := vacuumInto(beginRead(t, db), path, nil, func(int) error {
-				failing = true
-				return errInjectedFault
-			})
-			require.ErrorIs(t, err, errInjectedFault)
-			require.NotNil(t, done)
-			<-done
-			if openErr != nil {
-				require.ErrorIs(t, openErr, ErrDatabaseOpen)
-				other, openErr = Open(path, opts)
-			}
-			require.NoError(t, openErr)
-			require.NoError(t, other.Close())
-		})
+		}
 	}
 }
 
@@ -715,6 +718,43 @@ func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
 	require.ErrorIs(t, second, ErrBusy)
 	createPutRow(t, db, "x")
 	require.NoError(t, db.Close())
+}
+
+// The journal a playback has open is looked for where the VFS keeps it, and an error of
+// that look does not say that the file was renamed.
+func TestOpen_PlaybackLooksForItsJournalThroughTheVFS(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the look fails %v", fails), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "known to the VFS", "a.db")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "a.db"), make([]byte, 40960), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "a.db"+creationJournalSuffix), creationJournalHdr(4096), 0o600))
+			fakeVolume(t, "", nil)
+			open, looks := osOpenFile, 0
+			osOpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
+				if name == path+creationJournalSuffix && calledFrom(".hasName") {
+					if looks++; fails {
+						return nil, errInjectedFault
+					}
+				}
+				return open(filepath.Join(dir, filepath.Base(name)), flag, perm)
+			}
+			remove := osRemove
+			osRemove = func(name string) error { return remove(filepath.Join(dir, filepath.Base(name))) }
+
+			db, err := Open(path, Options{InProcess: true})
+			closeIfOpen(t, db)
+
+			require.Equal(t, 1, looks)
+			if fails {
+				require.ErrorIs(t, err, errInjectedFault)
+				require.NotErrorIs(t, err, ErrDatabaseMoved)
+				return
+			}
+			require.NoError(t, err)
+			createPutRow(t, db, "x")
+		})
+	}
 }
 
 // A playback empties the file, and while it syncs that, the file is renamed and another

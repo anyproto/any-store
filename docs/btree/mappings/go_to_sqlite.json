@@ -888,7 +888,7 @@
     "sqlite": [
       "os_unix.c:fileHasMoved"
     ],
-    "note": "fileHasMoved for the journal; SQLite asks it of the database file only (drift-2026-11-21-7)"
+    "note": "whether the journal is known to have its name still (hasName); SQLite asks that of the database file only (drift-2026-11-21-7)"
   },
   "creation_journal.go:*creationJournal.remove": {
     "sqlite": [
@@ -963,7 +963,7 @@
     "sqlite": [
       "os_unix.c:fileHasMoved"
     ],
-    "note": "whether a journal is still the file at its name, before it is deleted by that name; a file without an inode is not"
+    "note": "whether a journal is still the file at its name, before it is deleted by that name; an error of the stat is returned, where fileHasMoved takes it for a move, and a file without an inode counts as unmoved"
   },
   "db.go:*DB.BeginRead": {
     "sqlite": [

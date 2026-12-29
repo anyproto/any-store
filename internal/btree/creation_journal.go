@@ -233,8 +233,12 @@ func (p *pager) finalizeJournalOfEmptyDatabase(f, journal fileHandle) error {
 	if err := p.unmovedNow(f); err != nil {
 		return err
 	}
-	if journal != nil && !hasName(journal, p.path+creationJournalSuffix) {
-		return ErrDatabaseMoved
+	if journal != nil {
+		if named, err := hasName(journal, p.path+creationJournalSuffix); err != nil {
+			return fmt.Errorf("btree: look for the journal of the creation: %w", err)
+		} else if !named {
+			return ErrDatabaseMoved
+		}
 	}
 	if err := removeJournal(p.path + creationJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("btree: delete the journal beside an empty database file: %w", err)
@@ -306,19 +310,14 @@ func (j *creationJournal) close() {
 	}
 }
 
-// named reports whether the file at the journal's name is this one; without an inode
-// it is taken for it. It is asked while the journal is open and has content: an empty
-// file can have no inode of its own.
+// named reports whether the name is known to be this journal's. It is asked while the
+// journal is open (see hasName).
 func (j *creationJournal) named() bool {
 	if j.closed {
 		return false
 	}
-	info, err := j.f.Stat()
-	if err != nil {
-		return false
-	}
-	dev, ino, ok := statIdentity(info)
-	return !ok || dbFileUnmoved(j.name, dev, ino)
+	named, err := hasName(j.f, j.name)
+	return named && err == nil
 }
 
 // remove closes the journal and deletes it, unless commit has. The caller has asked
@@ -358,23 +357,28 @@ func (j *creationJournal) disown() {
 //
 // The journal is emptied before its name goes, because the name can stay, or come back
 // after a power loss, and the next file at the path need not be one that is created
-// here: a database copied to it would be emptied. Whether the names are still those of
-// this creation is asked before anything is truncated (named).
+// here: a database copied to it would be emptied. Whether the file still has its name is
+// asked before it is truncated, as an empty one can have no inode to tell it by. When it
+// has, or nobody can say, the journal is needed until the file is empty, whatever the
+// journal's own name leads to.
 // ~ pager_playback, from sqlite3PagerRollback (pager.c:6799)
 // DRIFT: the journal is emptied before it is deleted, and left alone if it is another creation's by now. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
 func (j *creationJournal) rollback(p *pager) {
-	lost := errors.Is(p.unmovedNow(p.file), ErrDatabaseMoved) || !j.closed && !j.named()
+	moved := errors.Is(p.unmovedNow(p.file), ErrDatabaseMoved)
 	p.lockUnstable()
 	emptied := p.file.Truncate(0) == nil && fdatasync(p.file) == nil
 	_ = p.rekeyRegistry()
 	switch {
-	case lost:
+	case moved:
 		j.disown()
-	case emptied:
+	case !emptied:
+		j.abandon()
+	case j.closed || j.named():
 		j.empty()
 		j.remove()
-	default:
-		j.abandon()
+	default: // another journal has the name, or it cannot be looked at
+		j.empty()
+		j.close()
 	}
 }
 
@@ -436,15 +440,24 @@ func (j *creationJournal) commitFilled(p *pager) error {
 	return nil
 }
 
-// hasName reports whether the file at name is f. If f has no inode, it is not known to
-// be.
-func hasName(f fileHandle, name string) bool {
+// hasName reports whether the file at name is f, which has content: an empty file can
+// have no inode of its own. Without an inode it is taken for f. An error of the look
+// says neither.
+func hasName(f fileHandle, name string) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
-		return false
+		return false, err
+	}
+	there, err := osStat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
 	}
 	dev, ino, ok := statIdentity(info)
-	return ok && dbFileUnmoved(name, dev, ino)
+	d, i, okThere := statIdentity(there)
+	return !ok || !okThere || d == dev && i == ino, nil
 }
 
 // testSyncDirHook runs after every directory fsync that succeeded

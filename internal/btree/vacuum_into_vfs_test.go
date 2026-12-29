@@ -5,6 +5,8 @@ package btree
 // A vacuum into another database, over files that fail, and the size of one.
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -219,7 +221,7 @@ func TestVacuumInto_DirectoryDoesNotOpen(t *testing.T) {
 func TestVacuumInto_RollbackFails(t *testing.T) {
 	db, want := holedFile(t, Options{Checksum: true, CacheSize: 20}, 160)
 	tx := beginRead(t, db)
-	for step, calls := range map[string]int{"truncate out.db": 2, "sync out.db": 3, "truncate out.db-journal": 5, "remove out.db-journal": 6} {
+	for step, calls := range map[string]int{"truncate out.db": 2, "sync out.db": 3, "open out.db-journal": 6, "truncate out.db-journal": 6, "remove out.db-journal": 7} {
 		t.Run(step, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "out.db")
 			fs := &callFS{}
@@ -227,7 +229,7 @@ func TestVacuumInto_RollbackFails(t *testing.T) {
 			testOpenStageHook = func(_ *pager, stage string) {
 				if stage == "filled" {
 					fs.on = true
-					fs.failAt = 1 + slices.Index([]string{"open out.db", "truncate out.db", "sync out.db", "truncate out.db-journal", "sync out.db-journal", "remove out.db-journal"}, step)
+					fs.failAt = 1 + slices.Index([]string{"open out.db", "truncate out.db", "sync out.db", "open out.db-journal", "truncate out.db-journal", "sync out.db-journal", "remove out.db-journal"}, step)
 					panic(errInjectedFault)
 				}
 			}
@@ -247,6 +249,94 @@ func TestVacuumInto_RollbackFails(t *testing.T) {
 			requireOutput(t, db, path, want)
 		})
 	}
+}
+
+// The names cannot be looked at as the call fails: the folder denies it, or only the VFS
+// knows it. The file is still the one the call has written, so its journal is not
+// emptied before the file is.
+func TestVacuumInto_RollbackWithoutALookAtTheNames(t *testing.T) {
+	db, want := holedFile(t, Options{Checksum: true, CacheSize: 20}, 160)
+	tx := beginRead(t, db)
+	for _, denied := range []bool{false, true} {
+		for _, truncates := range []bool{false, true} {
+			t.Run(fmt.Sprintf("denied %v, the file can be emptied %v", denied, truncates), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "out.db")
+				if !denied {
+					path = filepath.Join(dir, "known to the VFS", "out.db")
+				} else {
+					require.NoError(t, os.Chmod(dir, 0))
+					_, err := os.Stat(path)
+					require.NoError(t, os.Chmod(dir, 0o700))
+					if !errors.Is(err, os.ErrPermission) {
+						t.Skip("this process may look into every folder")
+					}
+				}
+				failing := false
+				there := func(name string) string {
+					if filepath.Dir(name) == filepath.Dir(path) {
+						return filepath.Join(dir, filepath.Base(name))
+					}
+					return name
+				}
+				SetVFS(VFS{
+					OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+						f, err := os.OpenFile(there(name), flag, perm)
+						if err != nil {
+							return nil, err
+						}
+						return truncateFails{f, func() bool { return failing && !truncates && name == path }}, nil
+					},
+					Remove: func(name string) error { return os.Remove(there(name)) },
+				})
+				defer ResetVFS()
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage != "filled" {
+						return
+					}
+					failing = true
+					if denied {
+						require.NoError(t, os.Chmod(dir, 0))
+					}
+					panic(errInjectedFault)
+				}
+				func() {
+					defer func() { require.Equal(t, errInjectedFault, recover()) }()
+					defer func() { testOpenStageHook = nil }()
+					_ = vacuumInto(tx, path, nil, nil)
+				}()
+				require.NoError(t, os.Chmod(dir, 0o700))
+				failing = false
+
+				left := filesOf(t, dir)
+				require.Equal(t, truncates, left["out.db"] == "")
+				switch journal, ok := left["out.db"+creationJournalSuffix]; {
+				case !truncates:
+					require.Equal(t, string(creationJournalHdr(4096)), journal, "a part of a copy without its journal")
+				case denied: // it could not be deleted
+					require.Empty(t, journal)
+				default:
+					require.False(t, ok, "a journal beside the empty file")
+				}
+				require.NoError(t, vacuumInto(tx, path, nil, nil))
+				ResetVFS()
+				requireOutput(t, db, filepath.Join(dir, "out.db"), want)
+			})
+		}
+	}
+}
+
+// truncateFails is a file that cannot be truncated while fails says so.
+type truncateFails struct {
+	*os.File
+	fails func() bool
+}
+
+func (f truncateFails) Truncate(size int64) error {
+	if f.fails() {
+		return errInjectedFault
+	}
+	return f.File.Truncate(size)
 }
 
 // Damage that another process does to the output while it is written is not damage
