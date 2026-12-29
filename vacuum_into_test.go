@@ -305,6 +305,31 @@ func TestVacuumInto_LinkToSourceFile(t *testing.T) {
 	}
 }
 
+// A link is refused as one, also where it cannot be followed: to itself, or into a
+// folder that may not be looked into.
+func TestVacuumInto_LinkThatLeadsNowhere(t *testing.T) {
+	filesOnJS(t)
+	file, _ := openX(t, filepath.Join(t.TempDir(), "x"), nil)
+	memory, _ := openX(t, "", &Config{InMemory: true})
+	dir := t.TempDir()
+	closed := filepath.Join(dir, "closed")
+	require.NoError(t, os.Mkdir(closed, 0))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(closed, 0o700)) })
+	for name, target := range map[string]string{
+		"to itself": "to itself", "to nothing": "nowhere", "to a closed folder": filepath.Join(closed, "x"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(dir, name)
+			if err := os.Symlink(target, path); err != nil {
+				t.Skipf("no such link here: %v", err)
+			}
+			for _, src := range []DB{file, memory} {
+				refusedAtOnce(t, src, path)
+			}
+		})
+	}
+}
+
 // A source that was renamed while it is open is the source under its new name too,
 // also where that is a name beside path.
 func TestVacuumInto_SourceRenamed(t *testing.T) {

@@ -94,8 +94,12 @@ func (db *db) beforeVacuum(tx *btree.ReadTx) (*btree.VacuumRecord, error) {
 // DB.VacuumInto says. The database to copy, its log and the log's index are known by
 // their identity, whatever they are called now: an empty log would pass for a file to
 // write the copy into. The name the database was opened by (open.Path) counts without a
-// file too. One in memory has no files and no name.
+// file too. One in memory has no files and no name. A link is refused first: the looks
+// at path follow it, and fail where it cannot be followed.
 func outsideDatabases(open btree.OpenFiles, path string) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s is a link", ErrDestinationExists, path)
+	}
 	bases := sidecarBases(path)
 	for _, base := range bases {
 		if info, err := lookAt(os.Lstat, base); err != nil {
