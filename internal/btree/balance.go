@@ -672,17 +672,6 @@ func (bt *btree) cutDivider(left, right []byte) ([]byte, error) {
 	return key[:size], nil
 }
 
-// commonPrefix returns how many bytes a and b begin with alike.
-func commonPrefix(a, b []byte) int {
-	n := min(len(a), len(b))
-	for i := range n {
-		if a[i] != b[i] {
-			return i
-		}
-	}
-	return n
-}
-
 // leafCellKey returns the whole key of a leaf cell.
 func (bt *btree) leafCellKey(cell []byte) ([]byte, error) {
 	return leafFullKey(cell, 0, bt.leafLimits(), bt.pager, bt.walMaxFrame, bt.cache)
@@ -774,4 +763,15 @@ func (bt *btree) writeCells(pg *page, src []byte, cells []cellRef) error {
 	pg.header.cellContentOff = uint16(contentOff)
 	pg.header.serialize(pg.data[pg.hdrOffset():])
 	return nil
+}
+
+// commonPrefix returns how many bytes a and b begin with alike.
+func commonPrefix(a, b []byte) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
 }

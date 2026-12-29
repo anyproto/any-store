@@ -246,18 +246,6 @@ func (p *pager) finalizeJournalOfEmptyDatabase(f, journal fileHandle) error {
 	return nil
 }
 
-// creationJournal is the open journal of a creation in progress.
-type creationJournal struct {
-	f    fileHandle
-	name string
-	// dirSync is set by the open, which has the create flag, so the
-	// journal's first sync also syncs its directory.
-	dirSync dirSync
-	// closed and deleted say that f is closed and that the name is removed. A
-	// closed handle is not used again: in a browser that is a panic.
-	closed, deleted bool
-}
-
 // openCreationJournal is step 1 of the creation: the journal is open and
 // holds its header. pager_open_journal opens the journal with the create flag
 // (SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_MAIN_JOURNAL,
@@ -285,6 +273,18 @@ func (p *pager) openCreationJournal() (*creationJournal, error) {
 		return nil, fmt.Errorf("btree: write the creation journal: %w", err)
 	}
 	return j, nil
+}
+
+// creationJournal is the open journal of a creation in progress.
+type creationJournal struct {
+	f    fileHandle
+	name string
+	// dirSync is set by the open, which has the create flag, so the
+	// journal's first sync also syncs its directory.
+	dirSync dirSync
+	// closed and deleted say that f is closed and that the name is removed. A
+	// closed handle is not used again: in a browser that is a panic.
+	closed, deleted bool
 }
 
 // sync is step 2: the journal is synced before page 1 is written to the

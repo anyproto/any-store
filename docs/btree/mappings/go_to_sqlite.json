@@ -1188,8 +1188,8 @@
   },
   "db.go:*ReadTx.FreelistCount": {
     "sqlite": [
-      "btree.c:sqlite3BtreeGetMeta",
-      "btree.c:allocateBtreePage"
+      "btree.c:allocateBtreePage",
+      "btree.c:sqlite3BtreeGetMeta"
     ],
     "note": "BTREE_FREE_PAGE_COUNT, with the check of btree.c:6522"
   },

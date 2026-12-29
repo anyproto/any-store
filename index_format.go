@@ -131,15 +131,6 @@ func (db *db) writeFormatSettled(tx *btree.WriteTx, cookie uint32) error {
 	return tx.Put(db.systemNS, formatSettledKey, formatSettled(cookie))
 }
 
-// formatSettled is the value of the settled record for a schema cookie.
-func formatSettled(cookie uint32) []byte {
-	var a anyenc.Arena
-	obj := a.NewObject()
-	obj.Set("v", a.NewNumberInt(indexFormatVersion))
-	obj.Set("sc", a.NewNumberInt(int(cookie)))
-	return obj.MarshalTo(nil)
-}
-
 // advanceFormatSettled runs in every schema-changing commit of this build
 // that has changes to write (an empty commit bumps no cookie) and moves the
 // settled record's cookie along with the commit, which advances it by
@@ -207,6 +198,15 @@ func (db *db) quarantineIndex(tx *btree.WriteTx, collName, indexName string) err
 	return db.editIndexRecord(tx, collName, indexName, func(v *anyenc.Value, a *anyenc.Arena) {
 		v.Set("vq", a.NewNumberInt(indexFormatVersion))
 	})
+}
+
+// formatSettled is the value of the settled record for a schema cookie.
+func formatSettled(cookie uint32) []byte {
+	var a anyenc.Arena
+	obj := a.NewObject()
+	obj.Set("v", a.NewNumberInt(indexFormatVersion))
+	obj.Set("sc", a.NewNumberInt(int(cookie)))
+	return obj.MarshalTo(nil)
 }
 
 // dropFormatSettled removes the settled record from a database this process
