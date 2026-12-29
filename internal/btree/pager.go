@@ -2565,6 +2565,19 @@ func setAllocPageFaultHook(fn func() error) {
 	allocPageFaultHook.Store(&fn)
 }
 
+// verifyTreePage is the check of btree.treePage for a page fetched from the
+// pager; a page that fails it is released.
+func (p *pager) verifyTreePage(pg *page, err error) (*page, error) {
+	if err != nil {
+		return nil, err
+	}
+	if !pg.validTreePage(p.usableSize()) {
+		p.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
+}
+
 // pageInUse reports whether the write transaction has the page pinned. A page
 // from the freelist, from after the end of the file or from an overflow chain
 // must not be: then two parts of the database claim it (btreeGetUnusedPage,

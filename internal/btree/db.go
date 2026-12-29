@@ -1786,7 +1786,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 		return ErrCorrupt
 	}
 
-	pg, err := db.pager.getPage(pgno)
+	pg, err := db.pager.verifyTreePage(db.pager.getPage(pgno))
 	if err != nil {
 		return err
 	}
@@ -1862,7 +1862,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 					return err
 				}
 				// Re-get page since we released it
-				pg, err = db.pager.getPage(pgno)
+				pg, err = db.pager.verifyTreePage(db.pager.getPage(pgno))
 				if err != nil {
 					return err
 				}
@@ -1923,7 +1923,7 @@ func (db *DB) resolveNamespace(name string, bt *btree) (*Namespace, error) {
 	nameKey := []byte(name)
 
 	// Search through the master btree (handles multi-level trees).
-	pg, err := bt.getPage(bt.rootPage)
+	pg, err := bt.treePage(bt.rootPage)
 	if err != nil {
 		return nil, err
 	}
@@ -2039,7 +2039,7 @@ func (db *DB) ListNamespaces() ([]string, error) {
 	defer cursor.Close()
 
 	if err := cursor.First(); err != nil {
-		return nil, nil // empty master table
+		return nil, err
 	}
 
 	var names []string
@@ -2113,16 +2113,28 @@ func (tx *ReadTx) halt(err error) error {
 	return err
 }
 
-// txGetPage fetches a page respecting MVCC snapshot isolation.
+// txGetPage fetches a page of a tree respecting MVCC snapshot isolation; a
+// page that cannot be one is ErrCorrupt (page.validTreePage).
 // For write transactions, pages are fetched from the writer cache or WAL.
 // For read transactions, getPageReader uses a private cache for snapshot isolation.
 func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
+	var pg *page
+	var err error
 	if tx.writable {
 		// Use pager.getPage which uses wal.nFrame (not the frozen
 		// tx.walHdr.mxFrame) so the writer sees its own spilled pages.
-		return tx.pager.getPage(pgno)
+		pg, err = tx.pager.getPage(pgno)
+	} else {
+		pg, err = tx.pager.getPageReader(pgno, tx.walHdr.mxFrame, tx.cache)
 	}
-	return tx.pager.getPageReader(pgno, tx.walHdr.mxFrame, tx.cache)
+	if err != nil {
+		return nil, err
+	}
+	if !pg.validTreePage(tx.pager.usableSize()) { // inlined, as in descendChild
+		tx.pager.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
 }
 
 // txDescendChild fetches a child page reached from an interior cell during a
@@ -2133,7 +2145,8 @@ func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
 // wild or freed child pointer fails fast with ErrCorrupt instead of descending
 // into a fabricated zero page. The bound is the snapshot page count: the
 // writer's live p.dbSize (cache==nil) or the reader cache's frozen snapshot
-// bound, exactly as readerDbSizeBound resolves.
+// bound, exactly as readerDbSizeBound resolves. A child without cells is
+// ErrCorrupt as well, as in descendChild.
 func (tx *ReadTx) txDescendChild(childPgno uint32) (*page, error) {
 	if childPgno == 0 || childPgno > tx.pager.readerDbSizeBound(tx.cache) {
 		if debugTrace {
@@ -2142,7 +2155,15 @@ func (tx *ReadTx) txDescendChild(childPgno uint32) (*page, error) {
 		}
 		return nil, ErrCorrupt
 	}
-	return tx.txGetPage(childPgno)
+	pg, err := tx.txGetPage(childPgno)
+	if err != nil {
+		return nil, err
+	}
+	if pg.header.cellCount < 1 {
+		tx.pager.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
 }
 
 // AppendValue retrieves a value by key from the given namespace, appending it to buf.
@@ -2417,7 +2438,6 @@ func (tx *ReadTx) AppendSeekKey(ns *Namespace, prefix []byte, buf []byte) ([]byt
 // depth is the number of child pointers the caller followed from the root to
 // reach interiorPgno; the walk below it counts on from there, so the whole
 // chain is held to btCursorMaxDepth.
-// DRIFT: descent omits moveToChild's per-child nCell>=1 corruption guard See docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-
 func (tx *ReadTx) leftmostKeyAfter(interiorPgno uint32, cellIdx int, buf []byte, depth int) ([]byte, error) {
 	pg, err := tx.txGetPage(interiorPgno)
 	if err != nil {
@@ -2456,10 +2476,6 @@ func (tx *ReadTx) leftmostKeyAfter(interiorPgno uint32, cellIdx int, buf []byte,
 	}
 	for {
 		if pg.header.isLeaf() {
-			if pg.header.cellCount == 0 {
-				tx.pager.releasePage(pg)
-				return buf, ErrKeyNotFound
-			}
 			// The key alone is read and bounded, as in AppendSeekKey.
 			key, kerr := leafFullKey(pg.data, int(pg.getCellOffset(0)), lim, tx.pager, tx.walHdr.mxFrame, cache)
 			if kerr == nil {

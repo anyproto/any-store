@@ -255,7 +255,7 @@ func TestKeyRank_Shapes(t *testing.T) {
 }
 
 // The last two leaves count as much as they hold, whichever of them is the
-// fuller one; a damaged file whose last two leaves are empty gives a number.
+// fuller one. A damaged file whose last two leaves are empty is refused.
 func TestKeyRank_LastTwoLeaves(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 	createNamespaces(t, db, "t")
@@ -329,9 +329,11 @@ func TestKeyRank_LastTwoLeaves(t *testing.T) {
 	root.header.cellCount = 1 // the two empty leaves are all there is
 	copy(root.data[root.cellPointerOffset():], root.data[root.cellPointerOffset()+4:][:2])
 	db.pager.releasePage(root)
-	f, err := cur.RangeFraction(k(5), nil)
-	require.NoError(t, err)
-	require.True(t, f >= 0 && f <= 1, "%v", f)
+	// Only a root may be without cells (btree.c:5459-5464): the tree is damaged,
+	// and no rank is computed from it.
+	_, err = cur.RangeFraction(k(5), nil)
+	require.ErrorIs(t, err, ErrCorrupt)
+	requireNoPins(t, db.pager)
 }
 
 // The leaves before the last two weigh one each, those two as much as they hold

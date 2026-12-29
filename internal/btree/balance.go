@@ -413,7 +413,8 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 		if pgno < 2 || pgno > p.dbSize.Load() {
 			return ErrCorrupt
 		}
-		pg, err := p.getPage(pgno)
+		// A sibling may have no cells, as in getAndInitPage (btree.c:8319).
+		pg, err := p.verifyTreePage(p.getPage(pgno))
 		if err != nil {
 			return err
 		}
@@ -426,9 +427,7 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 		if pg.pinCount != pins || pg.header.pageType != apOld[0].header.pageType {
 			return ErrCorrupt
 		}
-		if leaf = pg.header.isLeaf(); !leaf && !pg.header.isInterior() {
-			return ErrCorrupt
-		}
+		leaf = pg.header.isLeaf()
 		if pk.sz[i], err = s.gather(pg, its, lim); err != nil {
 			return err
 		}

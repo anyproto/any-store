@@ -1575,19 +1575,12 @@ func TestDB_PageSizeAndDatabaseSize(t *testing.T) {
 
 // === Descent zero-cell interior invariant (moved from btree_descent_invariant_test.go) ===
 
-// assertDescentNeverHitsZeroCellInterior pins the read-path invariant behind
-// drift-11 (docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-):
-// on a VALID tree, no cursor/seek descent step ever lands on a zero-cell
-// (nCell<1) interior page. SQLite enforces this with moveToChild's
-// `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5459-5464, inlined at
-// btree.c:6235-6240); the Go descent paths carry no such per-child guard, so the
-// guard is "kept by-design" (drift-11) ONLY because a valid any-store tree never
-// produces a descendable zero-cell interior. This helper replays every descent
-// path the cursor uses — First (cell-0 child), Last (rightChild), and Seek
-// (searchInterior) — over a set of probe keys and asserts cellCount>=1 on every
-// interior page it touches, including the root, mirroring the exact child-pointer
-// arithmetic in Cursor.First/Last/Seek (btree.go:3344-3366, 3391-3405,
-// 3430-3447) and searchInterior (btree.go:936-989).
+// assertDescentNeverHitsZeroCellInterior requires that on a valid tree no
+// descent lands on an interior page without cells, which descendChild refuses
+// (~ moveToChild, btree.c:5459-5464). It repeats the descents of the cursor,
+// First (the child of cell 0), Last (rightChild) and Seek (searchInterior), over
+// a set of probe keys, and asserts at least one cell on every interior page it
+// touches, the root included.
 func assertDescentNeverHitsZeroCellInterior(t *testing.T, bt *btree, probeKeys [][]byte) {
 	t.Helper()
 
@@ -1599,7 +1592,7 @@ func assertDescentNeverHitsZeroCellInterior(t *testing.T, bt *btree, probeKeys [
 		t.Helper()
 		if pg.header.isInterior() {
 			require.NotZero(t, int(pg.header.cellCount),
-				"%s descent reached a zero-cell interior page %d (drift-11 invariant violated)", via, pg.pgno)
+				"%s descent reached a zero-cell interior page %d", via, pg.pgno)
 		}
 	}
 
@@ -1656,10 +1649,10 @@ func assertDescentNeverHitsZeroCellInterior(t *testing.T, bt *btree, probeKeys [
 	}
 }
 
-// TestMoveToChild_DescentNeverHitsZeroCellInterior pins the drift-11 read-path
+// TestMoveToChild_DescentNeverHitsZeroCellInterior pins the read-path
 // invariant: on a valid any-store tree, cursor/seek descent never lands on a
-// zero-cell (nCell<1) interior page, so the missing moveToChild nCell>=1 guard
-// (btree.c:5459-5464) is unreachable by-design rather than unsafe.
+// zero-cell (nCell<1) interior page, so descendChild's check for one
+// (~ moveToChild, btree.c:5459-5464) refuses no sound tree.
 //
 // It builds a multi-level tree, then drives a heavy delete workload. A balance
 // can take the last divider out of a parent; the parent is then under one third

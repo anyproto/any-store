@@ -613,6 +613,8 @@ func (ic *integrityChecker) checkTreePage(pgno uint32, lower, upper []byte, onLe
 // all issues found, which matches ErrCorrupt unless a page could not be
 // read (see IntegrityError). An error of another type is a check that could not
 // start: its read transaction (ErrClosed on a closed handle), or page 1.
+// A leaf without cells below a root passes, as in SQLite, though every read
+// refuses it (docs/btree/NOTES.md, drift-11).
 // It waits for a reader slot as BeginRead does; see IntegrityCheckN.
 func (db *DB) IntegrityCheck() error {
 	return db.IntegrityCheckN(100)

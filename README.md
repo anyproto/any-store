@@ -272,6 +272,8 @@ rep, _ := db.VerifyIntegrity(ctx)
 fmt.Printf("scanned %d pages, %d errors\n", rep.Pages, len(rep.Errors))
 ```
 
+With `ContinueOnIntegrityError`, a page whose bytes no longer look like a page of a tree still ends a read with `ErrCorrupt`: an ascending and a descending scan each return the documents before it.
+
 The page-1 DB header (first 100 bytes) is outside the per-page hash; its invariants are validated separately at open. Full design: [docs/btree/specs/integrity.md](docs/btree/specs/integrity.md).
 
 ### Corruption errors

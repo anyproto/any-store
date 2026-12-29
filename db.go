@@ -69,7 +69,9 @@ type DB interface {
 	// Returns nil if the database is structurally consistent, or an error
 	// aggregating up to 100 issues found, one per line of its text. More
 	// expensive than QuickCheck — intended for stress tests and offline
-	// diagnostics, not normal opens.
+	// diagnostics, not normal opens. One kind of damage passes, as in SQLite: a page
+	// that has a sound header and has lost all of its entries. A read that meets
+	// it returns ErrCorrupt.
 	//
 	// The check reads one snapshot: that of the read transaction ctx
 	// carries, which it uses without waiting for a reader slot, or else that

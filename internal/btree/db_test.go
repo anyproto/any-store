@@ -3230,9 +3230,8 @@ func TestCov2_ListNamespaces_CursorFirstError2(t *testing.T) {
 	}
 	defer db2.Close()
 	names, err := db2.ListNamespaces()
-	// cursor.First() should return ErrCorrupt -> L552-554 returns nil,nil
 	assert.Nil(t, names)
-	assert.Nil(t, err)
+	assert.ErrorIs(t, err, ErrCorrupt)
 }
 
 // --- db.go L563-565: error in ListNamespaces cursor.Next ---

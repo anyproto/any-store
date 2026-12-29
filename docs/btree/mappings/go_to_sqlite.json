@@ -485,6 +485,13 @@
     ],
     "note": ""
   },
+  "btree.go:*btree.descendChild": {
+    "sqlite": [
+      "btree.c:getAndInitPage",
+      "btree.c:moveToChild"
+    ],
+    "note": "the number and the page are checked, and the child has a cell"
+  },
   "btree.go:*btree.descendPath": {
     "sqlite": [
       "btree.c:moveToChild",
@@ -551,6 +558,12 @@
     "sqlite": [],
     "note": ""
   },
+  "btree.go:*btree.treePage": {
+    "sqlite": [
+      "btree.c:getAndInitPage"
+    ],
+    "note": "getPage and page.validTreePage; the page may have no cells"
+  },
   "btree.go:*btree.updateLeafCell": {
     "sqlite": [
       "btree.c:btreeOverwriteCell",
@@ -564,6 +577,14 @@
   "btree.go:*btree.usablePageSize": {
     "sqlite": [],
     "note": ""
+  },
+  "btree.go:*btree.walkPage": {
+    "sqlite": [
+      "btree.c:getAndInitPage",
+      "btree.c:moveToChild",
+      "btree.c:moveToRoot"
+    ],
+    "note": "countPage's and walkSize's fetch: moveToRoot's checks on the root, descendChild on a child"
   },
   "btree.go:SetDebugOverflowReadErrors": {
     "sqlite": [],
@@ -1542,7 +1563,7 @@
   },
   "namespace_size.go:*btree.walkSize": {
     "sqlite": [],
-    "note": "recursive page+payload accounting walk for NamespaceSize; structurally like checkTreePage's traversal but sizing, not validating — any-store-specific"
+    "note": "recursive page+payload accounting walk for NamespaceSize; structurally like checkTreePage's traversal but sizing: each page is checked as a descent checks it (walkPage), its cells as they are parsed — any-store-specific"
   },
   "namespace_size.go:NamespaceSize.TotalPages": {
     "sqlite": [],
@@ -1667,6 +1688,13 @@
   "page.go:*page.usableSize": {
     "sqlite": [],
     "note": ""
+  },
+  "page.go:*page.validTreePage": {
+    "sqlite": [
+      "btree.c:btreeInitPage",
+      "btree.c:decodeFlags"
+    ],
+    "note": "type byte and cell count; the bound on the count is MX_CELL with the smallest cells of this format"
   },
   "page.go:*pageHeader.deserialize": {
     "sqlite": [
@@ -2442,6 +2470,13 @@
   "pager.go:*pager.usableSize": {
     "sqlite": [],
     "note": ""
+  },
+  "pager.go:*pager.verifyTreePage": {
+    "sqlite": [
+      "btree.c:btreeInitPage",
+      "btree.c:decodeFlags"
+    ],
+    "note": "page.validTreePage on a page already fetched, released when it fails"
   },
   "pager.go:*pager.walBase": {
     "sqlite": [

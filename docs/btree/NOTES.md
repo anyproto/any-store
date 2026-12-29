@@ -2357,10 +2357,10 @@ Go readers (`getPageWriter` `pager.go:995-999`, `readTempPage` `pager.go:1098-11
 the subsequent header parse is gated on `pg.data[off] != 0` (`pager.go:1065/1173/1294`),
 so the page is returned with an empty `pageHeader{}` (`pageType=0`) and no
 validation. C's `getAndInitPage` instead returns `SQLITE_CORRUPT_BKPT` for any
-`pgno > btreePagecount(pBt)` before fetching (`btree.c:2386-2389`). The consequence is
-an un-validated zero page entering the descent/read path in place of a corruption
-error; severity is low because it is the same root failure surfaced by drift-3 and is
-bounded by the per-snapshot `dbSize` check.
+`pgno > btreePagecount(pBt)` before fetching (`btree.c:2386-2389`). A zero page does not get
+into a tree: a descent checks a child's number against the snapshot's page count first
+(`descendChild`), and every page of a tree is refused by its type (`treePage`,
+`pager.verifyTreePage`), which 0 is not. The drift is where the check is, not what is refused.
 
 <a id="drift-6-wal-frame-read-failure-falls-through-to-disk-read"></a>
 ### Drift: WAL Frame Read Failure Falls Through To Disk Read
@@ -2507,7 +2507,7 @@ already-in-use page is accepted silently instead of being rejected as `ErrCorrup
 
 <a id="drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-"></a>
 ### Drift: moveToChild Child Page nCell Greater Than Equal One Descent Guard Missing
-- **Category:** changed-logic  -  **Severity:** medium
+- **Category:** changed-logic  -  **Severity:** medium  -  **Status:** RESOLVED 2026-12-29: every descent, of a cursor, a point lookup, the namespace lookup, `Put`, `Delete`, `Count` and `NamespaceSize`, refuses a child without cells, a leaf too, with `ErrCorrupt` (`descendChild`, `txDescendChild`, `AppendValue`). As in SQLite only a root may have none, a leaf or on page 1 an interior page (`btree.c:5608-5613`), and a sibling gathered by a balance (`btree.c:8319`) and a page of a dropped tree (`btree.c:10213`) are not asked for one. `IntegrityCheck` does not ask either, as `checkTreePage` does not (`btree.c:10840`): it passes a leaf without cells below a root whose header is otherwise sound, which every read of it refuses. An interior one it reports by the pages that are lost with it. `TestCursor_DamagedTree` and `TestWrite_DamagedTree` pin the rule, `TestTreePage_SoundPagesPass` that no write leaves such a page. What follows describes the code before that.
 - **Affected functions:** `btree.go:*Cursor.First` (`internal/btree/btree.go:3482-3518`), `btree.go:*Cursor.Last` (`btree.go:3524-3559`), `btree.go:*Cursor.Seek` (`btree.go:3564-3591`), `btree.go:*btree.descendChild` (`internal/btree/btree.go:123-136`), `db.go:*ReadTx.txDescendChild` (`db.go:1413-1422`), `db.go:*ReadTx.leftmostKeyAfter` (`db.go:1668-1704`).
 
 C validates every child page entered during descent: `moveToChild` (and its inlined
@@ -2531,7 +2531,7 @@ separately by drift-12.)
 
 <a id="drift-12-b-tree-kind-consistency-check-omitted-on-descent"></a>
 ### Drift: B Tree Kind Consistency Check Omitted On Descent
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-29: a page of the intkey types 5 and 13, which this format never writes, is `ErrCorrupt` wherever a page of a tree is fetched (`page.validTreePage`). What follows describes the code before that.
 - **Affected functions:** `btree.go:*Cursor.Seek` (`btree.go:3564 (Cursor.Seek); btree.go:3574 (for pg.header.isInterior()); btree.go:123-136 (descendChild); page.go:308-310 (isInterior accepts both interior types)`).
 
 SQLite validates the b-tree KIND (intKey / page-type) of every page touched during a
@@ -4824,7 +4824,7 @@ In Go's `dbMmap.remap`, when the `syscall.Mmap` call fails the error is treated 
 <a id="drift-2026-06-25-17-walksize-descends-child-right-child-page-numbers-without-the-bounds-gu"></a>
 ### Drift: walkSize Descends Child/Right-Child Page Numbers Without The Bounds Guard Used By descendChild And SQLite getAndInitPage
 
-- **Category:** error-handling  -  **Severity:** low
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-29: `walkSize` and `countPage` fetch the root and every child through `walkPage`, which applies `moveToRoot`'s and `moveToChild`'s checks, the page number's included. What follows describes the code before that.
 - **Affected functions:** `namespace_size.go:*btree.walkSize` (`internal/btree/namespace_size.go:43`).
 
 `walkSize` (the recursive worker behind `ReadTx.NamespaceSize`) fetches every page it visits with a bare `bt.getPage(pgno)` (`internal/btree/namespace_size.go:47`) and, on an interior page, recurses straight into each cell's `c.leftChild` (`internal/btree/namespace_size.go:107`) and then the page-header `rightChild` (`internal/btree/namespace_size.go:114`). Apart from the `depth > btCursorMaxDepth` cycle guard, it applies no validation to those page numbers before descending. The cursor descent path deliberately routes the identical interior->child step through `descendChild`, which first rejects an out-of-range pointer -- `if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) { return nil, ErrCorrupt }` (`internal/btree/btree.go:124`) -- precisely because the pager getters zero-fill above-bound pages (drift-4) instead of erroring. SQLite likewise refuses to follow an invalid page number: `getAndInitPage` guards every child fetch with `if( pgno>btreePagecount(pBt) ){ return SQLITE_CORRUPT_BKPT; }` (btree.c:2386), and the size-walking analogue `checkTreePage` runs each page number through `checkRef`, which fails `if( iPage>pCheck->nCkPage || iPage==0 )` with "invalid page number" (btree.c:10657-10658) before getting the page (btree.c:10879).
@@ -4937,7 +4937,7 @@ The function-coverage map `docs/btree/mappings/sqlite_skip.json` places `sqlite3
 
 <a id="drift-2026-06-25-34-pageheader-deserialize-omits-btreeinitpage-corruption-validation-inval"></a>
 ### Drift: pageHeader.deserialize omits btreeInitPage corruption validation (invalid page-type byte and nCell over MX_CELL upper bound)
-- **Category:** error-handling  -  **Severity:** low
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-29 with a bound of its own on the cell count: `page.validTreePage` checks the type byte and the cell count of every page fetched as one of a tree. The checks are made at the fetch and not in `deserialize`, which also decodes overflow and freelist pages, whose bytes are no page header. SQLite's bound is `MX_CELL`, `(pageSize-8)/6` (`btreeInt.h:229`): the smallest cell, four bytes because SQLite pads a cell to that (`btree.c:1341`, `1380`, `1478`, `1551`), and two for its pointer. A cell here is not padded ([drift-26](#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp)), so the bound is the same formula with this format's smallest cells. On a leaf that is three bytes, two lengths of one byte and a key of one, hence five with the pointer: `cellPointerOffset + 5*nCell <= usableSize + 1`, where the one is for the empty key, which takes a byte less and is on a page at most once. On an interior page it is six bytes, the child's number, a length of one byte and a key of one, hence eight: `cellPointerOffset + 8*nCell <= usableSize`; no release writes an empty divider: it is the last key on the left and a zero byte, or, in the releases up to v2.7.0, the first key on the right, which has a smaller one to its left. `MX_CELL` itself would refuse sound pages: a 512-byte leaf holds up to 101 cells, where `MX_CELL` is 84. The interior bound is stricter than `MX_CELL`, which counts by the smallest cell of any page type. The consequence is SQLite's as well: a damaged count between the number of cells the page really has and the bound is not found at the fetch. A read that reaches such a cell is bounds-checked and may report the damage, but `Count`, which only adds the counts up, returns a wrong number, as `sqlite3BtreeCount` does (`btree.c:10489-10552`). Regression tests: `damaged_tree_test.go` (`TestTreePage_FullestPagesPass` and `TestTreePage_FullestInteriorPagesPass` fill a leaf and an interior page, on page 1 and elsewhere, to exactly the bound; `TestValidTreePage`; `TestTreePage_SoundPagesPass`). What follows describes the code before that.
 - **Affected functions:** `page.go:*pageHeader.deserialize` (`internal/btree/page.go:325-334`).
 
 `pageHeader.deserialize` reads the type byte and cell count with no validation (`page.go:325-334`): an out-of-set `pageType` (e.g. 7, 1, 3) makes both `isInterior()` and `isLeaf()` return false (`page.go:303-310`), `headerSize()` returns 8 (`page.go:295-299`), and the page is parsed as a leaf-index page on garbage geometry; an impossible `cellCount` is likewise accepted. SQLite's `btreeInitPage`/`decodeFlags` reject both at the page boundary — an unknown flag byte -> `SQLITE_CORRUPT_PAGE` (`btree.c:2052-2057`, `btree.c:2076-2081`) and `nCell > MX_CELL` -> `SQLITE_CORRUPT_PAGE` (`btree.c:2228-2232`, `btree.c:2242-2246`). The consequence is that header corruption is masked at read time and surfaces only lazily/indirectly via downstream bounds checks (`getCellOffsetSafe`'s `base+2 > len(data)`, `contentAreaOffset`'s `top < gap`) when those paths run — or not at all — instead of being caught as `ErrCorrupt` on every page init.
