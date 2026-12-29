@@ -894,13 +894,19 @@
       "pager.c:pager_playback",
       "pager.c:pager_truncate"
     ],
-    "note": "truncates the file to the journal's original size, zero pages, syncs it, and then deletes the journal; no page records exist to play back"
+    "note": "truncates the file to the journal's original size, zero pages, syncs it, and then deletes the journal; no page records exist to play back; where an empty file has no stable inode the journal stays open meanwhile, to be told from another one"
   },
   "creation_journal.go:creationJournalHdr": {
     "sqlite": [
       "pager.c:writeJournalHdr"
     ],
     "note": "SQLite's 28-byte header layout with any-store's magic, original size 0 and the page size"
+  },
+  "creation_journal.go:hasName": {
+    "sqlite": [
+      "os_unix.c:fileHasMoved"
+    ],
+    "note": "whether a journal is still the file at its name, before it is deleted by that name; a file without an inode is not"
   },
   "db.go:*DB.BeginRead": {
     "sqlite": [

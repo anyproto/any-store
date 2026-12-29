@@ -582,3 +582,35 @@ func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
 	createPutRow(t, db, "x")
 	require.NoError(t, db.Close())
 }
+
+// A playback empties the file, and while it syncs that, the file is renamed and another
+// creation begins at the path. Two empty files cannot be told apart on such a volume,
+// but the journals can: that of the other creation stays.
+func TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	journal := path + creationJournalSuffix
+	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+	require.NoError(t, os.WriteFile(journal, creationJournalHdr(4096), 0o600))
+	replaced := false
+	fakeVolume(t, "", nil, func(f File) error {
+		if !replaced {
+			replaced = true
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Zero(t, info.Size())
+			require.NoError(t, os.Rename(path, path+".moved"))
+			require.NoError(t, os.WriteFile(path, nil, 0o600))
+			require.NoError(t, os.Remove(journal))
+			require.NoError(t, os.WriteFile(journal, creationJournalHdr(512), 0o600))
+		}
+		return f.Sync()
+	})
+
+	_, err := Open(path, Options{})
+
+	require.ErrorIs(t, err, ErrDatabaseMoved)
+	require.True(t, replaced)
+	require.Equal(t, map[string]string{
+		"a.db": "", "a.db.moved": "", "a.db" + creationJournalSuffix: string(creationJournalHdr(512)),
+	}, filesOf(t, filepath.Dir(path)))
+}

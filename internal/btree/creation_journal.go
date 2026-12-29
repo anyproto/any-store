@@ -168,10 +168,27 @@ func (p *pager) playbackCreationJournal(f fileHandle) error {
 	if h := testOpenStageHook; h != nil {
 		h(p, "journal-playback")
 	}
+	// Where an empty file has no stable inode, this one cannot be told from another
+	// empty one after the truncation. The journal can: it has content. It is held open,
+	// because FAT gives the inode of a deleted file to the next one.
+	var journal fileHandle
+	if p.unstableVolume {
+		var err error
+		journal, err = osOpenFile(p.path+creationJournalSuffix, os.O_RDONLY, 0)
+		if err == nil {
+			defer journal.Close()
+		}
+		if merr := p.unmovedNow(f); merr != nil {
+			return merr
+		}
+		if err != nil {
+			return fmt.Errorf("btree: open the creation journal: %w", err)
+		}
+	}
 	if err := f.Truncate(0); err != nil {
 		return fmt.Errorf("btree: roll back an interrupted database creation: %w", err)
 	}
-	return p.finalizeJournalOfEmptyDatabase(f)
+	return p.finalizeJournalOfEmptyDatabase(f, journal)
 }
 
 // deleteJournalOfEmptyDatabase deletes whatever lies under the journal's
@@ -193,7 +210,7 @@ func (p *pager) deleteJournalOfEmptyDatabase(f fileHandle) error {
 		}
 		return fmt.Errorf("btree: look for a journal beside the empty database file: %w", err)
 	}
-	return p.finalizeJournalOfEmptyDatabase(f)
+	return p.finalizeJournalOfEmptyDatabase(f, nil)
 }
 
 // finalizeJournalOfEmptyDatabase syncs the database file, which is empty,
@@ -202,14 +219,18 @@ func (p *pager) deleteJournalOfEmptyDatabase(f fileHandle) error {
 // truncation: until a sync covers the truncation, the disk may still hold the
 // dead creator's page 1, and the journal is what marks it. The sync takes its time,
 // so it is asked again whether the file has its name, before anything is deleted by
-// name.
+// name. With journal, the open file of the journal played back, it is asked of that one
+// too.
 // DRIFT: an empty database file is synced before a journal found beside it is deleted, where hasHotJournal deletes the journal at once. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
-func (p *pager) finalizeJournalOfEmptyDatabase(f fileHandle) error {
+func (p *pager) finalizeJournalOfEmptyDatabase(f, journal fileHandle) error {
 	if err := fdatasync(f); err != nil {
 		return fmt.Errorf("btree: roll back an interrupted database creation: %w", err)
 	}
 	if err := p.unmovedNow(f); err != nil {
 		return err
+	}
+	if journal != nil && !hasName(journal, p.path+creationJournalSuffix) {
+		return ErrDatabaseMoved
 	}
 	if err := osRemove(p.path + creationJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("btree: delete the journal beside an empty database file: %w", err)
@@ -275,10 +296,8 @@ func (j *creationJournal) abandon() {
 // by now, and the journal is emptied, durably, in case the name comes back after a
 // power loss.
 func (j *creationJournal) disown() {
-	if info, err := j.f.Stat(); err == nil {
-		if dev, ino, ok := statIdentity(info); ok && dbFileUnmoved(j.name, dev, ino) {
-			_ = osRemove(j.name)
-		}
+	if hasName(j.f, j.name) {
+		_ = osRemove(j.name)
 	}
 	if j.f.Truncate(0) == nil {
 		_ = fdatasync(j.f)
@@ -313,6 +332,17 @@ func (j *creationJournal) commit(p *pager) error {
 		h(p, "journal-deleted")
 	}
 	return nil
+}
+
+// hasName reports whether the file at name is f. If f has no inode, it is not known to
+// be.
+func hasName(f fileHandle, name string) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	dev, ino, ok := statIdentity(info)
+	return ok && dbFileUnmoved(name, dev, ino)
 }
 
 // testSyncDirHook runs after every directory fsync that succeeded
