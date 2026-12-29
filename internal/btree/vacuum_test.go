@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -62,6 +63,28 @@ func openImage(t testing.TB, m *image, opts Options) *DB {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	return db
+}
+
+// commitVersion writes one version of the first n rows of namespace "t" and
+// returns them. Version 1 creates the namespace.
+func commitVersion(t testing.TB, db *DB, version, n int) (rows []row) {
+	t.Helper()
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	if version == 1 {
+		_, err = tx.CreateNamespace("t")
+		require.NoError(t, err)
+	}
+	ns, err := tx.GetNamespace("t")
+	require.NoError(t, err)
+	for i := range n {
+		key, value := tempRow(i, version)
+		require.NoError(t, tx.Put(ns, key, value))
+		rows = append(rows, row{key, value})
+	}
+	require.NoError(t, tx.Commit())
+	return rows
 }
 
 // newNamespace creates an empty tree in an image and names it, and returns a cursor
@@ -829,3 +852,284 @@ func TestAppendCell_RowsOutOfOrder(t *testing.T) {
 	}
 }
 
+// checksumFile makes a database file with checksums, of n rows in namespace
+// "t", and returns its path. Every page is in the file, none in the log.
+func checksumFile(t testing.TB, n int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "main.db")
+	db, err := testOpen(t, path, Options{Checksum: true})
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := tx.CreateNamespace("t")
+	require.NoError(t, err)
+	for i := range n {
+		require.NoError(t, tx.Put(ns, treeFileKey(i), make([]byte, 40)))
+	}
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.Close())
+	return path
+}
+
+// A page with a wrong checksum, in the file or in the log, which every other read
+// serves with verification off, the caches that hold it already included, is refused
+// by a source view of a read and of a write transaction, and reported: page 1 as any
+// other, and also when the view's cache is full.
+func TestSourceView_VerifiesEveryPage(t *testing.T) {
+	for _, inLog := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in the log %v", inLog), func(t *testing.T) {
+			path := checksumFile(t, 10)
+			reported := 0
+			db, err := Open(path, Options{Checksum: true, OnIntegrityError: func(uint32, error) { reported++ }})
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			db.CksumCodec().SetVerify(false)
+			// in the free space of page 1, the names' root, and of page 2, the root of "t"
+			file, first, next, n := path, 2000, 4096, 2
+			if inLog { // or of every page there
+				tx := beginWrite(t, db)
+				ns, err := tx.GetNamespace("t")
+				require.NoError(t, err)
+				require.NoError(t, tx.Put(ns, treeFileKey(10), make([]byte, 40)))
+				_, err = tx.CreateNamespace("u") // writes page 1
+				require.NoError(t, err)
+				require.NoError(t, tx.Commit())
+				file, first, next = path+"-wal", walHeaderSize+walFrameSize+2000, walFrameSize+4096
+				n = int(db.pager.wal.nFrame.Load())
+			}
+			for i := range n {
+				overwrite(t, file, int64(first+i*next), 1)
+			}
+
+			rtx := beginRead(t, db)
+			wtx := beginWrite(t, db)
+			for _, tx := range []*ReadTx{rtx, &wtx.ReadTx} {
+				for _, full := range []bool{false, true} {
+					ns, err := tx.GetNamespace("t")
+					require.NoError(t, err)
+					_, err = tx.Get(ns, treeFileKey(1))
+					require.NoError(t, err)
+
+					reported = 0
+					view, release := tx.sourceView()
+					if full {
+						view.cache.maxPages = 0
+					}
+					_, err = view.GetNamespace("t")
+					require.ErrorIs(t, err, ErrPageIntegrity)
+					_, err = view.Get(ns, treeFileKey(1))
+					require.ErrorIs(t, err, ErrPageIntegrity)
+					require.Equal(t, 2, reported)
+					requireCacheUnpinned(t, view.cache, "the view")
+					release()
+					release()
+
+					_, err = tx.Get(ns, treeFileKey(1))
+					require.NoError(t, err)
+				}
+			}
+		})
+	}
+}
+
+func noPoll() error { return nil }
+
+// A row whose cell or overflow chain is damaged is not copied, nor is one that
+// declares more than the whole database. A chain that runs in a circle is no such
+// row: the length of the payload says how much of it is read, for the copy as for
+// every read of the row.
+func TestRowTransfer_CorruptSource(t *testing.T) {
+	tempFilesIn(t)
+	db, tmp := openTempOf(t, Options{PageSize: 512, Checksum: true})
+	t.Cleanup(resetPageBufferPool)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	ns, err := tx.CreateNamespace("t")
+	require.NoError(t, err)
+	long := bytes.Repeat([]byte("0123456789"), 200) // four overflow pages
+	require.NoError(t, tx.Put(ns, []byte("a"), []byte("the cell at the end of the page")))
+	require.NoError(t, tx.Put(ns, []byte("b"), long))
+	require.NoError(t, tx.Put(ns, bytes.Repeat([]byte("c"), 2000), nil))
+	require.NoError(t, tx.Commit())
+	rtx := beginRead(t, db)
+	usable, lim := db.pager.usableSize(), db.pager.leafLimits()
+	inFile := int(db.pager.dbSize.Load()) * 512
+	const inValue, inKey = 1, 2 // the rows with a chain, in which part of them
+
+	// the number of the last page of the chain, whose own next page is not read
+	next := func(pgno uint32) func(pages []*page) {
+		return func(pages []*page) { binary.BigEndian.PutUint32(pages[3].data, pgno) }
+	}
+	// A circle of the row's overflow pages, and a payload that goes round it until
+	// it is as long as the database is large, or one page longer. The local part
+	// of the cell stays as it is.
+	circle := func(row int, over bool) func(pages []*page) {
+		return func(pages []*page) {
+			root := pages[0]
+			off := int(root.getCellOffset(row))
+			keyLen, n := getVarint(root.data[off:])
+			valueLen, _ := getVarint(root.data[off+n:])
+			declared := keyLen
+			if row == inValue {
+				declared, off = valueLen, off+n
+			}
+			perPage := overflowPageUsable(usable)
+			rounds := (inFile - int(keyLen+valueLen)) / perPage
+			if over {
+				rounds++
+			}
+			require.Equal(t, 2, putVarint(root.data[off:], declared+uint64(rounds*perPage)))
+			binary.BigEndian.PutUint32(pages[4].data, pages[1].pgno)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		row    int
+		damage func(pages []*page) // the root and the row's overflow pages
+		ok     bool
+	}{
+		{"sound value", inValue, func([]*page) {}, true},
+		{"sound key", inKey, func([]*page) {}, true},
+		{"chain ends early", inValue, next(0), false},
+		{"next page is page 1", inValue, next(1), false},
+		{"next page out of range", inValue, next(1 << 20), false},
+		{"next page just out of range", inValue, next(db.pager.dbSize.Load() + 1), false},
+		{"last pages in a circle", inValue, func(pages []*page) { next(pages[1].pgno)(pages) }, true},
+		{"value as large as the database", inValue, circle(inValue, false), true},
+		{"value larger than the database", inValue, circle(inValue, true), false},
+		{"key as large as the database", inKey, circle(inKey, false), true},
+		{"key larger than the database", inKey, circle(inKey, true), false},
+		{"first page out of range", inValue, func(pages []*page) {
+			root := pages[0]
+			c, n, err := parseLeafCellWithSize(root.data, int(root.getCellOffset(inValue)), lim)
+			require.NoError(t, err)
+			require.Equal(t, pages[1].pgno, c.overflowPg)
+			binary.BigEndian.PutUint32(root.data[int(root.getCellOffset(inValue))+n-4:], 1<<20)
+		}, false},
+		{"cell into the reserved bytes", 0, func(pages []*page) {
+			root := pages[0]
+			off := int(root.getCellOffset(0))
+			root.data[off+1]++ // the length of the value
+			_, n, err := parseLeafCellWithSize(root.data, off, lim)
+			require.NoError(t, err)
+			require.Equal(t, usable+1, off+n)
+		}, false},
+		{"cell offset past the page", 0, func(pages []*page) {
+			binary.BigEndian.PutUint16(pages[0].data[pages[0].cellPointerOffset():], 600)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := beginImage(t, tmp)
+			defer func() { require.NoError(t, m.tx.Rollback()) }()
+			end := newNamespace(t, m, "t")
+			size := m.size()
+
+			view, release := rtx.sourceView()
+			defer release()
+			// the pages of the view's own cache, which take the damage
+			root, err := view.txGetPage(ns.rootPage)
+			require.NoError(t, err)
+			pages := []*page{root}
+			c, _, err := parseLeafCellWithSize(root.data, int(root.getCellOffset(tc.row)), lim)
+			require.NoError(t, err)
+			for pgno := c.overflowPg; pgno != 0; {
+				pg, err := db.pager.getPageReader(pgno, view.walMaxFrame, view.cache)
+				require.NoError(t, err)
+				pages = append(pages, pg)
+				pgno = binary.BigEndian.Uint32(pg.data)
+			}
+			if tc.row != 0 {
+				require.Len(t, pages, 5)
+			}
+			tc.damage(pages)
+			for _, pg := range pages {
+				db.pager.releasePage(pg)
+			}
+
+			cur := view.NewCursor(ns)
+			defer cur.Close()
+			require.NoError(t, cur.First())
+			cur.stack[0].cellIdx = tc.row
+			tr := rowTransfer{m: m, poll: noPoll, cell: []byte("what an earlier row left")}
+			cell, err := tr.row(cur)
+			requireCacheUnpinned(t, tmp.pager.writerCache, "the image")
+			if !tc.ok {
+				require.ErrorIs(t, err, ErrCorrupt)
+				if strings.HasSuffix(tc.name, "larger than the database") {
+					require.Equal(t, size, m.size(), "pages were allocated")
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, m.appendCell(end, cell))
+			got := m.tx.NewCursor(&Namespace{rootPage: end.bt.rootPage})
+			defer got.Close()
+			require.NoError(t, got.First())
+			for name, read := range map[string]func(*Cursor) ([]byte, error){"key": (*Cursor).Key, "value": (*Cursor).Value} {
+				w, err := read(cur)
+				require.NoError(t, err)
+				g, err := read(got)
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(w, g), name)
+			}
+		})
+	}
+}
+
+// Another process can have committed pages that this handle has not taken in yet
+// and a reader's snapshot has. Its source view is as large as the snapshot.
+func TestSourceView_KeepsTheSnapshotsSize(t *testing.T) {
+	db, err := testOpen(t, checksumFile(t, 1000), Options{Checksum: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	tx := beginRead(t, db)
+	size, err := tx.DatabaseSize()
+	require.NoError(t, err)
+	defer db.pager.dbSize.Store(db.pager.dbSize.Swap(2))
+
+	view, release := tx.sourceView()
+	defer release()
+	got, err := view.DatabaseSize()
+	require.NoError(t, err)
+	require.Equal(t, size, got)
+	ns, err := view.GetNamespace("t")
+	require.NoError(t, err)
+	n, err := view.Count(ns)
+	require.NoError(t, err)
+	require.Equal(t, 1000, n)
+}
+
+// The size that bounds a row is the snapshot's too. After another process's vacuum
+// the live one can be smaller than a row a reader still has.
+func TestRowTransfer_LargerThanTheLiveSize(t *testing.T) {
+	tempFilesIn(t)
+	want := []row{{key: []byte("a"), value: bytes.Repeat([]byte("v"), 20000)}}
+	db := treesFile(t, Options{DisableAutoCheckpoint: true}, []string{"t"}, [][]row{want})
+	tx := beginRead(t, db)
+	defer db.pager.dbSize.Store(db.pager.dbSize.Swap(2))
+	m, err := buildOf(t, tx, nil, noTempPoll)
+	require.NoError(t, err)
+	requireRows(t, &m.tx.ReadTx, "t", want)
+}
+
+// What is committed between the begin of a read and its source view, or while the
+// view is used, is not in the view: it ends in the log where the transaction does.
+func TestSourceView_KeepsTheSnapshotsEnd(t *testing.T) {
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "main.db"), Options{DisableAutoCheckpoint: true})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	want := commitVersion(t, db, 1, 500)
+	tx := beginRead(t, db)
+	size := db.pager.dbSize.Load()
+	commitVersion(t, db, 2, 1000)
+	view, release := tx.sourceView()
+	defer release()
+	requireRows(t, view, "t", want)
+	commitVersion(t, db, 3, 2000)
+	got, err := view.DatabaseSize()
+	require.NoError(t, err)
+	require.Equal(t, size, got)
+	m, err := buildOf(t, tx, nil, noTempPoll)
+	require.NoError(t, err)
+	requireRows(t, &m.tx.ReadTx, "t", want)
+}

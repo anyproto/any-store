@@ -111,6 +111,11 @@ type aeadScratch struct {
 	aad    [16]byte
 	nonce  [24]byte
 	nonces *noncePool // nil until the first drawNonce
+
+	// strict makes cksumCodec.Decrypt refuse a page that fails its checksum
+	// also when the codec's verify flag is off: for the page cache a vacuum
+	// copies from (ReadTx.sourceView). The AEAD codecs always refuse one.
+	strict bool
 }
 
 // drawNonce fills out with fresh random bytes from s's own nonce pool,

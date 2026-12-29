@@ -33,8 +33,9 @@ const cksumOverhead = 16
 // Unlike the AEAD codecs, a cksumCodec is never shared between databases:
 // only buildCodec makes one, for checksum mode, once per Open, and
 // Options.Checksum cannot be combined with Options.Codec. Its verify flag
-// is therefore its database's own. A mismatch is reported, like an AEAD
-// failure, to the hook the caller passes to Decrypt.
+// is therefore its database's own; aeadScratch.strict comes on top of it, for
+// one reader. A mismatch is reported, like an AEAD failure, to the hook the
+// caller passes to Decrypt.
 type cksumCodec struct {
 	// verify is 1 when verify-on-read is on. When 0, mismatches are
 	// detected (and still reported to Decrypt's onError) but the read
@@ -82,10 +83,10 @@ func (c *cksumCodec) Encrypt(dst, src []byte, pgno uint32, _ *aeadScratch) ([]by
 }
 
 // Decrypt verifies the trailer hash. On mismatch reports to onError; if
-// verify-on is enabled, returns errCksumMismatch (which wraps
+// verify-on is enabled, or s is strict, returns errCksumMismatch (which wraps
 // ErrPageIntegrity). dst receives src verbatim (this codec doesn't
 // transform plaintext).
-func (c *cksumCodec) Decrypt(dst, src []byte, pgno uint32, _ *aeadScratch, onError integrityHook) ([]byte, error) {
+func (c *cksumCodec) Decrypt(dst, src []byte, pgno uint32, s *aeadScratch, onError integrityHook) ([]byte, error) {
 	if len(dst) < len(src) {
 		panic("btree: cksumCodec.Decrypt: dst too short")
 	}
@@ -99,7 +100,7 @@ func (c *cksumCodec) Decrypt(dst, src []byte, pgno uint32, _ *aeadScratch, onErr
 	got.Hi = binary.LittleEndian.Uint64(src[bodyEnd+8 : bodyEnd+16])
 	if want != got {
 		onError.fire(pgno, errCksumMismatch)
-		if c.VerifyOn() {
+		if c.VerifyOn() || s != nil && s.strict {
 			return nil, errCksumMismatch
 		}
 	}

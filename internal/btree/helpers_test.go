@@ -387,3 +387,11 @@ func beginRead(t testing.TB, db *DB) *ReadTx {
 	t.Cleanup(func() { _ = tx.Rollback() })
 	return tx
 }
+
+func beginWrite(t testing.TB, db *DB) *WriteTx {
+	t.Helper()
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	return tx
+}

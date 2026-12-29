@@ -2990,6 +2990,12 @@
     "sqlite": [],
     "note": "test seam: the header as a writer between its two copies leaves it"
   },
+  "vacuum_build.go:*ReadTx.sourceView": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: every page is verified, whatever the setting (drift-2026-12-25-5); SQLite reads main through the connection's own pager and cache"
+  },
   "vacuum_build.go:*appendCursor.addToLeaf": {
     "sqlite": [
       "btree.c:insertCellFast"
@@ -3062,9 +3068,46 @@
       "btree.c:btreePagecount"
     ]
   },
+  "vacuum_build.go:*rowTransfer.chain": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "the loop over the overflow pages (btree.c:9759-9801); page n of the source is page n of the copy, because both have the same usable size and local payload"
+  },
+  "vacuum_build.go:*rowTransfer.overflowPage": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "one page of that loop; the page number is checked against the size of the database, as accessPayload's callers do here"
+  },
+  "vacuum_build.go:*rowTransfer.row": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "the cell, returned to the caller, where SQLite leaves it in pBt->pTmpSpace and nPreformatSize; DRIFT: damaged rows are refused (drift-2026-12-25-8)"
+  },
+  "vacuum_build.go:buildImage": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: the CREATE statements and the INSERT INTO ... SELECT (vacuum.c:293-342), in the order of the old roots, and all names after all roots (drift-2026-12-25-2)"
+  },
+  "vacuum_build.go:eachRow": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeFirst",
+      "btree.c:sqlite3BtreeNext"
+    ],
+    "note": "the loop of the xfer optimization over the source (insert.c:3277-3316)"
+  },
   "vacuum_build.go:imageErr": {
     "sqlite": [],
     "note": "DRIFT: damage of the database being built does not match ErrCorrupt (drift-2026-12-25-1)"
+  },
+  "vacuum_build.go:sourceTrees": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the SELECT over sqlite_schema (vacuum.c:297-310); refuses rows only damage leaves (drift-2026-12-25-2)"
   },
   "wal.go:*WalIndexHdr.computeCksum": {
     "sqlite": [

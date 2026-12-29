@@ -54,16 +54,39 @@ func newTreeFile(t *testing.T) *treeFile {
 	}
 	require.NoError(t, tx.Commit())
 	require.NoError(t, db.Close())
+	f.findPages(t, ns.rootPage)
+	return f
+}
+
+// newMasterTreeFile is newTreeFile with the master tree in place of the one in
+// namespace "t", under its root on page 1.
+func newMasterTreeFile(t *testing.T) *treeFile {
+	t.Helper()
+	f := &treeFile{path: filepath.Join(t.TempDir(), "master.db")}
+	db := f.open(t)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	for i := range treeFileRows {
+		_, err := tx.CreateNamespace(string(treeFileKey(i)))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.Close())
+	f.findPages(t, 1)
+	return f
+}
+
+func (f *treeFile) findPages(t *testing.T, root uint32) {
+	t.Helper()
+	var err error
 	f.img, err = os.ReadFile(f.path)
 	require.NoError(t, err)
-
-	f.root = ns.rootPage
+	f.root = root
 	f.near, f.inner = f.child(f.root, 1), f.child(f.root, 2)
 	f.nearLeaf, f.leaf = f.child(f.near, 1), f.child(f.near, 2)
 	f.lastOfNear, f.firstOfInner = binary.BigEndian.Uint32(f.page(f.near)[8:]), f.child(f.inner, 0)
 	require.EqualValues(t, pageTypeIntIdx, f.page(f.inner)[0])
 	require.EqualValues(t, pageTypeLeafIdx, f.page(f.leaf)[0])
-	return f
 }
 
 func (f *treeFile) open(t *testing.T) *DB {
@@ -90,9 +113,17 @@ func (f *treeFile) page(pgno uint32) []byte {
 	return f.img[(pgno-1)*treeFilePageSize:][:treeFilePageSize]
 }
 
+// header returns the offset of the b-tree header of page pgno.
+func (f *treeFile) header(pgno uint32) int {
+	if pgno == 1 {
+		return dbHeaderSize
+	}
+	return 0
+}
+
 // cell returns the offset of cell i of interior page pgno.
 func (f *treeFile) cell(pgno uint32, i int) int {
-	return int(binary.BigEndian.Uint16(f.page(pgno)[12+2*i:]))
+	return int(binary.BigEndian.Uint16(f.page(pgno)[f.header(pgno)+12+2*i:]))
 }
 
 func (f *treeFile) child(pgno uint32, i int) uint32 {
@@ -175,7 +206,7 @@ var treeReads = []struct {
 }
 
 // requireCacheUnpinned fails if op has left a page of the cache pinned.
-func requireCacheUnpinned(t *testing.T, cache *pcache, op string, args ...any) {
+func requireCacheUnpinned(t testing.TB, cache *pcache, op string, args ...any) {
 	t.Helper()
 	for _, pg := range cache.apHash {
 		for ; pg != nil; pg = pg.hashNext {
@@ -188,20 +219,24 @@ func treeOf(tx *ReadTx, ns *Namespace) *btree {
 	return &btree{pager: tx.pager, cache: tx.cache, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: tx.writable}
 }
 
-func TestCursor_DamagedTree(t *testing.T) {
-	f := newTreeFile(t)
+// treeDamage is bytes b written at off of page pgno.
+type treeDamage struct {
+	name string
+	pgno uint32
+	off  int
+	b    []byte
+}
+
+// damages is the damage a read that meets the page has to refuse.
+func (f *treeFile) damages() []treeDamage {
 	pointer := func(child uint32) []byte { return binary.BigEndian.AppendUint32(nil, child) }
 	noCells, manyCells := []byte{0, 0}, []byte{0xff, 0xff}
 	// one more of the smallest cells than a page has room for
 	leafCells := binary.BigEndian.AppendUint16(nil, (treeFilePageSize-8+1)/5+1)
 	interiorCells := binary.BigEndian.AppendUint16(nil, (treeFilePageSize-12)/8+1)
+	root := f.header(f.root)
 
-	for _, damage := range []struct {
-		name string
-		pgno uint32
-		off  int
-		b    []byte
-	}{
+	damages := []treeDamage{
 		{"child out of range", f.near, f.cell(f.near, 2), pointer(1 << 20)},
 		{"child 0", f.near, f.cell(f.near, 2), pointer(0)},
 		{"child is page 1", f.near, f.cell(f.near, 2), pointer(1)},
@@ -223,12 +258,20 @@ func TestCursor_DamagedTree(t *testing.T) {
 		{"interior page without cells", f.inner, 3, noCells},
 		{"interior page of 65535 cells", f.inner, 3, manyCells},
 		{"interior page of a cell too many", f.inner, 3, interiorCells},
-		{"root zeroed", f.root, 0, make([]byte, treeFilePageSize)},
-		{"root of type 7", f.root, 0, []byte{7}},
-		{"root of type 5", f.root, 0, []byte{pageTypeIntTbl}},
-		{"interior root without cells", f.root, 3, noCells},
-		{"root of 65535 cells", f.root, 3, manyCells},
-	} {
+		{"root zeroed", f.root, root, make([]byte, treeFilePageSize)},
+		{"root of type 7", f.root, root, []byte{7}},
+		{"root of type 5", f.root, root, []byte{pageTypeIntTbl}},
+		{"root of 65535 cells", f.root, root + 3, manyCells},
+	}
+	if f.root != 1 { // which may have one child and no cells (btree.c:5608-5613)
+		damages = append(damages, treeDamage{"interior root without cells", f.root, root + 3, noCells})
+	}
+	return damages
+}
+
+func TestCursor_DamagedTree(t *testing.T) {
+	f := newTreeFile(t)
+	for _, damage := range f.damages() {
 		// a row below the damage
 		row := damage.pgno
 		if row == f.root || row == f.near {

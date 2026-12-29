@@ -59,7 +59,7 @@
   {
     "group": "auto_vacuum_ptrmap",
     "category": "feature-not-ported",
-    "reason": "any-store does not implement auto-vacuum or incremental-vacuum; there is no ptrmap page, no page relocation, and no vacuum driver.",
+    "reason": "any-store does not implement auto-vacuum or incremental-vacuum; there is no ptrmap page and no page relocation.",
     "funcs": [
       {
         "file": "btree.c",
@@ -175,10 +175,6 @@
       {
         "file": "btree.c",
         "func": "sqlite3BtreeTableMoveto"
-      },
-      {
-        "file": "btree.c",
-        "func": "sqlite3BtreeTransferRow"
       }
     ]
   },
@@ -1209,7 +1205,7 @@
       {
         "file": "pager.c",
         "func": "sqlite3PagerDontWrite",
-        "reason": "PGHDR_DONT_WRITE has no effect in WAL mode: only the rollback-journal writer (pager_write_pagelist) reads it, and clearing WRITEABLE just routes the next sqlite3PagerWrite through sqlite3PcacheMakeDirty, which drops it; frames are written at spill and commit."
+        "reason": "PGHDR_DONT_WRITE has no effect in WAL mode: only the rollback-journal writer (pager_write_pagelist) reads it, and clearing WRITEABLE just routes the next sqlite3PagerWrite through sqlite3PcacheMakeDirty, which drops it; frames are written at spill and commit. For a temporary file, whose pages pager_write_pagelist does write, the function does nothing (pager.c:6285)."
       },
       {
         "file": "pager.c",
@@ -2064,6 +2060,25 @@
         "file": "backup.c",
         "func": "sqlite3BtreeCopyFile",
         "reason": "btree-level whole-file copy used by VACUUM INTO; any-store has no VACUUM and no CopyFile primitive (see sqlcipher_codec.json backup.c:801-803)."
+      }
+    ]
+  },
+  {
+    "group": "vacuum_sql",
+    "category": "feature-not-ported",
+    "reason": "the SQL side of VACUUM: the code generator of the statement and the helpers that run SQL text. any-store has no SQL surface; buildImage (vacuum_build.go) does directly what the statements of sqlite3RunVacuum do.",
+    "funcs": [
+      {
+        "file": "vacuum.c",
+        "func": "execSql"
+      },
+      {
+        "file": "vacuum.c",
+        "func": "execSqlF"
+      },
+      {
+        "file": "vacuum.c",
+        "func": "sqlite3Vacuum"
       }
     ]
   }

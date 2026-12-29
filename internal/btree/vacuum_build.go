@@ -1,9 +1,11 @@
 package btree
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // vacuum_build.go builds a compact copy of a database in another one, as vacuum.c
@@ -53,7 +55,7 @@ func (m *image) release(pg *page) { m.tx.pager.releasePage(pg) }
 func (m *image) size() uint32 { return m.tx.pager.dbSize.Load() }
 
 // appendCell puts a cell behind the last one of c's tree: its raw bytes, whose
-// overflow chain, if it has one, is in the image already. Its key is greater than
+// overflow chain, if it has one, is in the image already (rowTransfer). Its key is greater than
 // all of the tree. cell is the caller's again after the call.
 // ~ sqlite3BtreeInsert with BTREE_APPEND|BTREE_PREFORMAT (btree.c:9394-9695)
 func (m *image) appendCell(c *appendCursor, cell []byte) error {
@@ -61,7 +63,7 @@ func (m *image) appendCell(c *appendCursor, cell []byte) error {
 }
 
 // appendRow is appendCell for a row that is no cell of the source: it makes the
-// cell, and the overflow chain before it. ~ fillInCell (btree.c:7059-7242)
+// cell, and the overflow chain before it, as rowTransfer does. ~ fillInCell (btree.c:7059-7242)
 func (m *image) appendRow(c *appendCursor, key, value []byte) error {
 	if err := recordSizeErr(len(key), len(value)); err != nil {
 		return err
@@ -186,6 +188,288 @@ func (c *appendCursor) seekEnd(path []pathEntry) (leaf *page, down []pathEntry, 
 		}
 	}
 	return pg, path, nil
+}
+
+// rowTransfer copies rows of a sourceView into m. poll is called for each overflow
+// page and ends the copy with its error.
+type rowTransfer struct {
+	m    *image
+	poll func() error
+	cell []byte // of the last row
+}
+
+// row copies the row cur stands on: its overflow chain into new pages of m, and the
+// cell that goes with them into tr.cell, which it returns, for appendCell. The cell is
+// the source's with another chain, because page size, reserve and format are the same
+// in both. Errors of the source are returned as they are. After any error m has pages
+// that nothing names.
+//
+// As in SQLite the payload's length says how many pages a chain has, and
+// nothing is read behind the last one: a chain that is longer, or runs in a
+// circle, is copied as every read of the row returns it. Three kinds of damage
+// that C would copy, and nothing could find in the copy, are ErrCorrupt: a
+// payload larger than the database, a page number past its end, and a cell that
+// ends in the reserved bytes (docs/btree/NOTES.md, section 11).
+// ~ sqlite3BtreeTransferRow (btree.c:9712-9807)
+// DRIFT: a payload larger than the database is refused; SQLite copies what its chain gives. See docs/btree/NOTES.md#drift-2026-12-25-8-a-damaged-row-is-not-copied
+func (tr *rowTransfer) row(cur *Cursor) ([]byte, error) {
+	src, frame := cur.bt, &cur.stack[len(cur.stack)-1]
+	off, err := frame.pg.getCellOffsetSafe(frame.cellIdx)
+	if err != nil {
+		return nil, err
+	}
+	// The cells of a page end with its usable part, not with its buffer.
+	data := frame.pg.data[:src.usablePageSize()]
+	c, _, err := parseLeafCellWithSize(data, int(off), src.leafLimits())
+	if err != nil {
+		return nil, err
+	}
+	keyLen, _, err := getVarintSafe(data[off:])
+	if err != nil {
+		return nil, err
+	}
+	total := len(c.key) + len(c.value) + int(c.spilled)
+	var header [2 * 9]byte // two varints
+	n := putVarint(header[:], keyLen)
+	n += putVarint(header[n:], uint64(total)-keyLen)
+	tr.cell = append(tr.cell[:0], header[:n]...)
+	tr.cell = append(tr.cell, c.key...)
+	tr.cell = append(tr.cell, c.value...)
+	if c.spilled == 0 {
+		return tr.cell, nil
+	}
+	if !payloadInFile(src.pager, src.cache, total) {
+		return nil, ErrCorrupt
+	}
+	head, err := tr.chain(src, c.overflowPg, int(c.spilled))
+	if err != nil {
+		return nil, err
+	}
+	tr.cell = binary.BigEndian.AppendUint32(tr.cell, head)
+	return tr.cell, nil
+}
+
+// chain copies the n bytes of payload in the overflow chain at pgno of src into a
+// new chain of m and returns its first page.
+func (tr *rowTransfer) chain(src *btree, pgno uint32, n int) (head uint32, err error) {
+	perPage := overflowPageUsable(src.usablePageSize())
+	var last *page // of the new chain, held until the next one is linked to it
+	defer func() {
+		tr.m.release(last)
+	}()
+	for ; n > 0; n -= perPage {
+		if err = tr.poll(); err != nil {
+			return 0, err
+		}
+		var pg *page
+		if pg, pgno, err = tr.overflowPage(src, pgno, min(n, perPage)); err != nil {
+			return 0, err
+		}
+		if last == nil {
+			head = pg.pgno
+		} else {
+			binary.BigEndian.PutUint32(last.data, pg.pgno)
+			tr.m.release(last)
+		}
+		last = pg
+	}
+	return head, nil
+}
+
+// overflowPage copies overflow page pgno of src, which holds n bytes of payload,
+// into a new page of m that names no next one, and returns that page and the number
+// of the source's next one. A chain that ends too early or leaves the database is
+// ErrCorrupt, as in every read of one (accessPayload).
+func (tr *rowTransfer) overflowPage(src *btree, pgno uint32, n int) (pg *page, next uint32, err error) {
+	if pgno < 2 || pgno > src.pager.readerDbSizeBound(src.cache) {
+		return nil, 0, ErrCorrupt
+	}
+	from, err := src.getPage(pgno)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer src.pager.releasePage(from)
+	if pg, err = tr.m.allocatePage(); err != nil {
+		return nil, 0, err
+	}
+	copy(pg.data[4:], from.data[4:4+n])
+	return pg, binary.BigEndian.Uint32(from.data), nil
+}
+
+// VacuumRecord is a record whose value depends on the schema cookie, which a
+// vacuum changes: the copy gets Value in place of the one the database holds. A
+// key the namespace does not hold changes nothing.
+type VacuumRecord struct {
+	Namespace  string
+	Key, Value []byte
+}
+
+// sourceTree is a namespace of the database that is copied.
+type sourceTree struct {
+	name string
+	root uint32
+	end  *appendCursor // of its copy
+}
+
+// sourceView returns a read view of tx's snapshot with a page cache of its own,
+// for a vacuum to copy from. Every page is read into it anew and verified,
+// whatever the database's setting and whatever other caches hold. The view ends
+// with release, which can be called again, before tx does.
+//
+// The view of a read transaction keeps to the transaction's own frame floor and
+// size: a commit that starts the log over meanwhile puts frames of its own where
+// the live values would find them. A write transaction has no other writer beside
+// it, and the live values are its own. It must have written nothing (HasChanges):
+// the view does not see its dirty pages, but can see the ones it has spilled, and
+// the copy is then a mixture of two states, without an error. Its view is used
+// inside the writer gate, which the view's reads do not enter: Close would not
+// wait for them.
+// DRIFT: a page that fails its checksum ends the vacuum, also where a read would serve it; cksumvfs with checksum_verification off copies it. See docs/btree/NOTES.md#drift-2026-12-25-5-vacuum-verifies-every-page-it-reads
+func (tx *ReadTx) sourceView() (view *ReadTx, release func()) {
+	p := tx.pager
+	cache := newPcache(int(p.pageSize), tx.db.opts.CacheSize, true)
+	cache.useSlab = p.useSlab
+	cache.codecAEAD.strict = true
+	if tx.cache != nil {
+		cache.minFrame, cache.dbSize = tx.cache.minFrame, tx.cache.dbSize
+	}
+	view = &ReadTx{
+		db: tx.db, pager: p, cache: cache,
+		walMaxFrame: tx.walMaxFrame, walHdr: tx.walHdr,
+		snapFileChangeCounter: tx.snapFileChangeCounter, snapSchemaCookie: tx.snapSchemaCookie,
+	}
+	return view, cache.destroy
+}
+
+// buildImage recreates every namespace of src, a sourceView, in m, which holds
+// nothing yet, with rec's value for its record if rec is not nil. The roots come
+// first, in the order of the old ones, then the names, in key order, and then the
+// rows, tree after tree in the order of the roots. Apart from its root each tree is
+// one run of pages, that of the names too, with the leaves in key order. A balance
+// under long keys of different lengths can free a page: the next one that is needed
+// takes it, or it stays free (docs/btree/NOTES.md, drift-2026-12-25-2). The copy of a
+// copy is the same, page for page. poll is called for the
+// leaves of src's master tree, for every root and every name, and for every leaf and
+// overflow page of the rows, and ends the copy with its error. An error that matches
+// ErrCorrupt or ErrPageIntegrity is damage of src.
+// ~ the statements sqlite3RunVacuum runs (vacuum.c:293-342)
+// DRIFT: trees are created in the order of their old roots, before the first name is written; SQLite creates tables and then indexes, in the order of sqlite_schema, each with its row. See docs/btree/NOTES.md#drift-2026-12-25-2-vacuum-recreates-trees-in-root-page-order
+func buildImage(m *image, src *ReadTx, rec *VacuumRecord, poll func() error) error {
+	trees, err := sourceTrees(src, poll)
+	if err != nil {
+		return err
+	}
+	for i := range trees {
+		if err = poll(); err != nil {
+			return err
+		}
+		if trees[i].end, err = m.createTree(); err != nil {
+			return err
+		}
+	}
+	names := slices.Clone(trees)
+	slices.SortFunc(names, func(a, b sourceTree) int { return cmp.Compare(a.name, b.name) })
+	master := m.cursor(1)
+	for _, tree := range names {
+		if err = poll(); err != nil {
+			return err
+		}
+		root := binary.BigEndian.AppendUint32(nil, tree.end.bt.rootPage)
+		if err = m.appendRow(master, []byte(tree.name), root); err != nil {
+			return err
+		}
+	}
+	tr := rowTransfer{m: m, poll: poll}
+	for _, tree := range trees {
+		err = eachRow(src, tree.root, poll, func(cur *Cursor) error {
+			if rec != nil && rec.Namespace == tree.name {
+				if found, err := cur.currentKeyEqual(rec.Key); err != nil {
+					return err
+				} else if found {
+					return m.appendRow(tree.end, rec.Key, rec.Value)
+				}
+			}
+			cell, err := tr.row(cur)
+			if err != nil {
+				return err
+			}
+			return m.appendCell(tree.end, cell)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sourceTrees returns the namespaces of src by ascending root page. A value that
+// is not the number of a page, names that do not ascend in the master tree and a
+// root two names share are ErrCorrupt. Of the last, and of names that are only
+// out of order, a sound copy could be made, as SQLite does for two tables. But
+// only damage leaves them, and the copy would hide it: the rows of one namespace
+// would be there under both names, or a name no search has found would be found.
+func sourceTrees(src *ReadTx, poll func() error) ([]sourceTree, error) {
+	nPage, err := src.DatabaseSize()
+	if err != nil {
+		return nil, err
+	}
+	var trees []sourceTree
+	err = eachRow(src, 1, poll, func(cur *Cursor) error {
+		key, err := cur.Key()
+		if err != nil {
+			return err
+		}
+		value, err := cur.Value()
+		if err != nil {
+			return err
+		}
+		tree := sourceTree{name: string(key)}
+		if len(value) == 4 {
+			tree.root = binary.BigEndian.Uint32(value)
+		}
+		if tree.root < 2 || tree.root > nPage {
+			return fmt.Errorf("%w: namespace %q: root page %d is outside the database's pages 2..%d", ErrCorrupt, tree.name, tree.root, nPage)
+		}
+		if n := len(trees); n > 0 && trees[n-1].name >= tree.name {
+			return fmt.Errorf("%w: namespace %q follows %q", ErrCorrupt, tree.name, trees[n-1].name)
+		}
+		trees = append(trees, tree)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(trees, func(a, b sourceTree) int { return cmp.Compare(a.root, b.root) })
+	for i := 1; i < len(trees); i++ {
+		if trees[i].root == trees[i-1].root {
+			return nil, fmt.Errorf("%w: namespaces %q and %q have one root page, %d", ErrCorrupt, trees[i-1].name, trees[i].name, trees[i].root)
+		}
+	}
+	return trees, nil
+}
+
+// eachRow calls f with a cursor on every row of the tree of src at root, in key
+// order, and poll before the first row of every leaf.
+func eachRow(src *ReadTx, root uint32, poll func() error, f func(cur *Cursor) error) error {
+	cur := src.NewCursor(&Namespace{rootPage: root})
+	defer cur.Close()
+	if err := cur.First(); err != nil {
+		return err
+	}
+	for cur.Valid() {
+		if cur.stack[len(cur.stack)-1].cellIdx == 0 {
+			if err := poll(); err != nil {
+				return err
+			}
+		}
+		if err := f(cur); err != nil {
+			return err
+		}
+		if err := cur.Next(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // imageErr is an error of the database a vacuum builds, or of its files: never

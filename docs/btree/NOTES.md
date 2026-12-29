@@ -740,13 +740,18 @@ Three functions:
 - `writeOverflowChainMulti()`: Allocates pages, writes data sequentially
 - `readOverflowChainAt()`: Reads via writer cache (`getPageWriter`) -- for writers
 - `readOverflowChainReader()`: Reads via reader's private cache (`getPageReader`) -- for readers
+- `rowTransfer` (vacuum_build.go): copies a row from one database to another page by page, for a
+  vacuum. ~ `sqlite3BtreeTransferRow` (btree.c:9712-9807). As there, the length of the payload
+  says how many pages are read, so a chain that runs in a circle is copied as a read of the
+  row returns it. Damage that SQLite copies is refused ([its entry](#drift-2026-12-25-8-a-damaged-row-is-not-copied))
 
 Key features:
 - **Per-connection cache isolation**: Readers use their own private cache for overflow
   reads, matching SQLite's per-connection model
 - **Circular chain protection**: `maxIter` counter prevents infinite loops on
   corrupt circular overflow chains
-- **Bounds checking**: Overflow page numbers validated against `dbSize`
+- **Bounds checking**: Overflow page numbers validated against `dbSize`, by all three
+  that read a chain
 - No overflow page number cache (unlike SQLite's `aOverflow[]`)
 - Offset-based partial reads supported via `readOverflowAt` (skips whole pre-offset
   pages by following only the next-pointer); the chain readers
@@ -5351,4 +5356,70 @@ Measured in copies of 240 trees of 5,000 to 46,300 rows, with keys of 24, 60, 15
 | in bulk mode | 1.3, 1.9, 2.5, 3.9 | 30 | 225,226 |
 | in bulk mode, the last pages balanced once more at the end | 1.0, 1.5, 1.8, 2.1 | 5.0 | 225,226 |
 
-So bulk mode would save half a percent of the pages. By the size of the keys it is 0 to 0.6%, and up to 0.8% on 512-byte pages. The leaves are the same: a full one stays as it is and the next row begins a new one (`balance_quick`).
+So bulk mode would save half a percent of the pages. By the size of the keys it is 0 to 0.6%, and up to 0.8% on 512-byte pages. The leaves are the same: a full one stays as it is and the next row begins a new one (`balance_quick`). Only the tree of the names can have more leaves, 12 instead of 11 for 200 names of 200 bytes: SQLite does not use `balance_quick` for a leaf right below page 1 (`btree.c:9173`), so an ordinary balance shares out the names there. So the copy of a database with thousands of trees can be a few pages larger than its source, also when the names are short: 20,132 pages instead of 20,127 with 20,000 empty trees.
+
+Tests: `TestBuildImage_NewestRows`, `TestBuildImage_RangeFraction` (vacuum_build_test.go).
+
+<a id="drift-2026-12-25-5-vacuum-verifies-every-page-it-reads"></a>
+### Drift: A Vacuum Verifies Every Page It Reads
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `vacuum_build.go:*ReadTx.sourceView`, `codec_cksum.go:*cksumCodec.Decrypt`.
+
+With `Config.ContinueOnIntegrityError` a read serves a page whose checksum is wrong and only reports it. SQLite's `ext/misc/cksumvfs.c` serves it without a report with `PRAGMA checksum_verification=OFF` (`cksmRead` compares only with `verifyCksm` set). `VACUUM` reads through the same VFS, so there it copies the content of such a page into a page with a new, valid checksum.
+
+any-store refuses that. Other calls do it with this setting too: a `Backup`, a write to another document of the page, an `Open` that writes the record of the index formats. But a `Backup` keeps the dividers, and a write makes only those of the pages it balances. A vacuum makes all of them anew from the keys in the leaves, and one made from a damaged key hides sound rows. Without the check, of the copies of 900 files, each the same database of 3,000 rows with another bit flipped, the worst missed 789 rows, where the file and a `Backup` of it missed 1.
+
+A vacuum reads the database through a page cache of its own, and `cksumCodec.Decrypt` verifies for a scratch that is `strict` whatever the codec's flag says: the vacuum ends with `ErrPageIntegrity`, and the database is as it was. No other reader is affected, and `OnIntegrityError` is called as for any read. A page that another cache took in unverified does not matter until the writer has written it, which gives it a valid checksum. The other way round, a page that is damaged in the file and sound in the caches ends the vacuum. SQLite's `VACUUM` reads main through the cache of its connection and does not see that damage. The header of page 1, its first 100 bytes, is outside its checksum. `CopyToLatestFormat` verifies its copy, not its source. An encrypting codec always verifies. The cost is one more page cache of `CacheSize` pages while the copy is built. With the writer's and the temporary database's there are three at most: for a database of 191 MB with the default cache the heap in use went from 22 MB to 63 MB.
+
+A damaged page the vacuum does not need is not read and is gone afterwards: a free page, or an overflow page of a divider, because the copy makes its dividers from the keys in the leaves.
+
+Tests: `TestCksumCodec_VerifyOff_StrictScratch` (codec_cksum_test.go), `TestSourceView_VerifiesEveryPage`, `TestSourceView_KeepsTheSnapshotsSize`, `TestSourceView_KeepsTheSnapshotsEnd` (vacuum_test.go), `TestBuildImage_VerifiesSource` (vacuum_build_test.go).
+
+<a id="drift-2026-12-25-2-vacuum-recreates-trees-in-root-page-order"></a>
+### Drift: A Vacuum Recreates Trees In The Order Of Their Root Pages
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `vacuum_build.go:buildImage`, `vacuum_build.go:sourceTrees`, `vacuum_build.go:*image.createTree`, `vacuum_build.go:*image.appendRow`.
+
+SQLite recreates the tables in `sqlite_schema` rowid order, which is the order they were created in, each with its automatic indexes, and then the other indexes (`vacuum.c:297-309`). The rows follow table by table, and those of a table's indexes right after its own (`vacuum.c:317-323`, `insert.c:3274-3379`). any-store's master tree is keyed by name, so it holds no order of creation. The order here is that of the old root pages, ascending, for the roots and for the rows. It is the order of creation as long as no root came from the freelist. Name order would be no closer to SQLite's.
+
+So an index lies beside its collection only when it was created right after it. The root package knows which is which and could pass an order down, but no gain was measured. The first 8,000 documents in the order of an index, of a collection of 20,000 with 600 bytes each, were read from a file that the system had not cached, with the index beside its collection and with another collection of that size between the two. A median of 15 reads was between 10 and 40 ms from run to run, neither layout was the faster one in every run, and the ranges always overlapped.
+
+The copy is written in this order:
+
+1. The roots: N trees have pages 2 to N+1.
+2. The names, into the master tree, in key order. Each is appended behind the last one, like the rows of any other tree.
+3. The rows, tree after tree in the order of the roots, each in key order.
+
+So each tree apart from its root is in one piece, with its leaves in key order, and no page of the copy is free. There is one exception, as in a `WITHOUT ROWID` table of SQLite. Dividers have different lengths here, so a balance can leave an interior page under a third full, and the next one then merges it with its left sibling. The page that gives up is taken by whatever is written next, mostly the next leaf, which is then out of the file order, or it stays free. It was seen in trees with long keys of mixed lengths. In 8,134 of these, of up to 3,000 rows, one leaf in 565 was out of order on average, and 7 of 245 in the worst tree; 19 trees had free pages, 23 in all. With all keys near the limit, on 512-byte pages, it was one leaf in 190 on average. These are measurements, not bounds. Of 2,200 sets of up to 400 random names, of up to 6,000 bytes, four left one or two free pages.
+
+What the copy is depends on the names, the rows and the order of the roots alone. So a vacuum of the copy gives every tree the root it has and the same pages, whatever the names are.
+
+In SQLite the row of a table or index goes into `sqlite_schema` before the next root is made (`build.c:1374-1380`, a place-holder that `2902-2913` fills in; for an index `4439`, `4459-4466`), so pages of that tree can lie between the roots. That does no harm there: the rows are appended and the dividers are integers, so no page is freed. Here the order of the roots is not that of the names. If each name is put into its place right after its root is made, the balances of the master tree free pages, a later root takes one, and the next vacuum moves that root again.
+
+The table has the pages of three copies in a row, in format 6 without checksums. A third of the trees had been dropped and made anew, and one in ten has up to five small rows. With each name after its root many roots moved in the second and in the third copy, 1,792 and 1,658 of them in the second row, except in the row of 2,085 pages. With all names after all roots none ever moved. The pages saved come from the names in key order.
+
+| Trees, longest name, page size | each name after its root | all names after all roots |
+|---|---|---|
+| 300, 255 bytes, 512 | 455, 455, 453 | 441, 441, 441 |
+| 2,000, 255 bytes, 512 | 3,057, 3,056, 3,064 | 2,963, 2,963, 2,963 |
+| 2,000, 255 bytes, 4,096 | 2,085, 2,085, 2,085 | 2,075, 2,075, 2,075 |
+| 2,000, 1,500 bytes, 4,096 | 2,583, 2,575, 2,581 | 2,488, 2,488, 2,488 |
+
+The vacuum ends with `ErrCorrupt`, before it creates a tree, when the master tree has a value that is not the number of a page of the database, names that do not ascend, or one root page under two names. For the first there is nothing to copy. SQLite does not load a schema with a root page past the end (`prepare.c:135-140`); a table with root page 0 is one without storage there, a virtual table, whose row alone is copied (`vacuum.c:301`, `337`), and any-store has no such namespace. The same name twice makes no two namespaces, and SQLite's `CREATE TABLE` fails too. Of the rest two sound trees could be made: SQLite copies a page that two tables have as their root once for each, and reads `sqlite_schema` in whatever order its rows are in. It has an error for two indexes of one table on one root when it loads the schema (`build.c:4393-4397`, `prepare.c:62-68`, `181`), and for an index on the root of its table when it reads that (`btree.c:5597`). any-store refuses each, because only damage leaves such a tree and the copy would hide it. The rows of one namespace would be there under two names, or a name that a search in the master tree did not find would be found. A name whose root is another page of a tree, or a free page that reads as one, is not noticed, and the copy has what is read there; `IntegrityCheck` of the source finds it.
+
+Tests: `TestBuildImage_Again`, `TestBuildImage_NamesOnPageOne`, `TestBuildImage_RootOrder`, `TestBuildImage_Layout`, `TestBuildImage_NoFreePages`, `TestBuildImage_DamagedMasterRows` (vacuum_build_test.go), `TestAppendCell_RowShapes`, `TestImage_AppendRow`, `TestImage_ErrorBelowANewRoot` (vacuum_test.go).
+
+<a id="drift-2026-12-25-8-a-damaged-row-is-not-copied"></a>
+### Drift: A Vacuum Does Not Copy A Row That Is Damaged
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `vacuum_build.go:*rowTransfer.row`, `vacuum_build.go:*rowTransfer.overflowPage`.
+
+`sqlite3BtreeTransferRow` (`btree.c:9712-9807`) copies three kinds of damaged rows without an error. Here each ends the vacuum with `ErrCorrupt`, because nothing could find the damage in the copy:
+
+- **A payload larger than the database.** It is refused before a page of the copy is allocated. In SQLite a read of an index has this test (`sqlite3VdbeMemFromBtree`, `vdbemem.c:1428`), and a read of a long column of a table has none (`vdbe.c:734-762`). Every tree here is read by the first rule, so a read reports such a row.
+- **A page number past the end of the database**, which a read refuses here too. `sqlite3PagerGet` returns zeros for such a page (`pager.c:5590-5615`), and they become part of the row when it is the last page of the chain. Before that the zeros name page 0 as the next one, which is an error (`pager.c:5551`).
+- **A cell that ends in the reserved bytes.** A read returns it, with bytes of the page's checksum or tag in the row; only `IntegrityCheck` reports it.
+
+A chain that ends early is `ErrCorrupt`, as in SQLite. One that is longer than the payload, or runs in a circle, is copied as every read of the row returns it.
+
+Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` (vacuum_test.go).

@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/zeebo/xxh3"
 )
 
@@ -77,6 +78,27 @@ func TestCksumCodec_VerifyOff_NoError(t *testing.T) {
 	dst2 := make([]byte, pageSize)
 	if _, err := c.Decrypt(dst2, out, 2, &s, nil); err != nil {
 		t.Fatalf("verify-off: want nil err, got %v", err)
+	}
+}
+
+// A strict scratch refuses the page whatever the codec's flag says, and only
+// for the reads made with it.
+func TestCksumCodec_VerifyOff_StrictScratch(t *testing.T) {
+	c := newCksumCodec()
+	c.SetVerify(false)
+	src, dst, plain := make([]byte, 4096), make([]byte, 4096), make([]byte, 4096)
+	out, err := c.Encrypt(dst, src, 2, nil)
+	require.NoError(t, err)
+	strict := &aeadScratch{strict: true}
+	_, err = c.Decrypt(plain, out, 2, strict, nil)
+	require.NoError(t, err)
+
+	out[100] ^= 0x01
+	_, err = c.Decrypt(plain, out, 2, strict, nil)
+	require.ErrorIs(t, err, ErrPageIntegrity)
+	for _, s := range []*aeadScratch{nil, {}} {
+		_, err = c.Decrypt(plain, out, 2, s, nil)
+		require.NoError(t, err)
 	}
 }
 
