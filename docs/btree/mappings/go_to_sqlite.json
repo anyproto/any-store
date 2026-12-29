@@ -1572,7 +1572,7 @@
     "sqlite": [],
     "note": ""
   },
-  "mmap_db.go:*dbMmap.enabled": {
+  "mmap_db.go:*dbMmap.mayHold": {
     "sqlite": [],
     "note": ""
   },
@@ -1582,7 +1582,7 @@
   },
   "mmap_db.go:*dbMmap.remap": {
     "sqlite": [],
-    "note": "mirrors os_unix.c unixRemapfile (not citable: os_unix.c is shm-filtered in the C allowlist)"
+    "note": "mirrors os_unix.c unixMapfile(pFd, -1) and unixRemapfile, without the extension in place (os_unix.c:5585-5699; not citable: os_unix.c is shm-filtered in the C allowlist)"
   },
   "mmap_db.go:*dbMmap.truncated": {
     "sqlite": [],
@@ -1598,9 +1598,9 @@
   },
   "mmap_db.go:newDBMmap": {
     "sqlite": [],
-    "note": "lazy-init wrapper; mapping deferred to first readAt miss. Mirrors os_unix.c unixMapfile (not citable: os_unix.c is shm-filtered in the C allowlist)"
+    "note": "lazy-init wrapper; mapping deferred to first readAt miss (remap)"
   },
-  "mmap_db_other.go:*dbMmap.enabled": {
+  "mmap_db_other.go:*dbMmap.mayHold": {
     "sqlite": [],
     "note": ""
   },

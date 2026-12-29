@@ -388,7 +388,7 @@ func TestVerifyIntegrity_ShortReadOfPage1sHeader(t *testing.T) {
 	db, err = testOpen(t, path, opts)
 	require.NoError(t, err)
 	defer db.Close()
-	require.False(t, db.pager.dbMmap.enabled(), "the reads go to the file")
+	require.False(t, db.pager.dbMmap.mayHold(1), "the reads go to the file")
 
 	// The read of the whole of page 1 fails, and the read of its header
 	// that follows returns 8 bytes and no error.

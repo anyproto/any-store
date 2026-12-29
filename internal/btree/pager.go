@@ -347,8 +347,8 @@ type pager struct {
 	closeInvalidated atomic.Bool
 
 	// mmapSize caps the DB-file mmap region. 0 disables. Populated
-	// from Options.MmapSize at open time; the dbMmap fetcher reads
-	// this via newDBMmap. See mmap_db.go.
+	// from Options.MmapSize at open time; passed to newDBMmap. See
+	// mmap_db.go.
 	mmapSize int64
 
 	// dbMmap is the optional mmap-backed DB-file reader. nil or
@@ -460,42 +460,37 @@ func newPager(path string, pageSize uint32, cacheSize int, purgeable bool) *page
 }
 
 // readDBPage fills buf with the contents of pgno from the DB file.
-// Tries the mmap fetcher first; on miss (disabled, or offset outside
-// the current window), falls back to ReadAt. Matches SQLite's
-// getPageMMap → getPageNormal gate (pager.c:5670-5710).
+// Tries the mapping first; what it does not hold (disabled, past its limit,
+// or not in the file) is read with ReadAt. Matches SQLite's
+// getPageMMap → getPageNormal gate (pager.c:5641-5706).
 //
 // The caller reads the page only when it is within the snapshot's page
 // count. A read that does not return the whole page with no error is
 // judged by dbFileReadErr, and only then: a page the file holds only in
 // part is damage, a read that came up short of bytes the file holds is
 // that read's error, and any other failure of the read is returned as it
-// is. The mmap path returns nil on success because the slice is exactly
-// len(buf) (checked in dbMmap.fetch).
+// is. A read from the mapping is always whole (dbMmap.remap has the reason).
 func (p *pager) readDBPage(pgno uint32, buf []byte) error {
 	if p.file == nil {
 		return fmt.Errorf("btree: db file closed")
 	}
 	offset := int64(pgno-1) * int64(p.pageSize)
 
-	if p.dbMmap.enabled() {
+	if end := offset + int64(len(buf)); p.dbMmap.mayHold(end) {
 		if p.dbMmap.readAt(buf, offset) {
 			return nil
 		}
-		// Miss: mapping not yet created or offset beyond current
-		// window. Try a remap to cover this page, then retry.
-		need := offset + int64(len(buf))
-		if err := p.dbMmap.remap(need); err == nil {
-			if p.dbMmap.readAt(buf, offset) {
-				return nil
-			}
-		} else if debugTrace {
-			// Silent mmap failure loses the fast path in production;
-			// log it under debug so operators can diagnose.
-			trace("readDBPage: dbMmap.remap(%d) failed: %v", need, err)
+		// Miss: nothing is mapped yet, or the file may have grown.
+		if err := p.dbMmap.remap(end); err != nil {
+			return err
 		}
-		// Still a miss (mapping cap reached or mmap failed). Fall
-		// through to ReadAt — matches SQLite's "continue accessing
-		// using xRead()" pattern (os_unix.c:5579-5582).
+		if p.dbMmap.readAt(buf, offset) {
+			return nil
+		}
+		// Still a miss: past the end of the file, or the mapping
+		// failed. Fall through to ReadAt — matches SQLite's "continue
+		// accessing the database using the xRead() and xWrite()
+		// methods" (os_unix.c:5581-5583).
 	}
 
 	n, err := p.file.ReadAt(buf, offset)
@@ -675,8 +670,8 @@ func (p *pager) open() (err error) {
 	}
 
 	// Initialize the optional mmap reader. No syscalls here — the
-	// underlying syscall.Mmap is deferred until the first fetch() to
-	// match SQLite's lazy initialization in unixFetch (os_unix.c:5727).
+	// file is mapped at the first read of a page from it (readDBPage),
+	// matching SQLite's lazy initialization in unixFetch (os_unix.c:5727).
 	p.dbMmap = newDBMmap(f, p.mmapSize)
 
 	// Acquire a DB-file flock, held for the lifetime of this pager and released

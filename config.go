@@ -168,18 +168,22 @@ type Config struct {
 	//
 	// SAFETY WARNINGS — read before enabling:
 	//
-	//   - SIGBUS on unreachable storage: if the DB file becomes
-	//     truncated, unlinked, or the storage device is removed while
-	//     a mapping is live (USB unplug, iCloud eviction of a
-	//     "dataless" file, NFS server timeout, external process
-	//     truncate), accessing the mapped bytes generates SIGBUS. Go's
-	//     runtime translates SIGBUS to an uncatchable "unexpected
-	//     fault address" crash — the whole process dies. The pread
-	//     path (MmapSize=0) returns a normal error for all of these
-	//     scenarios. Only enable on paths you control: local disk,
-	//     stable filesystem, single-device. Do NOT enable for DBs
-	//     stored in iCloud Drive, OneDrive, Dropbox, or any network
-	//     mount.
+	//   - SIGBUS on unreachable storage: if bytes of the DB file go
+	//     away while they are mapped (USB unplug, iCloud eviction of a
+	//     "dataless" file, NFS server timeout, a truncation by anything
+	//     but this library), or the disk fails to read them (a bad
+	//     sector), a read of them generates SIGBUS, and the whole
+	//     process dies. The pread path (MmapSize=0) returns a
+	//     normal error for all of these scenarios. Only enable on
+	//     paths you control: local disk, stable filesystem,
+	//     single-device. Do NOT enable for DBs stored in iCloud Drive,
+	//     OneDrive, Dropbox, or any network mount.
+	//
+	//     A file that was cut short before it is mapped is safe: a read
+	//     of what it lacks returns an error that matches ErrCorrupt, as
+	//     without MmapSize. So is the truncation by a checkpoint of
+	//     this library, after a Vacuum for one, in this process or in
+	//     another one that uses the database.
 	//
 	//   - Mobile / iOS: mmap'd bytes count against the per-process
 	//     memory limit and can trip iOS's "jetsam" reaper on older

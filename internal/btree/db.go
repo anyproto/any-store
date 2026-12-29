@@ -103,20 +103,24 @@ type Options struct {
 
 	// MmapSize enables mmap-backed reads of the database file up to the
 	// given byte limit. Zero disables mmap (reads use pread via ReadAt).
-	// Values > 0 allocate a shared mapping of min(DBsize, MmapSize)
-	// bytes; reads falling within the mapping memcpy from it instead of
-	// issuing pread. Writes still go through WriteAt and are coherent
-	// via the OS unified page cache. Matches SQLite's PRAGMA mmap_size
-	// (sqlitec/src/os_unix.c:4240 SQLITE_FCNTL_MMAP_SIZE).
+	// Values > 0 allocate a shared mapping of the file, at most MmapSize
+	// bytes of it, made anew when a read finds the file longer; reads
+	// falling within the mapping memcpy from it instead of issuing pread.
+	// Writes still go through WriteAt and are coherent via the OS unified
+	// page cache. Matches SQLite's PRAGMA mmap_size
+	// (os_unix.c:4228 SQLITE_FCNTL_MMAP_SIZE).
 	//
 	// Linux/darwin + amd64/arm64 only; no-op on other platforms.
 	//
-	// SAFETY: enabling trades a small perf win for SIGBUS-crash tail
-	// risk on file-shrink / device-removal events (USB unplug, iCloud
-	// eviction, NFS timeout). Go cannot recover from SIGBUS; the whole
-	// process dies. Only enable on stable local storage. Do NOT enable
-	// on mobile / networked filesystems / cloud sync paths. See
-	// anystore.Config.MmapSize for the full rationale.
+	// SAFETY: enabling trades a small perf win for the risk that a read
+	// of mapped bytes that have gone away ends the whole process with a
+	// SIGBUS (USB unplug, iCloud eviction, NFS timeout, a read error of
+	// the disk, a file cut by something else while it is mapped). A
+	// checkpoint of this library, in any process, cuts the file safely.
+	// A file that was cut before it is mapped is safe too: a read of a
+	// page it lacks is ErrCorrupt. Only enable on stable local storage.
+	// Do NOT enable on mobile / networked filesystems / cloud sync paths.
+	// See anystore.Config.MmapSize for the full rationale.
 	MmapSize int64
 
 	PageSize uint32 // Page size in bytes (default: 4096)
