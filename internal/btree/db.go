@@ -943,17 +943,18 @@ func Open(path string, opts Options) (*DB, error) {
 // touches nothing, its Commit returns ErrClosed and its Rollback nil. The
 // wait has no bound of its own: a call is as long as its work, a Count or
 // the drop of a namespace walks a whole tree, and a Step copies as many
-// pages as it was asked to. A cursor's read or step served entirely from
-// the leaf it pins is not waited for: it runs outside the gate, on a page
-// the teardown keeps back (Cursor.readsPinnedLeaf). An overflow read
-// enters the gate.
+// pages as it was asked to. A vacuum looks every backupCtxPages pages whether
+// the database is closing, and ends then (vacuumPoll). A cursor's read or
+// step served entirely from the leaf it pins is not waited for: it runs
+// outside the gate, on a page the teardown keeps back
+// (Cursor.readsPinnedLeaf). An overflow read enters the gate.
 //
 // Close must therefore not be called from inside a call of the write
 // transaction on that call's goroutine: it would wait for itself. That is
 // any code a call runs synchronously: Options.OnIntegrityError, a method of
 // the VFS a page read goes through, the Err of a caller's context, which a
-// count polls. Between two calls of its transaction the writer's goroutine
-// may call Close.
+// count and a vacuum poll. Between two calls of its transaction the writer's
+// goroutine may call Close.
 // See docs/btree/NOTES.md#drift-2026-11-21-25-close-waits-for-the-writers-call-in-flight.
 //
 // A second Close returns ErrClosed.
@@ -1977,7 +1978,13 @@ func (db *DB) ListNamespaces() ([]string, error) {
 	return names, nil
 }
 
-// Namespace represents a named key-value namespace (separate B-tree).
+// Namespace represents a named key-value namespace (separate B-tree). It holds
+// the root page of the tree, and is good in every transaction whose snapshot has
+// the tree at that root. A deletion, a vacuum and a backup into the database, by
+// any process, end that, for the snapshots from then on, as one got after it is
+// not good before. Nothing refuses it there: it reads and writes the pages of
+// another tree, which can damage that tree without an error, or reports
+// ErrCorrupt for a sound database.
 type Namespace struct {
 	db       *DB
 	name     string

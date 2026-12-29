@@ -2026,7 +2026,7 @@
   {
     "group": "backup_connection_helpers",
     "category": "feature-not-ported",
-    "reason": "backup.c helpers tied to SQLite's multi-database connection model and live-update machinery that any-store's backup (backup.go) does not need. any-store backs up a single source btree to a single destination over already-decrypted in-memory pages: no aDb[] name resolution, no per-pager list of in-flight Backup objects to notify on source writes, no page-size renegotiation (matching size enforced at BackupInit), and no btree-level whole-file copy primitive. Public API + step/restart/update + backupOnePage are ported on the backup.go rows; these are the remaining internals.",
+    "reason": "backup.c helpers tied to SQLite's multi-database connection model and live-update machinery that any-store's backup (backup.go) does not need. any-store backs up a single source btree to a single destination over already-decrypted in-memory pages: no aDb[] name resolution, no per-pager list of in-flight Backup objects to notify on source writes, and no page-size renegotiation (matching size enforced at BackupInit). Public API + step/restart/update + backupOnePage are ported on the backup.go rows, sqlite3BtreeCopyFile on that of copyFrom in vacuum.go; these are the remaining internals.",
     "funcs": [
       {
         "file": "backup.c",
@@ -2055,11 +2055,6 @@
         "file": "backup.c",
         "func": "sqlite3BackupUpdate",
         "reason": "connection-wide dispatcher invoked when a source page changes mid-backup, walking every Backup on the source; any-store has the per-object backupUpdate (cited by backup.go Backup.update) but no multi-object dispatch."
-      },
-      {
-        "file": "backup.c",
-        "func": "sqlite3BtreeCopyFile",
-        "reason": "btree-level whole-file copy used by VACUUM INTO; any-store has no VACUUM and no CopyFile primitive (see sqlcipher_codec.json backup.c:801-803)."
       }
     ]
   },

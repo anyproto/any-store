@@ -296,14 +296,6 @@ func (tr *rowTransfer) overflowPage(src *btree, pgno uint32, n int) (pg *page, n
 	return pg, binary.BigEndian.Uint32(from.data), nil
 }
 
-// VacuumRecord is a record whose value depends on the schema cookie, which a
-// vacuum changes: the copy gets Value in place of the one the database holds. A
-// key the namespace does not hold changes nothing.
-type VacuumRecord struct {
-	Namespace  string
-	Key, Value []byte
-}
-
 // sourceTree is a namespace of the database that is copied.
 type sourceTree struct {
 	name string

@@ -1193,11 +1193,10 @@ func TestTempDB_Damage(t *testing.T) {
 					return nil
 				}
 				m, err := buildOf(t, tx, nil, damage)
-				for pgno := uint32(1); err == nil && pgno <= m.size(); pgno++ {
-					var pg *page
-					if pg, err = m.page(pgno); err == nil {
-						m.release(pg)
-					}
+				if err == nil {
+					wtx := beginWrite(t, db)
+					err = wtx.copyFrom(m, func() error { return damage(m.tx.db) })
+					require.NoError(t, wtx.Rollback())
 				}
 				if err != nil {
 					failed++
@@ -1208,7 +1207,11 @@ func TestTempDB_Damage(t *testing.T) {
 				require.NoError(t, m.tx.db.Close())
 			}
 			t.Logf("%d of %d builds failed", failed, runs)
-			require.Greater(t, 10*failed, runs)
+			if opts.Checksum || opts.Key != nil {
+				require.Equal(t, runs, failed)
+			} else {
+				require.Greater(t, 10*failed, runs)
+			}
 		})
 	}
 }

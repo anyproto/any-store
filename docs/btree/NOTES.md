@@ -1185,8 +1185,11 @@ sub-journals. This makes Go savepoints faster but memory-intensive for large tra
 are always set to 0. Freed pages go to the freelist and stay there until reused.
 
 **Classification: Missing** -- Auto-vacuum and incremental vacuum are not implemented.
-The freelist grows monotonically unless pages are reused by new allocations. Database
-file size can only shrink via `VACUUM` (which is also not implemented).
+The freelist grows monotonically unless pages are reused by new allocations. The database
+file shrinks by a vacuum, `WriteTx.Vacuum` (vacuum.go), a port of `sqlite3RunVacuum`: it
+builds a compact copy of the database in a temporary one and copies that back page by page.
+The next checkpoint that copies the whole log truncates the file. Its drifts are the entries
+from [drift-2026-12-25-1](#drift-2026-12-25-1-vacuum-temporary-file) on.
 
 ---
 
@@ -1388,7 +1391,7 @@ counter.
 | 14. Integrity check | Divergent | Low | Same core checks; auto-discovers trees |
 | 15. Cursor | Structural | Low | Read-only; save/restore as SQLite; only leaf pinned |
 | 16. Savepoints | Divergent | Medium | In-memory vs on-disk sub-journal |
-| 17. Auto-vacuum | Missing | Medium | Not implemented |
+| 17. Auto-vacuum | Missing | Medium | Not implemented; `VACUUM` is ported as `WriteTx.Vacuum` |
 | 18. Table B-trees | Structural | High | Not implemented; index B-trees only |
 | 19. Atomic dbSize | Divergent | Low | Go memory model requires atomics for shared pager field |
 
@@ -1619,6 +1622,12 @@ persistence means checksums add overhead without value.
 Default threshold is 10,000 frames vs SQLite's 1,000. Auto-checkpoint runs as
 PASSIVE (`tryCheckpoint()` -> `checkpointPassive()`), matching SQLite's default
 auto-checkpoint behavior. PASSIVE mode does not block writers or readers.
+
+A vacuum shows the difference. The checkpoint after it truncates the file. A database
+of 1,000 pages or more after a `VACUUM` has its new size when SQLite's statement
+returns, because the commit has started that checkpoint. Here the commit starts none
+when the log then holds fewer than 10,000 frames, and the file has its old size until
+the next checkpoint.
 
 <a id="known-gap-wal-frame-counter-has-no-bound"></a>
 **WAL Frame Counter Has No Bound** -- Severity: Minor (accepted; SQLite has the same)
@@ -2307,8 +2316,20 @@ source handle's options with the page geometry of the source file as it is
   at init ([drift-2026-11-19-2](#drift-2026-11-19-2-a-backup-destination-has-the-geometry-of-the-source-file)).
 - No `PENDING_BYTE_PAGE` handling -- any-store has no 1GB lock byte.
 - No attached-db name resolution (`findDatabase`, backup.c:82) -- one b-tree per DB.
-- No `nBackup` counter on source -- nothing for it to block (no
-  VACUUM, immutable page size).
+- No `nBackup` counter on source. In SQLite it keeps the source from being
+  closed and detached (`main.c:1246`, `attach.c:314`). A vacuum does not look at
+  it: `sqlite3RunVacuum` has no such test. A backup of the database that is half
+  done when it is vacuumed gets the pages the vacuum writes, as those of any
+  commit (`sqlite3BackupUpdate`, `pager.c:3222-3226`), and goes on. It starts
+  again when the vacuum is rolled back (`TestVacuum_BackupAttached`), and, as in
+  SQLite, when another process has vacuumed or changed the database
+  (`pager_reset`, `pager.c:1772-1776`).
+
+`sqlite3BtreeCopyFile` (backup.c:718-767), which SQLite's `VACUUM` ends with, is
+`WriteTx.copyFrom` (vacuum.go). It drives `Backup.onePage` and `Backup.finalize`
+itself, for one step over all pages, and its drifts are
+[drift-2026-12-25-3](#drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction) and
+[drift-2026-12-25-4](#drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces).
 
 The KDF salt of an encrypted destination is the one its own codec was keyed
 with, not the source's: see
@@ -3639,9 +3660,11 @@ when `newDbSize >= cur` (`pager.go:3104-3106`), where C instead asserts
 `pPager->dbSize >= nPage || CORRUPT_DB` (`pager.c:4018`). The consequence is a savepoint-rollback
 hazard SQLite avoids: eagerly discarding dirty above-size pages means a later rollback to a
 pre-truncate savepoint can no longer restore them, plus the added guards diverge from C's documented
-shrink-only contract. In practice the sole production caller is backup finalization
-(`backup.go:355`, invoked right before commit), matching C's documented single-call-site contract,
-so the savepoint hazard is latent.
+shrink-only contract. The sole production caller is `Backup.finalize`. For a `Backup` the
+transaction is its own, and nothing can write in it between the truncate and the commit, as C's
+contract asks. The transaction of a vacuum (`copyFrom`) is its caller's, who can write on in it.
+The savepoint hazard is latent all the same, because no savepoint is older than the truncate: a
+vacuum is refused while one is open, and one opened after it has the new size.
 
 <a id="drift-80-inprocessshm-close-non-terminal-teardown"></a>
 ### Drift: inProcessShm close Non Terminal Teardown
@@ -4477,6 +4500,8 @@ maintainer tracing where checkpointed pages physically land for an InMemory DB h
 map-backed "disk", and any reasoning about durability or post-checkpoint page state must reverse-engineer this layer.
 
 A checkpoint that would truncate the file (`wal.c:2322-2325`) drops the same pages from the map (`masterStore.truncate`), under the same condition: the whole log is copied, so no reader needs them. A `CheckpointTruncate`, which would cut the log file to nothing, gives back the memory of the log, all but one arena of the least size (256 pages, 1 MB at least), which the next commit would make again: without it a database that is checkpointed after each commit cleared a new megabyte each time (61 us against 4 us for a commit and its checkpoint). Every other restart of the log keeps the memory for the next frames, as the file keeps its size. Test: `TestCheckpoint_InMemoryShrink` (wal_test.go).
+
+So the memory of pages a vacuum or a backup has cut off comes back at a checkpoint. In SQLite an in-memory database has no log, and it comes back as the transaction ends (`sqlite3PcacheTruncate`, `pager.c:2134`). Here the old pages stay in the store until a checkpoint that copies the whole log: an automatic one, which starts at 10,000 frames, or one the application asks for (`Flush`, or `AutoFlush` of the durability settings). These are passive unless the application says otherwise, and a passive one leaves the log its frames, which are a second copy of the new pages. Only a `CheckpointTruncate` gives that back. A process that never does either keeps the memory.
 
 <a id="drift-123-process-global-page-buffer-pool-single-page-size-constraint"></a>
 ### Drift: Process Global Page Buffer Pool Single Page Size Constraint
@@ -5432,6 +5457,43 @@ A chain that ends early is `ErrCorrupt`, as in SQLite. One that is longer than t
 
 Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` (vacuum_test.go).
 
+<a id="drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction"></a>
+### Drift: A Vacuum Is A Call In A Write Transaction, Not A Statement
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `vacuum.go:*WriteTx.Vacuum`, `vacuum.go:*WriteTx.requireNew`, `vacuum.go:*WriteTx.copyFrom`.
+
+`VACUUM` is a statement that begins its own transaction (`vacuum.c:268-271`) and commits it, in `sqlite3BtreeCopyFile` (`backup.c:718-767`). `WriteTx.Vacuum` works in a write transaction the caller has begun and commits.
+
+- **Refusals.** SQLite refuses a `VACUUM` within a transaction, and while another statement of the connection runs (`vacuum.c:169-176`): the copy commits, and with it whatever the transaction had changed, which its owner could no longer roll back; and a statement that runs has its pages replaced under it. `vacuum.c` gives no reason of its own. Here a write transaction is refused with `ErrVacuumInTransaction` when it has changed anything, when `MarkSchemaChanged` was called, or when a savepoint or a cursor is open in it. The other transactions of the process are what other connections are in SQLite: in WAL mode they neither stop a vacuum nor see it before they begin again.
+- **The caller commits**, as after a backup into a database ([drift-43](#drift-43-backup-commit-point-moved-from-step-to-finish)). The layer above has work of its own to do with each commit. The schema cookie is raised by the vacuum, as in SQLite (`vacuum.c:359`), and not once more by the commit.
+- **The transaction goes on after the vacuum**, a state SQLite does not have, because its statement has committed by then. The trees have new root pages. SQLite throws all schemas of the connection away when a vacuum ends (`sqlite3ResetAllSchemasOfConnection`, `vacuum.c:424`), and the new cookie makes every statement prepared before, on any connection, prepare again (`SQLITE_SCHEMA`, `OP_Transaction`, `vdbe.c:4102-4192`). Here a `Namespace` is a root page the caller holds, and nothing looks at the cookie when it is used. With namespaces got after the vacuum the transaction can write, open savepoints, create and drop as any other. What one from before it does depends on what has its page now:
+  - the root of another tree: reads and writes go there without an error;
+  - a page inside another tree: `Put` and the commit return nil, and the tree has keys out of order from then on, which `IntegrityCheck` reports (measured);
+  - an overflow page, or a number past the end: `ErrCorrupt`, though the database is sound.
+
+  The same goes for a namespace of the new snapshot in a reader of the old one, and for one got in the vacuum's transaction after that was rolled back. The schema change that comes next then gives the database the cookie the vacuum had set, so a root learned in a transaction may be kept, by its cookie, only once it has committed. A refusal of old namespaces in the vacuum's own transaction would catch only the first of these cases; the callers get theirs again, by the cookie.
+- **The temporary database is not committed.** SQLite commits it once main is (`vacuum.c:382`), before it closes it. Here the image is built and copied in one write transaction, which is rolled back when the copy back is done, and the file goes with it.
+- **A failed copy back leaves the transaction failed, not rolled back.** SQLite rolls main back before `sqlite3BtreeCopyFile` returns (`backup.c:600`). Here the transaction is the caller's. Once `copyFrom` has replaced a page, an error, a cancellation or a panic puts the pager into its error state, as a failed spill does (`pagerStress`). Reads and writes in the transaction, savepoints and `Commit` return that error from then on, and the end of the transaction rolls it back. Without it a caller who ignores the error of `Vacuum` could commit a database made of pages of two. An error before that, in the build, changes nothing, and the transaction can be used.
+- **The format stays.** The first `CREATE TABLE` in SQLite's temporary database writes the newest file format (`build.c:1348-1353`), so a `VACUUM` can raise a database's. In any-store the format of a file does not change as long as the file exists, because every open handle holds the rule for its leaves ([drift-2026-11-11-8](#drift-2026-11-11-8-backup-refuses-a-destination-of-another-schema-format)).
+- **Interruption.** `sqlite3_interrupt` stops the statements that fill the temporary database, not the copy back, which runs in one `sqlite3_backup_step`. Here the context and `DB.Close` are looked at every 256 pages in both. For the context a backup's step does the same ([drift-2026-11-16-1](#drift-2026-11-16-1-a-long-backup-step-ends-early-when-its-ctx-ends)).
+
+Tests: `TestVacuum_Refusals`, `TestVacuum_WritesAfterInTransaction`, `TestVacuum_ChangesAfter`, `TestVacuum_FailedCopyBack`, `TestVacuum_FailedBeforeCopyBack`, `TestVacuum_Panic`, `TestVacuum_CancelAndClose`, `TestVacuum_Header`, `TestVacuum_BackupAttached` (vacuum_copy_test.go), `TestVacuumFault_EveryCall` (vacuum_vfs_test.go), `TestVacuum_PowerLoss` (vacuum_power_vfs_test.go), `TestVacuumCrash_Killed`, `TestVacuum_PeerProcess` (vacuum_crash_test.go).
+
+<a id="drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces"></a>
+### Drift: The Copy Back Of A Vacuum Does Not Read The Pages It Replaces
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `backup.go:*Backup.destPage`, `vacuum.go:*WriteTx.copyFrom`.
+
+`backupOnePage` gets each page of the destination with its content before it overwrites it (`backup.c:255-256`). A page of a stock SQLite database has no checksum, so that read fails only when the file cannot be read. A page here has a checksum or an authentication tag, and a sound database can hold a free page whose tag is wrong: releases v2.0.0 to v2.2.1 could leave a freed page unwritten (see `ErrPageIntegrity`). No read of a tree and no `IntegrityCheck` looks at such a page (`VerifyIntegrity` and a `Backup` do, and report it), and the vacuum of that database would fail for a page it is about to replace.
+
+So `copyFrom` takes each page without its content, as `PAGER_GET_NOCONTENT` does (`getPageNoContent`), and marks it dirty. `getPageNoContent` tests neither the state of the writer nor savepoints, which `getWritablePage` does for a `Backup`; `requireNew` has tested both before the first page.
+
+The read would also cost something: a copy back of 12,554 pages over 25,108 took 103 ms without and 113 ms with it, 124 and 141 ms with encryption (macOS, the file in the system's cache).
+
+The consequence: an old page that cannot be read is replaced without a report, unless the vacuum needed what was on it. A `Backup` reads its destination as SQLite does, and fails on such a page.
+
+Tests: `TestVacuum_FreePageNeverWritten`, `TestVacuum_FreePagePastTheFile` (vacuum_copy_test.go).
+
 <a id="drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot"></a>
 ### Drift: The Mapping Of The Database File Outlives A Changed Snapshot
 - **Category:** changed-logic  -  **Severity:** low
@@ -5456,4 +5518,4 @@ The process that truncates the file lowers its own window at once (`dbMmap.trunc
 
 What is left is a page that was cut off and written again while a peer's mapping covered it. POSIX does not say what such a mapping shows. Linux and macOS, the only systems on which `MmapSize` has an effect, show the page of the file.
 
-Tests: `TestDBMmap_Truncated`, `TestDBMmap_BackupShrinks` (mmap_db_test.go).
+Tests: `TestDBMmap_Truncated`, `TestDBMmap_BackupShrinks` (mmap_db_test.go), `TestVacuum_Mmap` (vacuum_mmap_test.go), `TestVacuum_MmapSyncFails` (vacuum_power_vfs_test.go), `TestVacuum_PeerProcess` (vacuum_crash_test.go).

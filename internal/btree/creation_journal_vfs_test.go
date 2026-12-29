@@ -3,8 +3,11 @@
 package btree
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"maps"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,6 +33,10 @@ import (
 // trace, when set, gets every event on the database file and its journal
 // (create, write, truncate, sync, remove), the WAL's creates, syncs and
 // removes, and the directory syncs. It runs with mu held.
+//
+// wrote, when set, runs after every write and truncate of a file and before and
+// after every sync, without mu. randomImage then writes out what else a power loss
+// there could leave: any part of what is not synced yet.
 type powerLossFS struct {
 	mu       sync.Mutex
 	dir      os.FileInfo // the directory the files are in
@@ -39,6 +46,16 @@ type powerLossFS struct {
 	durable  map[string]int // the names as the last directory sync left them
 	failSync func(name string) error
 	trace    func(event string)
+	wrote    func(event string)
+	lie      func(name string) bool // of a sync that makes nothing durable
+	unsynced map[int][]lossyWrite   // of each file, kept when wrote is set
+}
+
+// lossyWrite is a write that no sync has made durable, or a truncate, with no
+// data, to off.
+type lossyWrite struct {
+	off  int64
+	data []byte
 }
 
 type powerLossFile struct {
@@ -49,6 +66,7 @@ type powerLossFile struct {
 
 func (f powerLossFile) WriteAt(b []byte, off int64) (int, error) {
 	n, err := f.File.WriteAt(b, off)
+	f.fs.keep("write", f, lossyWrite{off, b[:n]})
 	if err == nil && !strings.HasSuffix(f.Name(), "-wal") {
 		f.fs.mu.Lock()
 		f.fs.record("write", f.Name())
@@ -59,12 +77,27 @@ func (f powerLossFile) WriteAt(b []byte, off int64) (int, error) {
 
 func (f powerLossFile) Truncate(size int64) error {
 	err := f.File.Truncate(size)
+	if err == nil {
+		f.fs.keep("truncate", f, lossyWrite{off: size})
+	}
 	if err == nil && !strings.HasSuffix(f.Name(), "-wal") {
 		f.fs.mu.Lock()
 		f.fs.record("truncate", f.Name())
 		f.fs.mu.Unlock()
 	}
 	return err
+}
+
+// keep records a write for randomImage.
+func (fs *powerLossFS) keep(event string, f powerLossFile, w lossyWrite) {
+	if fs.wrote == nil || strings.HasSuffix(f.Name(), "-shm") {
+		return
+	}
+	w.data = bytes.Clone(w.data)
+	fs.mu.Lock()
+	fs.unsynced[f.ino] = append(fs.unsynced[f.ino], w)
+	fs.mu.Unlock()
+	fs.wrote(event + " " + filepath.Base(f.Name()))
 }
 
 // newPowerLossFS installs a powerLossFS over dir for the rest of the test.
@@ -144,6 +177,9 @@ func (fs *powerLossFS) vfs() VFS {
 					return err
 				}
 			}
+			if fs.lie != nil && fs.lie(pf.Name()) {
+				return nil
+			}
 			info, err := pf.Stat()
 			if err != nil {
 				return err
@@ -154,10 +190,17 @@ func (fs *powerLossFS) vfs() VFS {
 			} else {
 				content = content[:n]
 			}
+			if fs.wrote != nil {
+				fs.wrote("before the sync of " + filepath.Base(pf.Name()))
+			}
 			fs.mu.Lock()
 			fs.synced[pf.ino] = content
+			delete(fs.unsynced, pf.ino)
 			fs.record("sync", pf.Name())
 			fs.mu.Unlock()
+			if fs.wrote != nil {
+				fs.wrote("sync " + filepath.Base(pf.Name()))
+			}
 			return nil
 		},
 	}
@@ -208,6 +251,45 @@ func (fs *powerLossFS) image(t *testing.T, toDir string) {
 			continue
 		}
 		require.NoError(t, os.WriteFile(filepath.Join(toDir, filepath.Base(name)), fs.synced[ino], 0o644))
+	}
+}
+
+// randomImage writes one more state a power loss now could leave into toDir:
+// each file as of its last sync, with a part of the writes since, some of them
+// cut at a sector.
+func (fs *powerLossFS) randomImage(t *testing.T, toDir string, rnd *rand.Rand) {
+	t.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for _, name := range slices.Sorted(maps.Keys(fs.durable)) { // the same with the same rnd
+		ino := fs.durable[name]
+		if strings.HasSuffix(name, "-shm") {
+			continue
+		}
+		content := bytes.Clone(fs.synced[ino])
+		grow := func(size int64) {
+			if n := size - int64(len(content)); n > 0 {
+				content = append(content, make([]byte, n)...)
+			}
+		}
+		kept := []int{0, 50, 90, 100}[rnd.Intn(4)] // percent
+		for _, w := range fs.unsynced[ino] {
+			if rnd.Intn(100) >= kept {
+				continue
+			}
+			if w.data == nil {
+				grow(w.off)
+				content = content[:w.off]
+				continue
+			}
+			data := w.data
+			if kept < 100 && rnd.Intn(10) == 0 {
+				data = data[:min(len(data), 512*rnd.Intn(len(data)/512+1))]
+			}
+			grow(w.off + int64(len(data)))
+			copy(content[w.off:], data)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(toDir, filepath.Base(name)), content, 0o644))
 	}
 }
 

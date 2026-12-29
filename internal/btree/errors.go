@@ -45,6 +45,13 @@ var (
 	// ErrReadOnly indicates a write was attempted on a read-only transaction.
 	ErrReadOnly = errors.New("btree: read-only transaction")
 
+	// ErrVacuumInTransaction reports a vacuum of a write transaction that has
+	// changed something or was marked by MarkSchemaChanged, or that a savepoint
+	// or a cursor is open in. SQLite refuses it the same ("cannot VACUUM from
+	// within a transaction", "SQL statements in progress", vacuum.c:169-176).
+	// Nothing has been changed.
+	ErrVacuumInTransaction = errors.New("btree: a vacuum needs a write transaction without changes, savepoints and open cursors")
+
 	// ErrTxClosed indicates the transaction has already been closed.
 	ErrTxClosed = errors.New("btree: transaction closed")
 

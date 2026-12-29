@@ -96,6 +96,10 @@ type Backup struct {
 
 	dstLocked bool // ~ bDestLocked (backup.c:25)
 
+	// noRead: the pages the copy replaces are not read (destPage). Only for a
+	// copy that is committed or rolled back as a whole (copyFrom).
+	noRead bool
+
 	// isAttached mirrors backup.c:39 — once true, this Backup is in the
 	// src pager's backups list and receives update/restart callbacks.
 	isAttached bool
@@ -246,11 +250,7 @@ func (b *Backup) onePage(iSrcPg uint32, srcData []byte, bUpdate bool, snapPageCo
 	}
 
 	// ~ backup.c:255–256: sqlite3PagerGet + sqlite3PagerWrite in one call.
-	// getWritablePage combines both: it admits the page
-	// into writerCache, handles savepoint copy-on-write, and marks the
-	// page dirty via makeDirty.
-	// This is the exact SQLite pattern: get-then-write.
-	dstPg, err := b.dst.pager.getWritablePage(iSrcPg)
+	dstPg, err := b.destPage(iSrcPg)
 	if err != nil {
 		return err
 	}
@@ -308,6 +308,24 @@ func backupBusy(ctx context.Context, err error) bool {
 	}
 	return errors.Is(err, ErrBusy) || errors.Is(err, ErrBusySnapshot) ||
 		errors.Is(err, ErrBusyRecovery) || errors.Is(err, ErrReadersBusy)
+}
+
+// destPage returns page iPg of the destination, dirty, for its content to be
+// replaced. getWritablePage is SQLite's get-then-write: it admits the page into
+// writerCache, handles savepoint copy-on-write, and marks the page dirty via
+// makeDirty.
+// DRIFT: the copy back of a vacuum does not read the pages it replaces; SQLite gets each with its content. See docs/btree/NOTES.md#drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces
+func (b *Backup) destPage(iPg uint32) (*page, error) {
+	p := b.dst.pager
+	if !b.noRead {
+		return p.getWritablePage(iPg)
+	}
+	pg, err := p.getPageNoContent(iPg)
+	if err != nil {
+		return nil, err
+	}
+	p.writerCache.makeDirty(pg)
+	return pg, nil
 }
 
 // stepBusy records a Step's busy result for Finish and returns it.

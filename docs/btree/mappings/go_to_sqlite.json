@@ -28,6 +28,12 @@
     ],
     "note": "captures the destination write transaction's cookie at first lock (backup.c:366-371) and copies up to nPage pages under the source's process write lock (try-lock, ErrBusy). DONE and every error other than a busy one and the ctx's own are sticky. Restarts by the change epoch."
   },
+  "backup.go:*Backup.destPage": {
+    "sqlite": [
+      "backup.c:backupOnePage"
+    ],
+    "note": "DRIFT: the sqlite3PagerGet and sqlite3PagerWrite of the destination page (backup.c:255-256); without the read for the copy back of a vacuum (drift-2026-12-25-4)"
+  },
   "backup.go:*Backup.finalize": {
     "sqlite": [
       "btree.c:sqlite3BtreeSetVersion",
@@ -3003,6 +3009,44 @@
   "testseam.go:TestSeam.TearHeader": {
     "sqlite": [],
     "note": "test seam: the header as a writer between its two copies leaves it"
+  },
+  "vacuum.go:*ReadTx.openImage": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the temporary database and its close (vacuum.c:223-287, 416-420)"
+  },
+  "vacuum.go:*WriteTx.Vacuum": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: a call in a write transaction that the caller commits, not a statement (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*WriteTx.copyFrom": {
+    "sqlite": [
+      "backup.c:sqlite3BtreeCopyFile"
+    ],
+    "note": "DRIFT: neither commits nor rolls back; a failure leaves the pager in its error state (drift-2026-12-25-3). No SQLITE_FCNTL_OVERWRITE (backup.c:727-732): a File has no file control"
+  },
+  "vacuum.go:*WriteTx.failVacuum": {
+    "sqlite": [],
+    "note": "DRIFT: the error state of the pager for a transaction that has a part of a copy; SQLite rolls main back in sqlite3BtreeCopyFile (backup.c:600) (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*WriteTx.requireNew": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the refusals (vacuum.c:169-176), for a write transaction (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*WriteTx.vacuum": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the body of Vacuum without its close gate: temporary database, build, meta values, copy back (vacuum.c:223-390)"
+  },
+  "vacuum.go:vacuumPoll": {
+    "sqlite": [],
+    "note": "sqlite3_interrupt's check (progress of the SQL phase), also in the copy back (drift-2026-12-25-3)"
   },
   "vacuum_build.go:*ReadTx.sourceView": {
     "sqlite": [
