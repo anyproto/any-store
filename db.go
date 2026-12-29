@@ -228,9 +228,9 @@ type DB interface {
 	//
 	// When it returns nil, path alone is the complete copy, closed, and synced
 	// whatever Config.CommitSync says. Where the directory of path cannot be
-	// synced, because its file system has no such sync or this process may not
-	// read the directory, it is up to the file system whether the copy survives
-	// a power loss soon after.
+	// synced, because its file system has no such sync or because it cannot be
+	// opened, as when this process may not read it, it is up to the file system
+	// whether the copy survives a power loss soon after.
 	//
 	// After an error there is no copy, and nothing to remove: if the call has
 	// made the file, it is empty, and the next call takes it. There are two
