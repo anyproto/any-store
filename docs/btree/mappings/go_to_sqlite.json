@@ -3283,7 +3283,7 @@
     "sqlite": [
       "vacuum.c:sqlite3RunVacuum"
     ],
-    "note": "DRIFT: the CREATE statements and the INSERT INTO ... SELECT (vacuum.c:293-342), in the order of the old roots, and all names after all roots (drift-2026-12-25-2)"
+    "note": "DRIFT: the CREATE statements and the INSERT INTO ... SELECT (vacuum.c:293-342), in the order of the old roots, and all names after all roots (drift-2026-12-25-2); an empty key behind the first row is refused (drift-2026-12-25-8)"
   },
   "vacuum_build.go:eachRow": {
     "sqlite": [

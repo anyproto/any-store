@@ -360,7 +360,12 @@ func (tx *ReadTx) sourceView() (view *ReadTx, release func()) {
 // leaves of src's master tree, for every root and every name, and for every leaf and
 // overflow page of the rows, and ends the copy with its error. An error that matches
 // ErrCorrupt or ErrPageIntegrity is damage of src.
+//
+// The order of the keys is not looked at, as in SQLite: rows out of order are copied as
+// they are. Only an empty key behind the first row is refused, because the pages of the
+// copy could be unsound with it.
 // ~ the statements sqlite3RunVacuum runs (vacuum.c:293-342)
+// DRIFT: an empty key behind the first row is refused; SQLite copies rows in any order. See docs/btree/NOTES.md#drift-2026-12-25-8-a-damaged-row-is-not-copied
 // DRIFT: trees are created in the order of their old roots, before the first name is written; SQLite creates tables and then indexes, in the order of sqlite_schema, each with its row. See docs/btree/NOTES.md#drift-2026-12-25-2-vacuum-recreates-trees-in-root-page-order
 func buildImage(m *image, src *ReadTx, rec *VacuumRecord, poll func() error) error {
 	trees, err := sourceTrees(src, poll)
@@ -389,7 +394,10 @@ func buildImage(m *image, src *ReadTx, rec *VacuumRecord, poll func() error) err
 	}
 	tr := rowTransfer{m: m, poll: poll}
 	for _, tree := range trees {
+		first := true
 		err = eachRow(src, tree.root, poll, func(cur *Cursor) error {
+			isFirst := first
+			first = false
 			if rec != nil && rec.Namespace == tree.name {
 				if found, err := cur.currentKeyEqual(rec.Key); err != nil {
 					return err
@@ -400,6 +408,9 @@ func buildImage(m *image, src *ReadTx, rec *VacuumRecord, poll func() error) err
 			cell, err := tr.row(cur)
 			if err != nil {
 				return err
+			}
+			if cell[0] == 0 && !isFirst {
+				return fmt.Errorf("%w: a row behind the first of %q has an empty key", ErrCorrupt, tree.name)
 			}
 			return m.appendCell(tree.end, cell)
 		})

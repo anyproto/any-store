@@ -803,6 +803,71 @@ func TestBuildImage_DamagedTree(t *testing.T) {
 	}
 }
 
+// An empty key is the smallest of all, so only the first row of a tree can have it.
+// Another one is damage of the source: a copy could have pages with more cells than a
+// sound one has, or a divider without a key.
+func TestBuildImage_DamagedEmptyKeys(t *testing.T) {
+	tempFilesIn(t)
+	short := func(i int) []byte { return fmt.Appendf(nil, "k%03d", i) }
+	for _, tc := range []struct {
+		name  string
+		rows  int
+		key   func(i int) []byte
+		empty func(i int) bool // the rows that lose their key
+	}{
+		{"no row", 200, short, func(int) bool { return false }},
+		{"the first row", 200, short, func(i int) bool { return i == 0 }},
+		{"the first two", 200, short, func(i int) bool { return i < 2 }},
+		{"the last row", 200, short, func(i int) bool { return i == 199 }},
+		{"every row", 200, short, func(int) bool { return true }},
+		// One of them and five long keys fill a leaf, so each leaf begins with one
+		// behind a long key, and the divider between the two would be empty.
+		{"the first row of each leaf", 480, func(i int) []byte {
+			if i%6 > 0 {
+				return append(short(i), make([]byte, 595)...)
+			}
+			return short(i)
+		}, func(i int) bool { return i%6 == 0 }},
+	} {
+		for _, format := range []uint32{5, 6} {
+			t.Run(fmt.Sprintf("%s, format %d", tc.name, format), func(t *testing.T) {
+				var rows []row
+				for i := range tc.rows {
+					rows = append(rows, row{key: tc.key(i)})
+				}
+				opts := Options{PageSize: 512, SchemaFormat: format}
+				db := treesFile(t, opts, []string{"t"}, [][]row{rows})
+				path := db.Path()
+				require.NoError(t, db.Close())
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				refused := false
+				for i, r := range rows {
+					if !tc.empty(i) {
+						continue
+					}
+					refused = refused || i > 0
+					// A cell begins with the lengths of its key and its value. Free
+					// bytes of a page can hold it too.
+					cell := append([]byte{byte(len(r.key)), 0}, r.key...)
+					require.Contains(t, string(data), string(cell))
+					data = bytes.ReplaceAll(data, cell, append([]byte{0}, cell[1:]...))
+				}
+				require.NoError(t, os.WriteFile(path, data, 0o600))
+				db, err = testOpen(t, path, opts)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, db.Close()) })
+				_, err = buildOf(t, beginRead(t, db), nil, noTempPoll)
+				if refused {
+					require.ErrorIs(t, err, ErrCorrupt)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
 // Rows of the master tree that only damage leaves are refused before anything
 // is built of them.
 func TestBuildImage_DamagedMasterRows(t *testing.T) {

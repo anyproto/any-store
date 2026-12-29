@@ -5644,17 +5644,20 @@ Tests: `TestBuildImage_Again`, `TestBuildImage_NamesOnPageOne`, `TestBuildImage_
 <a id="drift-2026-12-25-8-a-damaged-row-is-not-copied"></a>
 ### Drift: A Vacuum Does Not Copy A Row That Is Damaged
 - **Category:** changed-logic  -  **Severity:** none
-- **Affected functions:** `vacuum_build.go:*rowTransfer.row`, `vacuum_build.go:*rowTransfer.overflowPage`.
+- **Affected functions:** `vacuum_build.go:*rowTransfer.row`, `vacuum_build.go:*rowTransfer.overflowPage`, `vacuum_build.go:buildImage`.
 
-`sqlite3BtreeTransferRow` (`btree.c:9712-9807`) copies three kinds of damaged rows without an error. Here each ends the vacuum with `ErrCorrupt`, because nothing could find the damage in the copy:
+`sqlite3BtreeTransferRow` (`btree.c:9712-9807`) copies four kinds of damaged rows without an error. Here each ends the vacuum with `ErrCorrupt`. Of the first three nothing could find the damage in the copy:
 
 - **A payload larger than the database.** It is refused before a page of the copy is allocated. In SQLite a read of an index has this test (`sqlite3VdbeMemFromBtree`, `vdbemem.c:1428`), and a read of a long column of a table has none (`vdbe.c:734-762`). Every tree here is read by the first rule, so a read reports such a row.
 - **A page number past the end of the database**, which a read refuses here too. `sqlite3PagerGet` returns zeros for such a page (`pager.c:5590-5615`), and they become part of the row when it is the last page of the chain. Before that the zeros name page 0 as the next one, which is an error (`pager.c:5551`).
 - **A cell that ends in the reserved bytes.** The cell parser refuses it, for a vacuum as for every read ([its entry](#drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes)). `sqlite3BtreeTransferRow` tests the end of the page (`btree.c:9728-9730`), and copies bytes of the page's checksum or tag into the row.
+- **An empty key behind the first row of its tree.** A sound tree has one empty key at most, and its first. With more of them the pages of the copy can be unsound: the cell of an empty row is 2 bytes, so a leaf takes more cells than `validTreePage` allows, and the divider between a long key and an empty one is empty and shorter than any cell of an interior page. The build then ended on a page of the copy, with an error that does not match `ErrCorrupt`. SQLite has no such cells: one takes 4 bytes at least (`btree.c:1341`), and its divider is a rowid or a whole entry.
+
+Other rows out of order are copied as they are, as in SQLite, which does not look at the order in `sqlite3BtreeTransferRow`. The pages of the copy are sound, and `IntegrityCheck` reports the order there as it does in the source.
 
 A chain that ends early is `ErrCorrupt`, as in SQLite. One that is longer than the payload, or runs in a circle, is copied as every read of the row returns it.
 
-Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` (vacuum_test.go).
+Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize`, `TestAppendCell_RowsOutOfOrder` (vacuum_test.go), `TestBuildImage_DamagedEmptyKeys` (vacuum_build_test.go).
 
 <a id="drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction"></a>
 ### Drift: A Vacuum Is A Call In A Write Transaction, Not A Statement
