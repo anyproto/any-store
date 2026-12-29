@@ -199,6 +199,10 @@ func parseLeafCell(data []byte, offset int) (cellData, int, error) {
 // IMPORTANT: For overflow cells, c.key and c.value are the LOCAL portions only.
 // c.key may be a prefix (not the full key). Callers needing the full key must
 // check c.overflowPg != 0 and use leafFullKey.
+//
+// data may end with the cell. If it is a page, the cell has to end within the
+// usable bytes.
+// DRIFT: SQLite tests that where it reads a payload. See docs/btree/NOTES.md#drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes
 // DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
 // DRIFT: a cell whose key and value lengths sum over maxPayloadAlloc (1 GiB) is ErrCorrupt (payloadFits); SQLite's cell parsers cap no payload length. See docs/btree/NOTES.md#old-drift-corruption-fixed-1gb-payload-cap-vs-npage-validation
 func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData, int, error) {
@@ -232,16 +236,12 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 		return c, 0, ErrCorrupt
 	}
 	totalPayload := int(keyLen) + int(valLen)
-	maxLocal := 0
-	if lim.usable > 0 {
-		maxLocal = lim.maxLocal
-	}
 
-	if lim.usable > 0 && totalPayload > maxLocal {
+	if lim.usable > 0 && totalPayload > lim.maxLocal {
 		// Overflow cell: payload is (key||value) contiguous blob,
 		// only nLocal bytes stored on-page.
 		nLocal := localPayloadSize(totalPayload, lim)
-		if pos+nLocal+4 > dataLen {
+		if pos+nLocal+4 > min(dataLen, lim.usable) {
 			return c, 0, ErrCorrupt
 		}
 		// Distribute local bytes between key and value
@@ -265,16 +265,13 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 			return c, 0, ErrCorrupt
 		}
 	} else {
-		if int(keyLen) < 0 || pos+int(keyLen) > dataLen {
+		end := pos + totalPayload
+		if end > dataLen || lim.usable > 0 && end > lim.usable {
 			return c, 0, ErrCorrupt
 		}
 		c.key = data[pos : pos+int(keyLen)]
-		pos += int(keyLen)
-		if int(valLen) < 0 || pos+int(valLen) > dataLen {
-			return c, 0, ErrCorrupt
-		}
-		c.value = data[pos : pos+int(valLen)]
-		pos += int(valLen)
+		c.value = data[pos+int(keyLen) : end]
+		pos = end
 	}
 
 	return c, pos - offset, nil
@@ -289,10 +286,15 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 // refuse, as in SQLite: c.spilled is not 0 then (clearCellOverflow, btree.c:6994).
 // keyLen is validated against maxPayloadAlloc (mirroring parseLeafCellWithSize and
 // C's btreeParseCellPtrIndex u32 nPayload truncation) to reject oversized/negative lengths.
+// The cell has to end within the usable bytes, as in parseLeafCellWithSize.
 func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, int, error) {
 	var c cellData
 	pos := offset
-	dataLen := len(data)
+	dataLen, us := len(data), 0
+	if len(usableSize) > 0 && usableSize[0] > 0 {
+		us = usableSize[0]
+		dataLen = min(dataLen, us)
+	}
 
 	if pos+4 > dataLen {
 		return c, 0, ErrCorrupt
@@ -311,11 +313,6 @@ func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, in
 
 	if !payloadFits(keyLen, 0) {
 		return c, 0, ErrCorrupt
-	}
-
-	us := 0
-	if len(usableSize) > 0 {
-		us = usableSize[0]
 	}
 
 	if us > 0 && int(keyLen) > maxLocalPayload(us) {

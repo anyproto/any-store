@@ -10,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -419,6 +420,10 @@ func TestDeleteNamespace_DamagedPointers(t *testing.T) {
 			defer func() { require.NoError(t, db.Close()) }()
 			tx, err := db.BeginWrite()
 			require.NoError(t, err)
+			ns, err := db.getNamespaceLocked("t")
+			require.NoError(t, err)
+			_, err = tx.NamespaceSize(ns)
+			require.ErrorIs(t, err, ErrCorrupt)
 
 			err = tx.DeleteNamespace("t")
 
@@ -429,6 +434,108 @@ func TestDeleteNamespace_DamagedPointers(t *testing.T) {
 			slices.Sort(free)
 			require.Len(t, slices.Compact(slices.Clone(free)), len(free), "a page was freed twice")
 		})
+	}
+}
+
+// The bytes a codec keeps at the end of a page hold no part of a cell: a cell
+// that starts or ends there is damage, for a read of its value as for a drop.
+func TestCell_InReservedBytes(t *testing.T) {
+	value := func(tx *WriteTx, ns *Namespace, key []byte) error {
+		_, err := tx.Get(ns, key)
+		return err
+	}
+	cursor := func(tx *WriteTx, ns *Namespace, key []byte) error {
+		c := tx.NewCursor(ns)
+		defer c.Close()
+		if err := c.SeekExact(key); err != nil {
+			return err
+		}
+		_, err := c.Value()
+		return err
+	}
+	size := func(tx *WriteTx, ns *Namespace, _ []byte) error {
+		_, err := tx.NamespaceSize(ns)
+		return err
+	}
+	drop := func(tx *WriteTx, _ *Namespace, _ []byte) error { return tx.DeleteNamespace("t") }
+
+	for name, opts := range map[string]Options{
+		"checksum":   {PageSize: 512, Checksum: true},
+		"encryption": {PageSize: 512, Key: make([]byte, KeyLen)},
+	} {
+		for _, damage := range []string{"leaf cell starts", "leaf cell ends", "chain pointer ends", "interior cell ends"} {
+			for op, do := range map[string]func(*WriteTx, *Namespace, []byte) error{
+				"Get": value, "Cursor.Value": cursor, "NamespaceSize": size, "DeleteNamespace": drop,
+			} {
+				interior := damage == "interior cell ends"
+				if interior && (op == "Get" || op == "Cursor.Value") {
+					continue // a search reads the keys only
+				}
+				t.Run(name+"/"+damage+"/"+op, func(t *testing.T) {
+					// given
+					db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), opts)
+					require.NoError(t, err)
+					defer func() { require.NoError(t, db.Close()) }()
+					usable := db.pager.usableSize()
+					require.Less(t, usable, 512)
+					createNamespaces(t, db, "t")
+					ns, err := db.getNamespaceLocked("t")
+					require.NoError(t, err)
+					tx, err := db.BeginWrite()
+					require.NoError(t, err)
+					defer func() { require.NoError(t, tx.Rollback()) }()
+					val := make([]byte, 40)
+					if damage == "chain pointer ends" {
+						val = make([]byte, 700)
+					}
+					for i := range 60 {
+						require.NoError(t, tx.Put(ns, treeFileKey(i), val))
+					}
+
+					bt := writerBtree(tx, ns)
+					leaf, path, err := bt.descendPath(treeFileKey(0), nil)
+					require.NoError(t, err)
+					require.NotEmpty(t, path)
+					pg := leaf
+					if interior {
+						pg = path[0].pg
+					}
+					// the cell at the end of the page
+					at, last := 0, cellRef{}
+					for i := range int(pg.header.cellCount) {
+						if c, err := pg.cellAt(i, bt.leafLimits()); assert.NoError(t, err) && c.off > last.off {
+							at, last = i, c
+						}
+					}
+					require.EqualValues(t, usable, last.off+last.size)
+					key := treeFileKey(at)
+					cell := pg.data[last.off:]
+					switch damage {
+					case "leaf cell starts": // an empty key and an empty value
+						key = nil
+						binary.BigEndian.PutUint16(pg.data[pg.cellPointerOffset():], uint16(usable))
+						clear(pg.data[usable:])
+					case "leaf cell ends":
+						require.EqualValues(t, len(val), cell[1])
+						cell[1]++
+					case "chain pointer ends": // the whole pointer is behind the content
+						c := bytes.Clone(cell[:last.size])
+						copy(pg.data[last.off+overflowPtrSize:], c)
+						binary.BigEndian.PutUint16(pg.data[pg.cellPointerOffset()+2*at:], uint16(last.off+overflowPtrSize))
+					case "interior cell ends":
+						cell[4]++
+					}
+					bt.releasePath(leaf, path)
+
+					// when
+					err = do(tx, ns, key)
+
+					// then
+					require.ErrorIs(t, err, ErrCorrupt)
+					requireNoPins(t, db.pager)
+				})
+			}
+		}
 	}
 }
 

@@ -2632,7 +2632,27 @@ tracked as fragment bytes, not as freeblocks. Such cells are real: a one-byte ke
 empty value is a three-byte cell, placed at `usableSize-3` on an empty leaf. The integrity
 check used to keep SQLite's `usableSize-4` bound on cell offsets (`btree.c:10954`) and
 reported that cell as out of range; it now bounds the offset by the page end and relies on
-the per-cell extent check (2026-11-11, `TestIntegrityCheck_ThreeByteCell`).
+the check of the cell's end in the parsers (2026-11-11, `TestIntegrityCheck_ThreeByteCell`).
+
+<a id="drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes"></a>
+### Drift: The Cell Parsers Refuse A Cell That Ends In The Reserved Bytes
+- **Category:** error-handling  -  **Severity:** low
+- **Affected functions:** `btree.go:parseLeafCellWithSize`, `btree.go:parseInteriorCell`.
+
+In a file with checksums or encryption a page ends in reserved bytes, and no cell reaches them. SQLite's cell parsers
+check no end. `accessPayload` tests the local payload against the usable size (`btree.c:5150`), but not the overflow
+page number behind it, and `clearCellOverflow`, by which a drop frees a chain, tests the cell against the end of the
+page, reserved bytes included (`aDataEnd`, `btree.c:2238`, `6979`). `PRAGMA cell_size_check` and the integrity check
+test the whole cell against the usable size (`btree.c:2198`, `10962`).
+
+Here the parsers hold a cell to the usable size, its overflow page number included. So a read of a value, a drop and
+`NamespaceSize` return `ErrCorrupt` where a damaged cell would take bytes of the checksum for a value or for a page
+number. Up to v2.7.0 the parsers tested the end of the page. The integrity check reports such a cell as `corrupt cell
+data`, as it does in a file without reserved bytes. A search compares a key up to the end of the page, as SQLite does
+with one that has no chain (`btree.c:6131-6146`). `parseLeafCellWithSize` asks once, when it knows where the cell ends,
+because every row of a scan goes through it.
+
+Test: `TestCell_InReservedBytes`.
 
 <a id="drift-28-searchleafpage-missing-overflow-cell-compare-guard"></a>
 ### Drift: searchLeafPage Missing Overflow Cell Compare Guard
