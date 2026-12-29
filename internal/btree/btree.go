@@ -2271,10 +2271,10 @@ func (c *Cursor) restorePosition() error {
 }
 
 // ended returns the error of a cursor that is over, for a call that has
-// nothing to move or read.
+// nothing to move or read. A faulted cursor reports its fault (halt).
 func (c *Cursor) ended() error {
 	if c.state == cursorFault {
-		return c.faultErr
+		return c.halt(c.faultErr)
 	}
 	return nil
 }
