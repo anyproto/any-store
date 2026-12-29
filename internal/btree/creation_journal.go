@@ -215,7 +215,7 @@ func (p *pager) finalizeJournalOfEmptyDatabase(f fileHandle) error {
 	if err := p.unmovedNow(f); err != nil {
 		return err
 	}
-	if err := osRemove(p.path + creationJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeJournal(p.path + creationJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("btree: delete the journal beside an empty database file: %w", err)
 	}
 	return nil
@@ -305,7 +305,7 @@ func (j *creationJournal) named() bool {
 func (j *creationJournal) remove() {
 	j.close()
 	if !j.deleted {
-		_ = osRemove(j.name)
+		_ = removeJournal(j.name)
 	}
 }
 
@@ -324,7 +324,7 @@ func (j *creationJournal) empty() {
 // power loss.
 func (j *creationJournal) disown() {
 	if j.named() {
-		_ = osRemove(j.name)
+		_ = osRemove(j.name) // once: the journal is open, which no pause changes
 	}
 	j.empty()
 	j.close()
@@ -377,7 +377,7 @@ func (j *creationJournal) rollback(p *pager) {
 // os_unix.c:6777, 3936-3954) and makes the delete durable first.
 func (j *creationJournal) commit(p *pager) error {
 	j.close()
-	if err := osRemove(j.name); err != nil {
+	if err := removeJournal(j.name); err != nil {
 		return fmt.Errorf("btree: commit the creation of the database: delete its journal: %w", err)
 	}
 	j.deleted = true

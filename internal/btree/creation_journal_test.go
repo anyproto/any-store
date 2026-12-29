@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -525,4 +526,123 @@ func TestCreateFilled_NoPermission(t *testing.T) {
 	err := openFill(path, Options{}, func(*pager) error { return errFill })
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.NotErrorIs(t, err, ErrCorrupt)
+}
+
+// On Windows another program that has the new journal open for a moment makes its delete
+// fail. The delete is tried again ten times, with longer and longer pauses, after an
+// error that can go away and no other: a finished copy is not thrown away for it.
+func TestCreationJournal_DeleteIsTriedAgain(t *testing.T) {
+	errInUse, errOther := errors.New("in use"), errors.New("another error")
+	errs, delay, remove := removeRetryErrs, removeRetryDelay, osRemove
+	t.Cleanup(func() { removeRetryErrs, removeRetryDelay, osRemove = errs, delay, remove })
+	removeRetryErrs, removeRetryDelay = []error{errInUse}, time.Millisecond
+	create := func(path string) error {
+		db, err := Open(path, DefaultOptions())
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	}
+	page1 := referenceEmptyPage1(t, DefaultOptions())
+	fill := func(path string) error {
+		return openFill(path, DefaultOptions(), func(p *pager) error {
+			_, err := p.file.WriteAt(page1, 0)
+			return err
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		refused int // deletes
+		tries   int
+	}{
+		{"for a moment", errInUse, 3, 4},
+		{"until the last", errInUse, 10, 11},
+		{"for longer", errInUse, 11, 11},
+		{"another error", errOther, 1, 1},
+	} {
+		for name, call := range map[string]func(string) error{"creation": create, "copy": fill} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "test.db")
+				var tries []time.Time
+				osRemove = func(name string) error {
+					if name == path+creationJournalSuffix {
+						if tries = append(tries, time.Now()); len(tries) <= tc.refused {
+							return &os.PathError{Op: "remove", Path: name, Err: tc.err}
+						}
+					}
+					return remove(name)
+				}
+				err := call(path)
+				if tc.refused < tc.tries {
+					require.NoError(t, err)
+					require.Len(t, tries, tc.tries)
+				} else {
+					require.ErrorIs(t, err, tc.err)
+					require.GreaterOrEqual(t, len(tries), tc.tries) // the copy's rollback deletes it too
+				}
+				for n := 1; n < tc.tries; n++ {
+					require.GreaterOrEqual(t, tries[n].Sub(tries[n-1]), time.Duration(n)*removeRetryDelay)
+				}
+				if err != nil {
+					require.NoError(t, call(path))
+				}
+				require.NoFileExists(t, path+creationJournalSuffix)
+				require.NoError(t, create(path)) // which opens what is there
+			})
+		}
+	}
+}
+
+// The other deletes of a journal are tried again too: of one that lies beside an empty
+// file, of one that has been played back, and of a failed copy's own.
+func TestCreationJournal_OtherDeletesAreTriedAgain(t *testing.T) {
+	errInUse := errors.New("in use")
+	errs, delay, remove := removeRetryErrs, removeRetryDelay, osRemove
+	t.Cleanup(func() { removeRetryErrs, removeRetryDelay, osRemove = errs, delay, remove })
+	removeRetryErrs, removeRetryDelay = []error{errInUse}, time.Millisecond
+	create := func(path string) error {
+		db, err := Open(path, DefaultOptions())
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	}
+	failedCopy := func(path string) error {
+		return openFill(path, DefaultOptions(), func(*pager) error { return errFill })
+	}
+	for _, tc := range []struct {
+		name          string
+		file, journal []byte // nil for none
+		call          func(path string) error
+		err           error
+		deletes       int // that are not refused
+	}{
+		{"beside an empty file", []byte{}, sqliteJournalHdr(), create, nil, 2}, // and its own
+		{"played back", referenceEmptyPage1(t, DefaultOptions()), creationJournalHdr(DefaultPageSize), create, nil, 2},
+		{"of a failed copy", nil, nil, failedCopy, errFill, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.db")
+			for name, content := range map[string][]byte{path: tc.file, path + creationJournalSuffix: tc.journal} {
+				if content != nil {
+					require.NoError(t, os.WriteFile(name, content, 0o644))
+				}
+			}
+			const refused = 3
+			tries := 0
+			osRemove = func(name string) error {
+				if name == path+creationJournalSuffix {
+					if tries++; tries <= refused {
+						return &os.PathError{Op: "remove", Path: name, Err: errInUse}
+					}
+				}
+				return remove(name)
+			}
+			require.ErrorIs(t, tc.call(path), tc.err)
+			require.Equal(t, refused+tc.deletes, tries)
+			require.NoFileExists(t, path+creationJournalSuffix)
+			require.NoError(t, create(path))
+		})
+	}
 }

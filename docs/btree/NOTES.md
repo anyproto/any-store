@@ -3357,7 +3357,7 @@ directory sync at the first sync of each journal and WAL descriptor, and none af
   `creation_journal.go:*creationJournal.rollback`, `creation_journal.go:*creationJournal.named`,
   `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`, `pager.go:*pager.createFilled`,
   `syncdir_unix.go:*dirSync.removed`, `syncdir_unix.go:noDirSync`, `syncdir_unix.go:syncDir`,
-  `fullfsync_darwin.go:fullFsync`.
+  `fullfsync_darwin.go:fullFsync`, `remove.go:removeJournal`.
 
 The creation of a database is a port of SQLite's rollback-journal transaction around
 `newDatabase` in `journal_mode=DELETE` (see
@@ -3398,7 +3398,12 @@ point. It differs from `pager.c` in these points.
 4. *Platforms.* The directory sync at a descriptor's first sync (`dirSync`) is built on Unix and
    wasip1: SQLite's unix VFS also serves its WASI builds and keeps `UNIXFILE_DIRSYNC` there
    (`os_unix.c:326-330`); whether a WASI host makes it durable is the host's. On Windows and
-   js/wasm a sync is the file's alone, as SQLite's Windows VFS syncs no directory. The database,
+   js/wasm a sync is the file's alone, as SQLite's Windows VFS syncs no directory. On Windows a
+   delete of the journal that is refused, as while another program has the file open, is tried again
+   up to ten times (`removeJournal`), after the same errors and pauses as in `winDelete`
+   (`os_win.c:5573-5658`, `2101-2139`). `winDelete` does it for every file. Here the stale WAL and
+   wal-index beside an empty file are tried once: when that fails, the open fails before it has
+   written anything. The database,
    the journal and the WAL are opened by the database's full name, resolved once at open
    (`FullPathname`, as `pager.c:4792`, `4915`, `4929`, `4948`), and the directory synced is that
    of the name the file was opened by, cut at its last `/` (`databaseDir`, as `openDirectory`,
@@ -3481,7 +3486,7 @@ point. It differs from `pager.c` in these points.
 
 Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_HotJournalRollsBackWhateverIsInTheFile`, `_JournalThatIsNotHotIsLeftAlone`,
-`_JournalBesideEmptyFileIsDeleted`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
+`_JournalBesideEmptyFileIsDeleted`, `_DeleteIsTriedAgain`, `_OtherDeletesAreTriedAgain`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
 (`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`, `_HeaderCutDuringTheLook`
 (`creation_journal_vfs_test.go`), `TestSyncDir_FileSystemHasNone`, `TestSyncDir_Errors`,
 `TestSyncDir_NoDescriptorLeft` (`syncdir_unix_test.go`), `TestVacuumInto_UnstableVolumeNextJournal`

@@ -2851,6 +2851,14 @@
     ],
     "note": "seeds apHash to a power-of-two size (>= maxPages up to maxHashPresize, floor 256), mirroring pcache1Create which calls pcache1ResizeHash at creation (pcache1.c:789) to seed nHash=256"
   },
+  "remove.go:removeJournal": {
+    "sqlite": [
+      "os_unix.c:unixDelete",
+      "os_win.c:winDelete",
+      "os_win.c:winRetryIoerr"
+    ],
+    "note": "the delete of the creation journal; on Windows it is tried again, as winDelete does for every file (drift-2026-11-21-7)"
+  },
   "shm.go:*inProcessShm.close": {
     "sqlite": [
       "os_unix.c:unixShmUnmap"
