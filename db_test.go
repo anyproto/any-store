@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"net/http"
 	_ "net/http/pprof"
@@ -895,8 +896,33 @@ func TestDb_Stats_DamagedFreePageCount(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 	stats, err := db.Stats(ctx)
 	require.ErrorIs(t, err, ErrCorrupt)
-	require.Zero(t, stats.DataSizeBytes)
+	require.Zero(t, stats)
 	require.NoError(t, db.QuickCheck(ctx))
+	require.NoError(t, db.Close())
+	stats, err = db.Stats(ctx)
+	require.ErrorIs(t, err, ErrDBIsClosed)
+	require.Zero(t, stats)
+}
+
+type sizedInfo struct {
+	os.FileInfo
+	size int64
+}
+
+func (i sizedInfo) Size() int64 { return i.size }
+
+// A size that an int of a 32-bit process cannot hold is the largest one it can.
+func TestDb_Stats_LargeFile(t *testing.T) {
+	skipIfInMemory(t, "the size is that of a file")
+	fx := newFixture(t)
+	defer func() { osStat = os.Stat }()
+	osStat = func(name string) (os.FileInfo, error) {
+		info, err := os.Stat(name)
+		return sizedInfo{info, 5 << 30}, err
+	}
+	stats, err := fx.Stats(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, min(5<<30, int64(math.MaxInt)), stats.TotalSizeBytes)
 }
 
 func TestDb_QuickCheck(t *testing.T) {

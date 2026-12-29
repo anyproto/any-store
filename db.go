@@ -58,6 +58,7 @@ type DB interface {
 
 	// Stats returns the size of the database, how many of its pages are free,
 	// which a Vacuum gives back, and how many collections and indexes it has.
+	// With an error all of it is zero.
 	Stats(ctx context.Context) (DBStats, error)
 
 	// QuickCheck performs a quick integrity check. If result not ok returns error.
@@ -319,7 +320,8 @@ type DB interface {
 	VerifyIntegrity(ctx context.Context) (IntegrityReport, error)
 }
 
-// DBStats represents the statistics of the database.
+// DBStats represents the statistics of the database. A size that an int does not
+// hold, of 2 GiB and more in a 32-bit process, is the largest int.
 type DBStats struct {
 	// CollectionsCount is the total number of collections in the database.
 	CollectionsCount int
@@ -1504,6 +1506,7 @@ func (db *db) collectionNames(tx *btree.ReadTx) (collectionNames []string, err e
 }
 
 func (db *db) Stats(ctx context.Context) (stats DBStats, err error) {
+	fits := func(size int64) int { return int(min(size, math.MaxInt)) }
 	err = db.doReadTx(ctx, func(tx *btree.ReadTx) error {
 		cursor := tx.NewCursor(db.systemNS)
 		defer cursor.Close()
@@ -1555,14 +1558,18 @@ func (db *db) Stats(ctx context.Context) (stats DBStats, err error) {
 		if err != nil {
 			return err
 		}
-		stats.PageCount, stats.FreePageCount = int(pages), int(free)
-		stats.PageSize = int(db.btreeDB.PageSize())
-		stats.DataSizeBytes = (stats.PageCount - stats.FreePageCount) * stats.PageSize
+		pageSize := db.btreeDB.PageSize()
+		stats.PageCount, stats.FreePageCount = fits(int64(pages)), fits(int64(free))
+		stats.PageSize = int(pageSize)
+		stats.DataSizeBytes = fits(int64(pages-free) * int64(pageSize))
 		return nil
 	})
+	if err != nil {
+		return DBStats{}, err
+	}
 
 	if fi, fErr := osStat(db.btreeDB.Path()); fErr == nil {
-		stats.TotalSizeBytes = int(fi.Size())
+		stats.TotalSizeBytes = fits(fi.Size())
 	}
 
 	stats.DirtyOnOpen = db.dirtyOnOpen
