@@ -3,6 +3,7 @@
 package btree
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -69,11 +70,12 @@ func modelUnstableEmptyInode(t *testing.T) {
 // that FileInfo; on an unstable volume the first stat of an empty file is
 // unlocked and the second runs under unstableOpenMu) and onFirstWrite
 // before its first WriteAt (a creator, holding the mutex, about to write
-// page 1).
+// page 1). onClose runs before the file is closed.
 type stallingFile struct {
 	emptyFileFakeIno
 	onStat       func(n int32)
 	onFirstWrite func()
+	onClose      func()
 	statN        atomic.Int32
 	writeN       atomic.Int32
 }
@@ -91,6 +93,13 @@ func (s *stallingFile) WriteAt(b []byte, off int64) (int, error) {
 		s.onFirstWrite()
 	}
 	return s.emptyFileFakeIno.WriteAt(b, off)
+}
+
+func (s *stallingFile) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return s.emptyFileFakeIno.Close()
 }
 
 // fakeVolume installs a VFS where every .db file reports the shared
@@ -490,6 +499,52 @@ func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
 				require.ErrorIs(t, second, ErrDatabaseOpen)
 			})
 		}
+	}
+}
+
+// An open that fails keeps the mutex until its file is closed and its entry is gone.
+// One that comes while it ends would find the file locked, by this process and not by
+// another one, as its error says in in-process mode.
+func TestOpen_FailedCreationKeepsTheMutexToItsEnd(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in-process %v", inProcess), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "a.db")
+			opts := Options{InProcess: inProcess}
+			failed := errors.New("injected: input/output error")
+			var second *DB
+			var secondErr error
+			done := make(chan struct{})
+			free := false
+			fakeVolume(t, "a.db", func(s *stallingFile) {
+				s.onClose = func() {
+					if free = unstableOpenMu.TryLock(); free {
+						unstableOpenMu.Unlock()
+					}
+					go func() {
+						defer close(done)
+						second, secondErr = Open(path, opts)
+					}()
+					select {
+					case <-done:
+					case <-time.After(20 * time.Millisecond): // it waits
+					}
+				}
+			}, func(f File) error {
+				if _, first := f.(*stallingFile); first { // page 1 is written, the entry has the path yet
+					return failed
+				}
+				return f.Sync()
+			})
+
+			_, err := Open(path, opts)
+			<-done
+			closeIfOpen(t, second)
+
+			require.ErrorIs(t, err, failed)
+			require.NoError(t, secondErr)
+			require.False(t, free, "the mutex is free, the file is open")
+			createPutRow(t, second, "x")
+		})
 	}
 }
 

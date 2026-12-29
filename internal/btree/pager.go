@@ -574,6 +574,9 @@ func (p *pager) open() (err error) {
 	// caller that recovers would otherwise find the file held by this
 	// pager's openDBs entry for the life of the process.
 	opened := false
+	// unstableOpenMu is given back last. Until the file is closed and its entry gone,
+	// another open of it would find it locked, by this process.
+	defer p.releaseUnstable()
 	defer func() {
 		if !opened {
 			if p.dbMmap != nil {
@@ -631,7 +634,6 @@ func (p *pager) open() (err error) {
 	if p.unstableVolume {
 		unstableOpenMu.Lock()
 		p.unstableLocked = true
-		defer p.releaseUnstable()
 	}
 	fi, err := f.Stat()
 	if err != nil {
