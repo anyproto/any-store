@@ -85,8 +85,9 @@ func creationJournalHdr(pageSize uint32) []byte {
 //
 // A journal shorter than its header is not hot. The size is taken before the
 // read, because without the lock a live creator can write the header between
-// the two. When the size holds the header, a read that comes up short did so
-// on its own, and the open fails with the read's error (io.ErrUnexpectedEOF
+// the two, and again after a read that ends early, because the journal can be
+// cut meanwhile. When the size holds the header, a read that comes up short did
+// so on its own, and the open fails with the read's error (io.ErrUnexpectedEOF
 // when it gave none). Taken for a journal that is not hot, a dead creator's
 // journal would be left beside the database the handle then commits to, and
 // a later open would play it back and truncate the database to nothing.
@@ -114,6 +115,11 @@ func (p *pager) hasHotCreationJournal() (bool, error) {
 	hdr := make([]byte, creationJournalHdrSize)
 	n, err := jf.ReadAt(hdr, 0)
 	if n < creationJournalHdrSize {
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if info, serr := jf.Stat(); serr == nil && info.Size() < creationJournalHdrSize {
+				return false, nil
+			}
+		}
 		if err == nil {
 			err = io.ErrUnexpectedEOF
 		}

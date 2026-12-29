@@ -3337,7 +3337,8 @@ point. It differs from `pager.c` in these points.
    whole header: a journal shorter than its header is not hot, and a short read of one that
    holds it fails the open with the read's error (`io.ErrUnexpectedEOF` when it gave none). The
    size comes first because the look without the lock can meet a live creator between its open of
-   the journal and its write of the header. A dead creator's journal taken for one that is not hot would stay beside
+   the journal and its write of the header. It is taken again after a short read, because the
+   journal can be cut to nothing between the two as well; then it is not hot. A dead creator's journal taken for one that is not hot would stay beside
    the database the handle commits to, and the next open would play it back and truncate the
    database to nothing. `readJournalHdr` reads a header only within the journal's size
    (`pager.c:1597-1599`) and returns a failed read's code (`pager.c:1608-1611`).
@@ -3345,7 +3346,7 @@ point. It differs from `pager.c` in these points.
 Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_HotJournalRollsBackWhateverIsInTheFile`, `_JournalThatIsNotHotIsLeftAlone`,
 `_JournalBesideEmptyFileIsDeleted`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
-(`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`
+(`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`, `_HeaderCutDuringTheLook`
 (`creation_journal_vfs_test.go`), and the process-kill and power-loss tests listed under
 drift-63.
 

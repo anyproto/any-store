@@ -656,19 +656,19 @@ func TestOpen_FirstLookRacingARecoveryDoesNotFail(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
-// growingFile is a journal whose creator writes the header right after the first
+// changedFile is a journal whose creator writes the header right after the first
 // look at it.
-type growingFile struct {
+type changedFile struct {
 	File
 	write func()
 }
 
-func (f *growingFile) Stat() (os.FileInfo, error) {
+func (f *changedFile) Stat() (os.FileInfo, error) {
 	defer f.write()
 	return f.File.Stat()
 }
 
-func (f *growingFile) ReadAt(b []byte, off int64) (int, error) {
+func (f *changedFile) ReadAt(b []byte, off int64) (int, error) {
 	defer f.write()
 	return f.File.ReadAt(b, off)
 }
@@ -684,7 +684,7 @@ func TestCreationJournal_HeaderWrittenDuringTheLook(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &growingFile{f, sync.OnceFunc(func() {
+		return &changedFile{f, sync.OnceFunc(func() {
 			require.NoError(t, os.WriteFile(journal, creationJournalHdr(DefaultPageSize), 0o644))
 		})}, nil
 	}})
@@ -694,5 +694,25 @@ func TestCreationJournal_HeaderWrittenDuringTheLook(t *testing.T) {
 		hot, err := p.hasHotCreationJournal()
 		require.NoError(t, err)
 		require.Equal(t, want, hot)
+	}
+}
+
+// Nor is a journal hot that is cut below its header during such a look.
+func TestCreationJournal_HeaderCutDuringTheLook(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	journal := path + creationJournalSuffix
+	for _, left := range []int64{0, 1, creationJournalHdrSize - 1, creationJournalHdrSize} {
+		require.NoError(t, os.WriteFile(journal, creationJournalHdr(DefaultPageSize), 0o644))
+		SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil {
+				return nil, err
+			}
+			return &changedFile{f, sync.OnceFunc(func() { require.NoError(t, os.Truncate(journal, left)) })}, nil
+		}})
+		t.Cleanup(ResetVFS)
+		hot, err := (&pager{path: path}).hasHotCreationJournal()
+		require.NoError(t, err, "%d bytes left", left)
+		require.Equal(t, left == creationJournalHdrSize, hot)
 	}
 }
