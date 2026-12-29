@@ -560,17 +560,16 @@ func TestSeekKey_LeftmostKeyAfterDeepTree(t *testing.T) {
 
 	tx, err = db.BeginWrite()
 	require.NoError(t, err)
-	// Insert enough keys to create a 3+ level tree on 512-byte pages.
-	// Each leaf holds ~15 keys, each interior holds ~30 children.
-	// 1000 keys => ~67 leaves => ~3 interior pages => root+interiors+leaves = 3 levels.
+	// Insert enough keys to create a 3-level tree on 512-byte pages.
 	// Two groups with a large gap force the fallback at a high level.
 	for i := range 500 {
-		require.NoError(t, tx.Put(ns, fmt.Appendf(nil, "aaa-%04d", i), []byte("val")))
+		require.NoError(t, tx.Put(ns, fmt.Appendf(nil, "aaa-%04d", i), make([]byte, 60)))
 	}
 	for i := range 500 {
-		require.NoError(t, tx.Put(ns, fmt.Appendf(nil, "zzz-%04d", i), []byte("val")))
+		require.NoError(t, tx.Put(ns, fmt.Appendf(nil, "zzz-%04d", i), make([]byte, 60)))
 	}
 	require.NoError(t, tx.Commit())
+	requireDepth(t, db, "data", 3)
 
 	rtx, err := db.BeginRead()
 	require.NoError(t, err)

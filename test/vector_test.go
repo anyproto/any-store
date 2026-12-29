@@ -2027,7 +2027,7 @@ func (w opaqueWrapKnn) IndexBounds(_ string, bs query.Bounds) query.Bounds {
 func (w opaqueWrapKnn) String() string { return "opaque" }
 
 // TestKnn_InsideCustomFilterFailsClosed pins the failure DIRECTIONS for a Knn
-// smuggled inside a custom Filter implementation, where detection is
+// wrapped inside a custom Filter implementation, where detection is
 // structurally blind (see docs/query-filter-contract.md rule 5: custom filters
 // must not embed source filters).
 //
@@ -2039,7 +2039,7 @@ func (w opaqueWrapKnn) String() string { return "opaque" }
 //     query.Not would — but unlike &Not{…} (the library's own type, walked
 //     since the pointer-form fix) this is the user's own matching code, which
 //     could just as easily `return true` outright: wrapping a Knn grants no
-//     destructive power that writing a custom filter didn't already grant.
+//     way to match more documents than writing a custom filter already allows.
 //
 // If an unwrap protocol (e.g. a Children() []Filter interface the walkers
 // descend) ever lands, update this test deliberately — until then these are

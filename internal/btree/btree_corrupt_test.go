@@ -380,11 +380,7 @@ func TestCorruptCov_DeleteOverflowFastPath(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
-// ---- tryMergeLeaf error paths (L2221-2228, L2265-2276) ----
-// getPage errors - need to trigger during merge. Hard without fault injection.
-
-// ---- removeChildFromParent non-root empty interior (L2354-2360) ----
-// This triggers when a non-root interior page becomes empty after child removal.
+// ---- Deletes that merge and free the interior pages below the root ----
 
 func TestCorruptCov_RemoveChildFromParentNonRoot(t *testing.T) {
 	// Create a 3-level tree with small page size
@@ -397,12 +393,13 @@ func TestCorruptCov_RemoveChildFromParentNonRoot(t *testing.T) {
 	// Insert enough for 3+ levels
 	for i := 0; i < 500; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 8)))
+		require.NoError(t, tx.Put(ns, key, make([]byte, 60)))
 	}
 	require.NoError(t, tx.Commit())
+	requireDepth(t, db, "t1", 3)
 
-	// Delete in bulk to collapse tree levels, which should trigger
-	// removeChildFromParent on non-root interior pages
+	// Delete in bulk to collapse tree levels: the interior pages below the
+	// root are balanced and freed too
 	for batch := 0; batch < 10; batch++ {
 		tx2, err := db.BeginWrite()
 		require.NoError(t, err)

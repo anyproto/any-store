@@ -48,7 +48,7 @@ func TestCursorSave_FailedCommitForgetsCursors(t *testing.T) {
 		},
 	})
 	t.Cleanup(ResetVFS)
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, DisableAutoCheckpoint: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })

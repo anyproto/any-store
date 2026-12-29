@@ -12,12 +12,12 @@ import (
 // "x", checkpoints to flush WAL into the main DB file, and closes. Used as
 // a setup for sweep tests.
 //
-// Calls resetPageBufferPool() so that running this in a suite alongside
+// Calls freshPageBufferPool so that running this in a suite alongside
 // other tests that opened with a different page size does not produce
 // ErrPageBufferPoolSizeMismatch on Open.
 func setupSweepDB(t *testing.T, path string, opts Options) {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(path, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -284,7 +284,7 @@ func TestVerifyIntegrity_InMemoryHasNoMode(t *testing.T) {
 	aead := Options{PageSize: 4096, InMemory: true, Passphrase: []byte("p"), KDFIterations: 1000}
 	for name, opts := range map[string]Options{"checksum": cksum, "aead": aead} {
 		t.Run(name, func(t *testing.T) {
-			resetPageBufferPool()
+			freshPageBufferPool(t)
 			db, err := Open("", opts)
 			if err != nil {
 				t.Fatal(err)

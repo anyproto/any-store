@@ -656,7 +656,7 @@ func TestCheckpointBackfill_SilentCorruption_WriteAtGarbles(t *testing.T) {
 	// because readers still have their snapshot
 	// (though once nBackfill is advanced, new readers read from DB)
 	//
-	// This is the REAL vulnerability: after checkpoint advances nBackfill,
+	// This is the unrecoverable case: after checkpoint advances nBackfill,
 	// new readers skip WAL frames and read garbled pages from DB.
 	//
 	// Close and reopen to see the full damage:
@@ -678,7 +678,7 @@ func TestCheckpointBackfill_SilentCorruption_WriteAtGarbles(t *testing.T) {
 	if err != nil {
 		// Expected: garbled page 1 makes the DB unreadable
 		t.Logf("CONFIRMED: Open fails after garbled checkpoint+WAL truncate: %v", err)
-		t.Log("This demonstrates the silent corruption vulnerability:")
+		t.Log("This shows that silently altered page writes go undetected at checkpoint:")
 		t.Log("  1. Checkpoint WriteAt 'succeeds' but writes wrong data")
 		t.Log("  2. nBackfill advances, WAL is truncated (no recovery data)")
 		t.Log("  3. DB file has garbled pages, Open fails")
@@ -849,7 +849,7 @@ func TestCheckpointBackfill_CrashAfterPartialCheckpoint(t *testing.T) {
 		db.pager.wal.index.maxFrame.Load())
 
 	// Phase 2: Write MORE data — creates new WAL frames
-	writeDocuments(t, db, "data", 30, 30)
+	writeDocuments(t, db, "data", 30, 60)
 
 	t.Logf("After more writes: nBackfill=%d maxFrame=%d nFrame=%d",
 		db.pager.wal.index.nBackfill.Load(),
@@ -891,7 +891,7 @@ func TestCheckpointBackfill_CrashAfterPartialCheckpoint(t *testing.T) {
 		db2.pager.wal.index.nBackfill.Load(),
 		db2.pager.wal.index.maxFrame.Load())
 
-	verifyDocuments(t, db2, "data", 60)
+	verifyDocuments(t, db2, "data", 90)
 }
 
 // TestCheckpointBackfill_CrashDuringFdatasync simulates a crash DURING a

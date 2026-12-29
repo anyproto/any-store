@@ -1606,8 +1606,9 @@ func (db *DB) CreateNamespace(tx *WriteTx, name string) error {
 		return err
 	}
 
-	// Allocate a new page for the namespace's B-tree root
-	rootPg, err := db.pager.allocatePage()
+	// Allocate a new page for the namespace's B-tree root, near the start of
+	// the file (btreeCreateTable, btree.c:10168).
+	rootPg, err := db.pager.allocatePageNear(1)
 	if err != nil {
 		return tx.halt(err)
 	}
@@ -1752,10 +1753,11 @@ func (db *DB) RenameNamespace(tx *WriteTx, oldName, newName string) error {
 
 // maxTreeDepth bounds freeTreePages recursion. It is a conservative cap far
 // above any real B-tree height for this page size; exceeding it implies a
-// cyclic/self-referencing child pointer and is treated as corruption. This is
-// the practical stand-in for clearDatabasePage's pager-refcount guard
-// (btree.c:10233-10238), which any-store does not port verbatim (its single
-// writer goroutine has a different ref/pin model than SQLite's shared cache).
+// cyclic/self-referencing child pointer and is treated as corruption.
+// clearDatabasePage finds such a page by its reference count
+// (btree.c:10215-10220), because it holds each page while it clears the children.
+// freeTreePagesDepth lets go of the page first, which is simpler and pins one
+// page at a time, so the pins show no cycle. The depth limit ends it instead.
 const maxTreeDepth = 64
 
 // freeTreePages recursively frees all pages in a B-tree, including the root
@@ -1771,7 +1773,7 @@ func (db *DB) freeTreePages(pgno uint32) error {
 // parameter bounds recursion against a cyclic child pointer.
 func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 	// Up-front page-count guard, mirroring clearDatabasePage's
-	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10228).
+	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10210).
 	// Catching an out-of-range child up front matches C and avoids touching a
 	// zero-filled buffer (getPageWriter zero-fills pages within dbSize).
 	if pgno == 0 || pgno > db.pager.dbSize.Load() {
@@ -1779,7 +1781,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 	}
 	// Bound recursion to prevent infinite recursion / stack overflow on a
 	// cyclic child pointer (stand-in for the C refcount guard at
-	// btree.c:10233-10238).
+	// btree.c:10215-10220).
 	if depth > maxTreeDepth {
 		return ErrCorrupt
 	}
@@ -1800,7 +1802,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 			// Bounds-check the interior child-pointer read: a corrupt 16-bit
 			// cell offset near page end must yield ErrCorrupt, not a panic in
 			// the writer goroutine (C equivalent: btreeInitPage validation via
-			// getAndInitPage, btree.c:10231).
+			// getAndInitPage, btree.c:10213).
 			off, oerr := pg.getCellOffsetSafe(i)
 			if oerr != nil {
 				db.pager.releasePage(pg)
@@ -1814,9 +1816,9 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 			children = append(children, childPgno)
 			// Free the overflow chain hanging off this interior divider cell.
 			// clearDatabasePage runs BTREE_CLEAR_CELL on EVERY cell including
-			// interior dividers (btree.c:10240-10248); the macro frees the
+			// interior dividers (btree.c:10222-10230); the macro frees the
 			// cell's overflow chain whenever the payload spills off-page
-			// (btree.c:7056-7062). Collect the chain heads while the page is
+			// (btree.c:7038-7044). Collect the chain heads while the page is
 			// held; free them after releasing the page.
 			c, _, perr := parseInteriorCell(pg.data, int(off), usableSize)
 			if perr != nil {
@@ -2126,7 +2128,7 @@ func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
 // txDescendChild fetches a child page reached from an interior cell during a
 // cursor-free descent, after rejecting an out-of-range pgno as corruption.
 // ~ C's getAndInitPage upfront guard `if( pgno>btreePagecount(pBt) ) return
-// SQLITE_CORRUPT_BKPT` (btree.c:2396-2399). The pager getters keep zero-filling
+// SQLITE_CORRUPT_BKPT` (btree.c:2386-2389). The pager getters keep zero-filling
 // above-bound pages (drift-4); this guard lives at the descent call site so a
 // wild or freed child pointer fails fast with ErrCorrupt instead of descending
 // into a fabricated zero page. The bound is the snapshot page count: the
@@ -3013,7 +3015,7 @@ func (tx *WriteTx) RollbackToSavepoint(id int) error {
 		return err
 	}
 	defer tx.pager.wgate.leave()
-	if _, err := tx.pager.saveAllCursors(0); err != nil {
+	if err := tx.pager.saveAllCursors(0); err != nil {
 		return tx.halt(err)
 	}
 	return tx.halt(tx.pager.rollbackToSavepoint(id))

@@ -386,27 +386,29 @@ func TestFreePage_TrunkFullNewTrunk(t *testing.T) {
 	require.NoError(t, p.beginWrite(WalIndexHdr{}))
 
 	// Allocate many pages (enough to fill a trunk)
-	maxLeaves := p.freelistMaxLeaves()
-	pages := make([]*page, 0, maxLeaves+3)
-	for i := 0; i < maxLeaves+3; i++ {
+	fill := p.freelistFillLeaves()
+	pgnos := make([]uint32, 0, fill+2) // the cache reuses the released pages
+	for range fill + 2 {
 		pg, err := p.allocatePage()
 		require.NoError(t, err)
-		pages = append(pages, pg)
+		pgnos = append(pgnos, pg.pgno)
 		p.releasePage(pg)
 	}
 
 	// Free first page to create trunk
-	require.NoError(t, p.freePage(pages[0].pgno))
+	require.NoError(t, p.freePage(pgnos[0]))
 	firstTrunk := p.header.FirstFreelistPg
 
 	// Free enough pages to fill the trunk's leaves
-	for i := 1; i <= maxLeaves; i++ {
-		require.NoError(t, p.freePage(pages[i].pgno))
+	for i := 1; i <= fill; i++ {
+		require.NoError(t, p.freePage(pgnos[i]))
 	}
+	assert.Equal(t, firstTrunk, p.header.FirstFreelistPg)
 
 	// Next free should create a new trunk (trunk is full)
-	require.NoError(t, p.freePage(pages[maxLeaves+1].pgno))
-	assert.NotEqual(t, firstTrunk, p.header.FirstFreelistPg)
+	require.NoError(t, p.freePage(pgnos[fill+1]))
+	assert.Equal(t, pgnos[fill+1], p.header.FirstFreelistPg)
+	assert.Equal(t, uint32(fill+2), p.header.TotalFreelistPgs)
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
@@ -1169,7 +1171,7 @@ func TestWriteOverflowChain_NotWriter(t *testing.T) {
 	require.NoError(t, p.open())
 	defer p.close()
 
-	_, err := p.writeOverflowChain(make([]byte, 100))
+	_, err := p.writeOverflowChainMulti(make([]byte, 100))
 	assert.ErrorIs(t, err, ErrReadOnly)
 }
 
@@ -1220,7 +1222,7 @@ func TestReadOverflowChainMVCC(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 256)
 	}
-	firstPg, err := p.writeOverflowChain(data)
+	firstPg, err := p.writeOverflowChainMulti(data)
 	require.NoError(t, err)
 
 	_, _, _, err = p.commit(true, false)
@@ -2388,7 +2390,7 @@ func TestShmHashWriteGet_CrossSegment(t *testing.T) {
 // ============================================================
 
 func TestPagerOpen_ExistingDBWithWALRecovery(t *testing.T) {
-	resetPageBufferPool() // isolate: a prior test may have left a non-4096 page-buffer-pool size
+	freshPageBufferPool(t) // isolate: a prior test may have left a non-4096 page-buffer-pool size
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
@@ -2430,7 +2432,7 @@ func TestPagerOpen_ExistingDBWithWALRecovery(t *testing.T) {
 }
 
 func TestPagerOpen_ExistingDBZeroPageSize(t *testing.T) {
-	resetPageBufferPool() // isolate: a prior test may have left a non-4096 page-buffer-pool size
+	freshPageBufferPool(t) // isolate: a prior test may have left a non-4096 page-buffer-pool size
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
@@ -3363,7 +3365,7 @@ func TestReadOverflowChain_MVCCPath(t *testing.T) {
 	for i := range data {
 		data[i] = byte(i % 251)
 	}
-	firstPg, err := p.writeOverflowChain(data)
+	firstPg, err := p.writeOverflowChainMulti(data)
 	require.NoError(t, err)
 
 	_, _, _, err = p.commit(true, false)
@@ -4076,7 +4078,7 @@ func TestPagerCommit_WriteFramesError(t *testing.T) {
 	p.endRead(slot)
 }
 
-// --- pager.go:1306-1308 writeOverflowChain() allocatePage error ---
+// --- pager.go:1306-1308 writeOverflowChainMulti() allocatePage error ---
 func TestWriteOverflowChain_AllocateError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -4090,7 +4092,7 @@ func TestWriteOverflowChain_AllocateError(t *testing.T) {
 	p.walMaxFrame.Store(mf)
 
 	// Don't start write transaction - allocatePage will fail with ErrReadOnly
-	_, err = p.writeOverflowChain([]byte("test data"))
+	_, err = p.writeOverflowChainMulti([]byte("test data"))
 	assert.ErrorIs(t, err, ErrReadOnly)
 
 	p.endRead(slot)
@@ -4420,7 +4422,7 @@ func TestWALRecover_PartialFrame(t *testing.T) {
 
 // --- wal.go:1161-1163 recover() readAt error in committed frame rebuild ---
 func TestWALRecover_RebuildReadError(t *testing.T) {
-	resetPageBufferPool() // isolate: a prior test may have left a non-4096 page-buffer-pool size
+	freshPageBufferPool(t) // isolate: a prior test may have left a non-4096 page-buffer-pool size
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 
@@ -5182,7 +5184,7 @@ func TestWriteOverflowChain_MultiPage(t *testing.T) {
 		data[i] = byte(i % 251)
 	}
 
-	firstPg, err := p.writeOverflowChain(data)
+	firstPg, err := p.writeOverflowChainMulti(data)
 	require.NoError(t, err)
 	assert.Greater(t, firstPg, uint32(1))
 
@@ -5249,7 +5251,7 @@ func TestWriteOverflowChain_AllocateError_MidChainReleasesPrev(t *testing.T) {
 	usable := overflowPageUsable(p.usableSize())
 	data := make([]byte, usable+10)
 
-	_, err = p.writeOverflowChain(data)
+	_, err = p.writeOverflowChainMulti(data)
 	require.ErrorIs(t, err, ErrCorrupt)
 
 	// The first overflow page (allocated from pgB) must have been released by
@@ -6452,7 +6454,7 @@ func TestWalRecover_InvalidHeaderTruncateAndRewrite(t *testing.T) {
 // This requires os.File.Stat() to fail after OpenFile succeeds.
 // Very hard to trigger; would need to remove the file between open and stat.
 func TestCov2_PagerOpen_StatError(t *testing.T) {
-	t.Skip("BUG: L134-136 requires f.Stat() to fail after OpenFile succeeds - needs race condition between open and stat")
+	t.Skip("not covered: L134-136 requires f.Stat() to fail after OpenFile succeeds - needs race condition between open and stat")
 }
 
 // --- pager.go L238-240: file.Sync() error in initNewDB ---
@@ -6460,24 +6462,24 @@ func TestCov2_PagerInitNewDB_SyncError(t *testing.T) {
 	// Create a pager with a read-only file descriptor. initNewDB writes
 	// then syncs. If we can create a scenario where WriteAt succeeds but
 	// Sync fails, we'd cover this. Very hard without mocking.
-	t.Skip("BUG: L238-240 requires file.Sync() to fail after WriteAt succeeds - needs filesystem error injection")
+	t.Skip("not covered: L238-240 requires file.Sync() to fail after WriteAt succeeds - needs filesystem error injection")
 }
 
 // --- pager.go L573-576: getPageNoContent error in allocatePage ---
 // getPageNoContent only errors for pgno==0, but pgno comes from dbSize.Add(1)
 // which is always >= 2, so this branch is unreachable.
 func TestCov2_AllocatePage_GetPageNoContentError(t *testing.T) {
-	t.Skip("BUG: L573-576 unreachable - pgno from dbSize.Add(1) is always >= 2, getPageNoContent only fails for pgno==0")
+	t.Skip("not covered: L573-576 unreachable - pgno from dbSize.Add(1) is always >= 2, getPageNoContent only fails for pgno==0")
 }
 
 // --- pager.go L627-629: getWritablePage error in freePage (trunk path) ---
 func TestCov2_FreePage_GetWritablePageError(t *testing.T) {
-	t.Skip("BUG: L627-629 requires getWritablePage(trunkPgno) to fail - defensive I/O error path")
+	t.Skip("not covered: L627-629 requires getWritablePage(trunkPgno) to fail - defensive I/O error path")
 }
 
 // --- pager.go L668-675: freePage getWritablePage fails with savepoints active ---
 func TestCov2_FreePage_SavepointWritablePageError(t *testing.T) {
-	t.Skip("BUG: L668-675 requires getWritablePage to fail during freePage with savepoints - defensive error path")
+	t.Skip("not covered: L668-675 requires getWritablePage to fail during freePage with savepoints - defensive error path")
 }
 
 // --- pager.go L677-680: freePage fallback to cache.create when no savepoints ---
@@ -6486,28 +6488,28 @@ func TestCov2_FreePage_SavepointWritablePageError(t *testing.T) {
 // already checks for writer state at L607. So this needs getPage to fail inside
 // getWritablePage, which needs I/O errors.
 func TestCov2_FreePage_CacheCreateFallback(t *testing.T) {
-	t.Skip("BUG: L677-680 requires getWritablePage to fail for a non-cached page without savepoints - defensive I/O error path")
+	t.Skip("not covered: L677-680 requires getWritablePage to fail for a non-cached page without savepoints - defensive I/O error path")
 }
 
 // --- pager.go L707-709: getWritablePage error in allocateFromFreelist ---
 func TestCov2_AllocateFromFreelist_GetWritablePageError(t *testing.T) {
-	t.Skip("BUG: L707-709 requires getWritablePage(trunkPgno) to fail in allocateFromFreelist - defensive I/O error path")
+	t.Skip("not covered: L707-709 requires getWritablePage(trunkPgno) to fail in allocateFromFreelist - defensive I/O error path")
 }
 
 // --- pager.go L750-752: getWritablePage error in allocateFromFreelist (hasContent path) ---
 func TestCov2_AllocateFromFreelist_HasContentWritableError(t *testing.T) {
-	t.Skip("BUG: L750-752 requires getWritablePage to fail when hasContent=true - defensive I/O error path")
+	t.Skip("not covered: L750-752 requires getWritablePage to fail when hasContent=true - defensive I/O error path")
 }
 
 // --- pager.go L769-771: getWritablePage error in allocateFromFreelist (savepoints path) ---
 func TestCov2_AllocateFromFreelist_SavepointWritableError(t *testing.T) {
-	t.Skip("BUG: L769-771 requires getWritablePage to fail when savepoints active - defensive I/O error path")
+	t.Skip("not covered: L769-771 requires getWritablePage to fail when savepoints active - defensive I/O error path")
 }
 
 // --- pager.go L782-784: getPageNoContent error in allocateFromFreelist ---
 // getPageNoContent only fails for pgno==0, and leafPgno is validated >= 2 at L725.
 func TestCov2_AllocateFromFreelist_GetPageNoContentError(t *testing.T) {
-	t.Skip("BUG: L782-784 unreachable - leafPgno is validated >= 2 at L725, getPageNoContent only fails for pgno==0")
+	t.Skip("not covered: L782-784 unreachable - leafPgno is validated >= 2 at L725, getPageNoContent only fails for pgno==0")
 }
 
 // --- pager.go L1045-1048: getWritablePage(1) error in commit ---
@@ -6515,7 +6517,7 @@ func TestCov2_AllocateFromFreelist_GetPageNoContentError(t *testing.T) {
 // Page 1 is always in cache (master btree root), so this shouldn't fail
 // under normal conditions.
 func TestCov2_Commit_GetWritablePage1Error(t *testing.T) {
-	t.Skip("BUG: L1045-1048 requires getWritablePage(1) to fail during commit - page 1 always in cache")
+	t.Skip("not covered: L1045-1048 requires getWritablePage(1) to fail during commit - page 1 always in cache")
 }
 
 // --- pager.go L1306-1308: allocatePage error in writeOverflowChain ---
@@ -6523,7 +6525,7 @@ func TestCov2_Commit_GetWritablePage1Error(t *testing.T) {
 // Requires the freelist to be exhausted and getPageNoContent to fail,
 // which is hard to trigger.
 func TestCov2_WriteOverflowChain_AllocatePageError(t *testing.T) {
-	t.Skip("BUG: L1306-1308 requires allocatePage to fail during overflow chain write - defensive I/O error path")
+	t.Skip("not covered: L1306-1308 requires allocatePage to fail during overflow chain write - defensive I/O error path")
 }
 
 // --- pager.go L1375-1377: max iteration error in readOverflowChainAt ---
@@ -6533,7 +6535,7 @@ func TestCov2_WriteOverflowChain_AllocatePageError(t *testing.T) {
 // fills the buffer before maxIter is reached. This makes L1375-1377
 // structurally unreachable.
 func TestCov2_ReadOverflowChain_CircularChain(t *testing.T) {
-	t.Skip("BUG: L1375-1377 structurally unreachable - loop fills buffer before maxIter")
+	t.Skip("not covered: L1375-1377 structurally unreachable - loop fills buffer before maxIter")
 }
 
 // --- pager.go L1422-1424: max iteration error in freeOverflowChain ---
@@ -6543,26 +6545,26 @@ func TestCov2_ReadOverflowChain_CircularChain(t *testing.T) {
 // pointer to the old FirstFreelistPg (usually 0), terminating the loop.
 // This makes L1422-1424 very hard to trigger through normal code paths.
 func TestCov2_FreeOverflowChain_CircularChain(t *testing.T) {
-	t.Skip("BUG: L1422-1424 freePage modifies page data, breaking circular chains before maxIter")
+	t.Skip("not covered: L1422-1424 freePage modifies page data, breaking circular chains before maxIter")
 }
 
 // --- pager.go L1427-1429: getPage error in freeOverflowChain ---
 // This would require getPage to fail on a valid page number, which needs I/O errors.
 func TestCov2_FreeOverflowChain_GetPageError(t *testing.T) {
-	t.Skip("BUG: L1427-1429 requires getPage to fail on a valid page - defensive I/O error path")
+	t.Skip("not covered: L1427-1429 requires getPage to fail on a valid page - defensive I/O error path")
 }
 
 // --- wal.go L647-649: len(region) < walIndexHdrSize*2 in readHeader ---
 // The shm region is always shmRegionSize (32768 bytes), so this check can never fire
 // with our implementations.
 func TestCov2_WalIndex_ReadHeader_RegionTooSmall(t *testing.T) {
-	t.Skip("BUG: L647-649 unreachable - shm region is always 32768 bytes, well above walIndexHdrSize*2=96")
+	t.Skip("not covered: L647-649 unreachable - shm region is always 32768 bytes, well above walIndexHdrSize*2=96")
 }
 
 // --- wal.go L945-947: walIndex creation error in wal.open (inMemory path) ---
 // newWalIndex for inMemory always uses newHeapShm which never fails.
 func TestCov2_WalOpen_InMemoryIndexError(t *testing.T) {
-	t.Skip("BUG: L945-947 unreachable - newWalIndex with inProcess=true uses newHeapShm which never fails")
+	t.Skip("not covered: L945-947 unreachable - newWalIndex with inProcess=true uses newHeapShm which never fails")
 }
 
 // --- wal.go L971-973: lockCheckpoint error in wal.open ---
@@ -6597,22 +6599,22 @@ func TestCov2_WalOpen_LockRecoverError(t *testing.T) {
 
 	_ = idx.unlock(lockRecover, lockExclusive)
 	idx.close(false)
-	t.Skip("BUG: L976-978 requires lock conflict which only works with mmap shm")
+	t.Skip("not covered: L976-978 requires lock conflict which only works with mmap shm")
 }
 
 // --- wal.go L982-984: stat error in wal.open ---
 func TestCov2_WalOpen_StatError(t *testing.T) {
-	t.Skip("BUG: L982-984 requires f.Stat() to fail after OpenFile succeeds")
+	t.Skip("not covered: L982-984 requires f.Stat() to fail after OpenFile succeeds")
 }
 
 // --- wal.go L1034-1036: file.Sync() error in flushHeader ---
 func TestCov2_WalFlushHeader_SyncError(t *testing.T) {
-	t.Skip("BUG: L1034-1036 requires file.Sync() to fail - needs filesystem error injection")
+	t.Skip("not covered: L1034-1036 requires file.Sync() to fail - needs filesystem error injection")
 }
 
 // --- wal.go L1058-1060: file.Sync() error in writeHeader ---
 func TestCov2_WalWriteHeader_SyncError(t *testing.T) {
-	t.Skip("BUG: L1058-1060 requires file.Sync() to fail - needs filesystem error injection")
+	t.Skip("not covered: L1058-1060 requires file.Sync() to fail - needs filesystem error injection")
 }
 
 // --- wal.go L1081-1083: ReadAt error in recover ---
@@ -6647,12 +6649,12 @@ func TestCov2_WalRecover_ReadAtError(t *testing.T) {
 // The path: ReadAt succeeds but deserialize fails -> truncate -> writeHeader.
 // To trigger the truncate error, we need file.Truncate to fail.
 func TestCov2_WalRecover_TruncateError(t *testing.T) {
-	t.Skip("BUG: L1086-1088 requires file.Truncate(0) to fail after deserialize fails - needs filesystem error injection")
+	t.Skip("not covered: L1086-1088 requires file.Truncate(0) to fail after deserialize fails - needs filesystem error injection")
 }
 
 // --- wal.go L1105-1107: stat error in recover ---
 func TestCov2_WalRecover_StatError(t *testing.T) {
-	t.Skip("BUG: L1105-1107 requires f.Stat() to fail during recover - needs filesystem error injection")
+	t.Skip("not covered: L1105-1107 requires f.Stat() to fail during recover - needs filesystem error injection")
 }
 
 // --- wal.go L1118-1119: ReadAt frame header error in recover ---
@@ -6745,7 +6747,7 @@ func TestCov2_WalRecover_RebuildReadError(t *testing.T) {
 	// This happens when: first pass reads frames successfully, identifies
 	// committed frames, then second pass (rebuild) re-reads them.
 	// If the file becomes truncated between passes, ReadAt fails.
-	t.Skip("BUG: L1161-1163 requires file to become corrupted between recovery passes - needs race condition")
+	t.Skip("not covered: L1161-1163 requires file to become corrupted between recovery passes - needs race condition")
 }
 
 // --- wal.go L1275-1277: fdatasync error in writeFrames ---
@@ -6755,14 +6757,14 @@ func TestCov2_WalWriteFrames_FdatasyncError(t *testing.T) {
 	// Already covered by TestWalWriteFrames_FdatasyncError.
 	// That test makes the WAL file read-only.
 	// This test is a duplicate check; the original covers L1275-1277.
-	t.Skip("BUG: Already covered by TestWalWriteFrames_FdatasyncError")
+	t.Skip("already covered by TestWalWriteFrames_FdatasyncError")
 }
 
 // --- wal.go L1702-1705: fdatasync dbFile error in checkpointWithMode ---
 // Already covered by TestCheckpointWithMode_FdatasyncDbFileError_Precise.
 func TestCov2_CheckpointWithMode_FdatasyncError(t *testing.T) {
 	// Already covered by existing test.
-	t.Skip("BUG: Already covered by TestCheckpointWithMode_FdatasyncDbFileError_Precise")
+	t.Skip("already covered by TestCheckpointWithMode_FdatasyncDbFileError_Precise")
 }
 
 // --- wal.go L954-956: file open error in wal.open ---
@@ -6784,19 +6786,19 @@ func TestCov2_WalOpen_LockCheckpointError_Mmap(t *testing.T) {
 	// fcntl locks on Linux are per-process+inode, not per-fd.
 	// Two fds in the same process cannot conflict with each other.
 	// This test requires multi-process lock contention.
-	t.Skip("BUG: L971-973 requires cross-process lock contention - fcntl locks are per-process on Linux")
+	t.Skip("not covered: L971-973 requires cross-process lock contention - fcntl locks are per-process on Linux")
 }
 
 func TestCov2_WalOpen_LockRecoverError_Mmap(t *testing.T) {
 	// Same as above: fcntl locks cannot conflict within same process.
-	t.Skip("BUG: L976-978 requires cross-process lock contention - fcntl locks are per-process on Linux")
+	t.Skip("not covered: L976-978 requires cross-process lock contention - fcntl locks are per-process on Linux")
 }
 
 // --- wal.go L982-984: stat error in wal.open ---
 // After file is opened and locks acquired, f.Stat() fails.
 // This is nearly impossible to trigger. We'll try by closing the file fd.
 func TestCov2_WalOpen_StatAfterLock(t *testing.T) {
-	t.Skip("BUG: L982-984 requires f.Stat() to fail after locks acquired - race condition needed")
+	t.Skip("not covered: L982-984 requires f.Stat() to fail after locks acquired - race condition needed")
 }
 
 // --- wal.go L1034-1036: Sync error in flushHeader ---
@@ -7961,7 +7963,7 @@ func TestP3_3_VersionValidForMismatchRejected(t *testing.T) {
 	require.NoError(t, db.Checkpoint(CheckpointFull))
 	require.NoError(t, db.Close())
 
-	// Tamper: set VersionValidFor (offset 92) to something that is
+	// Damage the header: set VersionValidFor (offset 92) to something that is
 	// both non-zero AND != the on-disk FileChangeCount.
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -8033,10 +8035,9 @@ func TestAllocateFromFreelist_NearbyHint(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 }
 
-// TestAllocateFromFreelist_NearbyZeroIsLegacyBehavior asserts that
-// nearby == 0 preserves the original last-leaf pop — no regression
-// for callers that didn't opt in to the hint.
-func TestAllocateFromFreelist_NearbyZeroIsLegacyBehavior(t *testing.T) {
+// Without a hint the first leaf is taken and the last one moves into its
+// slot (closest = 0, btree.c:6701, 6721-6724).
+func TestAllocateFromFreelist_NearbyZeroTakesFirstLeaf(t *testing.T) {
 	dir := t.TempDir()
 	db, err := testOpen(t, filepath.Join(dir, "t.db"), DefaultOptions())
 	require.NoError(t, err)
@@ -8054,13 +8055,39 @@ func TestAllocateFromFreelist_NearbyZeroIsLegacyBehavior(t *testing.T) {
 
 	buildTrunkWithLeaves(t, p, []uint32{10, 22, 33, 45})
 
-	// nearby=0: must pick the LAST leaf (index 3 → pgno 45).
-	pg, err := p.allocateFromFreelist(0)
-	require.NoError(t, err)
-	assert.Equal(t, uint32(45), pg.pgno, "nearby=0 should pop last leaf, got %d", pg.pgno)
-	p.releasePage(pg)
+	for _, want := range []uint32{10, 45, 33, 22} {
+		pg, err := p.allocateFromFreelist(0)
+		require.NoError(t, err)
+		assert.Equal(t, want, pg.pgno)
+		p.releasePage(pg)
+	}
 
 	require.NoError(t, tx.Rollback())
+}
+
+// The root of a new tree takes the free leaf nearest to page 1
+// (btreeCreateTable, btree.c:10168), wherever the trunk lists it.
+func TestCreateNamespace_RootNearPage1(t *testing.T) {
+	// given
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), DefaultOptions())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	for range 50 {
+		pg, err := db.pager.allocatePage()
+		require.NoError(t, err)
+		db.pager.releasePage(pg)
+	}
+	buildTrunkWithLeaves(t, db.pager, []uint32{22, 10, 45})
+
+	// when
+	ns, err := tx.CreateNamespace("t")
+
+	// then
+	require.NoError(t, err)
+	assert.Equal(t, uint32(10), ns.rootPage)
 }
 
 // TestWriteOverflowChain_ContiguousOnFreshFreelist asserts that when
@@ -8177,7 +8204,7 @@ func TestWriteOverflowChain_ContiguousOnFreshFreelist(t *testing.T) {
 // on a throwaway path, closes it, and reads back the raw main-file image.
 func referenceEmptyPage1(t *testing.T, opts Options) []byte {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	p := filepath.Join(t.TempDir(), "ref.db")
 	db, err := Open(p, opts)
 	require.NoError(t, err)
@@ -8192,7 +8219,7 @@ func referenceEmptyPage1(t *testing.T, opts Options) []byte {
 // a write transaction can create a namespace, store a key, and read it back.
 func assertValidEmptyDB(t *testing.T, path string, opts Options) {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(path, opts)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, db.Close()) }()
@@ -8228,7 +8255,7 @@ func TestInitNewDB_Page1_CrashRecoverable(t *testing.T) {
 	opts := DefaultOptions()
 
 	t.Run("zero-length leftover re-initializes", func(t *testing.T) {
-		resetPageBufferPool()
+		freshPageBufferPool(t)
 		path := filepath.Join(t.TempDir(), "test.db")
 
 		// Create then truncate to 0 to model "crash before page-1 WriteAt landed":
@@ -8281,7 +8308,7 @@ func TestInitNewDB_Page1_CrossProcessSerialization(t *testing.T) {
 	if path := os.Getenv(childCreateEnvVar); path != "" {
 		// === CHILD PROCESS ===
 		// Race the other children to create page 1, then close immediately.
-		resetPageBufferPool()
+		freshPageBufferPool(t)
 		db, err := Open(path, opts)
 		require.NoError(t, err)
 		require.NoError(t, db.Close())
@@ -10038,6 +10065,8 @@ func TestPagerError_CursorReportsTheCommitError(t *testing.T) {
 	require.ErrorIs(t, err, diskFull, "the cursor reports the commit's error")
 	require.NotErrorIs(t, err, ErrCorrupt)
 	require.NotErrorIs(t, err, ErrReadOnly)
+	require.ErrorIs(t, cur.First(), diskFull, "and goes on to")
+	require.ErrorIs(t, cur.Seek([]byte("k")), diskFull)
 	require.Nil(t, db.pager.errCode, "the error state ends with the cleanup")
 	_ = tx.Rollback()
 

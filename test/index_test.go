@@ -15,7 +15,7 @@ import (
 )
 
 /*
-qplanner_reverse_index_test.go — EXHAUSTIVE adversarial matrix for the
+qplanner_reverse_index_test.go — EXHAUSTIVE edge-case matrix for the
 "invert reverse-flagged index fields on write" design.
 
 Design: a compound index declared with mixed directions, e.g. {Fields:["a","-b"]},

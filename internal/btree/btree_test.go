@@ -1381,7 +1381,7 @@ func TestCursorNextOnInvalid(t *testing.T) {
 // Returns pager and cleanup function that properly ends transactions.
 func tempPager(t *testing.T) *pager {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	p := newPager(filepath.Join(t.TempDir(), "t.db"), 4096, 100, true)
 	require.NoError(t, p.open())
 	_, slot, err := p.beginRead()
@@ -1393,37 +1393,6 @@ func tempPager(t *testing.T) *pager {
 		_ = p.close()
 	})
 	return p
-}
-
-func TestCollectInteriorCells(t *testing.T) {
-	p := tempPager(t)
-
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-
-	bt := &btree{pager: p, rootPage: pg.pgno}
-
-	cells := []cellData{
-		{leftChild: 10, key: []byte("bbb")},
-		{leftChild: 20, key: []byte("ddd")},
-		{leftChild: 30, key: []byte("fff")},
-	}
-	bt.rebuildInteriorPage(pg, cells, 40)
-	p.releasePage(pg)
-
-	pg2, err := p.getPage(pg.pgno)
-	require.NoError(t, err)
-	got, err := bt.collectInteriorCells(pg2)
-	require.NoError(t, err)
-	p.releasePage(pg2)
-
-	require.Len(t, got, 3)
-	assert.Equal(t, uint32(10), got[0].leftChild)
-	assert.Equal(t, []byte("bbb"), got[0].key)
-	assert.Equal(t, uint32(20), got[1].leftChild)
-	assert.Equal(t, []byte("ddd"), got[1].key)
-	assert.Equal(t, uint32(30), got[2].leftChild)
-	assert.Equal(t, []byte("fff"), got[2].key)
 }
 
 func TestSearchInteriorPageAllGreater(t *testing.T) {
@@ -1484,45 +1453,38 @@ func TestSearchInteriorPageBetweenKeys(t *testing.T) {
 	p.releasePage(pg)
 }
 
-func TestRebuildInteriorPageOnPage1(t *testing.T) {
+// TestPage1KeepsFileHeader: the two functions of the balancer that write page 1
+// as a whole leave the file header alone.
+func TestPage1KeepsFileHeader(t *testing.T) {
 	p := tempPager(t)
-
+	bt := &btree{pager: p, rootPage: 1, writable: true}
 	pg, err := p.getWritablePage(1)
 	require.NoError(t, err)
+	defer p.releasePage(pg)
+	child, err := p.allocatePage()
+	require.NoError(t, err)
+	defer p.releasePage(child)
+	bt.zeroPage(child, pageTypeLeafIdx)
+	require.NoError(t, bt.insertLeafCellAt(child, 0, 9, []byte("ns1"), []byte("root")))
 
-	bt := &btree{pager: p, rootPage: 1}
-	cells := []cellData{
-		{leftChild: 5, key: []byte("ns1")},
-	}
-	bt.rebuildInteriorPage(pg, cells, 6)
-
-	// Page 1 carries the database header; the rebuild must not clobber it.
 	// Literal on purpose: a rename or edit of the magic must fail here rather
 	// than pass by comparing the constant against itself.
 	wantMagic := "any-store v2 fmt"
 	if legacyFormatSuite {
 		wantMagic = "any-store v2\x00\x00\x00\x00"
 	}
-	assert.Equal(t, wantMagic, string(pg.data[0:16]))
-	assert.Equal(t, uint8(pageTypeIntIdx), pg.data[dbHeaderSize])
+	header := bytes.Clone(pg.data[:dbHeaderSize])
+	require.Equal(t, wantMagic, string(header[:16]))
 
-	p.releasePage(pg)
-}
-
-func TestRebuildInteriorPageEmpty(t *testing.T) {
-	p := tempPager(t)
-
-	pg, err := p.allocatePage()
+	require.NoError(t, bt.copyNodeContent(child, pg))
+	assert.Equal(t, header, pg.data[:dbHeaderSize])
+	idx, found, err := bt.searchLeaf(pg, []byte("ns1"))
 	require.NoError(t, err)
+	assert.True(t, found && idx == 0)
 
-	bt := &btree{pager: p, rootPage: pg.pgno}
-	bt.rebuildInteriorPage(pg, nil, 99)
-
-	assert.Equal(t, uint16(0), pg.header.cellCount)
-	assert.Equal(t, uint32(99), pg.header.rightChild)
-	assert.Equal(t, uint16(4096), pg.header.cellContentOff)
-
-	p.releasePage(pg)
+	bt.zeroPage(pg, pageTypeIntIdx)
+	assert.Equal(t, header, pg.data[:dbHeaderSize])
+	assert.Equal(t, uint8(pageTypeIntIdx), pg.data[dbHeaderSize])
 }
 
 func TestInsertLeafCellAtPage1(t *testing.T) {
@@ -1617,8 +1579,8 @@ func TestDB_PageSizeAndDatabaseSize(t *testing.T) {
 // drift-11 (docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-):
 // on a VALID tree, no cursor/seek descent step ever lands on a zero-cell
 // (nCell<1) interior page. SQLite enforces this with moveToChild's
-// `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5477-5482, inlined at
-// btree.c:6253-6258); the Go descent paths carry no such per-child guard, so the
+// `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5459-5464, inlined at
+// btree.c:6235-6240); the Go descent paths carry no such per-child guard, so the
 // guard is "kept by-design" (drift-11) ONLY because a valid any-store tree never
 // produces a descendable zero-cell interior. This helper replays every descent
 // path the cursor uses — First (cell-0 child), Last (rightChild), and Seek
@@ -1697,13 +1659,12 @@ func assertDescentNeverHitsZeroCellInterior(t *testing.T, bt *btree, probeKeys [
 // TestMoveToChild_DescentNeverHitsZeroCellInterior pins the drift-11 read-path
 // invariant: on a valid any-store tree, cursor/seek descent never lands on a
 // zero-cell (nCell<1) interior page, so the missing moveToChild nCell>=1 guard
-// (btree.c:5477-5482) is unreachable by-design rather than unsafe.
+// (btree.c:5459-5464) is unreachable by-design rather than unsafe.
 //
-// It builds a multi-level tree, then drives a heavy delete workload. Deletes are
-// the only operations that can transiently produce a zero-cell non-root interior
-// (finishParentRemoval, btree.go), and the delete-rebalance cascade
-// (completeMergeUpward) must eliminate every such node before commit. The test
-// asserts the invariant three ways after EACH committed mutation phase:
+// It builds a multi-level tree, then drives a heavy delete workload. A balance
+// can take the last divider out of a parent; the parent is then under one third
+// full, and balance goes on with it before the delete returns. The test asserts
+// the invariant three ways after EACH committed mutation phase:
 //
 //  1. structural: no non-root interior page persists with 0 dividers
 //     (assertNoDegenerateInterior — a descendable zero-cell interior can only

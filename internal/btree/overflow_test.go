@@ -3,6 +3,7 @@ package btree
 import (
 	"bytes"
 	"fmt"
+	"math/rand"
 	"path/filepath"
 	"testing"
 
@@ -274,15 +275,6 @@ func TestOverflowNamespaceDelete(t *testing.T) {
 	assert.True(t, db.pager.header.TotalFreelistPgs > 0)
 }
 
-// TestOverflowUpdateInlinePageOverflow reproduces a panic in rebuildLeafPage when
-// updating an existing key's value to something much larger (but still inline).
-// With 4-byte keys and 100-byte values, a leaf page holds exactly 37 cells.
-// Updating one cell from val=100 to val=990 (still inline, 4+990 < maxLocal)
-// causes the total cell content to exceed usableSize. rebuildLeafPage subtracts
-// each cell size from contentOff, which goes negative, resulting in:
-//
-//	panic: runtime error: slice bounds out of range [-N:]
-//
 // TestOverflowConcurrentReaderCorruption reproduces a snapshot isolation bug
 // in ReadTx.AppendValue. When a reader holds a snapshot and a concurrent writer
 // deletes overflow documents and reuses those pages, the reader's overflow chain
@@ -456,7 +448,7 @@ func TestOverflowConcurrentReaderStress(t *testing.T) {
 //  1. TX1 writes key K with overflow value V1 → overflow pages P at WAL frame F1
 //  2. Reader R1 opens (walMaxFrame = F1)
 //  3. TX2 updates K to V2 → frees V1's overflow pages, reallocates them from
-//     freelist (same page numbers, LIFO) → pages P at WAL frame F2 with V2 data
+//     the freelist, which holds no others → pages P at WAL frame F2 with V2 data
 //  4. Cache cleared (simulates LRU eviction under memory pressure)
 //  5. R1 reads K → readOverflowChainAt → getPageWriter (cache miss) → populates
 //     cache with V1 data from WAL frame F1
@@ -496,9 +488,9 @@ func TestGetPageAtCacheCoherencyBug(t *testing.T) {
 	nsR1, _ := db.getNamespaceLocked("data")
 
 	// TX2: Update key to V2 (different data, same size → same number of overflow pages).
-	// The update frees V1's overflow pages and reallocates from the freelist.
-	// Due to LIFO freelist ordering, the same physical page numbers are reused
-	// (in reverse chain order). After commit, those pages exist at two WAL frames:
+	// The update frees V1's overflow pages and reallocates from the freelist,
+	// which holds no others, so the same physical page numbers are reused.
+	// After commit, those pages exist at two WAL frames:
 	// F1 with V1 data and F2 with V2 data.
 	tx2, err := db.BeginWrite()
 	require.NoError(t, err)
@@ -547,16 +539,9 @@ func TestGetPageAtCacheCoherencyBug(t *testing.T) {
 	require.NoError(t, rtx2.Rollback())
 }
 
-// TestGetPageAtWriterCorruption demonstrates that the cache coherency bug
-// in getPageWriter causes the WRITER to commit corrupted data to WAL via
-// collectLeafCells during a page split, resulting in persistent on-disk
-// corruption.
-//
-// When a leaf page containing an overflow cell needs to be split, the writer
-// calls collectLeafCells which reads ALL cells' overflow data via
-// readOverflowChainAt → getPageWriter. If the cache was polluted by a reader
-// with stale overflow data, collectLeafCells reads the wrong values and
-// commits them to WAL.
+// TestGetPageAtWriterCorruption: a reader with an older snapshot must not leave
+// its version of an overflow page in the writer's cache. The writer then splits
+// the leaf that holds the row, and the row keeps its new value.
 func TestGetPageAtWriterCorruption(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -615,9 +600,7 @@ func TestGetPageAtWriterCorruption(t *testing.T) {
 	require.NoError(t, rtx1.Rollback())
 
 	// TX3: Insert more small keys to trigger a leaf page split.
-	// The split calls collectLeafCells which reads ALL cells including
-	// "key-big"'s overflow data via readOverflowChainAt → getPageWriter.
-	// With stale cache, it reads V1 data instead of V2 → corruption.
+	// The cell of "key-big" moves with its overflow pointer.
 	tx3, err := db.BeginWrite()
 	require.NoError(t, err)
 	nsW3, _ := db.getNamespaceLocked("data")
@@ -643,7 +626,7 @@ func TestGetPageAtWriterCorruption(t *testing.T) {
 				break
 			}
 		}
-		t.Fatalf("writer corruption via collectLeafCells:\n"+
+		t.Fatalf("the split lost the new value:\n"+
 			"  expected len=%d first byte=0x%02x (V2)\n"+
 			"  got      len=%d first byte=0x%02x\n"+
 			"  first diff at byte %d",
@@ -652,6 +635,8 @@ func TestGetPageAtWriterCorruption(t *testing.T) {
 	require.NoError(t, rtx2.Rollback())
 }
 
+// TestOverflowUpdateInlinePageOverflow updates one of the 37 rows that fill a
+// leaf to a value that still fits inline (4+990 < maxLocal), but not on the page.
 func TestOverflowUpdateInlinePageOverflow(t *testing.T) {
 	db := tempDB(t)
 	tx, err := db.BeginWrite()
@@ -664,7 +649,7 @@ func TestOverflowUpdateInlinePageOverflow(t *testing.T) {
 	putN(t, db, "t1", 37, 100)
 
 	// Update key 1 to a much larger value that still fits inline.
-	// This triggers updateLeafCell → rebuildLeafPage with overflow.
+	// updateLeafCell writes the page without the row, which goes to the balance.
 	updateOne(t, db, "t1", 1, 990)
 
 	require.NoError(t, db.IntegrityCheck())
@@ -918,5 +903,96 @@ func TestLeafKeyOverflow_MixedSizes(t *testing.T) {
 		assert.Equal(t, e.val, got, "mismatch for key size %d", len(e.key))
 	}
 	require.NoError(t, rtx.Rollback())
+	require.NoError(t, db.IntegrityCheck())
+}
+
+// Every way to read a value finds it in the overflow chain behind a key of any
+// length: the part of the key on the chain and the value each take from none to
+// more than ten pages.
+func TestOverflow_ValueBehindLongKey(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	r := rand.New(rand.NewSource(1))
+	ref := map[string][]byte{}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	for pages := range 15 {
+		for _, n := range []int{0, 1, 100, 1500, 7000} {
+			k, v := make([]byte, 20+pages*508), make([]byte, n)
+			r.Read(k)
+			r.Read(v)
+			require.NoError(t, tx.Put(ns, k, v))
+			ref[string(k)] = v
+		}
+	}
+	read := func(rtx *ReadTx) {
+		requireModel(t, rtx, ns, ref)
+		cur := rtx.NewCursor(ns)
+		defer cur.Close()
+		for k, v := range ref {
+			got, err := rtx.Get(ns, []byte(k))
+			require.NoError(t, err, "key of %d, value of %d", len(k), len(v))
+			require.True(t, bytes.Equal(v, got))
+			require.NoError(t, cur.SeekExact([]byte(k)))
+			got, err = cur.AppendValue(nil)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(v, got))
+		}
+	}
+	read(&tx.ReadTx)
+	bt := writerBtree(tx, ns)
+	for k, v := range ref {
+		got, err := bt.Get([]byte(k))
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(v, got))
+	}
+	require.NoError(t, tx.Commit())
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	read(rtx)
+}
+
+// An update that makes the leaf cell much smaller but keeps an overflow chain
+// writes the new chain once.
+func TestUpdateLeafCell_WritesChainOnce(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	// the local part of a cell: a long one, then minLocal
+	long, short := 0, 0
+	lim := db.pager.leafLimits()
+	for n := 4000; long == 0 || short == 0; n++ {
+		switch local := localPayloadSize(n+1, lim); {
+		case local > lim.minLocal+60:
+			long = n
+		case local == lim.minLocal:
+			short = n
+		}
+	}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, tx.Put(ns, []byte("k"), make([]byte, long)))
+
+	// when
+	allocs := 0
+	setAllocPageFaultHook(func() error { allocs++; return nil })
+	defer setAllocPageFaultHook(nil)
+	err = tx.Put(ns, []byte("k"), bytes.Repeat([]byte{1}, short))
+	setAllocPageFaultHook(nil)
+
+	// then
+	require.NoError(t, err)
+	ovfl := db.pager.usableSize() - overflowPtrSize
+	require.Equal(t, (short+1-lim.minLocal+ovfl-1)/ovfl, allocs)
+	v, err := tx.Get(ns, []byte("k"))
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{1}, short), v)
+	require.NoError(t, tx.Commit())
 	require.NoError(t, db.IntegrityCheck())
 }

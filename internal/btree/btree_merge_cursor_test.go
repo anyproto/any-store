@@ -11,20 +11,13 @@ import (
 )
 
 // =============================================================================
-// Area 1: tryMergeLeaf left-direction merge (mergeRight=false)
-// Target: btree.go L2259-2262 (keepPgno=siblingPgno, freePgno=leafPgno)
-//
-// The left merge happens when the leaf being merged IS the rightChild of the
-// parent interior page. In that case, the sibling is to the left (the last
-// cell's leftChild), mergeRight=false, and the sibling page is kept while
-// the leaf page is freed.
+// Area 1: deletes from the right child of an interior page, whose siblings
+// are all to its left
 // =============================================================================
 
-// TestMergeCursor_TryMergeLeafLeftDirection directly calls tryMergeLeaf with
-// the rightChild of a parent interior page. After deleting enough entries from
-// the rightmost leaf, the merge condition is met and the left-merge path
-// (mergeRight=false) is taken.
-func TestMergeCursor_TryMergeLeafLeftDirection(t *testing.T) {
+// TestMergeCursor_BalanceRightChild deletes entries from the rightmost
+// leaf until it is balanced with its siblings.
+func TestMergeCursor_BalanceRightChild(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -49,59 +42,16 @@ func TestMergeCursor_TryMergeLeafLeftDirection(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	// Now open a write tx and call tryMergeLeaf directly on the rightChild
-	// of the root (or an interior parent).
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	// Navigate to the rightmost leaf: follow rightChild pointers down.
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: nCell, nCell: nCell})
-		rightChild := pg.header.rightChild
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(rightChild)
-		require.NoError(t, err)
-	}
-	// pg is now the rightmost leaf page
-	require.False(t, pg.header.isInterior(), "expected a leaf page")
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	// Verify this leaf IS the rightChild of its parent
-	if len(path) > 0 {
-		parentPgno := path[len(path)-1].pgno
-		parentPg, perr := bt.getPage(parentPgno)
-		require.NoError(t, perr)
-		assert.Equal(t, leafPgno, parentPg.header.rightChild,
-			"the rightmost leaf should be the parent's rightChild")
-		bt.pager.releasePage(parentPg)
-	}
-
-	// Call tryMergeLeaf on the rightChild leaf. Since it IS the rightChild,
-	// mergeRight will be false and the left-merge path will be taken.
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 
 	remaining := countKeys(t, db, "t1")
 	assert.Equal(t, 44, remaining)
 }
 
-// TestMergeCursor_TryMergeLeafLeftDirectionSmallPage uses an even smaller
-// dataset to ensure the left-merge path works when the rightChild has very
-// few cells remaining.
-func TestMergeCursor_TryMergeLeafLeftDirectionSmallPage(t *testing.T) {
+// TestMergeCursor_BalanceRightChildSmallTree does the same on a smaller tree,
+// where the right child has very few cells left.
+func TestMergeCursor_BalanceRightChildSmallTree(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -124,41 +74,13 @@ func TestMergeCursor_TryMergeLeafLeftDirectionSmallPage(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	// Now call tryMergeLeaf on the rightChild
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: nCell, nCell: nCell})
-		rc := pg.header.rightChild
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(rc)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 29, countKeys(t, db, "t1"))
 }
 
 // =============================================================================
-// Area 2: removeChildFromParent — non-root empty interior + root collapse
-// Target: btree.go L2332-2335 (page 1 preserve DB header path)
-//         L2340-2342 (page 1 hdrOff = dbHeaderSize)
-//         L2354-2360 (non-root empty interior free + recursive remove)
+// Area 2: interior pages that become empty, and the root collapse
 // =============================================================================
 
 // TestMergeCursor_RootCollapseOnPage1 exercises the root collapse path on page 1.
@@ -200,7 +122,7 @@ func TestMergeCursor_RootCollapseOnPage1(t *testing.T) {
 
 // TestMergeCursor_RootCollapseViaDirectBtree exercises the root collapse path
 // using a btree constructed directly with tempPager. This avoids the namespace
-// API issues while still testing the removeChildFromParent root collapse logic.
+// API issues while still testing the root collapse.
 // The btree root is on page 1, which has the dbHeaderSize offset, so this tests
 // both the root collapse and the page-1 DB header preservation paths.
 func TestMergeCursor_RootCollapseViaDirectBtree(t *testing.T) {
@@ -254,13 +176,10 @@ func TestMergeCursor_RootCollapseViaDirectBtree(t *testing.T) {
 	assert.Len(t, names, 2)
 }
 
-// TestMergeCursor_NonRootEmptyInteriorFree exercises the non-root empty interior
-// page free path (L2354-2360). This requires a 3-level tree where deleting enough
-// entries causes an interior page (that is NOT the root) to become empty.
+// TestMergeCursor_NonRootEmptyInteriorFree deletes most entries of a 3-level
+// tree, so that interior pages below the root are merged and freed.
 func TestMergeCursor_NonRootEmptyInteriorFree(t *testing.T) {
 	// Regression test for bulk-delete-orphan-pages (BUGS.md).
-	// Creates a 3-level tree with 512-byte pages, then deletes most entries
-	// to trigger non-root empty interior page handling.
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -269,10 +188,10 @@ func TestMergeCursor_NonRootEmptyInteriorFree(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 
-	// Insert 600 entries to create a 3-level tree.
-	putN(t, db, "t1", 600, 10)
+	putN(t, db, "t1", 600, 60)
+	requireDepth(t, db, "t1", 3)
 
-	// Delete 590 entries in batches to trigger interior page collapse.
+	// Delete 590 entries in batches.
 	for batch := 0; batch < 59; batch++ {
 		tx, err := db.BeginWrite()
 		require.NoError(t, err)
@@ -290,12 +209,9 @@ func TestMergeCursor_NonRootEmptyInteriorFree(t *testing.T) {
 }
 
 // TestMergeCursor_DeleteAllFromThreeLevelTree deletes every entry from a 3-level
-// tree. This should trigger the full cascade: leaf free -> removeChildFromParent
-// -> interior empty -> recursive removeChildFromParent -> root collapse.
+// tree: leaves and interior pages are merged and freed until the root is a leaf.
 func TestMergeCursor_DeleteAllFromThreeLevelTree(t *testing.T) {
 	// Regression test for bulk-delete-orphan-pages (BUGS.md).
-	// Deletes every entry from a 3-level tree. This triggers the full cascade:
-	// leaf free -> removeChildFromParent -> interior empty -> collapse -> root collapse.
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -305,7 +221,8 @@ func TestMergeCursor_DeleteAllFromThreeLevelTree(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	const total = 600
-	putN(t, db, "t1", total, 10)
+	putN(t, db, "t1", total, 60)
+	requireDepth(t, db, "t1", 3)
 
 	// Delete all entries in batches of 10.
 	for batch := 0; batch < total/10; batch++ {
@@ -652,8 +569,8 @@ func TestMergeCursor_DeleteHighKeysAndTraverseBackward(t *testing.T) {
 	assert.Equal(t, 100, count)
 }
 
-// TestMergeCursor_MergeLeftThenCursorTraversal performs a left-merge via
-// tryMergeLeaf and then verifies the tree can be traversed in both directions.
+// TestMergeCursor_MergeLeftThenCursorTraversal balances the rightmost leaf with
+// its siblings and then verifies the tree can be traversed in both directions.
 func TestMergeCursor_MergeLeftThenCursorTraversal(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
@@ -676,31 +593,7 @@ func TestMergeCursor_MergeLeftThenCursorTraversal(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	// Now manually trigger a left-merge on the rightmost leaf
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: nCell, nCell: nCell})
-		rc := pg.header.rightChild
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(rc)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 
 	// Forward traversal

@@ -123,7 +123,7 @@ func TestCursorPreviousFromFirst(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoPage / insertIntoLeaf / insertIntoInterior — 0% -> 100%
+// Put into a leaf and into a tree
 // =============================================================================
 
 func TestInsertIntoPageAndInterior(t *testing.T) {
@@ -146,12 +146,7 @@ func TestInsertIntoPageAndInterior(t *testing.T) {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-
-		ierr := bt.Put(k, v)
-		require.NoError(t, ierr)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	for i := 0; i < 200; i++ {
@@ -164,65 +159,10 @@ func TestInsertIntoPageAndInterior(t *testing.T) {
 }
 
 // =============================================================================
-// leafUsedSpace — 0% -> 100%
+// Deletes that leave a leaf under one third full
 // =============================================================================
 
-func TestLeafUsedSpace(t *testing.T) {
-	p := tempPager(t)
-
-	rootPg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: rootPg.pgno, writable: true}
-
-	err = bt.rebuildLeafPage(rootPg, nil)
-	require.NoError(t, err)
-
-	used := bt.leafUsedSpace(rootPg)
-	assert.True(t, used > 0)
-
-	cells := []cellData{
-		{key: []byte("key1"), value: []byte("val1")},
-		{key: []byte("key2"), value: []byte("val2")},
-	}
-	err = bt.rebuildLeafPage(rootPg, cells)
-	require.NoError(t, err)
-
-	used2 := bt.leafUsedSpace(rootPg)
-	assert.True(t, used2 > used)
-
-	p.releasePage(rootPg)
-}
-
-func TestLeafUsedSpaceCorruptPage(t *testing.T) {
-	p := tempPager(t)
-
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: pg.pgno, writable: true}
-
-	bt.rebuildLeafPage(pg, []cellData{{key: []byte("k"), value: []byte("v")}})
-
-	// Set cellContentOff to a value larger than usable size to trigger the
-	// corruption error path in contentAreaOffset, which makes leafUsedSpace
-	// return usablePageSize.
-	pg.header.cellContentOff = uint16(bt.usablePageSize()) + 1
-	hdr := 0
-	if pg.pgno == 1 {
-		hdr = dbHeaderSize
-	}
-	pg.header.serialize(pg.data[hdr:])
-
-	used := bt.leafUsedSpace(pg)
-	assert.Equal(t, bt.usablePageSize(), used)
-
-	p.releasePage(pg)
-}
-
-// =============================================================================
-// tryMergeLeaf — 0% -> 100%
-// =============================================================================
-
-func TestTryMergeLeaf(t *testing.T) {
+func TestDelete_BalanceLeaf(t *testing.T) {
 	db := tempDBWithPageSize(t, 1024)
 
 	tx, err := db.BeginWrite()
@@ -237,74 +177,23 @@ func TestTryMergeLeaf(t *testing.T) {
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	for i := 2; i <= 48; i += 2 {
+	for i := 2; i <= 48; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
 		require.NoError(t, tx2.Delete(ns, key))
 	}
 	require.NoError(t, tx2.Commit())
 
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	searchKey := binary.BigEndian.AppendUint32(nil, uint32(3))
-
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, _ := bt.searchInterior(pg, searchKey)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 
 	remaining := countKeys(t, db, "t1")
-	assert.Equal(t, 26, remaining)
+	assert.Equal(t, 3, remaining)
 }
 
-func TestTryMergeLeafEmptyPath(t *testing.T) {
-	db := tempDBWithPageSize(t, 1024)
-
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-
-	putN(t, db, "t1", 5, 10)
-
-	tx2, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns.rootPage, writable: true, walMaxFrame: tx2.walMaxFrame}
-
-	err = bt.tryMergeLeaf(bt.rootPage, nil)
-	assert.NoError(t, err)
-
-	require.NoError(t, tx2.Commit())
-}
-
-func TestTryMergeLeafNoFit(t *testing.T) {
-	// Regression test for tryMergeLeaf-overflow-double-ref bug (BUGS.md).
-	// With 512-byte pages and 100-byte values, cells require overflow pages.
-	// Calling tryMergeLeaf on two leaves whose combined content exceeds one
-	// page must return nil (no merge) WITHOUT freeing overflow chains.
+func TestDelete_BalanceLeafNoFit(t *testing.T) {
+	// The first leaf underflows beside full ones, so its balance cannot merge
+	// them all. In the format 5 leaf rule these cells own overflow chains, and
+	// none of them may be freed.
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -316,48 +205,21 @@ func TestTryMergeLeafNoFit(t *testing.T) {
 	// Insert 60 rows with 100-byte values to force overflow pages.
 	putN(t, db, "t1", 60, 100)
 
-	// Delete key 1 to leave a partially-empty leaf.
 	tx2, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	key1 := binary.BigEndian.AppendUint32(nil, 1)
-	require.NoError(t, tx2.Delete(ns, key1))
+	for i := range 8 {
+		require.NoError(t, tx2.Delete(ns, binary.BigEndian.AppendUint32(nil, uint32(1+i))))
+	}
 	require.NoError(t, tx2.Commit())
 
-	// Find the leaf containing key 2 and call tryMergeLeaf.
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns, err = db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	searchKey := binary.BigEndian.AppendUint32(nil, 2)
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, _ := bt.searchInterior(pg, searchKey)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	// tryMergeLeaf should return nil (doesn't fit) with no side effects.
-	err = bt.tryMergeLeaf(leafPgno, path)
-	assert.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
-	assert.Equal(t, 59, countKeys(t, db, "t1"))
+	assert.Equal(t, 52, countKeys(t, db, "t1"))
 }
 
-func TestTryMergeLeafRightChild(t *testing.T) {
+func TestDelete_BalanceRightChild(t *testing.T) {
 	db := tempDBWithPageSize(t, 1024)
 
 	tx, err := db.BeginWrite()
@@ -378,37 +240,12 @@ func TestTryMergeLeafRightChild(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	searchKey := binary.BigEndian.AppendUint32(nil, uint32(29))
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, _ := bt.searchInterior(pg, searchKey)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	assert.NoError(t, err)
-
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 }
 
 // =============================================================================
-// removeChildFromParent — rightChild branch
+// A delete that takes the rightmost child
 // =============================================================================
 
 func TestRemoveChildFromParentRightChild(t *testing.T) {
@@ -536,29 +373,6 @@ func TestDeleteCollapsesTreeHeight(t *testing.T) {
 
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 0, countKeys(t, db, "t1"))
-}
-
-// =============================================================================
-// leafSplitPoint — branches
-// =============================================================================
-
-func TestInteriorSplitPointTwoCells(t *testing.T) {
-	cells := []cellData{{leftChild: 1, key: []byte("a")}, {leftChild: 2, key: []byte("b")}}
-	assert.Equal(t, 1, interiorSplitPoint(cells, 4096))
-}
-
-func TestInteriorSplitPointOneCell(t *testing.T) {
-	cells := []cellData{{leftChild: 1, key: []byte("a")}}
-	assert.Equal(t, 0, interiorSplitPoint(cells, 4096))
-}
-
-func TestInteriorSplitPointAllFit(t *testing.T) {
-	cells := make([]cellData, 5)
-	for i := range cells {
-		cells[i] = cellData{leftChild: uint32(i + 1), key: []byte("k")}
-	}
-	idx := interiorSplitPoint(cells, 65536)
-	assert.True(t, idx >= 1 && idx <= len(cells)-2)
 }
 
 // =============================================================================
@@ -870,7 +684,7 @@ func TestPutKeyTooLarge(t *testing.T) {
 }
 
 // =============================================================================
-// collectInteriorCells — overflow branch
+// Dividers whose keys overflow
 // =============================================================================
 
 func TestCollectInteriorCellsWithOverflow(t *testing.T) {
@@ -896,22 +710,6 @@ func TestCollectInteriorCellsWithOverflow(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 	require.NoError(t, db.IntegrityCheck())
-}
-
-// =============================================================================
-// splitRoot — interior root
-// =============================================================================
-
-func TestSplitInteriorRoot(t *testing.T) {
-	db := tempDBWithPageSize(t, 512)
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-	putN(t, db, "t1", 200, 10)
-	require.NoError(t, db.IntegrityCheck())
-	assert.Equal(t, 200, countKeys(t, db, "t1"))
 }
 
 // =============================================================================
@@ -994,7 +792,7 @@ func TestUpdateLeafCellFragOverflow(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoLeafWithPath defrag
+// Insert into a leaf after deletes from it
 // =============================================================================
 
 func TestInsertIntoLeafWithPathDefrag(t *testing.T) {
@@ -1212,7 +1010,7 @@ func TestCountMultiLevel(t *testing.T) {
 }
 
 // =============================================================================
-// insertSepIntoInterior — parent split + ancestor root split
+// Divider insert — parent split + root split
 // =============================================================================
 
 func TestInsertSepIntoInteriorParentSplit(t *testing.T) {
@@ -1222,7 +1020,8 @@ func TestInsertSepIntoInteriorParentSplit(t *testing.T) {
 	_, err = tx.CreateNamespace("t1")
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
-	putN(t, db, "t1", 300, 10)
+	putN(t, db, "t1", 300, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 300, countKeys(t, db, "t1"))
 }
@@ -1234,7 +1033,8 @@ func TestInsertSepIntoAncestorRootSplit(t *testing.T) {
 	_, err = tx.CreateNamespace("t1")
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
-	putN(t, db, "t1", 500, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 500, countKeys(t, db, "t1"))
 }
@@ -1366,22 +1166,6 @@ func TestRebuildLeafPageOnPage1(t *testing.T) {
 	p.releasePage(pg)
 }
 
-func TestRebuildInteriorPageWithOverflowKeys(t *testing.T) {
-	p := tempPager(t)
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: pg.pgno, writable: true}
-
-	bigKey := bytes.Repeat([]byte("K"), maxLocalPayload(p.usableSize())+100)
-	require.NoError(t, bt.rebuildInteriorPage(pg, []cellData{{leftChild: 10, key: bigKey}}, 20))
-
-	got, err := bt.collectInteriorCells(pg)
-	require.NoError(t, err)
-	require.Len(t, got, 1)
-	assert.Equal(t, bigKey, got[0].key)
-	p.releasePage(pg)
-}
-
 func TestRebuildLeafPageWithOverflow(t *testing.T) {
 	useLegacyFormat(t)
 	p := tempPager(t)
@@ -1394,17 +1178,15 @@ func TestRebuildLeafPageWithOverflow(t *testing.T) {
 
 	// Verify raw passthrough round-trip: collect preserves overflow chains,
 	// rebuild copies raw cells, and the data is still readable via parsing.
-	got, _, err := bt.collectLeafCells(pg)
+	got, buf, err := bt.collectLeafCells(pg)
 	require.NoError(t, err)
 	require.Len(t, got, 1)
-	assert.Equal(t, []byte("key"), got[0].key)
-	assert.NotNil(t, got[0].rawCell, "overflow cell should have rawCell set")
-	assert.NotZero(t, got[0].overflowPg, "overflow cell should have overflowPg set")
 
 	// Rebuild from raw cells and verify data integrity via full read
 	pg2, err := p.allocatePage()
 	require.NoError(t, err)
-	require.NoError(t, bt.rebuildLeafPage(pg2, got))
+	bt.zeroPage(pg2, pageTypeLeafIdx)
+	require.NoError(t, bt.writeCells(pg2, buf, got))
 	// Parse the cell and read the full value via overflow chain
 	off := pg2.getCellOffset(0)
 	c, _, cerr := parseLeafCellWithSize(pg2.data, int(off), p.leafLimits())
@@ -1665,11 +1447,10 @@ func TestInsertIntoParentWithPathRootSplit(t *testing.T) {
 }
 
 // =============================================================================
-// Additional coverage — old-path insertIntoPage/insertIntoLeaf with more splits
+// Additional coverage — more splits
 // =============================================================================
 
 func TestInsertIntoPageOldPathManyKeys(t *testing.T) {
-	// Use small page size to force many splits through the old (non-path) code
 	p := tempPager(t)
 
 	rootPg, err := p.allocatePage()
@@ -1689,11 +1470,8 @@ func TestInsertIntoPageOldPathManyKeys(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "k-%05d", i)
 		v := fmt.Appendf(nil, "v-%05d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		ierr := bt.Put(k, v)
 		require.NoError(t, ierr)
-		p.releasePage(pg)
 	}
 
 	// Verify all keys present
@@ -1706,7 +1484,6 @@ func TestInsertIntoPageOldPathManyKeys(t *testing.T) {
 }
 
 func TestInsertIntoPageOldPathUpdate(t *testing.T) {
-	// Exercise the "found" (update) path in insertIntoLeaf via old code path
 	p := tempPager(t)
 
 	rootPg, err := p.allocatePage()
@@ -1726,20 +1503,14 @@ func TestInsertIntoPageOldPathUpdate(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
-	// Update existing keys (triggers the "found" branch in insertIntoLeaf)
+	// Update existing keys
 	for i := 0; i < 50; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "new-%04d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify updated values
@@ -2419,7 +2190,7 @@ func TestCollectLeafCellsOverflow(t *testing.T) {
 }
 
 // =============================================================================
-// insertSepIntoInterior — parent full, triggers split
+// Divider insert — parent full, triggers split
 // =============================================================================
 
 func TestInsertSepIntoInteriorFullParent(t *testing.T) {
@@ -2431,22 +2202,10 @@ func TestInsertSepIntoInteriorFullParent(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// Insert enough keys to fill interior pages and trigger interior splits
-	putN(t, db, "t1", 400, 10)
+	putN(t, db, "t1", 400, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 400, countKeys(t, db, "t1"))
-}
-
-// =============================================================================
-// insertIntoLeafWithPath — contentAreaOffset error branch
-// =============================================================================
-
-func TestInteriorSplitPointAllBigCells(t *testing.T) {
-	cells := make([]cellData, 5)
-	for i := range cells {
-		cells[i] = cellData{leftChild: uint32(i + 1), key: bytes.Repeat([]byte("k"), 200)}
-	}
-	idx := interiorSplitPoint(cells, 256)
-	assert.True(t, idx >= 0)
 }
 
 // =============================================================================
@@ -2500,7 +2259,7 @@ func TestHasWithGet(t *testing.T) {
 }
 
 // =============================================================================
-// removeChildFromParent — rightChild removed
+// A delete that takes the rightmost child away
 // =============================================================================
 
 func TestRemoveChildFromParentRightChildRemoved(t *testing.T) {
@@ -2526,7 +2285,7 @@ func TestRemoveChildFromParentRightChildRemoved(t *testing.T) {
 }
 
 // =============================================================================
-// removeChildFromParent — non-root empty interior page
+// Deletes that merge and free the interior pages below the root
 // =============================================================================
 
 func TestRemoveChildFromParentNonRootEmpty(t *testing.T) {
@@ -2537,127 +2296,20 @@ func TestRemoveChildFromParentNonRootEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, tx.Commit())
 
-	putN(t, db, "t1", 200, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 
-	// Delete large ranges to create empty interior pages
+	// Delete all rows
 	tx2, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	for i := 1; i <= 200; i++ {
-		_ = tx2.Delete(ns, binary.BigEndian.AppendUint32(nil, uint32(i)))
+	for i := 1; i <= 500; i++ {
+		require.NoError(t, tx2.Delete(ns, binary.BigEndian.AppendUint32(nil, uint32(i))))
 	}
 	require.NoError(t, tx2.Commit())
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 0, countKeys(t, db, "t1"))
-}
-
-// =============================================================================
-// tryMergeLeaf — childIdx == -1 (not found in parent)
-// =============================================================================
-
-func TestTryMergeLeafChildNotInParent(t *testing.T) {
-	p := tempPager(t)
-	rootPg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: rootPg.pgno, writable: true}
-	bt.rebuildLeafPage(rootPg, []cellData{{key: []byte("a"), value: []byte("1")}})
-	p.releasePage(rootPg)
-
-	// tryMergeLeaf with a non-existent leaf pgno — path points at slot 0
-	// of a leaf page (leafPgno=999 isn't actually at that slot).
-	// As of commit 3 of the balance_quick port, this is a defensive
-	// path-drift error rather than a silent no-op: the path is
-	// supposed to match the actual parent contents, and mismatch
-	// indicates a caller bug.
-	err = bt.tryMergeLeaf(999, []pathEntry{{pgno: rootPg.pgno}})
-	assert.ErrorIs(t, err, ErrCorrupt)
-}
-
-// =============================================================================
-// tryMergeLeaf — siblingPgno == 0 (no sibling)
-// =============================================================================
-
-func TestTryMergeLeafSingleChild(t *testing.T) {
-	p := tempPager(t)
-	rootPg, err := p.allocatePage()
-	require.NoError(t, err)
-	childPg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: rootPg.pgno, writable: true}
-
-	// Interior root with one cell pointing to childPg, rightChild = 0
-	bt.rebuildInteriorPage(rootPg, []cellData{{leftChild: childPg.pgno, key: []byte("mid")}}, 0)
-	bt.rebuildLeafPage(childPg, []cellData{{key: []byte("a"), value: []byte("1")}})
-	p.releasePage(rootPg)
-	p.releasePage(childPg)
-
-	// tryMergeLeaf with rightChild=0 will have siblingPgno=0
-	// childPg is at cellIdx=0 in root; nCell=1.
-	err = bt.tryMergeLeaf(childPg.pgno, []pathEntry{{pgno: rootPg.pgno, cellIdx: 0, nCell: 1}})
-	assert.NoError(t, err)
-}
-
-// =============================================================================
-// removeChildFromParent — child not found, returns nil
-// =============================================================================
-
-func TestRemoveChildFromParentNotFound(t *testing.T) {
-	p := tempPager(t)
-	rootPg, err := p.allocatePage()
-	require.NoError(t, err)
-	childPg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: rootPg.pgno, writable: true}
-
-	bt.rebuildInteriorPage(rootPg, []cellData{{leftChild: childPg.pgno, key: []byte("sep")}}, childPg.pgno+1)
-	bt.rebuildLeafPage(childPg, []cellData{{key: []byte("a"), value: []byte("1")}})
-	p.releasePage(rootPg)
-	p.releasePage(childPg)
-
-	// Remove a child that doesn't exist in parent.
-	// As of commit 3 of the balance_quick port, this is a defensive
-	// path-drift error (path cellIdx=0 points to cell[0] whose leftChild
-	// is childPg, not 999) rather than a silent no-op.
-	err = bt.removeChildFromParent(999, []pathEntry{{pgno: rootPg.pgno}})
-	assert.ErrorIs(t, err, ErrCorrupt)
-}
-
-// =============================================================================
-// removeChildFromParent — rightChild branch, 0-cell parent (drift-22 guard)
-// =============================================================================
-
-// TestRemoveChildFromParentRightChildZeroCells locks the hardened guard in
-// removeChildFromParent's rightChild branch (drift-22). A 0-cell interior page
-// whose only child (rightChild) is the page being removed is an asserted
-// impossibility in SQLite's balance() — persisting the no-op would leave
-// rightChild dangling at the freed page and double-free it downstream
-// (collapseSingleChild getPage(freed)+freePage(freed)). The branch must reject
-// with ErrCorrupt instead of silently writing the dangling pointer.
-//
-// Without the fix this returns nil (the len(cells)==0 no-op fell through and
-// finishParentRemoval persisted/collapsed the dangling rightChild).
-func TestRemoveChildFromParentRightChildZeroCells(t *testing.T) {
-	p := tempPager(t)
-	rootPg, err := p.allocatePage()
-	require.NoError(t, err)
-	childPg, err := p.allocatePage()
-	require.NoError(t, err)
-	// Non-root interior so we don't fall into the root-collapse path; the
-	// guard fires before finishParentRemoval regardless.
-	bt := &btree{pager: p, rootPage: rootPg.pgno + 1000, writable: true}
-
-	// Build a 0-cell interior page whose single child (rightChild) is childPg.
-	bt.rebuildInteriorPage(rootPg, nil, childPg.pgno)
-	bt.rebuildLeafPage(childPg, []cellData{{key: []byte("a"), value: []byte("1")}})
-	p.releasePage(rootPg)
-	p.releasePage(childPg)
-
-	// Path points at the rightChild slot: cellIdx == len(cells) == 0, and the
-	// child being removed (childPg) is exactly the rightChild. This is the
-	// dangling/double-free configuration the guard must reject.
-	err = bt.removeChildFromParent(childPg.pgno, []pathEntry{{pgno: rootPg.pgno, cellIdx: 0, nCell: 0}})
-	assert.ErrorIs(t, err, ErrCorrupt)
 }
 
 // =============================================================================
@@ -2760,7 +2412,7 @@ func TestNextOnInvalidCursor(t *testing.T) {
 }
 
 // =============================================================================
-// splitRoot — interior root path
+// The root is split — interior root
 // =============================================================================
 
 func TestSplitRootInteriorPath(t *testing.T) {
@@ -2772,7 +2424,8 @@ func TestSplitRootInteriorPath(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// Insert enough to create 3+ levels (interior root splits)
-	putN(t, db, "t1", 500, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 	require.NoError(t, db.IntegrityCheck())
 	assert.Equal(t, 500, countKeys(t, db, "t1"))
 }
@@ -2900,7 +2553,7 @@ func TestCursorPreviousRightChildDescent(t *testing.T) {
 }
 
 // =============================================================================
-// insertIntoLeafWithPath — defrag branch with fragmented free space
+// Insert into a leaf after deletes from it, on a page of 4096 bytes
 // =============================================================================
 
 func TestInsertAfterDeleteCausesDefrag(t *testing.T) {
@@ -2922,7 +2575,7 @@ func TestInsertAfterDeleteCausesDefrag(t *testing.T) {
 	}
 	require.NoError(t, tx2.Commit())
 
-	// Delete scattered entries to create fragmentation
+	// Delete scattered entries
 	tx3, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns2, err := db.getNamespaceLocked("t1")
@@ -2932,7 +2585,7 @@ func TestInsertAfterDeleteCausesDefrag(t *testing.T) {
 	}
 	require.NoError(t, tx3.Commit())
 
-	// Insert new entries — should trigger defrag if contiguous space insufficient
+	// Insert new entries
 	tx4, err := db.BeginWrite()
 	require.NoError(t, err)
 	ns3, err := db.getNamespaceLocked("t1")
@@ -3084,19 +2737,6 @@ func TestInteriorFullKeyCorruptOffset(t *testing.T) {
 }
 
 // =============================================================================
-// leafSplitPoint edge cases
-// =============================================================================
-
-func TestInteriorSplitPointHitsTarget(t *testing.T) {
-	cells := make([]cellData, 10)
-	for i := range cells {
-		cells[i] = cellData{leftChild: uint32(i + 1), key: bytes.Repeat([]byte("k"), 100)}
-	}
-	idx := interiorSplitPoint(cells, 4096)
-	assert.True(t, idx >= 1 && idx <= len(cells)-2)
-}
-
-// =============================================================================
 // Previous — deep tree (3+ levels) to exercise interior descent
 // =============================================================================
 
@@ -3109,7 +2749,8 @@ func TestCursorPreviousDeepTree(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	// Create 3+ level tree
-	putN(t, db, "t1", 500, 10)
+	putN(t, db, "t1", 500, 60)
+	requireDepth(t, db, "t1", 3)
 
 	rtx, err := db.BeginRead()
 	require.NoError(t, err)
@@ -3227,7 +2868,7 @@ func TestCursorFirstEmptyInterior(t *testing.T) {
 // =============================================================================
 
 func TestInteriorCellKeyNegativeKeyLen(t *testing.T) {
-	// Craft data where keyLen varint decodes to a value that makes
+	// Build data where keyLen varint decodes to a value that makes
 	// keyEnd > dataLen
 	data := make([]byte, 20)
 	binary.BigEndian.PutUint32(data[0:4], 10) // leftChild
@@ -3399,27 +3040,7 @@ func TestInteriorCellKeyVarintTruncated(t *testing.T) {
 }
 
 // =============================================================================
-// collectInteriorCells — with overflow keys
-// =============================================================================
-
-func TestCollectInteriorCellsWithSmallOverflowKeys(t *testing.T) {
-	p := tempPager(t)
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: pg.pgno, writable: true}
-
-	bigKey := bytes.Repeat([]byte("K"), maxLocalPayload(p.usableSize())+50)
-	require.NoError(t, bt.rebuildInteriorPage(pg, []cellData{{leftChild: 10, key: bigKey}}, 20))
-
-	cells, err := bt.collectInteriorCells(pg)
-	require.NoError(t, err)
-	require.Len(t, cells, 1)
-	assert.Equal(t, bigKey, cells[0].key)
-	p.releasePage(pg)
-}
-
-// =============================================================================
-// insertIntoLeaf — defrag path via old code path
+// Insert into a leaf after deletes from it, without a DB
 // =============================================================================
 
 func TestInsertIntoLeafDefragOldPath(t *testing.T) {
@@ -3440,29 +3061,23 @@ func TestInsertIntoLeafDefragOldPath(t *testing.T) {
 
 	// Fill the page with entries
 	for i := 0; i < 30; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
-	// Delete some to create fragmentation
+	// Delete some
 	for i := 0; i < 30; i += 3 {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		err := bt.Delete(k)
 		require.NoError(t, err)
 	}
 
-	// Insert new entries — should trigger defrag in insertIntoLeaf (old path)
+	// Insert new entries
 	for i := 100; i < 110; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "val-%04d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 }
 
@@ -3610,21 +3225,6 @@ func TestCov_ParseLeafCellWithSizeOverflowTruncatedLocalData(t *testing.T) {
 	// but we only have 20 bytes, so pos+nLocal+4 > dataLen
 	_, _, err := parseLeafCellWithSize(buf, 0, indexLimits(512))
 	assert.ErrorIs(t, err, ErrCorrupt)
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — leafSplitPoint/interiorSplitPoint edge cases
-// =============================================================================
-
-func TestCov_InteriorSplitPointBestIdxClamp(t *testing.T) {
-	// L329-331: bestIdx < 1 clamping
-	cells := make([]cellData, 3)
-	for i := range cells {
-		cells[i] = cellData{leftChild: uint32(i + 1), key: bytes.Repeat([]byte("k"), 10)}
-	}
-	idx := interiorSplitPoint(cells, 65536)
-	// With huge page, all cells accumulate before reaching end
-	assert.True(t, idx >= 1 && idx <= len(cells)-2)
 }
 
 // =============================================================================
@@ -4105,11 +3705,6 @@ func TestCov_HasErrorPropagation(t *testing.T) {
 // =============================================================================
 
 func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
-	// Exercises insertIntoLeaf (L1172) code path including:
-	// - searchLeaf error (L1174)
-	// - contentAreaOffset error (L1191)
-	// - defrag path (L1202-1207)
-	// - split path (L1211)
 	p := tempPager(t)
 	rootPg, err := p.allocatePage()
 	require.NoError(t, err)
@@ -4124,14 +3719,11 @@ func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
 	rootPg.header.serialize(rootPg.data[hdr:])
 	p.releasePage(rootPg)
 
-	// Insert enough entries to eventually trigger a split through old path
+	// Insert enough entries to eventually trigger a split
 	for i := 0; i < 100; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%05d", i)
 		v := fmt.Appendf(nil, "val-%05d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Now delete some keys to create fragmentation
@@ -4140,14 +3732,11 @@ func TestCov_InsertIntoLeafViaInsertIntoPage(t *testing.T) {
 		require.NoError(t, bt.Delete(k))
 	}
 
-	// Insert new keys that might trigger defrag in insertIntoLeaf
+	// Insert new keys that might defragment a leaf
 	for i := 200; i < 230; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "key-%05d", i)
 		v := fmt.Appendf(nil, "val-%05d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify keys
@@ -4785,46 +4374,11 @@ func TestCov_CollectLeafCellsContentSizeNeg(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — collectInteriorCells overflow error branch
-// =============================================================================
-
-func TestCov_CollectInteriorCellsOverflowReadError(t *testing.T) {
-	// L1520-1524: readOverflowChainAt error in collectInteriorCells
-	p := tempPager(t)
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: pg.pgno, writable: true}
-
-	bigKey := bytes.Repeat([]byte("K"), maxLocalPayload(p.usableSize())+50)
-	require.NoError(t, bt.rebuildInteriorPage(pg, []cellData{{leftChild: 10, key: bigKey}}, 20))
-
-	// Now corrupt the overflow page number in the cell to point to invalid page
-	off := int(pg.getCellOffset(0))
-	pos := off + 4
-	_, kn := getVarint(pg.data[pos:])
-	pos += kn
-	localSize := interiorLocalPayloadSize(len(bigKey), p.usableSize())
-	pos += localSize
-	// Write invalid overflow page number
-	binary.BigEndian.PutUint32(pg.data[pos:], 99999)
-
-	// collectInteriorCells must now PROPAGATE the overflow read error instead of
-	// silently swallowing it (and must NOT free the overflow chain / truncate the
-	// key). Mirrors C balance() propagating SQLITE_CORRUPT/IO up the do-loop
-	// (btree.c:9131-9242).
-	cells, err := bt.collectInteriorCells(pg)
-	require.Error(t, err)
-	assert.Nil(t, cells)
-	p.releasePage(pg)
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — collectLeafCells overflow read error
+// NEW COVERAGE TESTS — collectLeafCells on a cell with a damaged chain
 // =============================================================================
 
 func TestCov_CollectLeafCellsOverflowReadError(t *testing.T) {
 	useLegacyFormat(t)
-	// L1454-1459: readOverflowChainAt error in collectLeafCells
 	db := tempDBWithPageSize(t, 1024)
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)
@@ -4869,11 +4423,9 @@ func TestCov_CollectLeafCellsOverflowReadError(t *testing.T) {
 		binary.BigEndian.PutUint32(pg.data[pos:], 99999)
 	}
 
-	// collectLeafCells preserves overflow chains via raw passthrough and does not
-	// read the value overflow chain (only a key that overflows is read, via
-	// cellFullKey), so corrupting the value overflow pointer does not surface an
-	// error here — the raw cell is copied verbatim, matching C balance_nonroot
-	// (btree.c:8473-8489).
+	// collectLeafCells reads no overflow chain, so corrupting the overflow pointer
+	// does not surface an error here: the cell is copied as it is, as in
+	// defragmentPage (btree.c:1714).
 	cells, _, err := bt.collectLeafCells(pg)
 	require.NoError(t, err)
 	assert.Len(t, cells, 1)
@@ -4882,12 +4434,10 @@ func TestCov_CollectLeafCellsOverflowReadError(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — splitLeafAndInsert/splitLeafAndInsertWithPath error branches
+// NEW COVERAGE TESTS — leaf splits
 // =============================================================================
 
 func TestCov_SplitLeafViaOldPath(t *testing.T) {
-	// Exercise splitLeafAndInsert (L1865) and insertIntoParent (L1905)
-	// via the old insertIntoPage path with enough keys to cause splits
 	p := tempPager(t)
 	rootPg, err := p.allocatePage()
 	require.NoError(t, err)
@@ -4904,12 +4454,9 @@ func TestCov_SplitLeafViaOldPath(t *testing.T) {
 
 	// Insert enough to cause many splits and multiple tree levels
 	for i := 0; i < 800; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := fmt.Appendf(nil, "k-%06d", i)
 		v := fmt.Appendf(nil, "v-%06d", i)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify
@@ -4919,33 +4466,10 @@ func TestCov_SplitLeafViaOldPath(t *testing.T) {
 }
 
 // =============================================================================
-// NEW COVERAGE TESTS — splitRoot with interior root
-// =============================================================================
-
-func TestCov_SplitRootInterior(t *testing.T) {
-	// L1969-1976: interior root path in splitRoot
-	// Force by creating enough keys with small page size to split the interior root
-	db := tempDBWithPageSize(t, 512)
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-
-	// Insert many keys to create deep tree with interior root splits
-	putN(t, db, "t1", 1000, 10)
-	require.NoError(t, db.IntegrityCheck())
-	assert.Equal(t, 1000, countKeys(t, db, "t1"))
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — insertIntoInterior (L1989)
+// NEW COVERAGE TESTS — inserts below an interior root, without a DB
 // =============================================================================
 
 func TestCov_InsertIntoInteriorPath(t *testing.T) {
-	// L1989-2007: insertIntoInterior called via insertIntoPage
-	// Already covered by TestInsertIntoPageOldPathManyKeys but let's add
-	// a specific test that exercises the error propagation path
 	p := tempPager(t)
 	rootPg, err := p.allocatePage()
 	require.NoError(t, err)
@@ -4962,12 +4486,9 @@ func TestCov_InsertIntoInteriorPath(t *testing.T) {
 
 	// Insert enough to create interior pages, then insert more through interior
 	for i := 0; i < 300; i++ {
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		k := binary.BigEndian.AppendUint32(nil, uint32(i))
 		v := bytes.Repeat([]byte("x"), 20)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify all keys
@@ -5010,46 +4531,6 @@ func TestCov_CursorPreviousEmptyChildLeaf(t *testing.T) {
 		require.NoError(t, cur.Previous())
 	}
 	assert.Equal(t, 25, count)
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — removeChildFromParent edge cases
-// =============================================================================
-
-func TestCov_RemoveChildFromParentEmptyPath(t *testing.T) {
-	// L2282-2284: empty path
-	p := tempPager(t)
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: pg.pgno, writable: true}
-	bt.rebuildLeafPage(pg, nil)
-	p.releasePage(pg)
-
-	err = bt.removeChildFromParent(999, nil)
-	assert.NoError(t, err)
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — tryMergeLeaf error branches
-// =============================================================================
-
-func TestCov_TryMergeLeafParentWithSingleChild(t *testing.T) {
-	// L2174-2177: n < 1 in parent
-	p := tempPager(t)
-	rootPg, err := p.allocatePage()
-	require.NoError(t, err)
-	childPg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: rootPg.pgno, writable: true}
-
-	// Interior root with 0 cells, only a rightChild
-	bt.rebuildInteriorPage(rootPg, []cellData{}, childPg.pgno)
-	bt.rebuildLeafPage(childPg, []cellData{{key: []byte("a"), value: []byte("1")}})
-	p.releasePage(rootPg)
-	p.releasePage(childPg)
-
-	err = bt.tryMergeLeaf(childPg.pgno, []pathEntry{{pgno: rootPg.pgno}})
-	assert.NoError(t, err) // should return nil (n < 1)
 }
 
 // =============================================================================
@@ -5165,23 +4646,6 @@ func TestCov_CountPageGetPageError(t *testing.T) {
 	p := tempPager(t)
 	bt := &btree{pager: p, rootPage: 0, writable: true}
 	_, err := bt.countPage(context.Background(), 0, 0)
-	assert.Error(t, err)
-}
-
-// =============================================================================
-// NEW COVERAGE TESTS — tryMergeLeaf getPage errors
-// =============================================================================
-
-func TestCov_TryMergeLeafGetParentPageError(t *testing.T) {
-	// L2168-2170: getPage error for parent
-	p := tempPager(t)
-	pg, err := p.allocatePage()
-	require.NoError(t, err)
-	bt := &btree{pager: p, rootPage: pg.pgno, writable: true}
-	bt.rebuildLeafPage(pg, nil)
-	p.releasePage(pg)
-
-	err = bt.tryMergeLeaf(pg.pgno, []pathEntry{{pgno: 0}})
 	assert.Error(t, err)
 }
 
@@ -5973,14 +5437,13 @@ func TestCountPageSelfReferentialInteriorCycle(t *testing.T) {
 	assert.ErrorIs(t, err, ErrCorrupt)
 }
 
-// populate pathEntry.cellIdx correctly — specifically that a monotonic-append
-// workload produces a path where every interior level was reached via the
-// rightChild pointer (cellIdx == nCell).
+// TestPath_CellIdxRightmost: the descent for the largest key took the right
+// child of every interior page (idx == cellCount).
 //
 // This is the structural precondition for the balance_quick fast path
 // (any-store-tests:docs/any-store/btree/specs/2026-04-23-balance-quick-port-design.md §4-5).
 func TestPath_CellIdxRightmost(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
 	require.NoError(t, err)
@@ -6013,36 +5476,23 @@ func TestPath_CellIdxRightmost(t *testing.T) {
 	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, walMaxFrame: rtx.walMaxFrame}
 
 	maxKey := binary.BigEndian.AppendUint32(nil, uint32(500))
-	pg, err := bt.getPage(bt.rootPage)
+	pg, path, err := bt.descendPath(maxKey, nil)
 	require.NoError(t, err)
-
-	var path []pathEntry
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, serr := bt.searchInterior(pg, maxKey)
-		require.NoError(t, serr)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	bt.pager.releasePage(pg)
+	defer bt.releasePath(pg, path)
 
 	require.GreaterOrEqual(t, len(path), 1, "tree must have depth ≥ 2 for this fixture")
 
 	// The descent followed the maximum existing key, so every level must
 	// have been reached via rightChild.
 	for i, e := range path {
-		require.Equalf(t, e.nCell, e.cellIdx,
-			"path[%d]: expected cellIdx == nCell (rightChild descent) for max-key lookup, got cellIdx=%d nCell=%d pgno=%d",
-			i, e.cellIdx, e.nCell, e.pgno)
+		require.Equal(t, int(e.pg.header.cellCount), e.idx, "path[%d], page %d", i, e.pg.pgno)
 	}
 }
 
 // TestPath_CellIdxMiddle verifies that a mid-key lookup populates cellIdx
 // with the correct middle-of-parent slot.
 func TestPath_CellIdxMiddle(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
 	require.NoError(t, err)
@@ -6074,26 +5524,15 @@ func TestPath_CellIdxMiddle(t *testing.T) {
 	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, walMaxFrame: rtx.walMaxFrame}
 
 	midKey := binary.BigEndian.AppendUint32(nil, uint32(250))
-	pg, err := bt.getPage(bt.rootPage)
+	pg, path, err := bt.descendPath(midKey, nil)
 	require.NoError(t, err)
-
-	var path []pathEntry
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, serr := bt.searchInterior(pg, midKey)
-		require.NoError(t, serr)
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(childPgno)
-		require.NoError(t, err)
-	}
-	bt.pager.releasePage(pg)
+	defer bt.releasePath(pg, path)
 
 	require.GreaterOrEqual(t, len(path), 1)
 
 	anyNonRightmost := false
 	for _, e := range path {
-		if e.cellIdx != e.nCell {
+		if e.idx != int(e.pg.header.cellCount) {
 			anyNonRightmost = true
 			break
 		}

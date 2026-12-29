@@ -699,7 +699,7 @@ func TestFts_LegacyTwoIndexesRefuseQuery(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, coll.EnsureIndex(ctx, IndexInfo{
 		Name: "zbody", Fields: []string{"body"}, Kind: IndexKindFulltext}))
-	// Bypass the DDL guard to forge the pre-guard on-disk state.
+	// Skip the DDL check to create the on-disk state from before that check.
 	require.NoError(t, forceSecondFtsIndex(t, coll))
 	require.NoError(t, fx1.Close())
 
@@ -716,7 +716,7 @@ func TestFts_LegacyTwoIndexesRefuseQuery(t *testing.T) {
 	assert.Equal(t, 0, count)
 }
 
-// forceSecondFtsIndex creates a second full-text index bypassing
+// forceSecondFtsIndex creates a second full-text index without
 // checkSingleFulltextIndex, to reproduce the on-disk state a database written
 // before that guard can have. Test-only.
 func forceSecondFtsIndex(t *testing.T, coll Collection) error {

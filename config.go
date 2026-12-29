@@ -154,8 +154,8 @@ type Config struct {
 	// able to read at all.
 	//
 	// Honored only in checksum mode. AEAD-encrypted databases ignore
-	// this flag (disabling AEAD verification would return attacker-
-	// controlled plaintext, defeating the cipher).
+	// this flag (disabling AEAD verification would return unauthenticated
+	// plaintext, discarding the cipher's integrity guarantee).
 	ContinueOnIntegrityError bool
 
 	// MmapSize enables mmap-backed reads of the database file up to the

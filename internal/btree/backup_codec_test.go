@@ -155,7 +155,7 @@ func TestBackup_DestinationKeepsItsSalt(t *testing.T) {
 
 // walPage1 returns a copy of the last committed copy of page 1 in the WAL at
 // walPath, or nil if there is none. With set non-nil it first writes set into
-// the header of every copy of page 1 there and rewrites the frame checksums
+// the header of every copy of page 1 there and recomputes the frame checksums
 // to match, as if the frames had been written so.
 func walPage1(t *testing.T, walPath string, set *[SaltLen]byte) []byte {
 	t.Helper()

@@ -361,7 +361,7 @@ func open(ctx context.Context, path string, config *Config, createFormat uint32)
 	}
 	// ContinueOnIntegrityError only applies to checksum mode. AEAD mode
 	// ignores it by design (disabling AEAD verification would return
-	// attacker-controlled plaintext); plain mode has nothing to verify.
+	// unauthenticated plaintext); plain mode has nothing to verify.
 	if config.ContinueOnIntegrityError {
 		if c := ds.btreeDB.CksumCodec(); c != nil {
 			c.SetVerify(false)

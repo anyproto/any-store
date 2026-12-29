@@ -377,7 +377,7 @@ func damagedSweepDB(t *testing.T) (path string, pgno uint32) {
 // TestIntegrity_SweepKeepsVerificationOn: while VerifyIntegrity runs, every
 // other read and write of the handle still verifies page checksums. A read
 // of a damaged page fails, and so does a write to it: a write that read the
-// page unverified would commit it with a fresh checksum over the damage,
+// page unverified would commit the damaged bytes under a new, valid checksum,
 // and no later sweep or read would find it.
 func TestIntegrity_SweepKeepsVerificationOn(t *testing.T) {
 	ctx := context.Background()

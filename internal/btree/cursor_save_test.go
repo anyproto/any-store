@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"path/filepath"
 	"slices"
@@ -73,7 +74,7 @@ func wantKeys(from, to int) []string {
 }
 
 // A cursor on a single-leaf root survives the insert that splits the root
-// in place (splitRoot turns the pinned leaf into an interior page): the
+// in place (balanceDeeper turns the pinned leaf into an interior page): the
 // scan goes on with every key, the inserted ones included.
 func TestCursorSave_RootLeafSplitUnderCursor(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
@@ -622,7 +623,7 @@ func TestCursorSave_Randomized(t *testing.T) {
 func TestCursorSave_WriteWithCursorSlices(t *testing.T) {
 	for _, cache := range []int{8, 64} {
 		t.Run(fmt.Sprintf("cache=%d", cache), func(t *testing.T) {
-			resetPageBufferPool()
+			freshPageBufferPool(t)
 			db, err := Open(filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, CacheSize: cache})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
@@ -687,11 +688,68 @@ func TestCursorSave_WriteWithCursorSlices(t *testing.T) {
 	}
 }
 
+// The value of a write is a slice of the leaf the write changes, on which a
+// cursor stands. Every record gives its value to every other one, and to a new
+// one that takes the place of a deleted one. The leaf is written in place, written
+// again or split; the record gets the value the cursor returned.
+func TestCursorSave_ValueFromWrittenLeaf(t *testing.T) {
+	db := openModelDB(t, Options{PageSize: 512})
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	key := func(i int) []byte { return []byte{byte(i), 'k'} }
+	const n = 14
+	ref := map[string][]byte{}
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	for i := range n {
+		v := bytes.Repeat([]byte{byte(i)}, 23+i)
+		require.NoError(t, tx.Put(ns, key(i), v))
+		ref[string(key(i))] = v
+	}
+	require.Equal(t, 1, treeDepth(t, writerBtree(tx, ns)))
+	require.NoError(t, tx.Commit())
+
+	splits := 0
+	put := func(to, from int, replace bool) {
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback() }()
+		k, want := key(to), maps.Clone(ref)
+		if replace {
+			require.NoError(t, tx.Delete(ns, k))
+			delete(want, string(k))
+			k = append(k, 'n')
+		}
+		cur := tx.NewCursor(ns)
+		defer cur.Close()
+		require.NoError(t, cur.Seek(key(from)))
+		v, err := cur.Value()
+		require.NoError(t, err)
+		want[string(k)] = ref[string(key(from))]
+		require.NoError(t, tx.Put(ns, k, v))
+		requireModel(t, &tx.ReadTx, ns, want)
+		if treeDepth(t, writerBtree(tx, ns)) > 1 {
+			splits++
+		}
+	}
+	for to := range n {
+		for from := range n {
+			put(to, from, false)
+			if from != to {
+				put(to, from, true)
+			}
+		}
+	}
+	require.Positive(t, splits)
+	require.Less(t, splits, n*n)
+}
+
 // A move that fails ends the cursor: every later use reports the error,
 // and neither a write to the tree nor a savepoint rollback is held up by
 // it.
 func TestCursorSave_FailedMoveEndsCursor(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db, err := Open(filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, DisableAutoCheckpoint: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -840,4 +898,145 @@ func TestCursorSave_SavepointRollbackOfSchemaChanges(t *testing.T) {
 	fc.Close()
 	require.NoError(t, tx.Commit())
 	require.NoError(t, db.IntegrityCheck())
+}
+
+// The key and the value of a write may be slices of the leaf a cursor stands
+// on. The save of another cursor reads the chain of its long key into a full
+// cache, and may take that leaf's buffer for it.
+func TestCursorSave_SlicesOfPinnedLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write func(tx *WriteTx, ns *Namespace, k, v []byte) error
+	}{
+		{"Put key", func(tx *WriteTx, ns *Namespace, k, _ []byte) error { return tx.Put(ns, k, []byte("new")) }},
+		{"Put value", func(tx *WriteTx, ns *Namespace, _, v []byte) error { return tx.Put(ns, []byte("k0100-copy"), v) }},
+		{"Delete", func(tx *WriteTx, ns *Namespace, k, _ []byte) error { return tx.Delete(ns, k) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), Options{PageSize: 512, CacheSize: 50, NoCommitSync: true})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			createNamespaces(t, db, "t", "other")
+			ns, err := db.getNamespaceLocked("t")
+			require.NoError(t, err)
+			other, err := db.getNamespaceLocked("other")
+			require.NoError(t, err)
+			ref := map[string][]byte{}
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			for i := range 300 {
+				k, v := fmt.Appendf(nil, "k%04d", i), bytes.Repeat([]byte{byte(i)}, 100)
+				require.NoError(t, tx.Put(ns, k, v))
+				ref[string(k)] = v
+			}
+			long := bytes.Repeat([]byte("z"), 1500)
+			require.NoError(t, tx.Put(ns, long, []byte("v")))
+			ref[string(long)] = []byte("v")
+			require.NoError(t, tx.Commit())
+
+			tx, err = db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			for i := range 100 { // the cache is full of pages of this transaction
+				require.NoError(t, tx.Put(other, fmt.Appendf(nil, "k%04d", i), make([]byte, 300)))
+			}
+			second := tx.NewCursor(ns)
+			defer second.Close()
+			require.NoError(t, second.Seek(long))
+			first := tx.NewCursor(ns) // saved before the second
+			defer first.Close()
+			require.NoError(t, first.Seek([]byte("k0100")))
+			k, err := first.Key()
+			require.NoError(t, err)
+			v, err := first.Value()
+			require.NoError(t, err)
+
+			// when
+			err = tc.write(tx, ns, k, v)
+
+			// then
+			require.NoError(t, err)
+			switch tc.name {
+			case "Put key":
+				ref["k0100"] = []byte("new")
+			case "Put value":
+				ref["k0100-copy"] = ref["k0100"]
+			case "Delete":
+				delete(ref, "k0100")
+			}
+			requireModel(t, &tx.ReadTx, ns, ref)
+		})
+	}
+}
+
+// A new tree takes the root page of one that a savepoint has dropped. Each
+// cursor stays with the tree it was opened on: the rollback that brings the
+// dropped tree back brings its cursors back, and no other does.
+func TestCursorSave_RootPageOfDroppedTree(t *testing.T) {
+	db, ns, tx := saveTree(t, 2000)
+	cur := tx.NewCursor(ns)
+	defer cur.Close()
+	require.NoError(t, cur.Seek(saveKey(1000)))
+	fresh := func(name string) (*Namespace, *Cursor) {
+		n, err := tx.CreateNamespace(name)
+		require.NoError(t, err)
+		require.Equal(t, ns.rootPage, n.rootPage)
+		require.NoError(t, tx.Put(n, []byte("a"), []byte(name)))
+		require.NoError(t, tx.Put(n, []byte("b"), []byte(name)))
+		c := tx.NewCursor(n)
+		t.Cleanup(c.Close)
+		require.NoError(t, c.First())
+		return n, c
+	}
+
+	for range 2 { // the second round starts with the counts the first left
+		sp, err := tx.Savepoint()
+		require.NoError(t, err)
+		require.NoError(t, tx.DeleteNamespace("data"))
+		_, c1 := fresh("one")
+
+		inner, err := tx.Savepoint()
+		require.NoError(t, err)
+		require.NoError(t, tx.DeleteNamespace("one"))
+		require.ErrorIs(t, c1.Next(), ErrNamespaceNotFound)
+		_, c2 := fresh("two")
+		require.NoError(t, tx.RollbackToSavepoint(inner))
+		require.ErrorIs(t, cur.Next(), ErrNamespaceNotFound, "its tree is still dropped")
+		require.ErrorIs(t, c2.Next(), ErrNamespaceNotFound)
+		require.NoError(t, c1.Next())
+		cursorKeyIs(t, c1, []byte("b"))
+
+		require.NoError(t, tx.RollbackToSavepoint(sp))
+		require.NoError(t, tx.ReleaseSavepoint(sp))
+		require.ErrorIs(t, c1.Next(), ErrNamespaceNotFound)
+		require.ErrorIs(t, c2.Next(), ErrNamespaceNotFound)
+		k, err := cur.Key()
+		require.NoError(t, err)
+		require.Equal(t, string(saveKey(1000)), string(k))
+	}
+	require.NoError(t, cur.Next())
+	cursorKeyIs(t, cur, saveKey(1001))
+	cur.Close()
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.IntegrityCheck())
+}
+
+// CountUntil that stops at its end key leaves the cursor without a position:
+// it holds no page, and a move does not go on from there.
+func TestCursor_CountUntilEndsThePosition(t *testing.T) {
+	db, ns, tx := saveTree(t, 2000)
+	for _, c := range []*Cursor{tx.NewCursor(ns), tx.ReadTx.NewCursor(ns)} {
+		for _, move := range []func(*Cursor) error{(*Cursor).Next, (*Cursor).Previous} {
+			require.NoError(t, c.Seek(saveKey(1000)))
+			n, err := c.CountUntil(saveKey(1003), false)
+			require.NoError(t, err)
+			require.Equal(t, 3, n)
+			require.False(t, c.Valid())
+			requireNoPins(t, db.pager)
+			require.NoError(t, move(c))
+			require.False(t, c.Valid())
+		}
+		c.Close()
+	}
 }

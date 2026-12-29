@@ -3,6 +3,7 @@ package btree
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"math/rand"
 	"path/filepath"
 	"slices"
@@ -108,7 +109,7 @@ func TestDeleteRebalance_FillFactor(t *testing.T) {
 				keyOf = randKey
 			}
 
-			resetPageBufferPool()
+			freshPageBufferPool(t)
 			dir := t.TempDir()
 			db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: pageSize})
 			require.NoError(t, err)
@@ -236,7 +237,7 @@ func TestDeleteRebalance_FillFactor(t *testing.T) {
 // merge), the freelist grew by exactly one page (the freed surplus sibling), and
 // IntegrityCheck passes.
 func TestDeleteRebalance_Merge(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
 	require.NoError(t, err)
@@ -317,8 +318,7 @@ func TestDeleteRebalance_Merge(t *testing.T) {
 }
 
 // TestDeleteRebalance_RootCollapse deletes down to a single child under the root
-// and asserts the tree height drops by one (balance-shallower, spec §4b — the
-// delete-merge reuse of finishParentRemoval's collapse). Cross-checks
+// and asserts the tree height drops by one (balance-shallower). Cross-checks
 // TestMergeCursor_RootCollapseOnPage1.
 func TestDeleteRebalance_RootCollapse(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
@@ -376,15 +376,10 @@ func TestDeleteRebalance_RootCollapse(t *testing.T) {
 }
 
 // assertNoDegenerateInterior walks the tree and fails if any NON-root interior
-// page has zero divider cells (i.e. a single child via rightChild only). Such a
-// "degenerate single-child interior" is the structural debt the empty-leaf
-// delete path could leave behind: when it removed a leaf and the parent dropped
-// to 0 cells, the old code returned without cascading that 0-cell/underfull
-// state upward (drift-21), so the looser node survived along the deletion path.
-// SQLite's balance() do-loop never persists such a node — it carries the
-// single-child parent up and pools it under its grandparent (btree.c:9250-9255).
-// The fix routes the emptied parent through completeMergeUpward, exactly like the
-// underfull-leaf path, eliminating the degenerate node.
+// page has zero divider cells (i.e. a single child via rightChild only).
+// SQLite's balance() never leaves such a node: a balance that takes the last
+// divider out of a parent makes the parent underfull, and the loop goes on with
+// it (btree.c:9232-9236).
 func assertNoDegenerateInterior(t *testing.T, bt *btree, pgno uint32, isRoot bool) {
 	t.Helper()
 	pg, err := bt.getPage(pgno)
@@ -408,13 +403,9 @@ func assertNoDegenerateInterior(t *testing.T, bt *btree, pgno uint32, isRoot boo
 	assertNoDegenerateInterior(t, bt, pg.header.rightChild, false)
 }
 
-// TestDeleteRebalance_EmptyLeafCascade is a structural-tightness guard for the
-// drift-21 fix: after the empty-leaf delete path (Delete's cellCount==0 branch)
-// frees a leaf and removes it from its parent, the parent's own resulting
-// 0-cell/underfull state must be cascaded upward via completeMergeUpward —
-// exactly as the underfull-leaf path does — so no degenerate single-child
-// non-root interior is ever left behind (the looser-tree consequence of
-// drift-21; see assertNoDegenerateInterior). It runs a heavy delete workload
+// TestDeleteRebalance_EmptyLeafCascade: a delete that empties a leaf balances
+// the parents as well, so that no single-child non-root interior is left behind
+// (drift-21; see assertNoDegenerateInterior). It runs a heavy delete workload
 // over a multi-level tree and asserts: (1) every key but the survivors is gone
 // with no lost/duplicated cells (scan parity), (2) no non-root interior survives
 // with 0 dividers (direct walk), and (3) IntegrityCheck (equal child-page depth)
@@ -650,4 +641,51 @@ func TestDeleteRebalance_UnderfullCountsFragmentBytes(t *testing.T) {
 	n, err := rtx.Count(ns2)
 	require.NoError(t, err)
 	require.Equal(t, total-(len(st.keys)-keep)-1, n)
+}
+
+// A dropped cell's bytes stay on the page as fragments, up to 60 of them; one
+// more rebuilds the page. The delete of the last cell starts the page over
+// (dropCell, btree.c:7283-7288).
+func TestDelete_FragmentLimit(t *testing.T) {
+	for _, tc := range []struct{ second, want int }{{20, 60}, {21, 0}} {
+		t.Run(fmt.Sprintf("40+%d bytes", tc.second), func(t *testing.T) {
+			db := tempDBWithPageSize(t, 512)
+			createNamespaces(t, db, "t")
+			ns, err := db.getNamespaceLocked("t")
+			require.NoError(t, err)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			for i, cell := range []int{40, tc.second, 30} { // the length bytes and the key take 3
+				require.NoError(t, tx.Put(ns, []byte{byte(i)}, make([]byte, cell-3)))
+			}
+			for i, want := range []int{40, tc.want, 0} {
+				require.NoError(t, tx.Delete(ns, []byte{byte(i)}))
+				require.EqualValues(t, want, writerHeader(t, db, ns.rootPage).fragBytes)
+			}
+			require.EqualValues(t, 512, writerHeader(t, db, ns.rootPage).cellContentOff)
+			require.NoError(t, tx.Commit())
+			require.NoError(t, db.IntegrityCheck())
+		})
+	}
+}
+
+// A delete that needs no balance takes no memory for one: from a leaf that stays
+// more than a third full, and from a root, which is never too empty.
+func TestDelete_NoScratchWithoutBalance(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	for name, n := range map[string]int{"leaves": 100, "root": 2} {
+		createNamespaces(t, db, name)
+		putN(t, db, name, n, 20)
+		ns, err := db.getNamespaceLocked(name)
+		require.NoError(t, err)
+		root := pageHeaderOf(t, db, ns.rootPage)
+		require.Equal(t, name == "root", root.isLeaf())
+		db.pager.balScratch = nil
+		tx, err := db.BeginWrite()
+		require.NoError(t, err)
+		require.NoError(t, tx.Delete(ns, binary.BigEndian.AppendUint32(nil, 1)))
+		require.NoError(t, tx.Commit())
+		require.Nil(t, db.pager.balScratch, name)
+	}
 }

@@ -80,7 +80,7 @@ leaf cells, using `maxLocal`/`minLocal` from `BtShared`.
 
 ### Go (Interior Cell)
 
-In `parseInteriorCell()` / `writeInteriorCell()` (btree.go):
+In `parseInteriorCell()` / `dividerFor()` / `writeInteriorCellOverflow()` (btree.go, balance.go):
 
 ```
 [4-byte leftChild] [varint(keyLen)] [key_local] [4-byte overflow_ptr?]
@@ -159,8 +159,8 @@ formula) and put the rest on overflow pages that nothing shares, so a 1-4 KB doc
 a whole extra page. SQLite caps index cells that low because an index entry
 is moved whole into an interior page when its leaf splits, and at least four cells must
 fit there (`btreeInt.h:90-94`, `btree.c:3424-3436`). any-store never moves a leaf entry
-up: on every tree the parent gets a key-only copy of the boundary key (`balance.go`,
-deviation 1), written under the index pair. The cap therefore protects interior pages
+up: on every tree the parent gets a key-only copy of the boundary key (`dividerFor`,
+`balance.go`), written under the index pair. The cap therefore protects interior pages
 only, and from schema format 6 every leaf cell uses SQLite's table-leaf pair
 (`maxLeaf = usableSize - 35`, `btree.c:3439-3440`), on document trees and index trees
 alike. Interior cells keep the index pair, so interior fanout stays at four or more.
@@ -690,7 +690,7 @@ cache and max-readers limiter are additions for the many-open-databases scenario
 
 SQLite uses a trunk/leaf freelist format (btree.c):
 - Trunk page: `[4B next_trunk] [4B leaf_count] [4B leaf_pgno * N]`
-- Max leaves per trunk: fills to `usableSize/4 - 8` (`freePage2`, btree.c:6913), reserving 6 slots for pre-3.6.0 backward compat; the *corruption ceiling* is `usableSize/4 - 2`
+- Max leaves per trunk: fills to `usableSize/4 - 8` (`freePage2`, btree.c:6895), reserving 6 slots for pre-3.6.0 backward compat; the *corruption ceiling* is `usableSize/4 - 2`
 - Pages freed via `freePage2()` which handles auto-vacuum pointer-map updates
 - `btreeSetHasContent()` / `btreeGetHasContent()` with `BtShared.pHasContent` bitvec
 - `PGHDR_DONT_WRITE` flag on freed leaf pages
@@ -699,13 +699,13 @@ SQLite uses a trunk/leaf freelist format (btree.c):
 
 The Go implementation uses the same trunk/leaf format (pager.go):
 - Same layout: `[4B next_trunk] [4B leaf_count] [4B leaf_pgno * N]`
-- Fills trunks to `(usableSize - 8) / 4` == `usableSize/4 - 2` (SQLite's corruption ceiling), **not** SQLite's conservative `usableSize/4 - 8` — see Drift
+- Fills trunks to `usableSize/4 - 8` (`freelistFillLeaves`) and takes more than `usableSize/4 - 2` leaves for corruption (`freelistMaxLeaves`), as SQLite does
 - `hasContent` map (replacing SQLite's bitvec) for savepoint-safe freelist reuse
 - No `PGHDR_DONT_WRITE` equivalent: in WAL mode the flag has no effect (only the rollback-journal writer reads it; frames are written at spill and commit)
 - Bounds validation on trunk/leaf page numbers
 
 <a id="old-drift-freelist-trunk-fill-corruption-ceiling"></a>
-**Severity:** medium (trunk fills to usableSize/4-2 (corruption ceiling) not SQLite's conservative -8; pre-3.6.0 readers flag it corrupt)
+**Severity:** none  -  **Status:** RESOLVED 2026-12-26: `freePage` starts a new trunk page at `usableSize/4 - 8` leaves, as `freePage2` does (`btree.c:6895`); up to v2.7.0 it filled one to `usableSize/4 - 2`, the most a trunk page may hold (`btree.c:6891`). Files written by those versions keep such trunks. They are read, checked and allocated from as before, and a free appends to one again once it is below the new limit, as in SQLite. Tests: `freelist_test.go` (`TestFreelist_TrunkFilledByOlderVersion`, `TestFreelistTrunkOverflow`).
 ### Drift
 
 | Aspect | SQLite | Go |
@@ -715,14 +715,12 @@ The Go implementation uses the same trunk/leaf format (pager.go):
 | dontWrite flag | Page header flag (`PGHDR_DONT_WRITE`), no I/O effect in WAL mode | None |
 | Auto-vacuum integration | Pointer-map page updates during free/alloc | Not applicable |
 | Leaf-first allocation | Prefers leaf pages from most-recent trunk | Same behavior |
-| Trunk fill bound | Fills to `usableSize/4 - 8` (6 slots reserved for pre-3.6.0 compat) | Fills to `usableSize/4 - 2` (the corruption ceiling) — 6 more leaves/trunk; format drift vs SQLite <3.6.0 only (3.6.0+ accepts it) |
+| Trunk fill bound | Fills to `usableSize/4 - 8` (6 slots reserved for pre-3.6.0 compat) | Same; trunks written by any-store up to v2.7.0 hold up to `usableSize/4 - 2` |
 
-**Classification: Intentional (format) / Divergent (trunk fill)** -- The format is identical
-and implementation details differ harmlessly (map vs bitvec). One behavioral drift: any-store
-packs freelist trunks to the corruption ceiling (`usableSize/4 - 2`) rather than SQLite's
-conservative `usableSize/4 - 8`, so trunks it writes carry up to 6 more leaves than SQLite
-would — readable by SQLite 3.6.0+ but flagged corrupt by pre-3.6.0. The auto-vacuum
-pointer-map integration is absent because auto-vacuum is not implemented.
+**Classification: Intentional** -- The format is identical and implementation details differ
+harmlessly (map vs bitvec). Both fill a trunk to `usableSize/4 - 8` leaves and take more than
+`usableSize/4 - 2` for corruption, so the fuller trunks of files written up to v2.7.0 are valid in both. The auto-vacuum pointer-map integration is absent because
+auto-vacuum is not implemented.
 
 ---
 
@@ -739,7 +737,7 @@ pointer-map integration is absent because auto-vacuum is not implemented.
 ### Go (pager.go)
 
 Three functions:
-- `writeOverflowChain()`: Allocates pages, writes data sequentially
+- `writeOverflowChainMulti()`: Allocates pages, writes data sequentially
 - `readOverflowChainAt()`: Reads via writer cache (`getPageWriter`) -- for writers
 - `readOverflowChainReader()`: Reads via reader's private cache (`getPageReader`) -- for readers
 
@@ -765,7 +763,7 @@ Key features:
 | Cache isolation | Per-connection caches | Per-connection caches — matches SQLite |
 | Direct overflow read | Bypass page cache for large reads | Not implemented |
 | Circular chain protection | Trusts page structure | `maxIter` counter + bounds checking |
-| Write support | `eOp=1` writes through overflow chain | Separate `writeOverflowChain()` |
+| Write support | `eOp=1` writes through overflow chain | Separate `writeOverflowChainMulti()` |
 
 **Classification: Divergent** -- The Go implementation matches SQLite's per-connection
 cache model for overflow reads. It lacks the overflow page cache (`aOverflow[]`), which
@@ -890,7 +888,7 @@ writer); a reader's count is the pager's, not page 1's
 It runs before every allocation sized by a declared length, on the bytes that are
 read: key and value for the value readers (`btree.AppendValue`, `ReadTx.AppendValue`,
 `Cursor.Value`, `Cursor.AppendValue`, `leafFullValue`), the key alone for the key readers
-(`leafFullKey`, `interiorFullKey`, `cellFullKey`, `collectInteriorCellsKeepBuf`).
+(`leafFullKey`, `interiorFullKey`).
 `leafFullKey` also gives its first overflow pointer the chain readers' page test before it
 allocates. SQLite's index probe likewise sizes the key it rebuilds from the key alone
 (`btree.c:6159-6168`). A value length over the file therefore fails the read of that value,
@@ -950,8 +948,8 @@ Checks:
 - Key ordering (including full overflow key reads)
 - Cross-boundary divider key ranges: every key threaded against `[lower, upper)` bounds
   down the recursion (`keyInBounds`, commit 97e9236) — the any-store analogue of SQLite's
-  `piMinKey`/`maxKey` machinery (btree.c:10953-11029), transposed to the smallest-key-of-
-  right-subtree `<,>=` divider invariant
+  `piMinKey`/`maxKey` machinery (btree.c:10953-11029), transposed to a search that sends a
+  key equal to a divider right
 - Uniform child depth
 - Overflow chain page count
 - Fragmentation byte count
@@ -979,7 +977,7 @@ input. Auto-vacuum and PENDING_BYTE checks are absent because those features don
 **Codec integrity sweep (`integrity_sweep.go`).** Separate from the structural
 `IntegrityCheck` above, any-store adds `VerifyIntegrity` — a per-page codec/AEAD sweep
 (`verifyCksumPage` / `verifyAEADPage`) that re-hashes (cksum codec) or AEAD-decrypts every
-page to detect ciphertext tampering or bit-rot. No SQLite analogue: stock SQLite has no
+page to detect modified ciphertext or bit-rot. No SQLite analogue: stock SQLite has no
 page-level MAC, and this is the codec layer's own consistency check. Any-store-specific.
 It reads every page raw, with its own read (`readRawPage`), not the codec's read path. A
 checksum page it hashes itself (`verifyCksumPage`) and never passes to `cksumCodec.Decrypt`;
@@ -1069,16 +1067,19 @@ Key features:
 - **Save/restore**: a write transaction's cursors are linked on `pager.cursors`
   (`BtShared.pCursor`, btree.c:4741). `btree.Put` / `btree.Delete` call
   `pager.saveAllCursors(root)` before a page of the tree changes
-  (`sqlite3BtreeInsert` btree.c:9424, `sqlite3BtreeDelete` btree.c:9917), and copy
-  the caller's key and value when a cursor let a page go — they may be slices of
-  it (SQLite's writing cursor keeps its pages, `pExcept`, and its payload is the
+  (`sqlite3BtreeInsert` btree.c:9424, `sqlite3BtreeDelete` btree.c:9917). They copy
+  the caller's key and value first when a cursor on the tree pins a page: they may
+  be slices of it, and the page can be evicted while the next cursor is saved
+  (SQLite's writing cursor keeps its pages, `pExcept`, and its payload is the
   VDBE's own). `WriteTx.RollbackToSavepoint` saves every root before the pager
   plays the savepoint back (`sqlite3BtreeSavepoint` btree.c:4614); `DeleteNamespace`
   trips the dropped root's cursors (`sqlite3BtreeTripAllCursors` btree.c:4467),
   and the rollback of a savepoint opened before the drop revives them, while it
-  ends the cursors on a tree created inside it (`pager.schemaRolledBack`; the VDBE
-  trips every cursor on the rollback of a savepoint that changed the schema,
-  vdbe.c OP_Savepoint). A saved cursor copies its key and releases its pages
+  ends the cursors on a tree created inside it (`pager.schemaRolledBack`). A new
+  tree can have the root page of a dropped one, so a cursor is told from those of
+  the other tree by when it was opened (`Cursor.openedSeq`). The VDBE
+  trips every cursor on the rollback of a savepoint that changed the schema
+  (vdbe.c OP_Savepoint). A saved cursor copies its key and releases its pages
   (`saveCursorPosition` btree.c:756); its next move or read seeks the key again
   (`btreeRestoreCursorPosition` btree.c:896). The key gone, the cursor stands on a
   neighbour in `cursorSkipNext`, and the move onward in the direction it landed —
@@ -1107,7 +1108,7 @@ Key features:
 | Save/restore | Automatic via `pKey`/`nKey` | Same: `savedKey`, `saveAllCursors` at Put / Delete / savepoint rollback |
 | Delete during iterate | `SKIPNEXT` mechanism | Same (`cursorSkipNext`) |
 | Cursor list | `BtShared.pCursor`, every cursor | `pager.cursors`, the writer's cursors only: a reader's cursor reads a snapshot no write touches |
-| Trip on tx rollback | `sqlite3BtreeTripAllCursors` | The layer above closes a transaction's iterators before the btree tx ends (tx.go tripIters); the list is reset with the write; a write ending in the pager's error state trips them |
+| Trip on tx rollback | `sqlite3BtreeTripAllCursors` | The layer above closes a transaction's iterators before the btree tx ends (tx.go tripIters); a cursor still on the list when the write transaction ends, by commit or rollback, is ended with `ErrTxClosed`, or with the error of the failed write |
 | Writer's payload | The VDBE's own; `pExcept` keeps the writing cursor's pages | Put / Delete copy key and value when a cursor let a page go |
 | Failed move | `moveToChild` falls back to the parent, the cursor stays VALID | The cursor is ended (`cursorFault`): an interior frame holds no key to save |
 | Drop under an open cursor | OP_Destroy refuses (SQLITE_LOCKED) while any other statement of the connection is running — from its first step to its end, whatever it reads | The layer above refuses `Drop`, `DropIndex` and `CompactVectorIndex` while an iterator of the transaction is open on the collection, from its open to its `Close`, advanced or exhausted or not (`ErrIterOpen`, collection.go `droppable`: the planner creates its cursors at the first `Next`, so the btree cannot see every iterator); an iterator on another collection does not count — without autovacuum no other root moves; the btree trips the cursors of a dropped tree (`ErrNamespaceNotFound`), and the rollback of the drop revives them |
@@ -1119,9 +1120,13 @@ Key features:
 `btree.Delete()` do their own tree traversal rather than driving a cursor, so there
 is no `BTCF_WriteFlag` / `BTCF_Multiple` accounting and `saveAllCursors` saves every
 cursor on the written root (SQLite skips the writing cursor itself). `FAULT` is
-reached by a dropped tree, a failed move, or a write transaction ending in the
-pager's error state: an ordinary transaction end never meets a live cursor, the
-layer above closes them first.
+reached by a dropped tree, a failed move, or the end of the write transaction. In
+SQLite a cursor may outlive a commit (`btreeEndTransaction`, `btree.c:4336`), and a
+rollback saves or trips all of them (`btree.c:4526-4533`). Here a cursor belongs to
+its transaction: one still open at the end lets go of its page and reports
+`ErrTxClosed` (`pager.resetCursors`), and so does a closed one that is asked to move
+or to estimate a range. The layer above closes its cursors first. Tests:
+`cursor_left_open_test.go`.
 
 ---
 
@@ -1914,59 +1919,105 @@ chained hash (`pcache.apHash []*page` + `page.hashNext`), a direct port of
 ### B-tree Operations
 
 <a id="old-drift-balance-nonroot-3sibling-index-btree-deviations"></a>
-**Full 3-Sibling Redistribution (`balance_nonroot` port)** -- Resolved (insert side commit 4834f89; delete side a57d3d7)
+**The Balancer (`balance`, `balance_nonroot`, `balance_deeper` port)**
 
-**Severity:** low
+**Severity:** low  -  **Status:** since 2026-12-26 `balance.go` is a port of SQLite's loop for every
+level of the tree and for insert, update and delete. What follows is what still differs.
 
-A faithful port of SQLite's `balance_nonroot()` lives in `balance.go` (`balanceNonroot`):
-it gathers the over-/under-full child plus up to two adjacent siblings (NB=3), pools their
-cells with the parent dividers, recomputes the minimum output-page count k (from nOld-1 up to
-nOld+2 = `nbMaxOut`; more than nOld+1 only with cells larger than half a page, which schema
-format 6 leaves can hold), packs each page full then backs off the last for balance, and rewrites the parent
-dividers — producing SQLite's high, even fill. It is now the live path for **both** sides:
-inserts funnel an over-full leaf through it (`splitLeafAndInsertWithPath` → `balanceNonroot`,
-btree.go:2055), and deletes funnel an under-full (>2/3 free) leaf through the same balancer
-with `inject.active=false` (`deleteRebalanceLeaf` → `balanceNonroot`, btree.go:2799;
-`completeMergeUpward` cascades parent under-fullness, gating single-child collapse on root per
-btree.c:8942). A root leaf goes through `balance_deeper` and then the same balancer
-(`splitRootLeafAndInsert`), and so does an update that grows a cell past its page
-(`updateLeafCell`); no 2-way leaf split remains. `balance_quick` is retained as the rightmost-append fast path
-(below). See `balance.go`'s header for the enumerated index-btree deviations, and
-`any-store-tests:docs/any-store/btree/plans/2026-05-23-balance-nonroot-3sibling.md` /
-`2026-05-23-delete-time-rebalancing.md`. Deferred (optional): first-key divider advance on
-delete and retiring the now-dead `tryMergeLeaf`.
+`balance` (`btree.c:9115-9244`) starts at the changed leaf and goes up the path until a page needs no
+balancing. A page that has cells without room, or that is less than one third full, is
+balanced with up to two siblings by `balanceNonroot` (`btree.c:8230-9012`); an over-full root first gets a
+child by `balanceDeeper` (`btree.c:9034-9079`); an append at the end of the tree goes through
+`balanceQuick` (next entry). Interior pages get the same treatment as leaves. The same inserts and deletes give
+the same tree as in a SQLite rowid table with cells of the same sizes: pages, page numbers, free bytes, and the
+pages each commit writes. `TestBalance_MatchesSQLite` compares them with stored hashes of what SQLite 3.52.0
+gives, or with a shell: for a table, for the tree on page 1, and in a file with reserved bytes
+(`shape_sqlite_test.go`).
+
+The numbers are those at the top of `balance.go`:
+
+1. **An output page is written whole**, from a copy of all cells. SQLite edits it in place when it can (`editPage`,
+   `btree.c:7858`), which needs a freeblock chain ([its entry](#old-drift-no-freeblock-chain-fragbytes-rebuild)).
+   The page has the same cells and the same free bytes. For the same reason the packing starts from the sizes of the
+   cells, where SQLite starts from the free bytes the page's header gives (`btree.c:8539`). The two differ only on a
+   page whose header counts them wrongly.
+2. **A divider taken out of a parent leaves no hole**, for the same reason: `dropInteriorCell` moves the cells before
+   it up. So an interior page never has fragment bytes. A cell that begins in the gap or inside the divider would lead
+   to other bytes after that, so it is `ErrCorrupt`; SQLite, which moves nothing, doesn't look. SQLite finds two old
+   dividers that share bytes in `freeSpace` (`btree.c:1965`, `1981`); here the test is made while the siblings are read.
+3. **The divider between two leaves is the last key on the left plus a zero byte**, with an overflow chain of
+   its own when it is long (next entry).
+4. **Entries are on leaves only**, as in SQLite's tables. So there is no replacement cell for an entry deleted from an
+   interior page (`btree.c:9941-9968`), no second balance after one (`btree.c:9994`), and no overflow cell in
+   the parent as a balance starts (`btree.c:8335`).
+5. **The cells a page has no room for are held by `balance`**, not by the page (`MemPage.apOvfl`). Only one page has some at a time.
+6. **There can be four of them.** SQLite asserts three (`btree.c:7348`). A leaf balance writes up to five pages when
+   cells are larger than half a page, and its four dividers may all lack room when they are long; no SQLite
+   tree has both.
+7. **All siblings are read and checked before the parent is changed.** SQLite takes the dividers out as it reads
+   the siblings, and checks the reference counts of those it uses again after `sqlite3PagerWrite` (`btree.c:8656-8662`). Without a
+   statement journal ([its entry](#drift-2026-06-25-30-b-tree-mutations-open-no-implicit-per-statement-savepoint-a-mid-balanc))
+   an error had better come before the first change.
+8. **A root in use is found by its pin count.** SQLite asks `anotherValidCursor` (`btree.c:9135`), which could never fire
+   here: `saveAllCursors` has just released the tree's cursors. The pin count finds a root that is its own descendant.
+   Page 1 as a child is refused by its number, because no reference is held to it all the time.
+9. **There is no pointer map, no secure delete and no bulk load** (`BTREE_BULKLOAD`).
+10. **A leaf cell can be smaller than four bytes**, SQLite's minimum ([its
+   entry](#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp)). It takes its own size when cells are packed.
+
+Compared with v2.7.0 this has a price, and SQLite writes the same pages. An emptied leaf is balanced with its
+neighbours instead of being unlinked, so deletes of documents of which one or two fill a leaf write more. For
+documents of 2.2 KB that is one page more per delete at one per commit (5 instead of 4), and two when the newest go
+first. At 40 per commit it is 96 pages instead of 59 in random order, but 6 instead of 44 when the oldest go first;
+documents of 1.5 KB in random order take 64 instead of 50. Descending inserts, and a replay that goes back to older
+keys, write up to 6% more pages at one per commit and up to 24% more at 40, because an over-full interior page is
+balanced with its siblings.
+
+Tests: `balance_effect_test.go`, `balance_damage_test.go`, `balance_model_test.go`,
+`balance_pack_test.go`, `shape_sqlite_test.go`.
 
 <a id="old-drift-balance-quick-first-key-divider"></a>
 **Rightmost-Append Fast Path (balance_quick port)** -- Resolved 2026-04-23
 
-**Severity:** none (intentional, correctness-required semantic adaptation — not a gap)
+**Severity:** none  -  **Status:** RESOLVED 2026-12-26 for the divider: up to v2.7.0 it was the first
+key on the right, now it is made from the last key on the left, as in SQLite. What stays
+different is described under "The divider" below.
 
 SQLite's `balance_quick` (`btree.c:7992-8086`, dispatched at
-`btree.c:9169-9192`) handles the "rightmost append into the rightmost
-leaf of a non-root parent" case without redistributing cells: it
+`btree.c:9169-9192`) handles the append to the last leaf below any
+parent but page 1 without redistributing cells: it
 allocates a fresh right sibling, puts only the new cell there, leaves
 the old page 100% full, and adds a divider to the parent.
 
-Any-store's port lives in `splitLeafRightmostAppend` (btree.go:1969-2008;
-divider `:= bytes.Clone(key)` at btree.go:1998) with dispatch at the top of
-`splitLeafAndInsertWithPath` (btree.go:2016-2027; preconditions at
-btree.go:2022-2024). Four of SQLite's five preconditions
-(`btree.c:9170-9174`) map directly:
+Any-store's port is `balanceQuick`, called by `balance` under SQLite's
+preconditions (`btree.c:9169-9174`): the page has one overflow cell and it comes
+after all others, the parent is not page 1, and the page is the parent's last child.
+`pPage->intKeyLeaf` is `isLeaf()`: any-store's entries are on leaves only, as in a
+rowid table. Up to v2.7.0 a parent that was the root was excluded too.
 
-    idx == pg.header.cellCount
-    len(path) > 0
-    path[len-1].cellIdx == path[len-1].nCell  (reached via rightChild)
-    path[len-1].pgno != bt.rootPage           (SQLite: pParent->pgno != 1)
+**The divider.** SQLite's divider between two table leaves is the last rowid on
+the left (`btree.c:8066-8070`, `8830-8842`), and its search sends an equal key
+left. any-store's search (`searchInterior`) sends an equal key right, a rule of
+the file format. So `dividerFor`, which serves `balanceQuick` and
+`balanceNonroot`, stores the last key on the left plus one zero byte: nothing
+sorts between the two, and every key goes to the side it goes to in SQLite. The
+divider is a copy of variable length with an overflow chain of its own when it
+is long, where SQLite's takes at most 9 bytes. A key at the record size limit
+(1 GiB) takes no more bytes; for that one the divider is the first key on the
+right.
 
-SQLite's fifth precondition `pPage->intKeyLeaf` is intkey-specific and
-does not apply to any-store's index-btree semantics. Any-store's interior
-search (`btree.go searchInterior`) invariant is "left child keys `<`
-separator, right child keys `>=` separator" whereas intkey tables use
-"left child keys `<=` separator". The consequence is that any-store's
-divider must be the *first* key of the new right sibling — the new key
-itself — rather than the largest key of pPage (which SQLite uses per
-`btree.c:8066-8070`). This semantic adaptation is documented in
-`splitLeafRightmostAppend`'s function comment.
+The rule for reading is `left < divider <= right` either way. The dividers of
+older releases stay in a tree until a balance replaces them, and older releases
+read the new ones: a divider is only compared with, never returned, and did not
+have to be a key of the tree before either (a delete leaves it in place). Test:
+`TestBalance_LeafDivider` (`leaf_divider_test.go`).
+
+With the first key on the right, a key between the two leaves went left. After an
+append had filled a leaf and started the next one, a key that arrived a little
+late then split the full leaf. The last key left of a cut is longer than the
+average key when key sizes vary much, because the packing loop
+(`btree.c:8609-8624`) stops at a large cell more often than at a small one: such
+trees have more interior pages than with the first key on the right.
 
 Measured on 5000 monotonic appends at pageSize=1024, valSize=80:
 
@@ -1977,7 +2028,7 @@ Measured on 5000 monotonic appends at pageSize=1024, valSize=80:
 Guarded by `TestBalanceQuick_AppendFillFactor` (the former diagnostic,
 now asserting `avgFill >= 0.85` on the monotonic case) and the
 `TestBalanceQuick_*` matrix in `btree_balance_quick_test.go`
-(HappyPath, RootIsParent, CascadeToParentSplit, InterleavedInserts,
+(HappyPath, ParentIsRoot, CascadeToParentSplit, InterleavedInserts,
 OverflowBearingCell, SavepointRollback, ConcurrentReader,
 AllocFreelistCorruptResilience).
 
@@ -1996,12 +2047,17 @@ old cell size), in-place delete (with fragmentation tracking), and
 defragmentation-before-split. Our approach tracks fragmentation in `fragBytes`
 and triggers a full rebuild when it exceeds 60 bytes.
 
+An insert that rebuilds its leaf compares the free bytes with those the header gave, as SQLite's
+`defragmentPage` does (`btree.c:1721`). An update and a delete that rebuild theirs add up the cells
+and do not compare: a wrong fragment count on a damaged leaf is put right there and not reported.
+
 ### Freelist
 
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>
 **Freelist Formula Respects Reserved Space** -- Resolved (stale drift note)
 
-**Severity:** low
+**Severity:** none  -  **Status:** RESOLVED 2026-12-26: the fill bound is SQLite's `usableSize/4 - 8` now, see
+[the entry in section 10](#old-drift-freelist-trunk-fill-corruption-ceiling). What follows describes the code before that.
 
 `freelistMaxLeaves()` uses `(p.usableSize() - 8) / 4` where `usableSize`
 is `pageSize - ReservedSpace`. Correct regardless of ReservedSpace
@@ -2436,7 +2492,7 @@ capped and the 32-bit pgno guard SQLite relies on is absent.
 
 <a id="drift-10-missing-refcount-greater-than-one-in-use-page-corruption-det"></a>
 ### Drift: Missing Refcount Greater Than One In Use Page Corruption Detection
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: a page that the write transaction has pinned is refused with `ErrCorrupt` (`pager.pageInUse`) where SQLite calls `btreeGetUnusedPage` for an allocation: the trunk (`btree.c:6581`), the leaf taken from it (`btree.c:6726`) and the page after the end of the file (`btree.c:6789`). SQLite looks after it has fetched the page and has a statement journal to undo the rest; any-store looks before it changes anything. Test: `TestAllocate_PageInUse` (`page_in_use_test.go`). What follows describes the code before that.
 - **Affected functions:** `pager.go:*pager.getPageNoContent` (`internal/btree/pager.go:1309`).
 
 SQLite fetches freelist/grow pages through `btreeGetUnusedPage` (`btree.c:2449`), which
@@ -2552,7 +2608,7 @@ a very large tree, whereas SQLite is always `i64`.
 <a id="drift-26-leaf-cell-size-missing-four-byte-minimum-clamp"></a>
 ### Drift: Leaf Cell Size Missing Four Byte Minimum Clamp
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `btree.go:leafCellSize` (`internal/btree/btree.go:298-300`), `btree.go:leafCellSizeFromLengths` (`btree.go:416-425`), `btree.go:leafCellSizeWithOverflow` (`btree.go:402-411`), `btree.go:parseLeafCellWithSize` (`internal/btree/btree.go:166-237`).
+- **Affected functions:** `btree.go:leafCellSizeWithOverflow`, `btree.go:parseLeafCellWithSize`.
 
 SQLite's `cellSizePtrTableLeaf` / `cellSizePtrIdxLeaf` and the cell parsers
 (`btreeParseCellPtr` / `btreeParseCellPtrIndex`) clamp the computed non-overflow cell size
@@ -2560,9 +2616,8 @@ up to a 4-byte minimum -- `if( nSize<4 ) nSize = 4;` (`btree.c:1551`, `1478`, `1
 `1380`). This floor
 is a hard on-disk-format invariant: when such a cell is later freed it is converted into an
 intra-page freeblock, whose header needs at least 4 bytes (2-byte next-pointer + 2-byte
-size). Go's size and parse routines (`leafCellSize` `btree.go:298-300`,
-`leafCellSizeFromLengths`, `leafCellSizeWithOverflow`, and `parseLeafCellWithSize`) all
-omit this minimum-cell-size clamp, returning the raw `hdr + payload` with no lower bound.
+size). Go's size and parse routines (`leafCellSizeWithOverflow` and
+`parseLeafCellWithSize`) omit this minimum-cell-size clamp, returning the raw `hdr + payload` with no lower bound.
 The consequence is that a degenerate tiny cell (sub-4-byte) would be sized below the
 freeblock minimum, so freeing it could not store a valid freeblock header -- a deviation
 from SQLite's free-space format guarantee that is harmless here because freed cells are
@@ -2591,7 +2646,7 @@ production search paths use `searchLeafWithOverflow` (`btree.go:601`), which han
 
 <a id="drift-29-root-interior-overflow-uses-2-way-split-not-balance-deeper-p"></a>
 ### Drift: Root Interior Overflow Uses 2 Way Split Not balance_deeper plus balance_nonroot
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: `balance` deepens an over-full interior root with `balanceDeeper` and then balances the new child, as it does for a root leaf. Tests: `TestBalance_MatchesSQLite`, `TestBalance_InteriorFill`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.insertSepIntoInterior` (root-overflow block), `btree.go:interiorSplitPointFitting`, `btree.go:*btree.splitRoot`.
 
 When a separator must be inserted into a full interior page that is the btree ROOT (no
@@ -2608,25 +2663,24 @@ splits in place too; see
 [its own entry](#drift-2026-11-11-7-parent-rewrite-after-a-balance-splits-in-place).
 
 <a id="drift-31-rebuildinteriorpage-accepts-zero-cell-pages"></a>
-### Drift: rebuildInteriorPage Accepts Zero Cell Pages
-- **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `btree.go:*btree.rebuildInteriorPage` (`btree.go:1879-1935`).
+### rebuildInteriorPage And Zero Cell Pages
+- **Category:** changed-logic  -  **Severity:** none  -  **Status:** RESOLVED 2026-12-26: not a difference. SQLite leaves a page without cells in the same cases.
+- **Affected functions:** `balance.go:*btree.writeCells`.
 
-C's `rebuildPage` hard-asserts `nCell>0` (`btree.c:7648`) and its only callers
-(`balance_quick`, the `editPage` fallback) guarantee at least one cell. Go's
-`rebuildInteriorPage` is instead deliberately invoked with zero cells -- e.g. the
-`removeChildFromParent` / collapse paths and `rebuildInteriorPage(rootPg, nil, ...)` -- and
-faithfully produces an interior page carrying only a `rightChild` with `cellCount=0`. For a
-ROOT this is a state SQLite has too: `balance_deeper` leaves the root with no cells and one
-child (`btree.c:9074-9075`), and page 1 keeps it when the child does not fit back
-(`btree.c:8942`); Go's root-leaf path and `collapseSingleChild` produce exactly that. The
-drift is the rebuild helper's contract, and non-root pages: Go's structural contract for
-interior pages is looser than SQLite's, which is the foundation that lets the
-underfullness-cascade drifts (see Drift 20/21) leave single-child interior pages in the tree.
+any-store's `writeCells` writes every output page of a balance and accepts an empty list. That happens to the
+only leaf under page 1, when its last entry is deleted. In SQLite the page is empty there too: `dropCell` has reset it
+with its last cell (`btree.c:7283-7288`), and `editPage` has nothing to add. Only its fallback `rebuildPage` asserts
+`nCell>0` (`btree.c:7648`), and `editPage` calls that only for a page that gets cells (`btree.c:7960-7964`).
+
+An interior page without cells exists only as a root, as in SQLite: `balanceDeeper` leaves the root with no
+cells and one child (`btree.c:9074-9075`), and page 1 stays so until that child is balanced again and its content
+fits (`btree.c:8942`). Any other interior page that loses its last cell is more than two thirds empty, so `balance`
+goes on with it. Up to v2.7.0 a delete rebuilt interior pages with no cells on the way to a merge. Test:
+`TestMoveToChild_DescentNeverHitsZeroCellInterior`.
 
 <a id="drift-33-missing-balance-self-ancestor-refcount-corruption-guard"></a>
 ### Drift: Missing balance Self Ancestor Refcount Corruption Guard
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: the path to the leaf stays pinned while `balance` goes up, and a page with more than one pin is `ErrCorrupt`. Tests: `TestBalance_PagePinnedTwice`, `TestBalance_RefusesChildPointer` (`balance_damage_test.go`). What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.splitLeafAndInsertWithPath` (`btree.go:2016-2066`).
 
 On the non-root general-balance path, SQLite's `balance()` driver rejects a corrupt tree
@@ -2640,7 +2694,7 @@ is instead followed by Go, which can loop or corrupt state while balancing.
 
 <a id="drift-34-splitroot-missing-anothervalidcursor-corruption-guard"></a>
 ### Drift: splitRoot Missing anotherValidCursor Corruption Guard
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: `saveAllCursors` releases the tree's cursors before the change (since 2026-10-08), and `balance` refuses to deepen a root with more than one pin ([point 8](#old-drift-balance-nonroot-3sibling-index-btree-deviations)). Test: `TestBalance_PagePinnedTwice`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.splitRoot` (`btree.go:2476-2521`).
 
 SQLite gates the `balance_deeper` (root-overflow) path on a corruption precondition: the
@@ -2654,7 +2708,7 @@ risking that the second cursor is left referencing a now-stale/repurposed root p
 
 <a id="drift-35-legacy-superseded-insert-path-functions-undocumented"></a>
 ### Drift: Legacy Superseded Insert Path Functions Undocumented
-- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: the cluster (`insertIntoPage`, `insertIntoLeaf`, `insertIntoInterior`, `splitLeafAndInsert`, the non-path `insertIntoParent`) and `leafSplitPoint` are removed; their tests drive `Put`.
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: the cluster (`insertIntoPage`, `insertIntoLeaf`, `insertIntoInterior`, `splitLeafAndInsert`, the non-path `insertIntoParent`) and `leafSplitPoint` are removed; their tests drive `Put`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.splitLeafAndInsert` (`btree.go:2362`).
 
 The live insert path is `Put` (`btree.go:1196`) -> `path := pathBuf[:0]` (`btree.go:1216`)
@@ -2673,7 +2727,7 @@ documentation/maintenance drift.
 
 <a id="drift-37-delete-rebalance-underfull-trigger-counts-fragbytes-as-used"></a>
 ### Drift: Delete Rebalance Underfull Trigger Counts fragBytes As Used
-- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-07: `btree.Delete` tests SQLite's `nFree`, the gap between the cell-pointer array and the content area plus the leaf's fragment bytes (any-store keeps no freeblocks, so those are all of a dropped cell's bytes that do not go back to the gap). A leaf is balanced once its live content falls under 1/3 of the page, however its free bytes are split, as `sqlite3BtreeDelete` does (`btree.c:9987`, `nFree` from `btreeComputeFreeSpace`, `btree.c:2117-2165`, kept by `freeSpace`, `btree.c:2012`, and `dropCell`, `btree.c:7292`). Before, a tree on 1 KiB pages of 40000 random short keys thinned to 8000 kept 3.6% of its leaves under 1/3 full (the lowest at 0.285); none are now, as in SQLite. Interior pages carry no fragment bytes (`rebuildInteriorPage` writes 0 and `insertSepIntoInterior` takes its cell from the gap), so `interiorUnderfull`'s gap is already their `nFree`. Test: `TestDeleteRebalance_UnderfullCountsFragmentBytes`. What follows describes the code before that.
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-07: `btree.Delete` tests SQLite's `nFree`, the gap between the cell-pointer array and the content area plus the leaf's fragment bytes (any-store keeps no freeblocks, so those are all of a dropped cell's bytes that do not go back to the gap). A leaf is balanced once its live content falls under 1/3 of the page, however its free bytes are split, as `sqlite3BtreeDelete` does (`btree.c:9987`, `nFree` from `btreeComputeFreeSpace`, `btree.c:2117-2165`, kept by `freeSpace`, `btree.c:2012`, and `dropCell`, `btree.c:7292`). Before, a tree on 1 KiB pages of 40000 random short keys thinned to 8000 kept 3.6% of its leaves under 1/3 full (the lowest at 0.285); none are now, as in SQLite. Interior pages carry no fragment bytes, so their gap is their `nFree`; since 2026-12-26 `balance` makes the test for every page with `page.nFree`. Test: `TestDeleteRebalance_UnderfullCountsFragmentBytes`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.Delete` (`btree.go:2567`).
 
 SQLite gates post-delete rebalancing on the page's *true* free space: after `dropCell`,
@@ -3332,13 +3386,11 @@ iteration (guarded by `if( nOvfl )`, `btree.c:7000-7002`) so it never reads the 
 page; additionally, for each page already in the cache it checks
 `sqlite3PagerPageRefcount(pOvfl->pDbPage)!=1` and returns `SQLITE_CORRUPT_BKPT` instead of freeing
 a page with more than one outstanding reference (`btree.c:7005-7018`), detecting a mis-typed or
-shared "overflow" page still in use by a cursor. Go's `freeOverflowChain` (`pager.go:3046-3086`)
-instead walks next-pointers to a zero terminator and omits both the fixed expected-count derivation
-and the `refcount==1` outstanding-reference corruption check. Go does add bounds
-(`pgno >= 2 && pgno <= dbSize`) and a maxIter guard (`pager.go:3063-3072`) that catch out-of-range
-and circular chains, so the residual gap is specifically the `refcount==1` shared-reference check
-(and reading the last page's next-pointer): Go can still free a page that is actually still
-referenced by a cursor, where SQLite would have stopped with a corruption error.
+shared "overflow" page still in use. Go's `freeOverflowChain` makes that check too, since 2026-12-26
+(`pager.pageInUse`, test `TestAllocate_PageInUse`). What differs is the count: it walks next-pointers to a zero
+terminator, so it reads the last page's next-pointer, and frees a chain that is longer or shorter than the payload
+needs, where SQLite leaves the rest or returns `SQLITE_CORRUPT`. Bounds (`pgno >= 2 && pgno <= dbSize`) and a limit of as many steps as the file has pages
+catch out-of-range and circular chains.
 
 <a id="drift-73-freepage2-trunk-decision-and-page-invalidation-drifts"></a>
 ### Drift: freePage2 Trunk Decision And Page Invalidation Drifts
@@ -3957,7 +4009,7 @@ Not a divergence: the waits are SQLite's, added up. `sqlite3_backup_step` begins
 
 The public `Backup` gives up on busy Steps once `T` has passed since the last Step that copied. Its worst case is that window, plus the begins of the last Step (one read begin on the source; one write begin on the destination, at the first Step), plus one begin each for opening the destination, for the bookkeeping on the committed copy, and for the write-lock attempt of the destination's close.
 
-With `T = 5 s`, `N_w = 63`: one write begin can take about `5 + 63 × 10 ≈ 635 s` if another process leaves the header torn for just under `P` before each of its commits. That takes an adversarial peer; an ordinary one costs a begin milliseconds. A ctx is looked at between Steps, not inside a begin, as in every other transaction begin.
+With `T = 5 s`, `N_w = 63`: one write begin can take about `5 + 63 × 10 ≈ 635 s` if another process leaves the header torn for just under `P` before each of its commits. That takes a peer with worst-case timing; an ordinary one costs a begin milliseconds. A ctx is looked at between Steps, not inside a begin, as in every other transaction begin.
 
 Tests (`backup_public_test.go`, with short budgets and a pause far below `P`): `TestBackupPublic_PausedPublisher` (one protocol wait, waited out; and the full allowance ending in `ErrProtocol`), `_EveryBusyMatchesErrBusy/destination-snapshot` (a snapshot overtaken at every attempt, no protocol wait), and `_PausedPublisherAndSnapshotInvalidation`, which combines the two on one write begin: every attempt first waits for a paused publisher and is then overtaken, each attempt's error is checked to be `ErrBusySnapshot`, and the public return is timed against `T + N_w × (pause + slack)`. The full-length bound (`P` of ten seconds at every attempt) is not run.
 
@@ -4036,7 +4088,7 @@ The lock order is `writerOpMu` → `w.mu`, as a commit's `writeFrames` takes the
 <a id="drift-2026-11-21-25-close-waits-for-the-writers-call-in-flight"></a>
 ### Drift: Close Waits For The Writer's Call In Flight, Then Ends Its Transaction
 - **Category:** added-logic  -  **Severity:** low
-- **Affected functions:** `writer_gate.go:*writerGate.enter`, `leave`, `close`, `CloseState.EndedByClose`; `db.go:*DB.Close`, `*DB.releaseWriterLocks`, `*ReadTx.CloseState`; `pager.go:*pager.close`, `destroyEndedWriterCache`, `returnLent`; every call a write transaction makes into the pager: `db.go:*WriteTx.Commit`, `Rollback`, `Put`, `Delete`, `GetNamespace`, `HasChanges`, `Savepoint`, `RollbackToSavepoint`, `ReleaseSavepoint`, `CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, `*DB.CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, and, when the transaction is a write transaction, `*ReadTx.AppendValue`, `Has`, `AppendSeekKey`, `CountContext`, `GetNamespace`, `NamespaceSize`, `newCursor` and the moves and reads of `btree.go:*Cursor` (`First`, `Last`, `Seek`, `SeekNear`, `SeekExact`, `Next`, `Previous`, `Skip`, `SkipBackward`, `Key`, `KeyLocal`, `Value`, `AppendValue`, `AppendValueByKey`, `CountUntil`, `RangeFraction`, `Close`; `enterGate`, `leaveGate`, `abandon`, `readsPinnedLeaf` and the `gated…` functions); a backup's writes to its destination, `backup.go:*Backup.Step`, `update`.
+- **Affected functions:** `writer_gate.go:*writerGate.enter`, `leave`, `close`, `CloseState.EndedByClose`; `db.go:*DB.Close`, `*DB.releaseWriterLocks`, `*ReadTx.CloseState`; `pager.go:*pager.close`, `destroyEndedWriterCache`, `returnLent`; every call a write transaction makes into the pager: `db.go:*WriteTx.Commit`, `Rollback`, `Put`, `Delete`, `GetNamespace`, `HasChanges`, `Savepoint`, `RollbackToSavepoint`, `ReleaseSavepoint`, `CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, `*DB.CreateNamespace`, `DeleteNamespace`, `RenameNamespace`, and, when the transaction is a write transaction, `*ReadTx.AppendValue`, `Has`, `AppendSeekKey`, `CountContext`, `GetNamespace`, `NamespaceSize`, `newCursor` and the moves and reads of `btree.go:*Cursor` (`First`, `Last`, `Seek`, `SeekNear`, `SeekExact`, `Next`, `Previous`, `Skip`, `SkipBackward`, `Key`, `KeyLocal`, `Value`, `AppendValue`, `AppendValueByKey`, `CountUntil`, `RangeFraction`, `Close`; `enterGate`, `enterMove`, `leaveGate`, `abandon`, `readsPinnedLeaf` and the `gated…` functions); a backup's writes to its destination, `backup.go:*Backup.Step`, `update`.
 
 SQLite cannot close a connection under a running statement. In serialized mode, the default build, `sqlite3_step` holds the connection mutex for the whole step (`vdbeapi.c:923`, `sqlite3_mutex_enter(db->mutex)`), `sqlite3Close` takes the same mutex (`main.c:1263`), and once it has it, it refuses with `SQLITE_BUSY` while a statement is unfinalized or a backup that reads from the connection unfinished (`connectionIsBusy`, `main.c:1283`; `backup.c:204`); `sqlite3_close_v2` marks the connection a zombie and closes it when the last of them goes. A b-tree operation therefore never sees its pager closed. In multi-thread mode an ordinary build gives the connection no mutex (`main.c:3388-3393`), and a close during another thread's step is the application's error. `sqlite3_backup_step` and `backupUpdate` hold the destination's connection mutex the same way (`backup.c:326`, `676`); the application must not pass the destination to any other API, a close included, until `sqlite3_backup_finish` (`sqlite.h.in:9712-9715`).
 
@@ -4482,18 +4534,18 @@ with the `btreetesthooks` build tag: default builds define `const walTestHooks =
 load; `-tags btreetesthooks` enables the hook and the two ErrBusySnapshot retry-contract tests. The drift is only
 the mechanism (build tag + const vs `#ifdef`); the gating structure follows upstream.
 
-Two fault hooks are compiled into every build instead, as nil-checked atomic pointers: `walReadFrameFaultHook`
-(`wal.readFrame`, `wal.readFrameRaw`, `pager.readWalFrameData`) and `rebuildPageFaultHook` (`btree.rebuildLeafPage`,
-`btree.rebuildInteriorPage`); the plain function-variable test hooks (for example `testRecycleTempPageHook` and
-`testCommitPrePublishHook`) are always compiled as well. Each costs one nil check on a path that already moves a
-page of data, and the tests behind them run in the default `go test` (no Makefile or CI target passes
-`-tags btreetesthooks`, so a tag-gated hook would leave them unrun).
+Three fault hooks are compiled into every build instead, as nil-checked atomic pointers: `walReadFrameFaultHook`
+(`wal.readFrame`, `wal.readFrameRaw`, `pager.readWalFrameData`), `rebuildPageFaultHook` (`btree.writeCells`)
+and `allocPageFaultHook` (`pager.allocatePageNear`); the plain function-variable test
+hooks (for example `testRecycleTempPageHook` and `testCommitPrePublishHook`) are always compiled as well. Each costs
+one nil check on a path that already moves or allocates a page, and the tests behind them run in the default `go test`
+(no Makefile or CI target passes `-tags btreetesthooks`, so a tag-gated hook would leave them unrun).
 
 ---
 
 ## Audit-Discovered Drifts (2026-06-25)
 
-A follow-up per-function C-vs-Go audit refresh (2026-06-25). Each drift below was discovered per source file, adversarially vetted by independent reviewers, and its cites re-confirmed against current source. The encryption/sqlcipher codec is excluded here (tracked separately).
+A follow-up per-function C-vs-Go audit refresh (2026-06-25). Each drift below was discovered per source file, critically re-checked by independent reviewers, and its cites re-confirmed against current source. The encryption/sqlcipher codec is excluded here (tracked separately).
 
 <a id="drift-2026-06-25-25-first-opener-does-not-reset-a-stale-persisted-shm-trusts-checksum-vali"></a>
 ### Drift: First Opener Does Not Reset A Stale Persisted Shm; Trusts Checksum-Valid WAL-Index Header After A Crash Instead Of Forcing WAL Recovery
@@ -4582,12 +4634,12 @@ SQLite distinguishes transient contention from real failure: `isFatalError` (`ba
 
 <a id="drift-2026-06-25-04-point-lookup-mutation-descent-loops-omit-sqlite-s-btcursor-max-depth-b"></a>
 ### Drift: Point-Lookup And Mutation Descent Loops Omit SQLite's BTCURSOR_MAX_DEPTH Bound
-- **Category:** error-handling  -  **Severity:** medium  -  **Status:** RESOLVED 2026-11-19: cursor navigation, the point lookups, the namespace lookup and the descents of `Put` and `Delete` apply `moveToChild`'s rule (`btree.c:5448`, inlined at `btree.c:6227`): with the number of child pointers followed from the root standing for `pCur->iPage`, a further step returns `ErrCorrupt` once that number reaches `btCursorMaxDepth-1`. A chain of 20 pages, root and leaf included, is read; a 21st level is corruption, as in SQLite. `btree.Put`, `btree.Delete` and `pathToChild` test the length of the path they already build, which is the cursor's `apPage`/`aiIdx` stack; `btree.AppendValue`, `ReadTx.AppendValue`, `ReadTx.Has`, `ReadTx.AppendSeekKey` and `DB.resolveNamespace` (the master-tree lookup) carry a counter. `ReadTx.leftmostKeyAfter`, the walk into the next subtree that `AppendSeekKey` makes when the leaf it reached holds nothing at or after the key, continues the count from the level of the page it restarts at, as a cursor that pops back to that ancestor and descends again would. The entry below named only the `btree.go` loops; the four `db.go` descents were as unbounded, and they are the ones a `ReadTx` lookup runs. The path growth it mentions was real for `Put`, `Delete` and `pathToChild`: a test process with two `Put`s on a cyclic tree reached about 3 GB in ten seconds. The walks over a whole tree are not held to that rule, and SQLite's are not all cursor walks either (`clearDatabasePage` recurses directly, `btree.c:10225`). Not changed: `countPage` and `walkSize` stop one level later than SQLite (`depth > btCursorMaxDepth`, counted from 0 at the root) and `keyRank` at `depth >= btCursorMaxDepth`, so each reads a chain one page longer than a cursor would before it reports corruption; `freeTreePages` has its own bound of 64 (`maxTreeDepth`), standing in for `clearDatabasePage`'s reference-count check. Tests: `TestDescentDepthBound_Cycle`, `TestDescentDepthBound_SeekKeyNextSubtree`, `TestDescentDepthBound_MasterTreeCycle`, `TestDescentDepthBound_AcceptsMaxDepth`, and `TestErrCorrupt_TreeWithACycleOfInteriorPages` at the collection level. Two known limitations, both as in SQLite. A write is not held to the bound: `splitRoot` deepens the tree with no look at its height, as `balance` calls `balance_deeper` on an over-full root (`btree.c:9134-9145`, `9034-9079`). An insert whose split reaches the root of a tree of 20 levels returns nil, and from then on a descent that has to go below level 20 returns `ErrCorrupt`, where SQLite's `moveToChild` refuses the step (`btree.c:5448-5450`): "If a tree that appears to be taller than this is encountered, it is assumed that the database is corrupt" (`btreeInt.h:494-495`). SQLite sizes the bound for "a maximum database size of 2^31 pages a minimum fanout of 2 for a root-node and 3 for all other internal nodes" (`btreeInt.h:490-492`). And the deepening moves every branch one level down, not only the one written: on a damaged tree whose branches differ in depth, a root split reached through a short branch pushes a branch of 20 levels elsewhere to 21, and the keys on it read as `ErrCorrupt` from then on; `balance_deeper` copies the whole root whatever the depth of its branches. Test: `TestDescentDepthBound_RootSplitAtMaxDepth`. What follows describes the code before that.
+- **Category:** error-handling  -  **Severity:** medium  -  **Status:** RESOLVED 2026-11-19: cursor navigation, the point lookups, the namespace lookup and the descents of `Put` and `Delete` apply `moveToChild`'s rule (`btree.c:5448`, inlined at `btree.c:6227`): with the number of child pointers followed from the root standing for `pCur->iPage`, a further step returns `ErrCorrupt` once that number reaches `btCursorMaxDepth-1`. A chain of 20 pages, root and leaf included, is read; a 21st level is corruption, as in SQLite. `btree.descendPath`, which `Put` and `Delete` use, tests the length of the path it builds, which is the cursor's `apPage`/`aiIdx` stack; `btree.AppendValue`, `ReadTx.AppendValue`, `ReadTx.Has`, `ReadTx.AppendSeekKey` and `DB.resolveNamespace` (the master-tree lookup) carry a counter. `ReadTx.leftmostKeyAfter`, the walk into the next subtree that `AppendSeekKey` makes when the leaf it reached holds nothing at or after the key, continues the count from the level of the page it restarts at, as a cursor that pops back to that ancestor and descends again would. The entry below named only the `btree.go` loops; the four `db.go` descents were as unbounded, and they are the ones a `ReadTx` lookup runs. The path growth it mentions was real for `Put`, `Delete` and `pathToChild`: a test process with two `Put`s on a cyclic tree reached about 3 GB in ten seconds. The walks over a whole tree are not held to that rule, and SQLite's are not all cursor walks either (`clearDatabasePage` recurses directly, `btree.c:10225`). Not changed: `countPage` and `walkSize` stop one level later than SQLite (`depth > btCursorMaxDepth`, counted from 0 at the root) and `keyRank` at `depth >= btCursorMaxDepth`, so each reads a chain one page longer than a cursor would before it reports corruption; `freeTreePages` has its own bound of 64 (`maxTreeDepth`), standing in for `clearDatabasePage`'s reference-count check. Tests: `TestDescentDepthBound_Cycle`, `TestDescentDepthBound_SeekKeyNextSubtree`, `TestDescentDepthBound_MasterTreeCycle`, `TestDescentDepthBound_AcceptsMaxDepth`, and `TestErrCorrupt_TreeWithACycleOfInteriorPages` at the collection level. Two known limitations, both as in SQLite. A write is not held to the bound: `balanceDeeper` deepens the tree with no look at its height, as `balance` calls `balance_deeper` on an over-full root (`btree.c:9134-9151`, `9034-9079`). An insert whose split reaches the root of a tree of 20 levels returns nil, and from then on a descent that has to go below level 20 returns `ErrCorrupt`, where SQLite's `moveToChild` refuses the step (`btree.c:5448-5450`): "If a tree that appears to be taller than this is encountered, it is assumed that the database is corrupt" (`btreeInt.h:494-495`). SQLite sizes the bound for "a maximum database size of 2^31 pages a minimum fanout of 2 for a root-node and 3 for all other internal nodes" (`btreeInt.h:490-492`). And the deepening moves every branch one level down, not only the one written: on a damaged tree whose branches differ in depth, a root split reached through a short branch pushes a branch of 20 levels elsewhere to 21, and the keys on it read as `ErrCorrupt` from then on; `balance_deeper` copies the whole root whatever the depth of its branches. Test: `TestDescentDepthBound_RootSplitAtMaxDepth`. What follows describes the code before that.
 - **Affected functions:** `btree.go:AppendValue` (`internal/btree/btree.go:1076`), `btree.go:Put` (`internal/btree/btree.go:1217`), `btree.go:Delete` (`internal/btree/btree.go:2576`), `btree.go:*btree.pathToChild`, `btree.go:descendChild` (`internal/btree/btree.go:123`).
 
 Go's point-lookup and mutation paths walk the tree with unbounded `for` loops that carry no depth counter. `AppendValue` (the engine behind `Get`/`Has`) spins `for {` until it hits a leaf (`internal/btree/btree.go:1076`), while `Put`, `Delete` and `pathToChild` (the re-descent of a three-way parent split) loop on interior pages without a counter. Each iteration descends via `descendChild` (`internal/btree/btree.go:123`), which validates only that the child pgno is in range (`childPgno != 0 && childPgno <= readerDbSizeBound`) and that a descended interior page has `cellCount >= 1`; neither check tracks how many levels have been traversed. SQLite instead caps cursor descent at `BTCURSOR_MAX_DEPTH` (20, `btreeInt.h:497`): `moveToChild` returns `SQLITE_CORRUPT_BKPT` once `pCur->iPage >= BTCURSOR_MAX_DEPTH-1` (`btree.c:5448`), and the inlined descent in `sqlite3BtreeIndexMoveto` applies the identical guard (`btree.c:6227`), so any chain deeper than 20 levels — including a cyclic interior loop — is rejected as corruption rather than followed indefinitely.
 
-The consequence is that a corrupt or malicious database whose interior pages form a cycle of in-bounds page numbers (each cell passing `descendChild`'s pgno-range and `nCell >= 1` checks) makes a plain `Get`/`Has`/`Put`/`Delete` spin forever — a hang/DoS — whereas SQLite returns `SQLITE_CORRUPT` after 20 levels; the `pathBuf [8]pathEntry` stacks in `Put`/`Delete`/`insertIntoParent` additionally reallocate and grow without bound on every loop, leaking memory until the process is killed.
+The consequence is that a corrupt or deliberately constructed database whose interior pages form a cycle of in-bounds page numbers (each cell passing `descendChild`'s pgno-range and `nCell >= 1` checks) makes a plain `Get`/`Has`/`Put`/`Delete` loop without end — the call never returns (denial of service) — whereas SQLite returns `SQLITE_CORRUPT` after 20 levels; the `pathBuf [8]pathEntry` stacks in `Put`/`Delete`/`insertIntoParent` additionally reallocate and grow without bound on every loop, leaking memory until the process is killed.
 
 <a id="drift-2026-06-25-06-listnamespaces-swallows-every-cursor-first-error-as-empty-master-table"></a>
 ### Drift: ListNamespaces Swallows Every Cursor First Error As Empty Master Table
@@ -4626,7 +4678,7 @@ The slot-0 case of the frame floor (`TestReadRawPageSlot0IgnoresNewWALGeneration
 
 Go's `walkSize` recursively descends every interior child (`internal/btree/namespace_size.go:107`) and the right-most child (`internal/btree/namespace_size.go:114`), guarding only against unbounded depth via `if depth > btCursorMaxDepth` (`internal/btree/namespace_size.go:43-46`, cap 20). It keeps no set of already-visited page numbers, so it has no way to notice that two interior cells point at the same child page; each shared page is re-entered and its whole subtree re-walked once per inbound reference. SQLite's analogous tree walker `checkTreePage` calls `checkRef` on entry and returns immediately the first time a page is seen twice -- `if( checkRef(pCheck, iPage) ) return 0;` (`btree.c:10879`), where `checkRef` flags `"2nd reference to page"` via the per-page reference bitmap (`btree.c:10662`) -- so any page is descended into at most once and a cyclic/shared-child DAG is reported as corruption rather than traversed.
 
-The consequence is that a small crafted or corrupt file whose interior cells point at shared in-bounds interior pages makes `NamespaceSize` do work proportional to (cells-per-page)^depth (depth capped at 20) -- effectively an unbounded CPU hang in a read-only introspection API -- instead of terminating, and even on benign-but-corrupt DAGs the returned page/entry counts double-count the shared pages.
+The consequence is that a small deliberately constructed or corrupt file whose interior cells point at shared in-bounds interior pages makes `NamespaceSize` do work proportional to (cells-per-page)^depth (depth capped at 20) -- effectively an unbounded CPU hang in a read-only introspection API -- instead of terminating, and even on benign-but-corrupt DAGs the returned page/entry counts double-count the shared pages.
 
 <a id="drift-2026-06-25-23-open-silently-ignores-a-wal-page-1-frame-read-failure-and-keeps-the-st"></a>
 ### Drift: open() Silently Ignores A WAL Page-1 Frame Read Failure And Keeps The Stale DB-File Header
@@ -4653,14 +4705,14 @@ Because `nSrcPage` is re-derived from a new snapshot on each call rather than fr
 
 <a id="drift-2026-06-25-03-balancenonroot-omits-sqlite-s-per-gathered-sibling-refcount-guard-so-a"></a>
 ### Drift: balanceNonroot Omits SQLite's Per-Gathered-Sibling Refcount Guard So A Corrupt Parent With Duplicate Aliased Child Pointers Aliases Siblings Instead Of Being Rejected
-- **Category:** error-handling  -  **Severity:** low
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: `balanceNonroot` returns `ErrCorrupt` for a sibling that is pinned more often than it should be, for every sibling and before the parent is changed; SQLite tests those it uses again (`btree.c:8656-8662`). Tests: `TestBalance_RefusesChildPointer`, `TestBalance_ChildIsPage1` (`balance_damage_test.go`). What follows describes the code before that.
 - **Affected functions:** `balance.go:*btree.balanceNonroot` (`internal/btree/balance.go:194`).
 
 On the non-root general-balance path, Go's `balanceNonroot` gathers the `nOld` child siblings by walking the parent's divider slots and pinning each one via `getWritablePage` (`internal/btree/balance.go:261-288`), where each pin increments the page's `pinCount` (`internal/btree/pcache.go:240-249`). The only structural validation before redistribution is that all gathered siblings share the same leaf/interior type (`internal/btree/balance.go:291-299`); there is no check that each gathered page is referenced exactly once. In SQLite's matching reuse loop, after taking an old sibling as a new sibling and calling `sqlite3PagerWrite`, the page's pager refcount is asserted to be exactly `1 + (i==(iParentIdx-nxDiv))` and otherwise returns `SQLITE_CORRUPT_BKPT` (`btree.c:8658-8662`, in the reuse block at `btree.c:8650-8663`). That guard rejects a corrupt parent whose two child slots point at the same page (or a self-ancestor cycle that re-pins a page already held), because such a page would be pinned more than once. Go then reuses/rebuilds the gathered pages in place, moving `apOld[g]` into `apNew[g]` (`internal/btree/balance.go:577-598`), so an aliased page is pooled twice, rebuilt under two `apNew` slots (last write wins, dropping cells), and released/freed multiple times. The consequence is that a detectable on-disk corruption — a parent with duplicate/aliased child pointers — is turned into in-memory `pinCount` underflow, dropped cells, and a potential double-free of a page buffer instead of a clean `ErrCorrupt`.
 
 <a id="drift-2026-06-25-05-updateleafcell-grow-and-overflow-uses-an-inline-2-way-leafsplitpoint-s"></a>
 ### Drift: updateLeafCell Grow-And-Overflow Uses An Inline 2-Way leafSplitPoint Split Not The Faithful balanceNonroot The Insert Path Uses
-- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: when the replacement cell does not fit, `updateLeafCell` rebuilds the page without the old cell (`dropCell`, `btree.c:9632`) and hands the new cell to `splitLeafAndInsertWithPath`, the dispatch an insert uses (`balance_quick`, `balanceNonroot`, or `balance_deeper` for a root leaf). A root leaf follows `balance()` too (`btree.c:9134-9151`): `balanceDeeper` moves its cells to a new child and `balanceNonroot` balances that child under the zero-cell root, so the cells are spread over as many pages as they need, and balance-shallower copies the child back when it took them all. Regression tests: `split_release_test.go` (`TestUpdateLeafCell_ReleasesPagesOnRebuildError`, `TestSplitRootLeafAndInsert_ReleasesPagesOnRebuildError`).
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-11-10: when the replacement cell does not fit, `updateLeafCell` rebuilds the page without the old cell (`dropCell`, `btree.c:9632`) and hands the new cell to the dispatch an insert uses (`balance_quick`, `balanceNonroot`, or `balance_deeper` for a root leaf). A root leaf follows `balance()` too (`btree.c:9134-9151`): `balanceDeeper` moves its cells to a new child and `balanceNonroot` balances that child under the zero-cell root, so the cells are spread over as many pages as they need, and balance-shallower copies the child back when it took them all. Regression tests: `split_release_test.go` (`TestUpdateLeafCell_ReleasesPagesOnRebuildError`, `TestSplitRootLeafAndInsert_ReleasesPagesOnRebuildError`). What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.updateLeafCell` (`internal/btree/btree.go:1432`), `btree.go:leafSplitPoint` (`internal/btree/btree.go:312`), `balance.go:*btree.balanceNonroot` (`internal/btree/balance.go:194`).
 
 When an in-place update grows a value so the replacement cell no longer fits, Go's `updateLeafCell` does not route through the sibling-gathering balancer the insert path uses. After collecting the leaf's cells and confirming they overflow one page (`internal/btree/btree.go:1536`), it performs an inline 2-way median split: `leafSplitPoint(cells, pageUsable)` (`internal/btree/btree.go:1542`) picks a single split index targeting ~2/3 left-fill (`internal/btree/btree.go:312-345`), the page is rebuilt into the original plus one freshly allocated `rightPg`, and the separator is pushed up via `insertIntoParentWithPath` / `insertIntoParent` (`internal/btree/btree.go:1566-1568`). This always manufactures a new page even when an immediate sibling has free room. SQLite's `sqlite3BtreeInsert` treats the grow-an-existing-entry case identically to any other overflow: it `dropCell`s the old cell (`btree.c:9632`), re-inserts the new one, and when the page overflows calls `balance(pCur)` (`btree.c:9665`), whose `balance_nonroot` redistributes cells across up to three siblings (the path any-store itself reproduces in `balanceNonroot`, `internal/btree/balance.go:194`) and only adds a page when the gathered siblings genuinely cannot absorb the cells. The consequence is that value-growing updates produce a different, less-balanced tree shape than both SQLite and any-store's own insert path -- they unconditionally allocate a new page, raising page count and lowering fill factor -- a correctness-preserving but structural/performance divergence.
@@ -4749,9 +4801,9 @@ In Go's `dbMmap.remap`, when the `syscall.Mmap` call fails the error is treated 
 - **Category:** error-handling  -  **Severity:** low
 - **Affected functions:** `namespace_size.go:*btree.walkSize` (`internal/btree/namespace_size.go:43`).
 
-`walkSize` (the recursive worker behind `ReadTx.NamespaceSize`) fetches every page it visits with a bare `bt.getPage(pgno)` (`internal/btree/namespace_size.go:47`) and, on an interior page, recurses straight into each cell's `c.leftChild` (`internal/btree/namespace_size.go:107`) and then the page-header `rightChild` (`internal/btree/namespace_size.go:114`). Apart from the `depth > btCursorMaxDepth` cycle guard, it applies no validation to those page numbers before descending. The cursor descent path deliberately routes the identical interior->child step through `descendChild`, which first rejects an out-of-range pointer -- `if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) { return nil, ErrCorrupt }` (`internal/btree/btree.go:124`) -- precisely because the pager getters zero-fill above-bound pages (drift-4) instead of erroring. SQLite likewise refuses to descend a wild pointer: `getAndInitPage` guards every child fetch with `if( pgno>btreePagecount(pBt) ){ return SQLITE_CORRUPT_BKPT; }` (btree.c:2386), and the size-walking analogue `checkTreePage` runs each page number through `checkRef`, which fails `if( iPage>pCheck->nCkPage || iPage==0 )` with "invalid page number" (btree.c:10657-10658) before getting the page (btree.c:10879).
+`walkSize` (the recursive worker behind `ReadTx.NamespaceSize`) fetches every page it visits with a bare `bt.getPage(pgno)` (`internal/btree/namespace_size.go:47`) and, on an interior page, recurses straight into each cell's `c.leftChild` (`internal/btree/namespace_size.go:107`) and then the page-header `rightChild` (`internal/btree/namespace_size.go:114`). Apart from the `depth > btCursorMaxDepth` cycle guard, it applies no validation to those page numbers before descending. The cursor descent path deliberately routes the identical interior->child step through `descendChild`, which first rejects an out-of-range pointer -- `if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) { return nil, ErrCorrupt }` (`internal/btree/btree.go:124`) -- precisely because the pager getters zero-fill above-bound pages (drift-4) instead of erroring. SQLite likewise refuses to follow an invalid page number: `getAndInitPage` guards every child fetch with `if( pgno>btreePagecount(pBt) ){ return SQLITE_CORRUPT_BKPT; }` (btree.c:2386), and the size-walking analogue `checkTreePage` runs each page number through `checkRef`, which fails `if( iPage>pCheck->nCkPage || iPage==0 )` with "invalid page number" (btree.c:10657-10658) before getting the page (btree.c:10879).
 
-Because `walkSize` skips this guard, a corrupt or partially-truncated namespace whose interior cell carries a child `pgno` past the snapshot bound (or `pgno == 1`, the DB header page that lives outside the namespace tree) is followed rather than rejected: `getPage` returns a fabricated zero page, `res.Pages++` counts that phantom page, and the descent continues until a downstream parse fails with `ErrInvalidPage`/`ErrCorrupt` or, in the worst case, a zero-filled page is silently summed into an inflated/garbage size. The consequence is that `NamespaceSize` on a damaged tree does not fail fast with `ErrCorrupt` at the point the wild pointer is observed, the way the cursor path and SQLite's `getAndInitPage`/`checkRef` do, but instead traverses into fabricated pages and returns a late, less-specific error or a polluted size count.
+Because `walkSize` skips this guard, a corrupt or partially-truncated namespace whose interior cell carries a child `pgno` past the snapshot bound (or `pgno == 1`, the DB header page that lives outside the namespace tree) is followed rather than rejected: `getPage` returns a fabricated zero page, `res.Pages++` counts that phantom page, and the descent continues until a downstream parse fails with `ErrInvalidPage`/`ErrCorrupt` or, in the worst case, a zero-filled page is silently summed into an inflated/garbage size. The consequence is that `NamespaceSize` on a damaged tree does not fail fast with `ErrCorrupt` at the point the invalid page number is observed, the way the cursor path and SQLite's `getAndInitPage`/`checkRef` do, but instead traverses into fabricated pages and returns a late, less-specific error or a polluted size count.
 
 <a id="drift-2026-06-25-19-osopenfile-cannot-force-exact-file-permissions-for-wal-journal-shm-fil"></a>
 ### Drift: osOpenFile Cannot Force Exact File Permissions For WAL/Journal/SHM Files
@@ -4899,10 +4951,10 @@ The checks live in `dbHeader.deserialize`, whose first caller on the open path i
 
 <a id="drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice"></a>
 ### Drift: The Leaf Insert Fit Check Counts The New Cell's Pointer Twice
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: a leaf (`putIntoLeaf`) and an interior page (`insertInteriorCell`) count the pointer once, so a cell that fills a page to its last byte stays on it, as in SQLite. Tests: `root_leaf_balance_test.go` (`TestLeafInsert_ExactFit`: a leaf below an interior page, a root leaf, page 1, a page with fragment bytes), `TestBalance_MatchesSQLite`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.insertIntoLeafWithPath`, `btree.go:*btree.insertSepIntoInterior`, `btree.go:*btree.splitRootLeafAndInsert`.
 
-SQLite's `insertCellFast` sends a cell to `balance()` when `sz+2 > pPage->nFree` (`btree.c:7433`): the cell and its two-byte pointer must fit the free space. `insertIntoLeafWithPath` computes the gap as the content start minus the header and the pointer array *including the new cell's slot*, then asks for `cellSize+2` of it, so the pointer is counted twice and a cell that fits with less than two bytes to spare is treated as over-full. On a non-root leaf this only means a balance that redistributes cells that would have fit. On a root leaf the cell arrives at `splitRootLeafAndInsert`, where the child made by `balanceDeeper` then holds every cell on one page; balance-shallower (`btree.c:8942-8967`) copies it back into the root, as SQLite does for a root left with no cells, and the tree keeps its depth. `insertSepIntoInterior` makes the same double count for a divider, so a divider that fits its parent exactly is treated as over-full and the parent is balanced or split. Fixing the checks would change which inserts split and is left for a change of its own. Regression tests: `root_leaf_balance_test.go` (`TestRootLeaf_ExactFitCollapsesBack`, `TestRootLeaf_Page1ExactFitCollapsesBack`, `TestRootLeaf_Page1ChildDoesNotFitBack`).
+SQLite's `insertCellFast` sends a cell to `balance()` when `sz+2 > pPage->nFree` (`btree.c:7433`): the cell and its two-byte pointer must fit the free space. `insertIntoLeafWithPath` computes the gap as the content start minus the header and the pointer array *including the new cell's slot*, then asks for `cellSize+2` of it, so the pointer is counted twice and a cell that fits with less than two bytes to spare is treated as over-full. On a non-root leaf this only means a balance that redistributes cells that would have fit. On a root leaf the cell arrives at `splitRootLeafAndInsert`, where the child made by `balanceDeeper` then holds every cell on one page; balance-shallower (`btree.c:8942-8967`) copies it back into the root, as SQLite does for a root left with no cells, and the tree keeps its depth. `insertSepIntoInterior` makes the same double count for a divider, so a divider that fits its parent exactly is treated as over-full and the parent is balanced or split. Fixing the checks would change which inserts split and is left for a change of its own. Regression test: `root_leaf_balance_test.go` (`TestRootLeaf_Page1ChildDoesNotFitBack`).
 
 <a id="drift-2026-11-10-3-leaf-payload-limits-come-from-the-pager-not-the-page"></a>
 ### Drift: A Leaf Cell's Local-Payload Limits Come From The Pager, Not From The Page
@@ -4913,12 +4965,12 @@ SQLite's `decodeFlags` copies `maxLocal`/`minLocal` into each `MemPage` from `Bt
 
 <a id="drift-2026-11-11-7-parent-rewrite-after-a-balance-splits-in-place"></a>
 ### Drift: The Parent Rewrite After A Balance Splits The Parent In Place Instead Of Balancing It
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: `balanceNonroot` drops the old dividers from the parent and inserts the new ones; those that do not fit are handed to the next turn of `balance`, which balances the parent with its siblings. Tests: `TestBalance_MatchesSQLite`, `TestBalance_InteriorFill`, `TestBalance_FourOverflowDividers`, `TestBalance_InsertRepairsUnderfullParent`. What follows describes the code before that.
 - **Affected functions:** `balance.go:*btree.rewriteParentAfterBalance`, `balance.go:*btree.splitParentThreeWays`, `btree.go:interiorSplitPointFitting`, `btree.go:*btree.pathToChild`.
 
 SQLite's `balance_nonroot` inserts each new divider into the parent with `insertCell` (`btree.c:8870`); a divider that does not fit becomes an overflow cell of the parent, and the `balance()` loop then balances the parent itself (`btree.c:9213`, `9232-9236`): against its own siblings with `balance_nonroot`, or through `balance_deeper` when it is the root. A parent that overflows is therefore redistributed over up to three siblings and as many pages as it needs. any-store rebuilds the parent wholesale from the spliced child and divider lists (`balance.go` header, deviation 2) and, when the list does not fit, splits that one page in place and passes the promoted divider up with `insertSepIntoAncestor` (deviation 6): its siblings are not gathered, so the fill of interior pages differs from SQLite's. The header's "semantically identical" describes the cascade order, not the result.
 
-The split index is chosen so that both halves fit (`interiorSplitPointFitting`), because the new dividers can be much longer than the ones they replace. Two pages are enough unless the new dividers alone exceed a page: a balance writes at most `nbMaxOut` pages, hence at most four new dividers, and four interior cells of the largest size take slightly more than a page once the usable size passes about 10 KiB (`maxLocal` is `(usable-12)*64/255-23`, a little over a quarter). Then `splitParentThreeWays` writes three pages and promotes two dividers. The first goes up the path as usual; that can rewrite the pages above, so the parent of the middle page is found again from the root by key (`pathToChild`) before the second is inserted. Regression tests: `root_leaf_balance_test.go` (`TestInteriorSplitPointFitting_LongTail`, `TestRewriteParentAfterBalance_ThreeWaySplit`).
+The split index is chosen so that both halves fit (`interiorSplitPointFitting`), because the new dividers can be much longer than the ones they replace. Two pages are enough unless the new dividers alone exceed a page: a balance writes at most `nbMaxOut` pages, hence at most four new dividers, and four interior cells of the largest size take slightly more than a page once the usable size passes about 10 KiB (`maxLocal` is `(usable-12)*64/255-23`, a little over a quarter). Then `splitParentThreeWays` writes three pages and promotes two dividers. The first goes up the path as usual; that can rewrite the pages above, so the parent of the middle page is found again from the root by key (`pathToChild`) before the second is inserted.
 
 <a id="drift-2026-11-11-8-backup-refuses-a-destination-of-another-schema-format"></a>
 ### Drift: A Backup Refuses A Destination Of Another Schema Format
@@ -4929,14 +4981,14 @@ The split index is chosen so that both halves fit (`interiorSplitPointFitting`),
 
 <a id="drift-2026-11-11-9-interior-collection-rewrites-overflowing-divider-chains"></a>
 ### Drift: Collecting An Interior Page Frees And Rewrites The Overflow Chains Of Its Dividers
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: the balancer moves the cells of interior pages as raw bytes too. A chain is freed only when a balance of leaves drops its divider. Test: `TestBalance_InteriorCellsKeepChains`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.collectInteriorCellsKeepBuf`, `btree.go:*btree.rebuildInteriorPage`.
 
 `balance_nonroot` moves cells as raw bytes: a cell whose payload overflows keeps its 4-byte pointer and its chain is neither read nor written (`btree.c:8447-8493`, `rebuildPage` at `7629`). any-store does the same for leaf cells (`collectLeafCells` passes them through as `rawCell`), but an interior cell whose key overflows is materialised: `collectInteriorCellsKeepBuf` reads the full key from the chain and frees the chain, and `rebuildInteriorPage` writes a new one. Rewriting a parent that holds an unchanged divider longer than the index limit therefore reads and reallocates its overflow pages, and can fail on a read SQLite would not make. The result on disk is equivalent. A read, parse or free failure is returned rather than replaced by an empty divider.
 
 <a id="drift-2026-11-11-4-root-collapse-tests-the-contiguous-gap-only"></a>
 ### Drift: The Root Collapse On Page 1 Tests The Child's Contiguous Gap, Not Its Free Space
-- **Category:** changed-logic  -  **Severity:** none
+- **Category:** changed-logic  -  **Severity:** none  -  **Status:** RESOLVED 2026-12-26: `balanceNonroot` compares the 100 bytes with the free bytes of the child, which it has just written without fragments. Tests: `TestRootLeaf_Page1ChildDoesNotFitBack`, `TestBalance_MatchesSQLite`. What follows describes the code before that.
 - **Affected functions:** `btree.go:*btree.collapseSingleChild`.
 
 Balance-shallower copies the only child back into a root with no cells when `pParent->hdrOffset <= apNew[0]->nFree` (`btree.c:8942`), after `defragmentPage` (`btree.c:8959-8967`); `nFree` counts freeblocks and fragment bytes. `collapseSingleChild` compares `dbHeaderSize` with the gap between the child's pointer array and its content area, and does not defragment: a child with a 90-byte gap and 20 fragment bytes is left under a zero-cell page 1 where SQLite would collapse it. The tree is one level deeper until a later balance rebuilds the child packed. The copy itself keeps cell content at the same offsets, so it is exact whenever it is made.
@@ -5129,3 +5181,26 @@ In each of these the checkpoint's backfill moves neither counter (`nBackfill`, `
 Slot 0 is released by one deferred call on every way out once it is held, a panic included, and before the RESTART/TRUNCATE tail explicitly, as SQLite releases it (`wal.c:2337`, before `wal.c:2346`). The test for a closed disk WAL moved ahead of the lock: the in-process index of a closed WAL still grants its locks and hands out zeroed segments.
 
 Tests: `TestCheckpointBlockedBySlot0BuildsNoIterator`, `TestCheckpointWaitsForSlot0WithBusyTimeout`, `TestCheckpointSaltMismatchReleasesSlot0`, `TestCheckpointClosedDiskWAL`, `TestCheckpointClosedDiskWALWithSlot0Busy`, `TestCheckpointReleasesSlot0BeforeTruncateTail` (checkpoint_test.go), `TestWalIndexMapError_CheckpointReleasesSlot0`, `TestWalIndexMapError_Slot0ReaderIsMetBeforeTheIterator`, `TestWalIndexMapError_ChangedSaltsAreMetBeforeTheIterator`, `TestWalIndexMapError_TornHeaderDoesNotEndTheCheckpoint`, `TestWalIndexMapError_CheckpointComparesTheFirstCopysSalts`, `TestWalIndexMapError_SaltReadErrorEndsTheCheckpoint`, `TestWalIndexMapError_Slot0LockErrorIsMetBeforeTheIterator`, `TestWalIndexMapError_AutoCheckpointBehindSlot0Reader` (wal_index_map_error_test.go), `TestCheckpointFailureReleasesSlot0` (checkpoint_fault_test.go, `-tags vfs`).
+
+<a id="drift-2026-12-26-1-an-update-frees-the-old-chain-before-it-writes-the-new-one"></a>
+### Drift: An Update Frees The Old Overflow Chain Before It Writes The New One
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `btree.go:*btree.updateLeafCell`.
+
+`sqlite3BtreeInsert` builds the new cell with `fillInCell`, which allocates and writes its chain (`btree.c:9586`), and then frees the old cell's chain with `BTREE_CLEAR_CELL` (`btree.c:9607`). The new cell takes the old one's place only if both have the same size and the old one had no chain (`btree.c:9610-9631`); otherwise `dropCell` and `insertCellFast` follow (`btree.c:9632`, `9641`).
+
+`updateLeafCell` frees the old chain first, for every update, and writes the new one onto the pages just freed. The new cell takes the old one's place when it is not larger and the bytes left over fit the 60 bytes of fragments a page may have, with a chain or without.
+
+The order stays because it writes fewer pages. SQLite's new chain needs pages while the old one still holds its own, so it takes them from the freelist or from the end of the file, and the freelist's trunk and page 1 change. Pages per commit for one update to another size, 400 rows, 1000 updates, 4 KiB pages, page 1 included:
+
+| Documents | any-store | SQLite 3.52.0 |
+|---|---|---|
+| 4.2-6 KB | 2.4 | 4.3 |
+| 6-14 KB | 4.9 | 5.5 |
+| 14-40 KB | 9.3 | 9.6 |
+
+The shape of the tree (pages, cells, free bytes) is the same with either order, but after an update of a record with a chain the page numbers are not SQLite's.
+
+An update to the same payload size is another case. SQLite overwrites the record in place and writes only the pages whose bytes differ (`btreeOverwriteCell`, `btreeOverwriteContent`, `btree.c:9249-9361`). any-store has no counterpart and writes the leaf and the whole chain.
+
+A failure between the two steps leaves a cell that points at freed pages. The b-tree opens no savepoint of its own ([its entry](#drift-2026-06-25-30-b-tree-mutations-open-no-implicit-per-statement-savepoint-a-mid-balanc)), so the caller has to roll back, as after a failure in SQLite's order. Test: `overflow_test.go` (`TestUpdateLeafCell_WritesChainOnce`: the new chain is allocated once, also when the cell cannot take the old one's place).

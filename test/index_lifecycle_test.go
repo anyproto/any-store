@@ -1547,7 +1547,7 @@ func TestStaleReaderAcrossVectorCompactCommit(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, rtx.Commit()) }()
 
-	// The compaction re-roots the graph namespaces and its commit clears
+	// The compaction recreates the graph namespaces and its commit clears
 	// prev, so the stale reader below is served by a transient handle opened
 	// from its own snapshot — searching the identical pre-compaction graph,
 	// it must return identical results.
@@ -1813,7 +1813,7 @@ func TestStaleReaderAcrossVectorDropRecreateDef(t *testing.T) {
 	assert.Len(t, hits, 3)
 }
 
-// A same-definition drop+recreate moves the roots; the stale reader is served
+// A same-definition drop+recreate can move the roots; the stale reader is served
 // by the transient rebuild from its OWN snapshot and must see exactly the
 // results it saw before the DDL — even if the recreated roots collide with
 // freed page numbers (the rebuild never trusts the handle's roots).

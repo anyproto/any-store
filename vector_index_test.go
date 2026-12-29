@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -698,12 +699,14 @@ func TestKnnProbe_ReverseUniqueCoverDriver(t *testing.T) {
 }
 
 // TestVectorIndex_CompactMovesRootAndDetects checks the cross-process plumbing:
-// compaction must move the index's namespace root pages, and the pre-compaction
-// vectorIndex object must detect that (rootUnchanged == false) so a peer's
+// when compaction moves the index's namespace root pages, the pre-compaction
+// vectorIndex object must detect that (boundIn == false) so a peer's
 // reconcile reopens it with fresh handles instead of reading freed pages.
 func TestVectorIndex_CompactMovesRootAndDetects(t *testing.T) {
 	const dim = 16
 	fx := newFixture(t)
+	other, err := fx.CreateCollection(ctx, "other")
+	require.NoError(t, err)
 	coll, err := fx.CreateCollection(ctx, "docs")
 	require.NoError(t, err)
 	require.NoError(t, coll.CreateIndex(ctx, IndexInfo{
@@ -722,6 +725,9 @@ func TestVectorIndex_CompactMovesRootAndDetects(t *testing.T) {
 	oldVI := c.loadVectorIndexes()[0]
 	oldRoot := oldVI.ix.MetaRoot()
 
+	// The rebuilt index would get its roots back. The page of a collection
+	// dropped before it is nearer to the start of the file, and is taken first.
+	require.NoError(t, other.Drop(ctx))
 	require.NoError(t, coll.CompactVectorIndex(ctx, "emb"))
 
 	newVI := c.loadVectorIndexes()[0]
@@ -935,12 +941,13 @@ func vsearchIn(tctx context.Context, coll Collection, field string, q []float32,
 }
 
 // A rebuild can put every namespace of a vector index back on the root
-// pages it had — two compactions of a small index do, the freed pages
-// coming back in order — so the roots alone do not tell a reader's
-// snapshot's index from the rebuilt one. The build identity does: a reader
-// older than the rebuilds is served an object of its own snapshot's build,
-// not the head's, whose RAM state belongs to the rebuilt graph.
-func TestVectorIndex_OlderReaderAfterTwoCompactions(t *testing.T) {
+// pages it had — two compactions of a small index do: each takes the pages
+// of its predecessor, not always in the same order — so the roots alone do
+// not tell a reader's snapshot's index from the rebuilt one. The build
+// identity does: a reader older than the rebuilds is served an object of its
+// own snapshot's build, not the head's, whose RAM state belongs to the
+// rebuilt graph.
+func TestVectorIndex_OlderReaderAfterCompactionsOnSameRoots(t *testing.T) {
 	const dim = 8
 	for _, mode := range []VectorMode{VectorModeBTree, VectorModeHybrid, VectorModeIVFSQ} {
 		t.Run(fmt.Sprint(mode), func(t *testing.T) {
@@ -962,6 +969,10 @@ func TestVectorIndex_OlderReaderAfterTwoCompactions(t *testing.T) {
 				}
 				return vi.ix.Roots()
 			}
+			// The index of the first build stands on pages it got as the file
+			// grew. From the second build on it stands on freed ones.
+			require.NoError(t, coll.DeleteId(ctx, 0))
+			require.NoError(t, coll.CompactVectorIndex(ctx, "emb"))
 			first := c.cur().vindexes[0]
 
 			rtx, err := fx.ReadTx(ctx)
@@ -971,15 +982,17 @@ func TestVectorIndex_OlderReaderAfterTwoCompactions(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, string(idBytesOf(7)), string(hits[0].DocId))
 
-			for round := range 2 {
-				for i := range 3 {
-					require.NoError(t, coll.DeleteId(ctx, 10+round*3+i))
-				}
+			head := first
+			for round, id := range []int{12, 13, 14, 15, 16, 17} {
+				require.NoError(t, coll.DeleteId(ctx, id))
 				require.NoError(t, coll.CompactVectorIndex(ctx, "emb"))
+				if head = c.cur().vindexes[0]; maps.Equal(roots(first), roots(head)) {
+					t.Logf("every root is back after %d compactions", round+1)
+					break
+				}
 			}
-			head := c.cur().vindexes[0]
 			require.False(t, first == head)
-			require.Equal(t, roots(first), roots(head), "the recipe no longer puts every root back; the test covers nothing")
+			require.Equal(t, roots(first), roots(head), "no compaction puts every root back; the test covers nothing")
 
 			s, err := c.resolve(rtx.btreeReadTx())
 			require.NoError(t, err)

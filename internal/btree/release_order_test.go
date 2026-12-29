@@ -11,8 +11,8 @@ import (
 )
 
 // slabDBWithNS opens a DB on the global page slab, the production
-// configuration, and poisons every temp page buffer as it is recycled. The
-// poison makes a copy taken after releasePage wrong on its own, with no
+// configuration, and overwrites every temp page buffer as it is recycled. That
+// makes a copy taken after releasePage wrong on its own, with no
 // second reader and no race detector. The slab is one LIFO free list shared
 // by every reader, so the buffer one reader releases is the next one another
 // reader fills; under the default sync.Pool the per-P private slot usually

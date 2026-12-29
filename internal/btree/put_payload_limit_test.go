@@ -971,10 +971,10 @@ func TestPayloadLimit_SeekKeyNextLeafStartsWithDamagedCell(t *testing.T) {
 			}
 			require.NoError(t, tx.Commit())
 
-			// The prefix sorts after the last key of the root's first child
-			// leaf and before the root's first divider: the search for it
-			// ends on that leaf with no key at or after it.
-			var divider, prefix, next []byte
+			// The prefix is the last key of the root's first child leaf,
+			// deleted below: the search for it ends on that leaf with no key
+			// at or after it.
+			var prefix, next []byte
 			func() {
 				rtx, err := db.BeginRead()
 				require.NoError(t, err)
@@ -984,7 +984,7 @@ func TestPayloadLimit_SeekKeyNextLeafStartsWithDamagedCell(t *testing.T) {
 				require.True(t, root.header.isInterior(), "the records fit the root leaf")
 				d0, left, err := interiorCellKey(root.data, int(root.getCellOffset(0)))
 				require.NoError(t, err)
-				divider = bytes.Clone(d0)
+				prefix = bytes.Clone(d0[:len(d0)-1])
 				rtx.pager.releasePage(root)
 				leaf, err := rtx.pager.getPageReader(left, rtx.walHdr.mxFrame, rtx.cache)
 				require.NoError(t, err)
@@ -992,15 +992,19 @@ func TestPayloadLimit_SeekKeyNextLeafStartsWithDamagedCell(t *testing.T) {
 				require.True(t, leaf.header.isLeaf(), "the tree is deeper than two levels")
 				last, err := leafKeyAt(leaf, int(leaf.header.cellCount)-1, rtx.pager.leafLimits())
 				require.NoError(t, err)
-				prefix = append(bytes.Clone(last), 0)
-				require.Positive(t, bytes.Compare(divider, prefix), "the search for the prefix does not take the first child")
+				require.Equal(t, last, prefix, "the divider is not the last key and one byte")
 				c := rtx.NewCursor(ns)
 				defer c.Close()
 				require.NoError(t, c.Seek(prefix))
+				require.NoError(t, c.Next())
 				k, err := c.Key()
 				require.NoError(t, err)
 				next = bytes.Clone(k)
 			}()
+			tx, err = db.BeginWrite()
+			require.NoError(t, err)
+			require.NoError(t, tx.Delete(ns, prefix))
+			require.NoError(t, tx.Commit())
 
 			setPayloadLimit(t, d.limit(len(next)))
 			rtx, err := db.BeginRead()

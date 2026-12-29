@@ -72,7 +72,7 @@ func TestDocDedup_Accept_MixedStream(t *testing.T) {
 	assert.True(t, d.Accept([]byte("p3"), false))
 	assert.Len(t, d.seen, 1, "scalar entries do not enter the map")
 
-	// Multi-key p3 after a scalar p3: a hostile case — the iterator
+	// Multi-key p3 after a scalar p3: a contract-breaking case — the iterator
 	// contract says scalar's docId won't reappear, so this would only
 	// happen via an iterator bug. Document current behaviour: p3 is
 	// accepted (correct: it wasn't in the map). Maps to "trust the

@@ -2063,12 +2063,44 @@ func TestIndex_Planner_FullScanLimit_EarlyTerminationCost(t *testing.T) {
 	t.Log("Rich:\n", explain.Plan)
 
 	assert.Equal(t, "IndexScan(a)[bounds=Bounds{['50','<string>')}] -> Fetch -> Filter -> Dedup(canonical) -> Limit(5)", explain.Sql)
-	assert.Contains(t, explain.Plan, "FullScan                  cost=35.1       est_rows=10", "ten reads find five matches at 50%%")
+	// About ten reads find five matches at 50%. The exact numbers follow the
+	// range estimate, which interpolates over the pages of the index.
+	assert.Regexp(t, `FullScan +cost=(2[89]|3\d|4[0-2])\.\d +est_rows=([89]|1[0-2])\n`, explain.Plan)
 	assert.Contains(t, explain.Plan, "IndexSeek(a)              cost=18.0       est_rows=5", "five fetches, not the thousand in range")
 
 	// Correctness: exactly 5 docs in the window.
 	docs := collectDocs(t, coll.Find(`{"a":{"$gte":50}}`).Limit(5))
 	assert.Len(t, docs, 5)
+}
+
+// An index filled in ascending order ends in a leaf that holds one entry just
+// after the leaf before it filled up. A range over the newest few entries is
+// still a few rows then, not a share of a full leaf, and is read by its index.
+// Under the root of a tree no leaf starts with one entry yet, and the index here
+// has two levels: the plan has to stay the same once one does.
+func TestIndex_Planner_NewestOfAscendingIndex(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "test")
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"ts"}}))
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"type"}}))
+	require.NoError(t, coll.EnsureIndex(ctx, anystore.IndexInfo{Fields: []string{"name"}}))
+
+	for n := range 1500 {
+		require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(fmt.Sprintf(
+			`{"id":%d,"ts":%d,"type":"t%d","name":"n%04d"}`, n, n, n%50, n*7919%10000))))
+		if n < 500 {
+			continue
+		}
+		for _, q := range []anystore.Query{
+			coll.Find(fmt.Sprintf(`{"ts":{"$gt":%d},"type":"t%d"}`, n-3, n%50)),
+			coll.Find(fmt.Sprintf(`{"ts":{"$gt":%d}}`, n-3)).Sort("name").Limit(1),
+		} {
+			explain, err := q.Explain(ctx)
+			require.NoError(t, err)
+			require.Contains(t, explain.Sql, "(ts)", "%d documents\n%s", n+1, explain.Plan)
+		}
+	}
 }
 
 // setupBenchRangeDesc creates a collection with n docs carrying unique string

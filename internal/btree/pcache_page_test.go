@@ -1186,8 +1186,8 @@ func TestIntegrityCheck_CellExtendsOffPage(t *testing.T) {
 	pg, err := db.pager.getWritablePage(rootPage)
 	require.NoError(t, err)
 	cellOff := int(pg.getCellOffset(0))
-	// Write a very large varint at the cell offset to make cell extend off page
-	// Overwrite keyLen varint with a 2-byte varint encoding a large value
+	// Damaged cell: overwrite the keyLen varint with a 2-byte varint encoding
+	// 16383, so that the cell extends past the end of the page
 	pg.data[cellOff] = 0xFF   // continuation byte
 	pg.data[cellOff+1] = 0x7F // value = 16383
 	db.pager.releasePage(pg)
@@ -1896,7 +1896,7 @@ func TestIntegrityCheck_TooManyErrors_CheckTreePage(t *testing.T) {
 }
 
 func TestIntegrityCheck_FreeblockSizeTooSmall_Deterministic(t *testing.T) {
-	// Create a page with a manually crafted freeblock that has size < 4.
+	// Create a page with a hand-built freeblock that has size < 4.
 	// We need to ensure the page actually has a freeblock by inserting
 	// and deleting specific keys.
 	dir := t.TempDir()
@@ -1979,7 +1979,7 @@ func TestIntegrityCheck_FreeblockSizeTooSmall_Deterministic(t *testing.T) {
 		}
 		assert.True(t, found, "expected 'freeblock invalid size' error, got: %v", ie.Errors)
 	} else {
-		t.Log("no freeblocks on root page, testing with manually crafted freeblock on namespace page")
+		t.Log("no freeblocks on root page, testing with a hand-built freeblock on namespace page")
 		// As fallback, manually set firstFreeBlk to point into content area
 		// and set its size to 2
 		tx2, err := db.BeginWrite()
@@ -2267,7 +2267,7 @@ func TestIntegrityCheck_InteriorCellExtendsOffPage(t *testing.T) {
 
 func TestIntegrityCheck_InteriorCorruptKey(t *testing.T) {
 	// Cover integrity.go "corrupt cell data" path (parseInteriorCell returns error).
-	// Strategy: craft an interior cell with keyLen > maxPayloadAlloc (1<<30).
+	// Strategy: build an interior cell with keyLen > maxPayloadAlloc (1<<30).
 	// parseInteriorCell validates keyLen against maxPayloadAlloc and returns
 	// ErrCorrupt, so the integrity check reports "corrupt cell data" before it ever
 	// reaches interiorFullKey's "reading the interior key failed" path.
@@ -2310,7 +2310,7 @@ func TestIntegrityCheck_InteriorCorruptKey(t *testing.T) {
 	pgOff := int(rootPage-1) * pageSize
 	intHdrSize := 12
 
-	// Craft an interior cell with huge keyLen at cell 0's position.
+	// Build an interior cell with huge keyLen at cell 0's position.
 	// Interior cell format: [4-byte leftChild] [varint keyLen] [localKey] [4-byte overflowPg]
 	// Use keyLen = maxPayloadAlloc + 1 = (1<<30) + 1 = 0x40000001
 	// Varint encoding of 0x40000001: 5 bytes
@@ -2323,7 +2323,7 @@ func TestIntegrityCheck_InteriorCorruptKey(t *testing.T) {
 	// Byte 4: 0x40000001 & 0x7F = 0x01
 	bigKeyLen := []byte{0x84, 0x80, 0x80, 0x80, 0x01}
 
-	// Find a spot for our crafted cell
+	// Find a spot for our hand-built cell
 	cellPos := pgOff + intHdrSize + 2 + 50 // after header + cell pointer + some offset
 
 	// Write the cell: leftChild + bigKeyLen varint + localKey (fill with 'x') + overflowPg
@@ -2341,7 +2341,7 @@ func TestIntegrityCheck_InteriorCorruptKey(t *testing.T) {
 		binary.BigEndian.PutUint32(data[ovfOff:], 3) // some valid page
 	}
 
-	// Update cell pointer 0 to point to our crafted cell
+	// Update cell pointer 0 to point to our hand-built cell
 	cellOffInPage := cellPos - pgOff
 	binary.BigEndian.PutUint16(data[pgOff+intHdrSize:pgOff+intHdrSize+2], uint16(cellOffInPage))
 
@@ -2483,7 +2483,7 @@ func TestIntegrityCheck_InteriorNoCells(t *testing.T) {
 func TestIntegrityCheck_LeafCellExtendsOffPage(t *testing.T) {
 	// Cover integrity.go line 295: leaf cell extends off end of page.
 	// Strategy: create DB, close, modify file to set ReservedSpace and
-	// craft cells that work with reduced usableSize, reopen and check.
+	// build cells that work with reduced usableSize, reopen and check.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	db, err := testOpen(t, path, DefaultOptions())
@@ -2765,8 +2765,8 @@ func TestIntegrityCheck_TooManyErrors_CheckListLoop(t *testing.T) {
 	// Cover integrity.go line 93: tooManyErrors at top of checkList for-loop.
 	// Need: 2+ freelist trunk pages, errors on first trunk that reach maxErrors,
 	// then line 93 triggers on the second trunk iteration.
-	// With pageSize=512, freelistMaxLeaves = (512-8)/4 = 126.
-	// So we need > 126 free pages to get 2 trunks.
+	// With pageSize=512 a trunk is filled to 512/4-8 = 120 leaves, so more than
+	// 121 free pages take 2 trunks.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	opts := DefaultOptions()
@@ -2793,7 +2793,7 @@ func TestIntegrityCheck_TooManyErrors_CheckListLoop(t *testing.T) {
 	totalFree := db.pager.header.TotalFreelistPgs
 	trunkPgno := db.pager.header.FirstFreelistPg
 	t.Logf("totalFree=%d, trunkPgno=%d", totalFree, trunkPgno)
-	require.True(t, totalFree > 126, "need multiple freelist trunks")
+	require.True(t, totalFree > 121, "need multiple freelist trunks")
 	db.Close()
 
 	// Modify file: corrupt leaf entries on the first trunk page
@@ -3757,7 +3757,7 @@ func assertPcacheConsistent(t *testing.T, pc *pcache) {
 		"nDirty (%d) disagrees with the dirty list length (%d)", pc.nDirty, dirtyCount)
 
 	// 4. No buffer double-ownership: the data slice backing any cached/free page
-	//    struct must be unique. A double-free would alias one buffer across two
+	//    struct must be unique. A buffer returned to the pool twice would be shared by two
 	//    page structs.
 	buffers := make(map[*byte]uint32)
 	record := func(p *page, label string, id uint32) {

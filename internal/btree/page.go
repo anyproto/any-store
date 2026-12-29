@@ -588,6 +588,14 @@ func (p *page) usableSize(reservedSpace uint8) int {
 	return len(p.data) - int(reservedSpace)
 }
 
+// hdrOffset is where the page header starts: on page 1 after the file header.
+func (p *page) hdrOffset() int {
+	if p.pgno == 1 {
+		return dbHeaderSize
+	}
+	return 0
+}
+
 // cellPointerOffset returns the offset of the cell pointer array.
 func (p *page) cellPointerOffset() int {
 	off := p.header.headerSize()
@@ -612,6 +620,66 @@ func (p *page) getCellOffsetSafe(i int) (uint16, error) {
 	return binary.BigEndian.Uint16(p.data[base : base+2]), nil
 }
 
+// childAt returns the child pointer of slot i of an interior page; the slot
+// after the last cell is the right child.
+func (p *page) childAt(i, usable int) (uint32, error) {
+	if i == int(p.header.cellCount) {
+		return p.header.rightChild, nil
+	}
+	off, err := p.getCellOffsetSafe(i)
+	if err != nil {
+		return 0, err
+	}
+	if int(off)+4 > usable {
+		return 0, ErrCorrupt
+	}
+	return binary.BigEndian.Uint32(p.data[off:]), nil
+}
+
+// setChild points slot i of an interior page at child. The slot has a cell that
+// childAt or cellAt has checked, or is the right child's.
+func (p *page) setChild(i int, child uint32) {
+	if i == int(p.header.cellCount) {
+		p.header.rightChild = child
+		p.header.serialize(p.data[p.hdrOffset():])
+		return
+	}
+	binary.BigEndian.PutUint32(p.data[p.getCellOffset(i):], child)
+}
+
+// cellAt finds the cell of slot i, which has to lie in the content area.
+func (p *page) cellAt(i int, lim payloadLimits) (cellRef, error) {
+	contentOff, err := p.contentAreaOffset(lim.usable)
+	if err != nil {
+		return cellRef{}, err
+	}
+	off := int(p.getCellOffset(i))
+	size, err := p.cellSize(off, lim)
+	if err != nil {
+		return cellRef{}, err
+	}
+	if off < contentOff || off+size > lim.usable {
+		return cellRef{}, ErrCorrupt
+	}
+	return cellRef{uint32(off), uint32(size)}, nil
+}
+
+// cellSize is cellSizePtr, with a short way for a small leaf cell. lim is the
+// rule for leaf cells.
+func (p *page) cellSize(off int, lim payloadLimits) (int, error) {
+	if p.header.isInterior() {
+		_, size, err := parseInteriorCell(p.data, off, lim.usable)
+		return size, err
+	}
+	if off+2 <= len(p.data) && p.data[off] < 0x80 && p.data[off+1] < 0x80 {
+		if n := int(p.data[off]) + int(p.data[off+1]); n <= lim.maxLocal {
+			return 2 + n, nil
+		}
+	}
+	_, size, err := parseLeafCellWithSize(p.data, off, lim)
+	return size, err
+}
+
 // contentAreaOffset returns the resolved cell content area offset, validating
 // it against the usable page size. Matches SQLite's allocateSpace() validation
 // (btree.c lines 1843-1853): if cellContentOff is 0 and usableSize is 65536,
@@ -631,6 +699,20 @@ func (p *page) contentAreaOffset(usableSize int) (int, error) {
 		return 0, ErrCorrupt
 	}
 	return top, nil
+}
+
+// nFree is MemPage.nFree: the gap between the cell pointers and the content area,
+// and the fragment bytes (btreeComputeFreeSpace, btree.c:2117-2165).
+func (p *page) nFree(usableSize int) (int, error) {
+	top, err := p.contentAreaOffset(usableSize)
+	if err != nil {
+		return 0, err
+	}
+	top += int(p.header.fragBytes)
+	if top > usableSize {
+		return 0, ErrCorrupt
+	}
+	return top - p.cellPointerOffset() - 2*int(p.header.cellCount), nil
 }
 
 // setCellOffset sets the offset of the i-th cell in the cell pointer array.
@@ -717,27 +799,8 @@ func putVarint(buf []byte, v uint64) int {
 	return 9
 }
 
-// getVarint reads a varint from buf and returns the value and number of bytes consumed.
-func getVarint(buf []byte) (uint64, int) {
-	if buf[0] < 0x80 {
-		return uint64(buf[0]), 1
-	}
-
-	var v uint64
-	for i := range 8 {
-		b := buf[i]
-		if b < 0x80 {
-			v = (v << 7) | uint64(b)
-			return v, i + 1
-		}
-		v = (v << 7) | uint64(b&0x7f)
-	}
-	// 9th byte uses all 8 bits
-	v = (v << 8) | uint64(buf[8])
-	return v, 9
-}
-
-// getVarintSafe is like getVarint but returns an error if the buffer is too short.
+// getVarintSafe reads a varint from buf and returns the value and the number of
+// bytes consumed, or an error if the buffer is too short.
 func getVarintSafe(buf []byte) (uint64, int, error) {
 	if len(buf) == 0 {
 		return 0, 0, ErrCorrupt

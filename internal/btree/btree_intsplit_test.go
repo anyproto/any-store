@@ -14,7 +14,7 @@ import (
 // tempPagerSmall creates a pager with a specific page size and begins a write tx.
 func tempPagerSmall(t *testing.T, pageSize uint32) *pager {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	p := newPager(filepath.Join(t.TempDir(), "t.db"), pageSize, 200, true)
 	require.NoError(t, p.open())
 	_, slot, err := p.beginRead()
@@ -47,14 +47,11 @@ func initBtreeLeafRoot(t *testing.T, p *pager) *btree {
 }
 
 // =============================================================================
-// Test: Interior page split via path-tracked Put (L1808-1862)
+// Test: Interior page split
 //
 // Uses the normal Put API with 512-byte pages and enough keys to force
 // interior pages to overflow and split. Inserts keys in random order to
-// ensure the separator lands in the middle (insertIdx < len(cells)-1),
-// covering L1821-1823 and L1834-1836.
-// Also covers L1839-1842 (allocatePage), L1844-1848, L1849-1853
-// (rebuildInteriorPage for left/right).
+// ensure the separator lands in the middle.
 // =============================================================================
 
 func TestIntSplit_PathTrackedInteriorSplit(t *testing.T) {
@@ -104,38 +101,21 @@ func TestIntSplit_PathTrackedInteriorSplit(t *testing.T) {
 }
 
 // =============================================================================
-// Test: Non-path splitLeafAndInsert (L1865-1899) and insertIntoParent (L1905-1945)
-//
-// Uses insertIntoPage directly on a btree with 512-byte pages. With enough
-// keys, leaf splits go through splitLeafAndInsert (non-path version) which
-// calls insertIntoParent, exercising the root-traversal parent-finding logic.
-//
-// Covers:
-//   L1882-1884: allocatePage error in splitLeafAndInsert
-//   L1887-1889: rebuildLeafPage error for left
-//   L1892-1894: rebuildLeafPage error for right
-//   L1916-1918: getPage error in insertIntoParent
-//   L1929-1933: rightChild == leftPg.pgno match
-//   L1937-1939: getPage error for next level
-//   L1941-1945: fallback splitRoot
+// Test: Leaf splits on several levels, ascending keys, 512-byte pages
 // =============================================================================
 
 func TestIntSplit_NonPathSplitLeafAndInsert(t *testing.T) {
 	p := tempPagerSmall(t, 512)
 	bt := initBtreeLeafRoot(t, p)
 
-	// Insert enough keys via insertIntoPage to create a multi-level tree
-	// and trigger splitLeafAndInsert + insertIntoParent repeatedly.
+	// Insert enough keys to create a multi-level tree.
 	// With 512-byte pages and ~15-byte key/value pairs, a leaf holds ~30 cells.
 	// Need ~1000 keys to trigger multiple levels of splits.
 	n := 1500
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "k-%06d", i)
 		v := fmt.Appendf(nil, "v-%06d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Verify all keys
@@ -153,12 +133,11 @@ func TestIntSplit_NonPathSplitLeafAndInsert(t *testing.T) {
 }
 
 // =============================================================================
-// Test: Non-path insertIntoParent with random key order
+// Test: Leaf splits with random key order
 //
-// Inserts keys in random order via insertIntoPage with 512-byte pages.
+// Inserts keys in random order with 512-byte pages.
 // Random order ensures leaf splits happen at non-rightmost positions in
-// interior pages, exercising the rightChild == leftPg.pgno branch (L1929-1933)
-// and the multi-level traversal (L1937-1939).
+// interior pages.
 // =============================================================================
 
 func TestIntSplit_NonPathRandomOrderSplits(t *testing.T) {
@@ -176,10 +155,7 @@ func TestIntSplit_NonPathRandomOrderSplits(t *testing.T) {
 	for _, idx := range keys {
 		k := fmt.Appendf(nil, "r-%06d", idx)
 		v := fmt.Appendf(nil, "v-%06d", idx)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -232,18 +208,14 @@ func TestIntSplit_OverflowInteriorKey(t *testing.T) {
 }
 
 // =============================================================================
-// Test: Non-path insertIntoPage with overflow keys through interior splits
-//
-// Exercises splitLeafAndInsert -> insertIntoParent -> insertSepIntoInterior
-// split path via insertIntoPage with large keys and 512-byte pages.
+// Test: Interior splits with overflowing dividers, 512-byte pages
 // =============================================================================
 
 func TestIntSplit_NonPathOverflowKeyInteriorSplit(t *testing.T) {
 	p := tempPagerSmall(t, 512)
 	bt := initBtreeLeafRoot(t, p)
 
-	// Insert large keys via insertIntoPage to force overflow interior cells
-	// and interior splits through the non-path code.
+	// Insert large keys to force overflow interior cells and interior splits.
 	n := 300
 	for i := 0; i < n; i++ {
 		k := make([]byte, 120)
@@ -252,10 +224,7 @@ func TestIntSplit_NonPathOverflowKeyInteriorSplit(t *testing.T) {
 			k[j] = byte('a' + (i % 26))
 		}
 		v := []byte("v")
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -264,17 +233,7 @@ func TestIntSplit_NonPathOverflowKeyInteriorSplit(t *testing.T) {
 }
 
 // =============================================================================
-// Test: insertIntoParent fallback to splitRoot (L1941-1945)
-//
-// This edge case occurs when insertIntoParent traverses the tree but doesn't
-// find the parent. The tree is set up so the search can't find the parent via
-// normal cell/rightChild matching, forcing the fallback.
-// Practically, this happens in edge cases with concurrent modifications or
-// specific key patterns where the search descends past the actual parent.
-//
-// Strategy: manually construct a btree where the root is a leaf containing
-// just a couple of cells, then call insertIntoParent with a fake leftPg
-// that doesn't match any child. The loop exits and hits L1941-1945.
+// Test: Interior splits with random key order
 // =============================================================================
 
 func TestIntSplit_DeepInteriorSplitRandomOrder(t *testing.T) {
@@ -317,27 +276,20 @@ func TestIntSplit_DeepInteriorSplitRandomOrder(t *testing.T) {
 }
 
 // =============================================================================
-// Test: insertIntoParent multi-level traversal (L1934-1939)
-//
-// With 3+ levels, insertIntoParent must traverse through multiple interior
-// levels to find the parent. This exercises the loop that descends via
-// searchInterior and the pg = bt.getPage(childPgno) call at L1937.
+// Test: Leaf splits below several interior levels
 // =============================================================================
 
 func TestIntSplit_NonPathMultiLevelTraversal(t *testing.T) {
 	p := tempPagerSmall(t, 512)
 	bt := initBtreeLeafRoot(t, p)
 
-	// Insert enough keys to create 3+ levels via insertIntoPage.
+	// Insert enough keys to create 3+ levels.
 	// With 512-byte pages and ~15-byte entries, need ~2000+ keys.
 	n := 2500
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "m-%06d", i)
 		v := fmt.Appendf(nil, "v-%04d", i)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -346,39 +298,27 @@ func TestIntSplit_NonPathMultiLevelTraversal(t *testing.T) {
 }
 
 // =============================================================================
-// Test: updateLeafCell nil-path split -> insertIntoParent (L1411)
-//
-// When updateLeafCell is called with path=nil (from insertIntoLeaf via
-// insertIntoPage), and the update causes the page to overflow, it falls back
-// to insertIntoParent (L1411). This happens when updating a small value to
-// a large value that doesn't fit on the page.
+// Test: An update to a value that doesn't fit on the page splits the leaf
 // =============================================================================
 
 func TestIntSplit_UpdateLeafCellNilPathSplit(t *testing.T) {
 	p := tempPagerSmall(t, 512)
 	bt := initBtreeLeafRoot(t, p)
 
-	// First, fill a leaf page via insertIntoPage with small values
+	// First, fill a leaf page with small values
 	n := 40
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "u-%06d", i)
 		v := []byte("s") // small value
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
-	// Now update some keys with much larger values to trigger overflow splits
-	// through the updateLeafCell -> insertIntoParent path (L1411)
+	// Now update the keys with much larger values to split leaves
 	for i := 0; i < n; i++ {
 		k := fmt.Appendf(nil, "u-%06d", i)
 		v := make([]byte, 200) // large value — will cause page overflow
 		copy(v, fmt.Appendf(nil, "bigval-%04d", i))
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -397,12 +337,7 @@ func TestIntSplit_UpdateLeafCellNilPathSplit(t *testing.T) {
 }
 
 // =============================================================================
-// Test: insertSepIntoInterior in-place with insertIdx < n (L1788-1792)
-//
-// When a separator is inserted in-place (not at the end) into an interior
-// page, L1788-1792 sets the leftChild of the next cell to rightPgno.
-// This requires inserting a key that creates a separator in the middle of
-// an existing interior page.
+// Test: A divider goes into the middle of an interior page
 // =============================================================================
 
 func TestIntSplit_InPlaceInteriorInsertMiddle(t *testing.T) {
@@ -455,22 +390,15 @@ func TestIntSplit_MixedInsertUpdateSplits(t *testing.T) {
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "x-%06d", i)
 		v := []byte("val")
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
-	// Phase 2: update a subset with larger values to cause splits through
-	// updateLeafCell -> insertIntoParent
+	// Phase 2: update a subset with larger values to cause splits
 	for i := 0; i < 500; i += 3 {
 		k := fmt.Appendf(nil, "x-%06d", i)
 		v := make([]byte, 300) // big enough to overflow the leaf
 		copy(v, fmt.Appendf(nil, "big-%04d", i))
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	// Phase 3: insert more keys in random order
@@ -484,10 +412,7 @@ func TestIntSplit_MixedInsertUpdateSplits(t *testing.T) {
 	for _, idx := range more {
 		k := fmt.Appendf(nil, "x-%06d", idx)
 		v := fmt.Appendf(nil, "v-%04d", idx)
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
 		require.NoError(t, bt.Put(k, v))
-		p.releasePage(pg)
 	}
 
 	count, cerr := bt.Count()
@@ -496,9 +421,5 @@ func TestIntSplit_MixedInsertUpdateSplits(t *testing.T) {
 }
 
 // =============================================================================
-// Test: insertIntoParent with leaf page not found via normal search (L1937-1945)
-//
-// Constructs a 2-level interior tree where the leaf page to split is found
-// only after descending multiple levels. Also tests the fallback path when
-// the search path goes through non-matching children.
+// Test: Splits of leaves below two interior levels
 // =============================================================================

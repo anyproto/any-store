@@ -79,7 +79,7 @@ func (w *Writer) Write(v *Value) error {
 	// The size is measured after marshaling, which for an oversized value
 	// allocates it first. Pre-checking with IsSizeBigger costs 40% of Write on
 	// every ordinary value to bound a case the caller already holds in memory:
-	// here the limit keeps dumps readable, it does not fend off hostile input
+	// here the limit keeps dumps readable, it does not guard against untrusted input
 	// the way the Reader's does.
 	mark := len(w.buf)
 	w.buf = v.MarshalTo(w.buf)

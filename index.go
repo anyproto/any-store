@@ -641,14 +641,15 @@ func (idx *index) putEntries(tx *btree.WriteTx, id []byte) error {
 				// ErrKeyNotFound: no key at or after the value, so no
 				// duplicate. A seek that failed found none and ruled none
 				// out: it seeks the bare value and the Put below the full
-				// key, which at a divider take different paths down the
-				// tree (the divider is at or below every key of its right
-				// child, and equal to the first when a leaf split has just
-				// copied it up from the new right leaf; the probe goes left
-				// of it), so the Put can succeed where
-				// the probe failed. As SQLite's OP_NoConflict, which aborts
-				// on a failed seek before it looks at the seek's result
-				// (vdbe.c:5414).
+				// key, which at a divider can take different paths down the
+				// tree. The divider sorts after the value and not after the
+				// full key when it was made from an entry of the same value
+				// with a smaller document id, the last of the left leaf (or
+				// the first of the right one, in files of releases up to
+				// v2.7.0). The probe goes left of it then and the Put right,
+				// so the Put can succeed where the probe failed. As SQLite's
+				// OP_NoConflict, which aborts on a failed seek before it
+				// looks at the seek's result (vdbe.c:5414).
 				if err != btree.ErrKeyNotFound && !errors.Is(err, btree.ErrKeyNotFound) {
 					return err
 				}

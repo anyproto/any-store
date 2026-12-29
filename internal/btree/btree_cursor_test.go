@@ -257,12 +257,12 @@ func TestDelCurCov_DeleteInteriorDescentGetPageError(t *testing.T) {
 }
 
 // =============================================================================
-// tryMergeLeaf coverage (L2137-2276)
+// Balance of an underfull last leaf
 // =============================================================================
 
-// TestDelCurCov_TryMergeLeafDirectExercise exercises tryMergeLeaf including
-// the left-merge path by targeting the rightChild leaf.
-func TestDelCurCov_TryMergeLeafDirectExercise(t *testing.T) {
+// TestDelCurCov_BalanceLastLeaf empties the last leaf, a right
+// child, so that it is balanced with the leaves to its left.
+func TestDelCurCov_BalanceLastLeaf(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 
 	tx, err := db.BeginWrite()
@@ -277,70 +277,22 @@ func TestDelCurCov_TryMergeLeafDirectExercise(t *testing.T) {
 	require.NoError(t, err)
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	for i := 65; i <= 80; i++ {
+	for i := 50; i <= 79; i++ {
 		key := binary.BigEndian.AppendUint32(nil, uint32(i))
 		_ = tx2.Delete(ns, key)
 	}
 	require.NoError(t, tx2.Commit())
 
-	tx3, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx3.walMaxFrame}
-
-	pg, err := bt.getPage(bt.rootPage)
-	require.NoError(t, err)
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: nCell, nCell: nCell})
-		rc := pg.header.rightChild
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(rc)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	err = bt.tryMergeLeaf(leafPgno, path)
-	require.NoError(t, err)
-	require.NoError(t, tx3.Commit())
+	require.Positive(t, db.pager.deleteRebalanceDispatchCount.Load(), "no delete was rebalanced")
 	require.NoError(t, db.IntegrityCheck())
 }
 
-// TestDelCurCov_TryMergeLeafEmptyPath exercises tryMergeLeaf with empty path
-// (L2162-2164).
-func TestDelCurCov_TryMergeLeafEmptyPath(t *testing.T) {
-	db := tempDBWithPageSize(t, 512)
-
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns, err := tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	for i := 0; i < 5; i++ {
-		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, make([]byte, 10)))
-	}
-	require.NoError(t, tx.Commit())
-
-	tx2, err := db.BeginWrite()
-	require.NoError(t, err)
-	ns2, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	bt := &btree{pager: db.pager, rootPage: ns2.rootPage, writable: true, walMaxFrame: tx2.walMaxFrame}
-	err = bt.tryMergeLeaf(bt.rootPage, nil)
-	require.NoError(t, err)
-	require.NoError(t, tx2.Commit())
-}
-
 // =============================================================================
-// removeChildFromParent coverage (L2280-2396)
+// Dividers leave the parent with their leaves
 // =============================================================================
 
-// TestDelCurCov_RemoveChildFromParentViaHeavyDelete exercises
-// removeChildFromParent by deleting all keys from a multi-level tree.
+// TestDelCurCov_RemoveChildFromParentViaHeavyDelete deletes
+// all keys of a tree with several levels.
 func TestDelCurCov_RemoveChildFromParentViaHeavyDelete(t *testing.T) {
 	db := tempDBWithPageSize(t, 512)
 	tx, err := db.BeginWrite()
@@ -478,7 +430,7 @@ func TestDelCurCov_NonRootEmptyInterior(t *testing.T) {
 
 // TestCursorEmptyInteriorRootInvariant pins the 0-cell-interior-root contract,
 // mirroring SQLite's moveToRoot (btree.c:5606-5613): the shape is a legal
-// "virtual root" ONLY on page 1 (where collapseSingleChild may skip the
+// "virtual root" ONLY on page 1 (where balanceNonroot may skip the
 // balance-shallower collapse because the child cannot absorb the 100-byte
 // header offset); on any other page a 0-cell interior root is corruption
 // (`if( pRoot->pgno!=1 ) return SQLITE_CORRUPT_BKPT`, btree.c:5610). The test
@@ -496,7 +448,7 @@ func TestDelCurCov_NonRootEmptyInterior(t *testing.T) {
 //     path, First/Next would error or under-report here and the test would fail.
 //
 // The page-1 half of the contract (degenerate master root routed via
-// rightChild) is exercised by TestDeleteNamespaceMasterRootCollapse.
+// rightChild) is exercised by TestBalance_Page1Model.
 func TestCursorEmptyInteriorRootInvariant(t *testing.T) {
 	// ---- Part 1: synthetic 0-cell interior NON-page-1 root over data ----
 	func() {
@@ -561,19 +513,8 @@ func TestCursorEmptyInteriorRootInvariant(t *testing.T) {
 	require.NoError(t, tx.Commit())
 
 	const total = 600
-	putN(t, db, "t1", total, 10)
-
-	// Confirm we actually built a multi-level tree (otherwise the invariant is
-	// vacuous for this run).
-	func() {
-		rtx, err := db.BeginRead()
-		require.NoError(t, err)
-		ns, _ := db.getNamespaceLocked("t1")
-		bt := &btree{pager: db.pager, rootPage: ns.rootPage, walMaxFrame: rtx.walMaxFrame}
-		depth := measureTreeDepth(t, bt, bt.rootPage)
-		require.NoError(t, rtx.Rollback())
-		require.GreaterOrEqual(t, depth, 2, "expected a multi-level tree")
-	}()
+	putN(t, db, "t1", total, 60)
+	requireDepth(t, db, "t1", 3)
 
 	remaining := total
 	for batch := 0; batch < total/10; batch++ {
@@ -1889,51 +1830,59 @@ func TestDelCurCov_DirectCursorSeekExactKeyError(t *testing.T) {
 }
 
 // TestDelCurCov_CursorCloseClearsStackNoRepin verifies that Close() empties the
-// cursor stack so that post-close Next()/Previous() short-circuit and do not
-// re-pin (and re-read) released pages. This mirrors SQLite's
-// btreeReleaseAllCursorPages setting pCur->iPage = -1 (btree.c:707): releasing
-// the pinned pages must also logically empty the stack, otherwise the
-// invalid-with-empty-stack guard in Next/Previous fails open and
-// the leaf frame (now pg==nil) is misclassified as interior, re-pinning a
-// possibly-repurposed page.
+// cursor stack so that post-close Next()/Previous() do not re-pin (and re-read)
+// released pages. This mirrors SQLite's btreeReleaseAllCursorPages setting
+// pCur->iPage = -1 (btree.c:697): releasing the pinned pages must also logically
+// empty the stack, otherwise the invalid-with-empty-stack guard in Next/Previous
+// does not apply and the leaf frame (now pg==nil) is misclassified as interior,
+// re-pinning a possibly-repurposed page. A writer's cursor is refused before
+// that guard, as it is off the writer's list.
 func TestDelCurCov_CursorCloseClearsStackNoRepin(t *testing.T) {
-	p := tempPagerWithPageSize(t, 512)
-	bt := initLeafBtree(t, p)
-
-	// Build a multi-level tree so the cursor stack holds interior frames.
-	for i := 0; i < 100; i++ {
-		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, bt.Put(key, make([]byte, 20)))
-	}
-
-	pg, err := bt.getPage(bt.rootPage)
+	db := tempDBWithPageSize(t, 512)
+	createNamespaces(t, db, "t")
+	putN(t, db, "t", 100, 20)
+	ns, err := db.getNamespaceLocked("t")
 	require.NoError(t, err)
-	rootInterior := pg.header.isInterior()
-	bt.pager.releasePage(pg)
-	require.True(t, rootInterior, "expected a multi-level tree (interior root)")
+	rootHdr := pageHeaderOf(t, db, ns.rootPage)
+	require.True(t, rootHdr.isInterior(), "expected a multi-level tree (interior root)")
+	rtx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = rtx.Rollback() }()
+	wtx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = wtx.Rollback() }()
 
-	// pinned counts pages currently held pinned by the writer cache.
-	pinned := func() int { return bt.pager.writerCache.nPage - bt.pager.writerCache.nRecyclable }
+	for _, tc := range []struct {
+		name  string
+		cur   *Cursor
+		cache *pcache
+		want  error
+	}{
+		{"reader", rtx.NewCursor(ns), rtx.cache, nil},
+		{"writer", wtx.NewCursor(ns), db.pager.writerCache, ErrTxClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// pinned counts pages currently held pinned by the cursor's cache.
+			pinned := func() int { return tc.cache.nPage - tc.cache.nRecyclable }
+			before := pinned()
+			require.NoError(t, tc.cur.First())
+			require.True(t, tc.cur.Valid())
+			require.Equal(t, before+1, pinned())
 
-	cur := bt.NewCursor()
-	require.NoError(t, cur.First())
-	require.True(t, cur.Valid())
+			tc.cur.Close()
+			require.False(t, tc.cur.Valid())
+			require.Empty(t, tc.cur.stack, "Close() must empty the cursor stack")
+			require.Equal(t, before, pinned())
 
-	cur.Close()
-	require.False(t, cur.Valid())
-	require.Empty(t, cur.stack, "Close() must empty the cursor stack")
+			require.ErrorIs(t, tc.cur.Next(), tc.want)
+			require.False(t, tc.cur.Valid())
+			require.Equal(t, before, pinned(), "Next() after Close re-pinned a page")
 
-	pinnedAfterClose := pinned()
-
-	// Post-close Next/Previous must no-op (no error, stay invalid) and must not
-	// re-pin any pages.
-	require.NoError(t, cur.Next())
-	require.False(t, cur.Valid())
-	require.Equal(t, pinnedAfterClose, pinned(), "Next() after Close re-pinned a page")
-
-	require.NoError(t, cur.Previous())
-	require.False(t, cur.Valid())
-	require.Equal(t, pinnedAfterClose, pinned(), "Previous() after Close re-pinned a page")
+			require.ErrorIs(t, tc.cur.Previous(), tc.want)
+			require.False(t, tc.cur.Valid())
+			require.Equal(t, before, pinned(), "Previous() after Close re-pinned a page")
+		})
+	}
 }
 
 // TestDelCurCov_DirectNextEmptyInterior exercises Next() descent into an

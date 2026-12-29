@@ -354,14 +354,11 @@ func TestDeep_DeleteOverflowCellMultiLevel(t *testing.T) {
 }
 
 // =============================================================================
-// GROUP C: insertIntoParent traversal (L1905-1945)
-// Targets the OLD code path via insertIntoPage/insertIntoLeaf/splitLeafAndInsert
+// GROUP C: dividers go into the parent
 // =============================================================================
 
-// TestDeep_InsertIntoParentViaInsertIntoPage exercises the insertIntoParent
-// path by using insertIntoPage directly, which triggers the old non-path-tracked
-// code path. When splits occur at non-root levels, insertIntoParent traverses
-// from the root to find the parent.
+// TestDeep_InsertIntoParentViaInsertIntoPage inserts in ascending
+// order through a btree without a DB, so that leaves below the root are split.
 func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 	p := tempPager(t)
 
@@ -381,18 +378,12 @@ func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 
 	// Insert enough entries to trigger multiple levels of splits.
 	// With 4096-byte pages, we need ~200+ entries to get past a single root split.
-	// After the first root split, subsequent splits at non-root leaves will
-	// invoke insertIntoParent which traverses from root.
 	for i := 0; i < 500; i++ {
 		k := fmt.Appendf(nil, "key-%06d", i)
 		v := fmt.Appendf(nil, "val-%06d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-
 		ierr := bt.Put(k, v)
 		require.NoError(t, ierr)
-		p.releasePage(pg)
 	}
 
 	// Verify all entries are retrievable
@@ -405,10 +396,10 @@ func TestDeep_InsertIntoParentViaInsertIntoPage(t *testing.T) {
 	}
 }
 
-// TestDeep_InsertIntoParentSmallPage exercises insertIntoParent with a small
-// page size to force more frequent splits and deeper trees.
+// TestDeep_InsertIntoParentSmallPage is the same with a small
+// page size, for more splits and deeper trees.
 func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	p := newPager(filepath.Join(dir, "t.db"), 512, 200, true)
 	require.NoError(t, p.open())
@@ -435,26 +426,21 @@ func TestDeep_InsertIntoParentSmallPage(t *testing.T) {
 	p.releasePage(rootPg)
 
 	// With 512-byte pages, splits happen much more frequently.
-	// We need enough entries to create 3+ levels so that non-root leaf
-	// splits trigger insertIntoParent's traversal path.
-	// ~15 entries/leaf, ~30 cells/interior page.
-	// 30 children * 15 entries = 450 entries fills level 1.
-	// After that, root splits into 2 interior pages under a new root.
-	// Then leaf splits trigger insertIntoParent traversal.
-	for i := 0; i < 800; i++ {
+	// We need enough entries to create 3+ levels.
+	// 28 entries/leaf, 31 cells/interior page: 32 leaves * 28 entries = 896
+	// entries fill the root. After that, it splits into 2 interior pages.
+	for i := 0; i < 1200; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v := fmt.Appendf(nil, "v-%04d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-
 		ierr := bt.Put(k, v)
 		require.NoError(t, ierr)
-		p.releasePage(pg)
 	}
 
+	require.Equal(t, 3, treeDepth(t, bt))
+
 	// Verify
-	for i := 0; i < 800; i++ {
+	for i := 0; i < 1200; i++ {
 		k := fmt.Appendf(nil, "key-%04d", i)
 		v, gerr := bt.Get(k)
 		require.NoError(t, gerr, "key %s not found", k)
@@ -611,49 +597,6 @@ func TestDeep_OverflowKeySearchFullKeyRead(t *testing.T) {
 	afterKey := append(bytes.Clone(commonPrefix), []byte("DDDDDD-after")...)
 	_, gerr = rtx.Get(ns3, afterKey)
 	assert.ErrorIs(t, gerr, ErrKeyNotFound)
-}
-
-// =============================================================================
-// GROUP F: findSplitPoint clamping (L287-292)
-// =============================================================================
-
-// TestDeep_LeafSplitPointClampBestIdxLow exercises the clamping when bestIdx < 1.
-// This happens when all cells are very large so that even the first cell exceeds
-// the target fill, causing bestIdx to remain at its default (which could be 0
-// for a 2-cell case, but the function returns early for len<=2).
-// For 3 cells where the first cell alone exceeds target, bestIdx stays at
-// len(cells)/2 = 1, which is already valid. We need a scenario where bestIdx
-// would be set to 0.
-// TestDeep_LeafSplitPointLargeCells tests with cells so large each one nearly
-// fills a page. With overflow cells, the on-page size is smaller than the
-// value size, so all 3 overflow cells may fit within the 2/3 target.
-// TestDeep_LeafSplitPointAllSmall tests with very small cells that all fit
-// comfortably, pushing bestIdx to len(cells)-1 (from the i==len(cells)-1 guard).
-// TestDeep_InteriorSplitPointEdgeCases tests interiorSplitPoint with edge cases.
-func TestDeep_InteriorSplitPointEdgeCases(t *testing.T) {
-	// len(cells) == 1
-	cells1 := []cellData{{key: []byte("a"), leftChild: 1}}
-	mid1 := interiorSplitPoint(cells1, 4096)
-	assert.Equal(t, 0, mid1) // len(cells)/2 = 0
-
-	// len(cells) == 2
-	cells2 := []cellData{
-		{key: []byte("a"), leftChild: 1},
-		{key: []byte("b"), leftChild: 2},
-	}
-	mid2 := interiorSplitPoint(cells2, 4096)
-	assert.Equal(t, 1, mid2) // len(cells)/2 = 1
-
-	// Large cells that force early split
-	bigKey := bytes.Repeat([]byte("X"), 2000)
-	cells3 := []cellData{
-		{key: bigKey, leftChild: 1},
-		{key: bigKey, leftChild: 2},
-		{key: bigKey, leftChild: 3},
-	}
-	mid3 := interiorSplitPoint(cells3, 4096)
-	assert.True(t, mid3 >= 1 && mid3 <= len(cells3)-2,
-		"splitPoint=%d for 3 large interior cells", mid3)
 }
 
 // =============================================================================
@@ -814,12 +757,12 @@ func TestDeep_DeleteAndReinsert(t *testing.T) {
 }
 
 // =============================================================================
-// GROUP: insertIntoLeaf via insertIntoPage (exercising the old split path)
+// GROUP: updates to smaller values
 // =============================================================================
 
-// TestDeep_InsertIntoLeafDefragmentation exercises the defragmentation path in
-// insertIntoLeaf (L1200-1207): when gap space is insufficient but total free
-// space (gap + fragBytes) is enough, the page is rebuilt to defragment.
+// TestDeep_InsertIntoLeafDefragmentation fills leaves and updates some of their
+// rows to smaller values: the bytes left over become fragments, and the page is
+// written again when there are too many of them.
 func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 	p := tempPager(t)
 
@@ -836,19 +779,12 @@ func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 	rootPg.header.serialize(rootPg.data[hdr:])
 	p.releasePage(rootPg)
 
-	// Fill the page nearly full, then delete some entries (via insertIntoPage
-	// with updates) to create fragmentation, then insert a new entry that
-	// fits only after defragmentation.
-	// First, fill the page
+	// First, fill the leaves
 	for i := 0; i < 100; i++ {
 		k := fmt.Appendf(nil, "k%04d", i)
 		v := fmt.Appendf(nil, "v%04d", i)
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-		ierr := bt.Put(k, v)
-		require.NoError(t, ierr)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	// Update some entries with smaller values to create fragmentation
@@ -856,11 +792,7 @@ func TestDeep_InsertIntoLeafDefragmentation(t *testing.T) {
 		k := fmt.Appendf(nil, "k%04d", i)
 		v := []byte("s") // much smaller than original
 
-		pg, gerr := p.getWritablePage(bt.rootPage)
-		require.NoError(t, gerr)
-		ierr := bt.Put(k, v)
-		require.NoError(t, ierr)
-		p.releasePage(pg)
+		require.NoError(t, bt.Put(k, v))
 	}
 
 	// Verify entries
@@ -1221,13 +1153,10 @@ func TestDeepCov_InsertLeafCellAt_ContentAreaOffsetError(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert a key so the page has content
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("aaa"), []byte("val")))
-	p.releasePage(pg)
 
 	// Get the page again and corrupt cellContentOff to be beyond usableSize
-	pg, err = p.getWritablePage(bt.rootPage)
+	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 
 	// Corrupt cellContentOff to a value > usableSize
@@ -1239,7 +1168,7 @@ func TestDeepCov_InsertLeafCellAt_ContentAreaOffsetError(t *testing.T) {
 	pg.header.serialize(pg.data[hdr:])
 
 	// Call insertLeafCellAt directly — should hit contentAreaOffset error at L1249
-	err = bt.insertLeafCellAt(pg, 0, []byte("bbb"), []byte("val2"))
+	err = bt.insertLeafCellAt(pg, 0, 9, []byte("bbb"), []byte("val2"))
 	assert.ErrorIs(t, err, ErrCorrupt)
 	p.releasePage(pg)
 }
@@ -1274,7 +1203,7 @@ func TestDeepCov_InsertLeafCellAt_ContentStartBoundsError(t *testing.T) {
 	// Now call insertLeafCellAt with key+value larger than available space.
 	// contentStart is cpOff+3, cellSize will be > contentStart, making newContentStart < 0
 	bigKey := make([]byte, 100)
-	err = bt.insertLeafCellAt(pg, 0, bigKey, []byte("val"))
+	err = bt.insertLeafCellAt(pg, 0, 105, bigKey, []byte("val"))
 	assert.ErrorIs(t, err, ErrCorrupt)
 	p.releasePage(pg)
 }
@@ -1288,13 +1217,10 @@ func TestDeepCov_UpdateLeafCell_ParseCellError(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert a key via the normal path
-	pg, err := p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("key1"), []byte("val1")))
-	p.releasePage(pg)
 
 	// Get page and corrupt the cell data
-	pg, err = p.getWritablePage(bt.rootPage)
+	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
 
 	// Find the cell offset for cell 0
@@ -1321,7 +1247,7 @@ func TestDeepCov_UpdateLeafCell_ParseCellError(t *testing.T) {
 	pg.data[cellOff+1] = 0x00 // terminated, value = 0x200 = 512
 	// Now keyLen = 512, which is > page size, should trigger parse error
 
-	err = bt.updateLeafCell(pg, 0, []byte("key2"), []byte("val2"), nil)
+	_, err = bt.updateLeafCell(pg, 0, []byte("key2"), []byte("val2"))
 	assert.Error(t, err)
 	p.releasePage(pg)
 }
@@ -1347,15 +1273,12 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 
 	// Insert a key, then update it with a smaller value to trigger the
 	// fragmentation path where hdrOff = dbHeaderSize (L1349-1351)
-	pg, err = p.getWritablePage(1)
-	require.NoError(t, err)
 	require.NoError(t, bt.Put([]byte("testkey"), []byte("longvalue123456")))
-	p.releasePage(pg)
 
 	// Update with shorter value — should trigger waste > 0, newFrag <= 255
 	pg, err = p.getWritablePage(1)
 	require.NoError(t, err)
-	err = bt.updateLeafCell(pg, 0, []byte("testkey"), []byte("s"), nil)
+	_, err = bt.updateLeafCell(pg, 0, []byte("testkey"), []byte("s"))
 	require.NoError(t, err)
 	p.releasePage(pg)
 
@@ -1367,34 +1290,7 @@ func TestDeepCov_UpdateLeafCell_Page1HdrOff(t *testing.T) {
 }
 
 // =============================================================================
-// btree.go L1755-1758: contentAreaOffset error in insertSepIntoInterior
-// =============================================================================
-
-func TestDeepCov_InsertSepIntoInterior_ContentAreaOffsetError(t *testing.T) {
-	p := tempPagerWithPageSize(t, 512)
-	bt := initLeafBtree(t, p)
-
-	// Set up an interior page
-	intPg, err := p.allocatePage()
-	require.NoError(t, err)
-	intPg.header.pageType = pageTypeIntIdx
-	intPg.header.cellCount = 0
-	intPg.header.cellContentOff = uint16(p.usableSize())
-	intPg.header.rightChild = bt.rootPage
-	intPg.header.serialize(intPg.data[0:])
-
-	// Corrupt cellContentOff to be > usableSize
-	intPg.header.cellContentOff = uint16(p.usableSize() + 50)
-	intPg.header.serialize(intPg.data[0:])
-
-	// Call insertSepIntoInterior directly — should hit contentAreaOffset error at L1754-1758
-	err = bt.insertSepIntoInterior(intPg, bt.rootPage, []byte("sep"), 999, 0, nil)
-	assert.ErrorIs(t, err, ErrCorrupt)
-	// Note: insertSepIntoInterior releases parentPg on error
-}
-
-// =============================================================================
-// btree.go L1765-1768: newContentStart bounds check in insertSepIntoInterior
+// The content bound of a divider insert
 // =============================================================================
 
 func TestDeepCov_InsertSepIntoInterior_ContentStartBounds(t *testing.T) {
@@ -1424,7 +1320,7 @@ func TestDeepCov_InsertSepIntoInterior_ContentStartBounds(t *testing.T) {
 	intPg.header.cellContentOff = uint16(cpOff + 2 + 10) // small gap
 	intPg.header.serialize(intPg.data[0:])
 
-	// insertSepIntoInterior: cellSize = interiorCellSizeWithOverflow(key, 512)
+	// The cell of a divider:
 	// For a 1-byte key: 4 (leftChild) + 1 (varint) + 1 (key) = 6
 	// freeSpace = (cpOff+12) - (cpOff+2) = 10, cellSize+2=8 <= 10 → fits!
 	// newContentStart = (cpOff+12) - 6 = cpOff+6 ≥ 0, so doesn't trigger bounds check.
@@ -1442,10 +1338,10 @@ func TestDeepCov_InsertSepIntoInterior_ContentStartBounds(t *testing.T) {
 	// use a page with cellCount=200 (fake) so gap = cpOff + 201*2 = large.
 	// Then contentOff = gap, freeSpace = 0. No space. Falls to split.
 
-	// Actually L1765-1768 is a defensive check that's probably unreachable
+	// Actually the bound is a defensive check that's probably unreachable
 	// if contentAreaOffset already validated. Skip this test.
 	p.releasePage(intPg)
-	t.Skip("L1765-1768: newContentStart bounds check unreachable after contentAreaOffset validation")
+	t.Skip("newContentStart bounds check unreachable after contentAreaOffset validation")
 }
 
 // =============================================================================
@@ -1470,7 +1366,7 @@ func TestDeepCov_CursorNext_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf1 with one cell "aaa"
 	leaf1.header.pageType = pageTypeLeafIdx
 	leaf1.header.cellCount = 1
-	cs1 := leafCellSize([]byte("aaa"), []byte("v1"))
+	cs1 := leafCellSizeWithOverflow([]byte("aaa"), []byte("v1"), indexLimits(usable))
 	writeLeafCell(leaf1.data[usable-cs1:], []byte("aaa"), []byte("v1"))
 	leaf1.header.cellContentOff = uint16(usable - cs1)
 	binary.BigEndian.PutUint16(leaf1.data[8:], uint16(usable-cs1))
@@ -1480,7 +1376,7 @@ func TestDeepCov_CursorNext_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf2 with one cell "zzz"
 	leaf2.header.pageType = pageTypeLeafIdx
 	leaf2.header.cellCount = 1
-	cs2 := leafCellSize([]byte("zzz"), []byte("v2"))
+	cs2 := leafCellSizeWithOverflow([]byte("zzz"), []byte("v2"), indexLimits(usable))
 	writeLeafCell(leaf2.data[usable-cs2:], []byte("zzz"), []byte("v2"))
 	leaf2.header.cellContentOff = uint16(usable - cs2)
 	binary.BigEndian.PutUint16(leaf2.data[8:], uint16(usable-cs2))
@@ -1543,7 +1439,7 @@ func TestDeepCov_CursorPrevious_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf1 with one cell "aaa"
 	leaf1.header.pageType = pageTypeLeafIdx
 	leaf1.header.cellCount = 1
-	cs1 := leafCellSize([]byte("aaa"), []byte("v1"))
+	cs1 := leafCellSizeWithOverflow([]byte("aaa"), []byte("v1"), indexLimits(usable))
 	writeLeafCell(leaf1.data[usable-cs1:], []byte("aaa"), []byte("v1"))
 	leaf1.header.cellContentOff = uint16(usable - cs1)
 	binary.BigEndian.PutUint16(leaf1.data[8:], uint16(usable-cs1))
@@ -1553,7 +1449,7 @@ func TestDeepCov_CursorPrevious_EmptyInteriorBreak(t *testing.T) {
 	// Set up leaf2 with one cell "zzz"
 	leaf2.header.pageType = pageTypeLeafIdx
 	leaf2.header.cellCount = 1
-	cs2 := leafCellSize([]byte("zzz"), []byte("v2"))
+	cs2 := leafCellSizeWithOverflow([]byte("zzz"), []byte("v2"), indexLimits(usable))
 	writeLeafCell(leaf2.data[usable-cs2:], []byte("zzz"), []byte("v2"))
 	leaf2.header.cellContentOff = uint16(usable - cs2)
 	binary.BigEndian.PutUint16(leaf2.data[8:], uint16(usable-cs2))
@@ -1680,15 +1576,12 @@ func TestDeepCov_UpdateLeafCell_HdrOff_NonPage1(t *testing.T) {
 	bt := initLeafBtree(t, p)
 
 	// Insert then update with shorter value to trigger fragmentation path
+	require.NoError(t, bt.Put([]byte("k1"), []byte("long_value_here_123")))
+
 	pg, err := p.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
-	require.NoError(t, bt.Put([]byte("k1"), []byte("long_value_here_123")))
-	p.releasePage(pg)
-
-	pg, err = p.getWritablePage(bt.rootPage)
-	require.NoError(t, err)
 	// Update with shorter value — waste > 0, newFrag <= 255
-	err = bt.updateLeafCell(pg, 0, []byte("k1"), []byte("x"), nil)
+	_, err = bt.updateLeafCell(pg, 0, []byte("k1"), []byte("x"))
 	require.NoError(t, err)
 	assert.True(t, pg.header.fragBytes > 0)
 	p.releasePage(pg)
@@ -1833,13 +1726,6 @@ func TestDeepCov_ShmMmap_DMSLockFailure(t *testing.T) {
 		t.Logf("DMS lock failed as expected: %v", err)
 	}
 }
-
-// =============================================================================
-// btree.go L1430-1432: collectLeafCells contentSize < 0
-// This is UNREACHABLE: contentAreaOffset either returns a valid offset
-// (≤ usableSize) or errors (sets contentOff = usableSize making contentSize = 0).
-// contentSize = usableSize - contentOff, which is always >= 0.
-// =============================================================================
 
 // =============================================================================
 // db.go L655-658, L663-672: overflow handling in AppendValue
@@ -2023,35 +1909,6 @@ func TestDeepCov_Init_BTREETrace(t *testing.T) {
 // CONFIRMED UNREACHABLE: Value() first calls parseLeafCellWithSize which
 // validates the same varints (keyLen, valLen). If they're corrupt,
 // parseLeafCellWithSize returns error at L2761-2762, never reaching L2770.
-// =============================================================================
-
-// =============================================================================
-// btree.go L287-292: leafSplitPoint bestIdx clamping
-// CONFIRMED UNREACHABLE: For len(cells) <= 2, function returns 1 at L258.
-// For len(cells) >= 3, bestIdx starts at len/2 >= 1 and is only set to i >= 1
-// in the loop (i==0 continues, break only for i>0). So bestIdx is always
-// in [1, len-1] after the loop, making both clamps dead code.
-// =============================================================================
-
-// =============================================================================
-// btree.go L329-331: interiorSplitPoint bestIdx < 1 clamping
-// CONFIRMED UNREACHABLE: Same logic as leafSplitPoint. For len <= 2, early
-// return. For len >= 3, bestIdx starts at len/2 >= 1 and loop only sets it
-// to i >= 1. The clamp cannot fire.
-// =============================================================================
-
-// =============================================================================
-// btree.go L1430-1432: collectLeafCells contentSize < 0
-// CONFIRMED UNREACHABLE: contentAreaOffset returns valid offset <= usableSize
-// (non-error) or error (fallback contentOff = usableSize, contentSize = 0).
-// contentSize = usableSize - contentOff is always >= 0.
-// =============================================================================
-
-// =============================================================================
-// btree.go L1765-1768: insertSepIntoInterior newContentStart bounds check
-// CONFIRMED UNREACHABLE: We enter the block only when cellSize+2 <= freeSpace
-// (L1761), and freeSpace = contentStart - hdrSize. So newContentStart =
-// contentStart - cellSize >= hdrSize + 2 > 0, and < len(parentPg.data).
 // =============================================================================
 
 // =============================================================================

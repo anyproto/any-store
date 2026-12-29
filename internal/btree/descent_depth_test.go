@@ -64,8 +64,7 @@ func closesWithin(t *testing.T, db *DB) {
 // default size.
 func openSmallPages(t *testing.T, name string) *DB {
 	t.Helper()
-	resetPageBufferPool()
-	t.Cleanup(resetPageBufferPool)
+	freshPageBufferPool(t)
 	db, err := Open(filepath.Join(t.TempDir(), name), Options{PageSize: 1024})
 	require.NoError(t, err)
 	return db
@@ -217,12 +216,6 @@ func TestDescentDepthBound_Cycle(t *testing.T) {
 		{"WriteTx.Delete", write(func(tx *WriteTx, ns *Namespace) error {
 			return tx.Delete(ns, key)
 		})},
-		{"btree.pathToChild", write(func(tx *WriteTx, ns *Namespace) error {
-			bt := &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
-			// No page has child 0, so the descent never meets its target.
-			_, err := bt.pathToChild(key, 0)
-			return err
-		})},
 		// The cursor and the counting walks were bounded before the point
 		// descents were; they stay in the table as the reference behaviour.
 		{"Cursor.First", read(func(tx *ReadTx, ns *Namespace) error {
@@ -272,17 +265,17 @@ func TestDescentDepthBound_SeekKeyNextSubtree(t *testing.T) {
 	for i := 1; i <= 6000; i++ {
 		require.NoError(t, tx.Put(ns, descentKey(i), val))
 	}
-	// The root's first divider is the boundary between its first two
-	// subtrees. Remove the key just below it: a seek for that key routes to
-	// the last leaf of the first subtree, finds nothing there, and continues
-	// with the leftmost key of the second.
+	// The root's first divider is the last key of its first subtree and a
+	// zero byte. Remove that key: a seek for it routes to the last leaf of
+	// the first subtree, finds nothing there, and continues with the leftmost
+	// key of the second.
 	root := ns.rootPage
 	rootPg, err := tx.pager.getPage(root)
 	require.NoError(t, err)
 	require.True(t, rootPg.header.isInterior())
 	divider, _, err := interiorCellKey(rootPg.data, int(rootPg.getCellOffset(0)))
 	require.NoError(t, err)
-	gap := descentKey(int(binary.BigEndian.Uint32(divider)) - 1)
+	gap := bytes.Clone(divider[:len(divider)-1])
 	tx.pager.releasePage(rootPg)
 	b := firstChild(t, tx.pager, root, 1)
 	_ = firstChild(t, tx.pager, b, 0) // b is interior: three levels

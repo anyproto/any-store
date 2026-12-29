@@ -41,9 +41,10 @@ func newVecTier(stride int) *vecTier { return &vecTier{stride: stride} }
 // keeps pointing at a valid, immutable copy of every label it already covers).
 //
 // A Compact rebuilds the graph and reuses labels for DIFFERENT vectors, but it
-// also moves the index's namespace root pages, so the collection reopens the
-// Index with a fresh (empty) tier — this slab is never reused across a
-// compaction, which is why no epoch/versioning is needed here.
+// also gives the index a new build identity (meta.build), by which the
+// collection reopens the Index with a fresh (empty) tier — this slab is never
+// reused across a compaction, which is why no epoch/versioning is needed here.
+// The root pages would not do: the rebuilt namespaces can get them back.
 func (t *vecTier) ensure(rtx *btree.ReadTx, ns *btree.Namespace, upto uint32) ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()

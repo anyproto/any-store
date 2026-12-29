@@ -1,7 +1,9 @@
 package btree
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,10 +11,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// freshPageBufferPool empties the process-wide page buffer pool, now and when
+// the test ends. Call it before the cleanup that closes the database, so that
+// the pool is emptied after the close: a later test that opens a pager without
+// a reset must not get buffers of this test's page size.
+func freshPageBufferPool(t testing.TB) {
+	t.Helper()
+	resetPageBufferPool()
+	t.Cleanup(resetPageBufferPool)
+}
+
 // tempDBWithPageSize creates a temp DB with a custom page size and registers cleanup.
 func tempDBWithPageSize(t *testing.T, pageSize uint32) *DB {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: pageSize})
 	require.NoError(t, err)
@@ -24,7 +36,7 @@ func tempDBWithPageSize(t *testing.T, pageSize uint32) *DB {
 // call Open directly instead of tempDBWithPageSize.
 func testOpen(t testing.TB, path string, opts Options) (*DB, error) {
 	t.Helper()
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	return Open(path, opts)
 }
 
@@ -182,4 +194,188 @@ func TestMain(m *testing.M) {
 		SetCreateLegacyFormatForTest(true)
 	}
 	os.Exit(m.Run())
+}
+
+// requireNoPins fails if a page of the writer's cache is still pinned.
+func requireNoPins(t testing.TB, p *pager) {
+	t.Helper()
+	for pgno := uint32(1); pgno <= p.dbSize.Load(); pgno++ {
+		if pg := p.writerCache.hashFind(pgno); pg != nil && pg.pinCount != 0 {
+			t.Fatalf("page %d keeps %d pins", pgno, pg.pinCount)
+		}
+	}
+}
+
+// treeShape lists the pages of a tree in path order, as SQLite's dbstat does:
+// page number, depth, kind, cell count, free bytes. The chains of a leaf come
+// after it.
+func treeShape(t testing.TB, bt *btree, pgno uint32, depth int, out []string) []string {
+	pg, err := bt.getPage(pgno)
+	require.NoError(t, err)
+	n := int(pg.header.cellCount)
+	off, err := pg.contentAreaOffset(bt.usablePageSize())
+	require.NoError(t, err)
+	kind := "leaf"
+	var children []uint32
+	var chains []string
+	if pg.header.isInterior() {
+		kind = "internal"
+		for i := range n + 1 {
+			c, err := pg.childAt(i, len(pg.data))
+			require.NoError(t, err)
+			children = append(children, c)
+		}
+	} else {
+		perPage := bt.usablePageSize() - 4
+		for i := range n {
+			cell := pg.data[pg.getCellOffset(i):]
+			c, _, err := parseLeafCellWithSize(cell, 0, bt.leafLimits())
+			require.NoError(t, err)
+			key, k := getVarint(cell)
+			val, _ := getVarint(cell[k:])
+			left := int(key+val) - len(c.key) - len(c.value)
+			for next := c.overflowPg; next != 0; left -= perPage {
+				chains = append(chains, fmt.Sprintf("p%d %d overflow 0 %d", next, depth, max(perPage-left, 0)))
+				ovfl, err := bt.getPage(next)
+				require.NoError(t, err)
+				next = binary.BigEndian.Uint32(ovfl.data)
+				bt.pager.releasePage(ovfl)
+			}
+		}
+	}
+	free := off - pg.cellPointerOffset() - 2*n + int(pg.header.fragBytes)
+	out = append(out, fmt.Sprintf("p%d %d %s %d %d", pgno, depth, kind, n, free))
+	out = append(out, chains...)
+	bt.pager.releasePage(pg)
+	for _, c := range children {
+		out = treeShape(t, bt, c, depth+1, out)
+	}
+	return out
+}
+
+// writerBtree is the namespace's tree as the write transaction sees it.
+func writerBtree(tx *WriteTx, ns *Namespace) *btree {
+	return &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
+}
+
+// requireDepth fails if the namespace's tree has fewer than want levels.
+func requireDepth(t testing.TB, db *DB, name string, want int) {
+	t.Helper()
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	ns, err := db.getNamespaceLocked(name)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, treeDepth(t, writerBtree(tx, ns)), want)
+}
+
+// getVarint reads a varint from buf and returns the value and number of bytes consumed.
+func getVarint(buf []byte) (uint64, int) {
+	if buf[0] < 0x80 {
+		return uint64(buf[0]), 1
+	}
+
+	var v uint64
+	for i := range 8 {
+		b := buf[i]
+		if b < 0x80 {
+			v = (v << 7) | uint64(b)
+			return v, i + 1
+		}
+		v = (v << 7) | uint64(b&0x7f)
+	}
+	// 9th byte uses all 8 bits
+	v = (v << 8) | uint64(buf[8])
+	return v, 9
+}
+
+// rebuildLeafPage makes pg a leaf with these records.
+func (bt *btree) rebuildLeafPage(pg *page, records []cellData) error {
+	var buf []byte
+	lim, cells := bt.leafLimits(), make([]cellRef, len(records))
+	for i, r := range records {
+		size := leafCellSizeWithOverflow(r.key, r.value, lim)
+		cells[i] = cellRef{uint32(len(buf)), uint32(size)}
+		buf = append(buf, make([]byte, size)...)
+		if err := bt.fillInCell(cells[i].in(buf), r.key, r.value, lim); err != nil {
+			return err
+		}
+	}
+	pg.header = pageHeader{pageType: pageTypeLeafIdx}
+	return bt.writeCells(pg, buf, cells)
+}
+
+// collectInteriorCells reads the cells of an interior page with their whole
+// keys and frees the keys' chains: rebuildInteriorPage writes new ones.
+func (bt *btree) collectInteriorCells(pg *page) ([]cellData, error) {
+	usable := bt.usablePageSize()
+	cells := make([]cellData, pg.header.cellCount)
+	for i := range cells {
+		off := int(pg.getCellOffset(i))
+		c, _, err := parseInteriorCell(pg.data, off, usable)
+		if err != nil {
+			return nil, err
+		}
+		key, _, err := bt.interiorCellFullKey(pg.data, off, usable)
+		if err != nil {
+			return nil, err
+		}
+		if c.overflowPg != 0 {
+			if err := bt.pager.freeOverflowChain(c.overflowPg); err != nil {
+				return nil, err
+			}
+		}
+		cells[i] = cellData{leftChild: c.leftChild, key: bytes.Clone(key)}
+	}
+	return cells, nil
+}
+
+// interiorCellSize returns the serialized size of an interior cell (no overflow).
+func interiorCellSize(key []byte) int {
+	return 4 + varintSize(uint64(len(key))) + len(key)
+}
+
+// interiorCellSizeWithOverflow returns the in-page size of an interior cell,
+// accounting for overflow. Matches SQLite's cellSizePtr() for index btrees.
+func interiorCellSizeWithOverflow(key []byte, usableSize int) int {
+	keyLen := len(key)
+	maxLocal := maxLocalPayload(usableSize)
+	if keyLen > maxLocal {
+		localSize := interiorLocalPayloadSize(keyLen, usableSize)
+		return 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
+	}
+	return interiorCellSize(key)
+}
+
+// writeInteriorCell writes an interior cell to buf and returns bytes written.
+func writeInteriorCell(buf []byte, leftChild uint32, key []byte) int {
+	binary.BigEndian.PutUint32(buf[0:4], leftChild)
+	pos := 4
+	pos += putVarint(buf[pos:], uint64(len(key)))
+	copy(buf[pos:], key)
+	pos += len(key)
+	return pos
+}
+
+// rebuildInteriorPage makes pg an interior page with these cells and right child.
+func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint32) error {
+	var buf []byte
+	usable, refs := bt.usablePageSize(), make([]cellRef, len(cells))
+	for i, c := range cells {
+		size := interiorCellSizeWithOverflow(c.key, usable)
+		refs[i] = cellRef{uint32(len(buf)), uint32(size)}
+		buf = append(buf, make([]byte, size)...)
+		if len(c.key) <= maxLocalPayload(usable) {
+			writeInteriorCell(refs[i].in(buf), c.leftChild, c.key)
+			continue
+		}
+		local := interiorLocalPayloadSize(len(c.key), usable)
+		first, err := bt.pager.writeOverflowChainMulti(c.key[local:])
+		if err != nil {
+			return err
+		}
+		writeInteriorCellOverflow(refs[i].in(buf), c.leftChild, len(c.key), c.key[:local], first)
+	}
+	pg.header = pageHeader{pageType: pageTypeIntIdx, rightChild: rightChild}
+	return bt.writeCells(pg, buf, refs)
 }

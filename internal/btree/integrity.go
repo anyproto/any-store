@@ -294,26 +294,19 @@ func (ic *integrityChecker) checkPageCoverage(pg *page, context string, h []uint
 // [lower, upper) implied by the ancestor interior cells, and reports a
 // diagnostic naming the page, cell index, key, and violated bound otherwise.
 //
-// any-store's interior search (btree.go searchInterior / splitLeafRightmostAppend
-// doc, btree.go:1780-1816) uses "left child keys < divider, right child keys
-// >= divider", i.e. the divider equals the FIRST (smallest) key of its right
-// subtree. Therefore a child subtree reachable through a sequence of dividers
-// covers exactly the half-open interval [lower, upper):
+// The interior search sends a key equal to a divider to the right, so a child
+// between two dividers covers [lower, upper):
 //
-//   - lower (inclusive, nil = -inf): the divider immediately to the child's
-//     left — every key in the subtree is >= lower because that divider routed
-//     keys >= it to the right (this child).
-//   - upper (exclusive, nil = +inf): the divider immediately to the child's
-//     right — every key in the subtree is strictly < upper because that
-//     divider routed keys >= it away to a later sibling.
+//   - lower (inclusive, nil = -inf): the divider to the child's left.
+//   - upper (exclusive, nil = +inf): the divider to the child's right.
 //
-// This is the any-store analogue of SQLite checkTreePage's keyCanBeEqual /
-// maxKey machinery (btree.c:10953-11029). SQLite's intkey divider equals the
-// LARGEST key of its left subtree, so SQLite tightens an inclusive upper bound
-// (maxKey) while walking cells right-to-left and only permits equality at the
-// boundary cell. any-store's divider equals the SMALLEST key of its right
-// subtree, so the symmetric statement is an inclusive lower / exclusive upper
-// bound — encoded directly here as [lower, upper).
+// A divider need not be a key of the tree. A leaf balance writes the last key
+// on the left plus a zero byte (dividerFor); up to v2.7.0 it wrote the first
+// key on the right. Both satisfy this.
+//
+// This is SQLite checkTreePage's keyCanBeEqual / maxKey test
+// (btree.c:10953-11029). There an equal key goes left, so the upper bound is
+// the inclusive one.
 func (ic *integrityChecker) keyInBounds(key, lower, upper []byte, context string, cellIdx int) {
 	if lower != nil && bytes.Compare(key, lower) < 0 {
 		ic.report("%s cell %d: key %x below divider lower bound %x (key must be >= divider that routed it right)",

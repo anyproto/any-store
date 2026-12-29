@@ -14,12 +14,11 @@ const numIVFCells = 196
 // iterates by label (build order), assigning each vector to its IVF cell — so
 // inserts are INTERLEAVED across many cell prefixes, not globally ascending.
 // That scatters inserts across many active rightmost-of-prefix leaves and drives
-// the GENERAL balanceNonroot sibling-gather path (collectLeafCells x3 per balance
-// + rewriteParentAfterBalance) — not the splitLeafRightmostAppend fast path a
-// single ascending stream would hit. Records are ~772 bytes (4 + 768 int8, fits
+// balanceNonroot over three siblings — not balanceQuick, which a single
+// ascending stream would hit. Records are ~772 bytes (4 + 768 int8, fits
 // locally). Run with -benchmem / -memprofile to inspect the balance subtree.
 func BenchmarkBalanceAlloc_IVFCellInterleaved(b *testing.B) {
-	resetPageBufferPool()
+	freshPageBufferPool(b)
 	dir := b.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 4096})
 	if err != nil {

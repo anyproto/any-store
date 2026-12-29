@@ -845,7 +845,7 @@ func TestConcurrentReadersOverflowKeys(t *testing.T) {
 //
 // The per-entry value byte (see AUDIT01–AUDIT03 / qplanner.IndexValueScalar
 // vs IndexValueMultiKey) introduces a NEW failure mode: if MVCC isolation
-// were to leak even a single byte, a reader could observe a multi-key entry
+// were to fail for even a single byte, a reader could observe a multi-key entry
 // that has been partially rewritten as scalar (or vice versa). Symptoms:
 //
 //   - Count returns 2+ for a unique-id doc whose array overlaps multiple

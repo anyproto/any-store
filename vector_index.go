@@ -1053,7 +1053,7 @@ func resolveKnnIndex(vidxs []*vectorIndex, field, indexName string) (*vectorInde
 
 // rejectLegacyVectorClause errors on the pre-$knn ANN spelling: an equality of
 // a plain dim-sized numeric ARRAY against a vector-indexed field, anywhere in
-// the tree (full walk — Or/Nor/Not/Key included, so no placement smuggles one
+// the tree (full walk — Or/Nor/Not/Key included, so no placement lets one
 // past). Scoped to TypeArray only, NEVER TypeVectorF32: $eq against a packed
 // {"$vector":[…]} literal is ordinary byte equality (Rule V defines it), and
 // catching it would make exact-vector equality unexpressible. The == dim
@@ -1483,9 +1483,10 @@ func (c *collection) CompactVectorIndex(ctx context.Context, indexName string) e
 		if err = c.droppable(wtx, s); err != nil {
 			return err
 		}
-		// Recreating the namespaces moves their root pages; MarkSchemaChanged so
-		// peers notice and reopen the index with fresh handles. (For IVF this
-		// re-trains the centroids from the live set — see vectorIndex.compact.)
+		// Recreating the namespaces gives the index a new build identity and can
+		// move its root pages; MarkSchemaChanged so peers notice and reopen the
+		// index with fresh handles. (For IVF this re-trains the centroids from
+		// the live set — see vectorIndex.compact.)
 		tx.MarkSchemaChanged()
 		nvi, err := vi.compact(tx, s.name)
 		if err != nil {

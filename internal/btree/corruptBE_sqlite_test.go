@@ -14,8 +14,8 @@ Four corruption test files that exercise corruption detection in the B-tree laye
   - corruptC: Single-byte corruption at known offsets (firstFreeBlk on page 1,
     overflow page corruption near EOF) and a byte-by-byte fuzzing loop.
   - corruptD: Page header field corruption (firstFreeBlk set to 0xFFFF or near
-    page end) to verify no buffer overreads.
-  - corruptE: Key ordering corruption -- targeted byte patching to break the
+    page end) to verify reads stay within the page buffer.
+  - corruptE: Key ordering corruption -- the test edits key bytes to violate the
     sorted-key invariant, verifying IntegrityCheck detects out-of-order entries.
 
 Deviations from original:

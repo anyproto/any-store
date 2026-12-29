@@ -1116,6 +1116,29 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 	if counted {
 		headLo, priorLo = headHi, priorHi
 	}
+	span := p.spanBuf[:0]
+	if 2*(off+1) > len(p.spanBuf) {
+		span = make([]byte, 0, 2*(off+1))
+	}
+	span = append(append(span, key[:off]...), 0x01)
+	groupLo := span[: off+1 : off+1]
+	groupHi := append(append(span[off+1:off+1], key[:off]...), 0xff)
+	// closed says the scan's last bound ends within the group: nothing follows
+	// the group then, also where it is too long to count.
+	closed := false
+	if b := scanBound(n - 1); len(b) > 0 {
+		if !reverse {
+			closed = len(b[0].End) > 0 && bytes.Compare(b[0].End, groupHi) <= 0
+		} else {
+			// Between the bare value and groupLo lie the strings that continue
+			// it with a NUL, on a descending field, and nothing on another.
+			from := key[:off]
+			if fieldReverse(idx.Reverse, groupEnd-1) {
+				from = groupLo
+			}
+			closed = len(b[0].Start) > 0 && bytes.Compare(b[0].Start, from) >= 0
+		}
+	}
 	if p.spent() {
 		// Nothing more is read: the group's bucket sizes it.
 		est, ok := bucket()
@@ -1125,6 +1148,7 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 		after := max(est-float64(headLo+priorLo)-1, 0)
 		return groupRead{
 			measured: true,
+			ended:    closed,
 			sized:    inSketch,
 			slot:     slot,
 			entries:  float64(walked) + after,
@@ -1135,13 +1159,6 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 		}
 	}
 
-	span := p.spanBuf[:0]
-	if 2*(off+1) > len(p.spanBuf) {
-		span = make([]byte, 0, 2*(off+1))
-	}
-	span = append(append(span, key[:off]...), 0x01)
-	groupLo := span[: off+1 : off+1]
-	groupHi := append(append(span[off+1:off+1], key[:off]...), 0xff)
 	// piece is the group's span within the i-th bound in scan order; cut
 	// says the bound ends before the group does, in scan order.
 	piece := func(i int) (lo []byte, loIncl bool, hi []byte, hiIncl bool, cut bool) {
@@ -1277,7 +1294,7 @@ func locateGroupEnd(params *PlanParams, idx *CBOIndex, level, groupEnd int, need
 		measured: true,
 		// The cut pieces ran through the scan's last bound, or the group
 		// is the last of the range: nothing follows it.
-		ended:   (in == n && !whole) || final,
+		ended:   (in == n && !whole) || final || closed,
 		beyond:  beyond,
 		sized:   inSketch,
 		slot:    slot,

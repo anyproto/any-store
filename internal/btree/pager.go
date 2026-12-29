@@ -114,33 +114,27 @@ type pager struct {
 	// snapshot header carries no committed size. See effectiveReaderDbSize.
 	noWalCommitSize atomic.Pointer[noWalCommitSize]
 
-	// balanceQuickDispatchCount counts dispatches into splitLeafRightmostAppend.
-	// Test-only: production code never reads it (atomic load is ~ns). Used to
-	// verify the dispatch guard exercises both branches in the test matrix.
+	// The balance counters are for tests; nothing depends on them.
+	//
+	// balanceQuickDispatchCount counts the calls of balanceQuick that wrote the
+	// new page.
 	balanceQuickDispatchCount atomic.Int64
 
-	// balanceNonrootDispatchCount counts dispatches into balanceNonroot (the
-	// general 3-sibling redistribution path, ported from SQLite balance_nonroot
-	// at btree.c:8248-9030). Test-only, mirrors balanceQuickDispatchCount: lets
-	// the fill-factor test prove the new path actually fired and was not
-	// silently swallowed by balance_quick.
-	balanceNonrootDispatchCount atomic.Int64
+	// balanceNonrootDispatchCount counts the calls of balanceNonroot,
+	// deleteRebalanceDispatchCount those for an underfull page, that is, without
+	// an overflow cell.
+	balanceNonrootDispatchCount  atomic.Int64
+	deleteRebalanceDispatchCount atomic.Int64
 
-	// lastBalanceNOld / lastBalanceNNew record the nOld / nNew of the most
-	// recent balanceNonroot call. Test-only (TestBalanceNonroot_SiblingGather):
-	// they pin the NB=3 sibling gather and the k ∈ {nOld-1, nOld, nOld+1}
-	// invariant. Production code never reads them.
+	// lastBalanceNOld and lastBalanceNNew are the number of pages before and
+	// after the most recent balanceNonroot. After a cascade that is the topmost
+	// level.
 	lastBalanceNOld atomic.Int64
 	lastBalanceNNew atomic.Int64
 
-	// deleteRebalanceDispatchCount counts dispatches into the delete-side merge
-	// driver (deleteRebalanceLeaf / deleteRebalanceInterior): the underfull page
-	// is funnelled through the same balanceNonroot port as the insert path but
-	// with inject.active==false — SQLite drives delete-merge through balance() →
-	// balance_nonroot() the same way (btree.c:10005-10010). Mirrors
-	// balanceNonrootDispatchCount; lets the fill-factor test prove the
-	// delete-rebalance path actually fired.
-	deleteRebalanceDispatchCount atomic.Int64
+	// maxBalanceNUp is the largest number of cells one balance handed to a
+	// parent without room for them.
+	maxBalanceNUp atomic.Int64
 
 	// Savepoint support: snapshots of dirty pages at savepoint boundaries
 	savepoints []savepointState
@@ -255,30 +249,11 @@ type pager struct {
 	// Reusable slice for collecting dirty pages during commit
 	dirtyBuf []*page
 
-	// cellBufScratch holds reusable temp buffers for collectLeafCells /
-	// collectInteriorCells, matching SQLite's scratch space (Pager.pTmpSpace /
-	// sqlite3ScratchMalloc, pager.c). Each buffer grows to at most the content
-	// size of one page, so retained RAM is ~cellScratchMax*pageSize. See
-	// scratchPool for the free-list rationale and bounds.
-	cellBufScratch scratchPool[byte]
-
-	// cellSliceScratch is the matching free-list of reusable []cellData backing
-	// slices (SQLite apCell[]). clearOnPut releases stale cellData headers so
-	// they do not pin old cellBuf backing arrays in the GC. Besides the
-	// collect* results, balanceNonroot's pooled cell array (b.cells) and
-	// rewriteParentAfterBalance's spliced parent cell list draw from this pool.
-	cellSliceScratch scratchPool[cellData]
-
-	// Additional balance scratch pools, same bound and single-writer rationale
-	// as cellBufScratch. They eliminate the per-balance make() churn that
-	// dominated write-path allocation profiles (balanceNonroot +
-	// rewriteParentAfterBalance were ~70-80% of allocated bytes):
-	//   szScratch   — cellArray.sz (SQLite szCell[])
-	//   keyScratch  — rewriteParentAfterBalance's oldDivs/newDivs key splices
-	//   pgnoScratch — rewriteParentAfterBalance's oldChildren/newChildren
-	szScratch   scratchPool[int]
-	keyScratch  scratchPool[[]byte]
-	pgnoScratch scratchPool[uint32]
+	// leafBuf and leafCells are the memory of collectLeafCells: SQLite's
+	// Pager.pTmpSpace. balScratch is the balancer's (takeBalanceScratch).
+	leafBuf    []byte
+	leafCells  []cellRef
+	balScratch *balanceScratch
 
 	// backups is the list of in-flight online backups reading from this
 	// pager. ~ Pager.pBackup (singly-linked list head in SQLite). Go slice
@@ -456,30 +431,10 @@ func newPager(path string, pageSize uint32, cacheSize int, purgeable bool) *page
 		pageSize: pageSize,
 		// useSlab defaults to false; set by btree.Open from Options.UsePageSlab.
 		writerCache: newPcache(int(pageSize), cacheSize, purgeable),
-		// cellData and [][]byte scratch entries hold pointers into recycled
-		// buffers; clear them on put so stale headers do not pin backing
-		// arrays in the GC (see scratchPool.clearOnPut).
-		cellSliceScratch: scratchPool[cellData]{clearOnPut: true},
-		keyScratch:       scratchPool[[]byte]{clearOnPut: true},
 	}
 	p.writerCache.xStress = p.pagerStress
 	p.wgate = newWriterGate()
 	return p
-}
-
-// cellScratchMax bounds how many cell buffers / cellData slices the pager
-// retains in its scratch free-lists. The balance path's peak concurrent demand
-// is NB sibling buffers (nbMaxOut covers the gathered run plus output pages); a
-// couple of spares absorb the rewriteParentAfterBalance parent read overlapping
-// a cascade up the tree. Retained RAM is bounded by cellScratchMax*pageSize.
-const cellScratchMax = nbMaxOut + 3
-
-// takeCellBuf removes and returns a reusable cell buffer from the free-list
-// whose capacity is >= minCap. Returns nil if none qualifies (the caller then
-// allocates its own, which recycleCellBuf folds back into the pool). The caller
-// owns the returned slice until it recycles it.
-func (p *pager) takeCellBuf(minCap int) []byte {
-	return p.cellBufScratch.take(minCap)
 }
 
 // readDBPage fills buf with the contents of pgno from the DB file.
@@ -570,46 +525,6 @@ func (p *pager) dbFileReadErr(pgno uint32, size, n int, err error) error {
 	return fmt.Errorf("%w: page %d, the file is %d bytes", errPageCutShort, pgno, info.Size())
 }
 
-// recycleCellBuf returns a byte buffer to the pager's free-list for reuse. If
-// the pool is full it keeps the larger buffers (replacing the smallest when the
-// incoming one is bigger), so the pool converges on page-content-sized buffers
-// and never grows past cellScratchMax entries.
-func (p *pager) recycleCellBuf(buf []byte) {
-	p.cellBufScratch.put(buf)
-}
-
-// takeCellSlice removes and returns a reusable cellData slice from the
-// free-list whose capacity is >= minCap. Returns nil if none qualifies (the
-// caller then allocates its own, which recycleCellSlice folds back into the
-// pool).
-func (p *pager) takeCellSlice(minCap int) []cellData {
-	return p.cellSliceScratch.take(minCap)
-}
-
-// recycleCellSlice returns a cellData slice to the pager's free-list for reuse.
-// Clears all entries first (clearOnPut) to release references to cellBuf data,
-// preventing stale slice headers from pinning old buffers in the GC. When the
-// pool is full it keeps the larger slices, bounded at cellScratchMax entries.
-func (p *pager) recycleCellSlice(s []cellData) {
-	p.cellSliceScratch.put(s)
-}
-
-// initCellScratch (re-)seeds the cell-scratch free-list. It pre-allocates
-// nbSiblings page-content-sized buffers so the very first balance does not have
-// to make() its gathered-sibling buffers; the pool then self-tunes within the
-// cellScratchMax bound. Called from the pager init / re-open paths where the
-// usable page size is known. Replaces the former single-buffer pre-allocation.
-func (p *pager) initCellScratch() {
-	p.cellBufScratch.reset()
-	p.cellSliceScratch.reset()
-	p.szScratch.reset()
-	p.keyScratch.reset()
-	p.pgnoScratch.reset()
-	for i := 0; i < nbSiblings; i++ {
-		p.cellBufScratch.put(make([]byte, 0, p.usableSize_))
-	}
-}
-
 // open opens the database file, initializes the WAL, and recovers if needed.
 func (p *pager) open() (err error) {
 	p.mu.Lock()
@@ -686,7 +601,7 @@ func (p *pager) open() (err error) {
 	// refused here, before a DB-file lock, the WAL open and the shm attach:
 	// record locks are per process, so a second attacher would win the
 	// election against the live handle, truncate its wal-index and, on
-	// closing its shm fd, drop every record lock this process holds on it.
+	// closing its shm fd, release every record lock this process holds on it.
 	// The refusal leaves p.registryKey empty: the entry belongs to the live
 	// handle, and the deferred cleanup must not remove it. An open still in
 	// progress holds its entry too, so a concurrent same-process open is
@@ -908,7 +823,6 @@ func (p *pager) open() (err error) {
 		return fmt.Errorf("%w: usable size %d < 480", ErrHeaderCorrupt, p.usableSize_)
 	}
 
-	p.initCellScratch()
 	p.writerCache = newPcache(int(p.pageSize), p.writerCache.maxPages, p.writerCache.purgeable)
 	p.writerCache.useSlab = p.useSlab
 	p.writerCache.xStress = p.pagerStress
@@ -1649,7 +1563,6 @@ func (p *pager) newPage1() []byte {
 	p.header.Salt = p.keySalt
 	// END ENCRYPTION
 	p.usableSize_ = int(p.pageSize) - int(p.header.ReservedSpace)
-	p.initCellScratch()
 
 	// Create page 1 with the database header and an empty leaf table page
 	buf := make([]byte, p.pageSize)
@@ -2384,7 +2297,6 @@ func (p *pager) getPageReader(pgno, walMaxFrame uint32, cache *pcache) (*page, e
 // the freelist or growing the database, where the old content is irrelevant.
 // Modeled after SQLite's PAGER_GET_NOCONTENT flag in pager.c:5507.
 // DRIFT: no mxPgno / SQLITE_FULL max-page-count guard in page getters See docs/btree/NOTES.md#drift-8-max-page-count-sqlite-full-enforcement-absent
-// DRIFT: no btreeGetUnusedPage refcount>1 in-use ErrCorrupt check See docs/btree/NOTES.md#drift-10-missing-refcount-greater-than-one-in-use-page-corruption-det
 func (p *pager) getPageNoContent(pgno uint32) (*page, error) {
 	if pgno == 0 {
 		return nil, errPageZero
@@ -2524,22 +2436,9 @@ func (p *pager) getWritablePage(pgno uint32) (*page, error) {
 		return nil, p.writeStateErr()
 	}
 
-	// Check writer cache first. Spilled pages (clean but still cached)
-	// are re-dirtied here. Evicted pages fall through to getPage().
+	// Check writer cache first. Evicted pages fall through to getPage().
 	if pg := p.writerCache.fetch(pgno); pg != nil {
-		// Re-dirty pages that were made clean by pagerStress (spill).
-		if !pg.dirty {
-			p.writerCache.makeDirty(pg)
-		}
-		// Save copy for savepoint rollback if needed (lazy copy-on-write)
-		if len(p.savepoints) > 0 {
-			sp := &p.savepoints[len(p.savepoints)-1]
-			if _, exists := sp.pages[pgno]; !exists {
-				dataCopy := allocPageBuffer(int(p.pageSize), false)
-				copy(dataCopy, pg.data)
-				sp.pages[pgno] = dataCopy
-			}
-		}
+		p.dirtyForWrite(pg)
 		return pg, nil
 	}
 
@@ -2572,38 +2471,85 @@ func (p *pager) getWritablePage(pgno uint32) (*page, error) {
 		p.writerCache.hashInsert(pg)
 	}
 
-	// Save copy for savepoint rollback if we have active savepoints
-	if len(p.savepoints) > 0 && !pg.dirty {
-		sp := &p.savepoints[len(p.savepoints)-1]
-		if _, exists := sp.pages[pgno]; !exists {
-			dataCopy := allocPageBuffer(int(p.pageSize), false)
-			copy(dataCopy, pg.data)
-			sp.pages[pgno] = dataCopy
-		}
-	}
-
-	p.writerCache.makeDirty(pg)
+	p.dirtyForWrite(pg)
 	return pg, nil
 }
 
+// makeWritable is sqlite3PagerWrite for a page of the writer's cache that the
+// caller has pinned. After it pg.data and pg.header can be changed.
+func (p *pager) makeWritable(pg *page) error {
+	if pagerState(p.state.Load()) != pagerWriter {
+		return p.writeStateErr()
+	}
+	p.dirtyForWrite(pg)
+	return nil
+}
+
+// dirtyForWrite puts a page on the dirty list, also one that pagerStress has
+// written to the log and left clean, and saves a copy for the rollback of the
+// innermost savepoint if that has none.
+func (p *pager) dirtyForWrite(pg *page) {
+	if !pg.dirty {
+		p.writerCache.makeDirty(pg)
+	}
+	if len(p.savepoints) > 0 {
+		sp := &p.savepoints[len(p.savepoints)-1]
+		if _, exists := sp.pages[pg.pgno]; !exists {
+			dataCopy := allocPageBuffer(int(p.pageSize), false)
+			copy(dataCopy, pg.data)
+			sp.pages[pg.pgno] = dataCopy
+		}
+	}
+}
+
 // allocatePage allocates a new page and returns it. Equivalent to
-// allocatePageNear(0) — no locality hint. Most callers (btree splits,
-// root allocation) don't have a meaningful hint and use this form.
+// allocatePageNear(0) — no locality hint, as in balance_quick
+// (btree.c:8010).
 func (p *pager) allocatePage() (*page, error) {
 	return p.allocatePageNear(0)
+}
+
+// allocPageFaultHook is a test-only fault-injection point for page
+// allocation, nil in production. setAllocPageFaultHook installs it.
+var allocPageFaultHook atomic.Pointer[func() error]
+
+func setAllocPageFaultHook(fn func() error) {
+	if fn == nil {
+		allocPageFaultHook.Store(nil)
+		return
+	}
+	allocPageFaultHook.Store(&fn)
+}
+
+// pageInUse reports whether the write transaction has the page pinned. A page
+// from the freelist, from after the end of the file or from an overflow chain
+// must not be: then two parts of the database claim it (btreeGetUnusedPage,
+// btree.c:2457; clearCellOverflow, btree.c:7005). SQLite looks at the reference
+// count once it has fetched the page, and its statement journal undoes what came
+// before. There is none here, so this is asked before anything is changed.
+func (p *pager) pageInUse(pgno uint32) bool {
+	pg := p.writerCache.hashFind(pgno)
+	return pg != nil && pg.pinCount > 0
 }
 
 // allocatePageNear allocates a new page, preferring one close to the
 // given pgno when possible. Nearby == 0 disables the hint (same as
 // allocatePage). Matches SQLite's `allocateBtreePage(pBt, ..., nearby,
 // BTALLOC_ANY)` at btree.c:6499-6505 — used for overflow chains to
-// keep the chain pages contiguous on disk (btree.c:7197 fillInCell).
+// keep the chain pages contiguous on disk (btree.c:7197 fillInCell), for
+// the child of a root (btree.c:9049) and the new siblings of a balance
+// (btree.c:8666), and for the root of a new tree (btree.c:10168).
 //
 // Hint semantics: within the freelist trunk selected, the leaf with
 // minimum |leafPgno - nearby| is popped. If the freelist is empty we
 // fall through to growing the DB file; grow is always monotonic and
 // a hint has no meaning there.
 func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
+	if hook := allocPageFaultHook.Load(); hook != nil {
+		if err := (*hook)(); err != nil {
+			return nil, err
+		}
+	}
 	if pagerState(p.state.Load()) != pagerWriter {
 		return nil, p.writeStateErr()
 	}
@@ -2618,7 +2564,11 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 		return p.allocateFromFreelist(nearby)
 	}
 
-	pgno := p.dbSize.Add(1)
+	pgno := p.dbSize.Load() + 1
+	if p.pageInUse(pgno) {
+		return nil, ErrCorrupt
+	}
+	p.dbSize.Store(pgno)
 
 	// Use getPageNoContent: new pages have no existing content to read (fix 5.4).
 	pg, err := p.getPageNoContent(pgno)
@@ -2638,7 +2588,7 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 //	  Offset 4:  4 bytes - number of leaf page numbers on this trunk
 //	  Offset 8+: 4 bytes each - leaf page numbers
 //
-// Max leaves per trunk = (pageSize - 8) / 4
+// A trunk page has room for usable/4-2 leaves; a free stops at usable/4-8.
 
 // usableSize returns the usable page size (total page size minus reserved space).
 // This must be used for all cell/content calculations. The full pageSize is only
@@ -2687,17 +2637,22 @@ func (p *pager) checkRefreshedHeader(h *dbHeader) error {
 	return nil
 }
 
-// freelistMaxLeaves returns the max number of leaf entries per trunk page.
-// DRIFT: trunk fills to usableSize/4-2 (corruption ceiling) not SQLite's conservative -8; pre-3.6.0 See docs/btree/NOTES.md#old-drift-freelist-trunk-fill-corruption-ceiling
-// DRIFT: freelist trunk fills to usableSize/4-2 (corruption ceiling), not SQLite's usableSize/4-8 See docs/btree/NOTES.md#old-drift-freelist-trunk-fill-bound-corruption-ceiling
+// freelistMaxLeaves is the number of leaf entries a trunk page has room for. A
+// larger count is corruption (btree.c:6606, 6891, 10731).
 func (p *pager) freelistMaxLeaves() int {
-	return (p.usableSize() - 8) / 4
+	return p.usableSize()/4 - 2
+}
+
+// freelistFillLeaves is the number of leaves at which freePage starts a new
+// trunk: like SQLite it leaves the last six entries of a trunk unused
+// (freePage2, btree.c:6895). Files of releases up to v2.7.0 have fuller trunks.
+func (p *pager) freelistFillLeaves() int {
+	return p.usableSize()/4 - 8
 }
 
 // freePage adds a page to the freelist.
 // DRIFT: freePage2 trunk decision uses offset 32 not nFree; freed-leaf isInit not cleared See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: secure_delete page-zeroing on free unsupported and undocumented See docs/btree/NOTES.md#drift-74-secure-delete-page-zeroing-on-free-unsupported
-// DRIFT: freelist trunk fills to usableSize/4-2 (corruption ceiling), not SQLite's usableSize/4-8 See docs/btree/NOTES.md#old-drift-freelist-trunk-fill-bound-corruption-ceiling
 func (p *pager) freePage(pgno uint32) error {
 	if pagerState(p.state.Load()) != pagerWriter {
 		return p.writeStateErr()
@@ -2713,26 +2668,30 @@ func (p *pager) freePage(pgno uint32) error {
 	trunkPgno := p.header.FirstFreelistPg
 
 	if trunkPgno != 0 {
-		// Validate trunk page number (fix 5.1).
-		if trunkPgno > p.dbSize.Load() {
+		// Validate trunk page number (fix 5.1). The trunk itself is free already.
+		if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || trunkPgno == pgno {
 			return ErrCorrupt
 		}
-		// Read the current trunk page
-		trunkPg, err := p.getWritablePage(trunkPgno)
+		// Read the current trunk page. It is made writable only if the page is
+		// appended to it (btree.c:6915).
+		trunkPg, err := p.getPage(trunkPgno)
 		if err != nil {
 			return err
 		}
 		leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
-		maxLeaves := p.freelistMaxLeaves()
 
 		// Validate leaf count (fix 5.1).
-		if leafCount < 0 || leafCount > maxLeaves {
+		if leafCount < 0 || leafCount > p.freelistMaxLeaves() {
 			p.releasePage(trunkPg)
 			return ErrCorrupt
 		}
 
-		if leafCount < maxLeaves {
+		if leafCount < p.freelistFillLeaves() {
 			// Trunk has room — append as leaf entry
+			if err := p.makeWritable(trunkPg); err != nil {
+				p.releasePage(trunkPg)
+				return err
+			}
 			binary.BigEndian.PutUint32(trunkPg.data[8+leafCount*4:], pgno)
 			binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount+1))
 			p.releasePage(trunkPg)
@@ -2803,9 +2762,8 @@ func (p *pager) freePage(pgno uint32) error {
 }
 
 // allocateFromFreelist pops a page from the freelist and returns it.
-// If nearby > 0, the leaf with minimum |leafPgno - nearby| is selected
-// instead of the last leaf — matches SQLite btree.c:6678-6699 in
-// BTALLOC_ANY mode. Callers that don't care about locality pass 0.
+// The first leaf is taken, or with nearby > 0 the first of those with minimum
+// |leafPgno - nearby| (btree.c:6678-6702, BTALLOC_ANY).
 // DRIFT: only BTALLOC_ANY; EXACT/LE absent (any-store has no auto-vacuum, their sole consumer) See docs/btree/NOTES.md#old-drift-no-btalloc-exact-le-modes
 // DRIFT: a NOCONTENT freelist realloc under a savepoint is journaled; C skips the sub-journal via the savepoint bitvecs See docs/btree/NOTES.md#drift-nocontent-realloc-savepoint-copy
 func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
@@ -2816,11 +2774,12 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	// Aggregate freelist-count corruption guard. C allocateBtreePage rejects the
 	// whole allocation if the recorded freelist page count is >= the DB page count
 	// (btree.c:6538-6542, n>=mxPage). page-1 offset 36 == header.TotalFreelistPgs.
-	if p.header.TotalFreelistPgs >= p.dbSize.Load() {
+	// A count of none beside a trunk page would wrap around below.
+	if n := p.header.TotalFreelistPgs; n == 0 || n >= p.dbSize.Load() {
 		return nil, ErrCorrupt
 	}
-	// Validate trunk page number (fix 5.1).
-	if trunkPgno > p.dbSize.Load() {
+	// Validate trunk page number (fix 5.1). Page 1 is not always pinned here.
+	if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || p.pageInUse(trunkPgno) {
 		return nil, ErrCorrupt
 	}
 
@@ -2839,14 +2798,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	}
 
 	if leafCount > 0 {
-		// Pick the leaf index to allocate. When nearby == 0, pop the
-		// last leaf (legacy behavior: O(1), cheap). When nearby > 0,
-		// walk the leaves and pick the one with minimum absolute
-		// distance to nearby — matches SQLite btree.c:6678-6699 in
-		// BTALLOC_ANY mode. O(leafCount) per allocation; for a 4 KiB
-		// page trunk holds ~1018 leaves → sub-µs scan on modern CPUs,
-		// dominated by page I/O anyway.
-		pickIdx := leafCount - 1
+		pickIdx := 0
 		if nearby > 0 {
 			bestDist := int64(-1)
 			for i := 0; i < leafCount; i++ {
@@ -2863,15 +2815,15 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 		}
 		leafPgno := binary.BigEndian.Uint32(trunkPg.data[8+pickIdx*4:])
 
-		// Validate leaf page number (fix 5.1).
-		if leafPgno < 2 || leafPgno > p.dbSize.Load() {
+		// Validate leaf page number (fix 5.1). The trunk is pinned, so a leaf
+		// that names it is refused as well.
+		if leafPgno < 2 || leafPgno > p.dbSize.Load() || p.pageInUse(leafPgno) {
 			p.releasePage(trunkPg)
 			return nil, ErrCorrupt
 		}
 
-		// Compact: move the last leaf into the picked slot, then shrink.
-		// When pickIdx == leafCount-1 (legacy last-leaf case), the copy is
-		// a self-copy and degenerates into just the decrement.
+		// Compact: move the last leaf into the picked slot, then shrink
+		// (btree.c:6721-6724).
 		if pickIdx != leafCount-1 {
 			lastLeaf := binary.BigEndian.Uint32(trunkPg.data[8+(leafCount-1)*4:])
 			binary.BigEndian.PutUint32(trunkPg.data[8+pickIdx*4:], lastLeaf)
@@ -2957,7 +2909,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4])
 
 	// Validate next trunk page number (fix 5.1): 0 means end of list.
-	if nextTrunk != 0 && nextTrunk > p.dbSize.Load() {
+	if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > p.dbSize.Load() {
 		p.releasePage(trunkPg)
 		return nil, ErrCorrupt
 	}
@@ -2988,7 +2940,7 @@ func (p *pager) acquireTempPage() *page {
 }
 
 // testRecycleTempPageHook, when non-nil, sees a temp page's buffer right
-// before it returns to the slab or pool. Tests poison it so a read of page
+// before it returns to the slab or pool. Tests overwrite it so a read of page
 // bytes after releasePage fails deterministically, without the race detector.
 var testRecycleTempPageHook func(data []byte)
 
@@ -3767,6 +3719,7 @@ func (p *pager) commit(dataChanged, schemaChanged bool) (nFrame, newFCC, newSC u
 	for _, pg := range p.dirtyBuf {
 		p.writerCache.makeClean(pg)
 	}
+	p.resetCursors()
 
 	// Truncate the cache to the current database size. Pages beyond dbSize
 	// are stale (freed during the transaction, e.g. from freelist growth or
@@ -3778,7 +3731,6 @@ func (p *pager) commit(dataChanged, schemaChanged bool) (nFrame, newFCC, newSC u
 
 	p.freeSavepointPageBuffers(0, len(p.savepoints))
 	p.savepoints = p.savepoints[:0]
-	p.resetCursors()
 	clear(p.hasContent)
 	p.state.Store(int32(pagerOpen))
 	p.wal.endWrite()
@@ -3826,13 +3778,13 @@ func (p *pager) unwindWriter() {
 	}
 	if p.wal.index.mxCommitFrame.LoadLocal() > p.walBaseFrame() {
 		// Published: the commit is real. Writer-side discard only.
+		p.resetCursors()
 		for _, pg := range p.writerCache.dirtyPages() {
 			p.writerCache.discard(pg.pgno)
 		}
 		p.writerCache.clear()
 		p.freeSavepointPageBuffers(0, len(p.savepoints))
 		p.savepoints = p.savepoints[:0]
-		p.resetCursors()
 		clear(p.hasContent)
 		p.state.Store(int32(pagerOpen))
 		p.wal.endWrite()
@@ -3860,6 +3812,7 @@ func (p *pager) rollbackLocked() error {
 	if st == pagerError {
 		p.tripCursors(0, p.writeStateErr(), 0)
 	}
+	p.resetCursors()
 
 	// A rollback that undoes anything restarts the backups: pagerRollbackWal
 	// runs pagerUndoCallback for every logged and every dirty page, and it
@@ -3913,7 +3866,6 @@ func (p *pager) rollbackLocked() error {
 	p.doNotSpill &^= spillFlagRollback
 	p.freeSavepointPageBuffers(0, len(p.savepoints))
 	p.savepoints = p.savepoints[:0]
-	p.resetCursors()
 	clear(p.hasContent)
 	if undid || p.backupOwed.Load() {
 		p.backupOwed.Store(false)
@@ -4341,12 +4293,6 @@ func (p *pager) tryCheckpoint() error {
 	return p.wal.checkpointPassive(p.file, p.master)
 }
 
-// writeOverflowChain writes data to a chain of overflow pages and returns
-// the first page number in the chain.
-func (p *pager) writeOverflowChain(data []byte) (uint32, error) {
-	return p.writeOverflowChainMulti(data)
-}
-
 // writeOverflowChainMulti writes multiple data segments to a chain of overflow
 // pages without assembling them into a contiguous intermediate buffer.
 // This matches SQLite's fillInCell streaming pattern (btree.c:7158-7239).
@@ -4603,7 +4549,7 @@ func (p *pager) readOverflowAt(firstPgno uint32, skip, amt int, dst []byte, walM
 }
 
 // freeOverflowChain frees all pages in an overflow chain.
-// DRIFT: freeOverflowChain walks-to-terminator and omits refcount==1 / nOvfl fixed count See docs/btree/NOTES.md#drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term
+// DRIFT: the chain is followed to its end; SQLite frees the number of pages the payload takes (nOvfl). See docs/btree/NOTES.md#drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term
 func (p *pager) freeOverflowChain(firstPgno uint32) error {
 	if debugTrace {
 		trace("freeOverflowChain: start firstPg=%d", firstPgno)
@@ -4620,7 +4566,7 @@ func (p *pager) freeOverflowChain(firstPgno uint32) error {
 
 	for pgno != 0 {
 		// Bounds checking (fix 8.2): page numbers must be >= 2 and <= dbSize.
-		if pgno < 2 || pgno > p.dbSize.Load() {
+		if pgno < 2 || pgno > p.dbSize.Load() || p.pageInUse(pgno) {
 			return ErrCorrupt
 		}
 
@@ -4636,6 +4582,9 @@ func (p *pager) freeOverflowChain(firstPgno uint32) error {
 		}
 		nextPgno := binary.BigEndian.Uint32(pg.data[0:4])
 		p.releasePage(pg)
+		if nextPgno == pgno {
+			return ErrCorrupt
+		}
 		if err := p.freePage(pgno); err != nil {
 			return err
 		}
@@ -4908,7 +4857,7 @@ func (p *pager) close() error {
 							trace("close: TRUNCATING WAL (cpErr=nil isLastClient=true) nBackfill=%d mxFrame=%d",
 								p.wal.index.liveNBackfill(), p.wal.authoritativeMxFrame())
 						}
-						// Forensic aid: BTREE_KEEP_WAL_ON_CLOSE=1 keeps the exact WAL
+						// Debugging aid: BTREE_KEEP_WAL_ON_CLOSE=1 keeps the exact WAL
 						// bytes the close-time checkpoint consumed, so a post-mortem can
 						// replay the backfill decision after truncation. Deliberately NOT
 						// tied to debugtrace: trace logging serializes the hot paths
@@ -5014,7 +4963,7 @@ type lentPage struct {
 // the leaf a cursor pins (Cursor.Key, Cursor.Value); a read or an in-leaf
 // step of a cursor that stands on its leaf can also be running, outside
 // the gate (Cursor.readsPinnedLeaf). Such a leaf is lent: its buffer
-// returned to the pool or to the slab now would be another database's
+// returned to the pool or to the slab now could be reused by another database
 // while its borrower reads it.
 //
 // So the leaves the transaction's cursors pin are taken out of the cache
@@ -5093,6 +5042,7 @@ func (p *pager) returnLent(pg *page) {
 func (p *pager) linkCursor(c *Cursor) {
 	c.nextCursor = p.cursors
 	c.linked = true
+	c.openedSeq = p.schemaSeq
 	p.cursors = c
 }
 
@@ -5120,30 +5070,40 @@ func (p *pager) unlinkCursor(c *Cursor) {
 // saveAllCursors saves the position of every writer cursor open on the
 // tree rooted at root, every tree for root 0, before the tree is modified
 // (saveAllCursors, btree.c:806): the next move or read of each seeks its
-// key again. Reports whether a cursor let a pinned page go. The common
-// case, no cursor open, is the caller's nil check.
-func (p *pager) saveAllCursors(root uint32) (saved bool, err error) {
+// key again. The common case, no cursor open, is the caller's nil check.
+func (p *pager) saveAllCursors(root uint32) error {
 	for c := p.cursors; c != nil; c = c.nextCursor {
 		if root != 0 && c.bt.rootPage != root {
 			continue
 		}
-		s, err := c.savePosition()
-		if err != nil {
-			return saved, err
+		if err := c.savePosition(); err != nil {
+			return err
 		}
-		saved = saved || s
 	}
-	return saved, nil
+	return nil
+}
+
+// hasPinnedCursor reports whether a writer cursor open on the tree rooted at
+// root stands on an entry: its leaf is pinned, and the caller of a write may
+// hold slices of it.
+func (p *pager) hasPinnedCursor(root uint32) bool {
+	for c := p.cursors; c != nil; c = c.nextCursor {
+		if c.bt.rootPage == root && (c.state == cursorValid || c.state == cursorSkipNext) {
+			return true
+		}
+	}
+	return false
 }
 
 // tripCursors ends every writer cursor open on the tree rooted at root,
 // every tree for root 0, with err (sqlite3BtreeTripAllCursors,
 // btree.c:4467): their pages are released, and every later use reports
 // err. seq is the schema event that drops the tree, 0 for the end of a
-// failed write.
+// failed write. With a root, a cursor that has ended stays as it is: it may
+// be of a dropped tree whose root page this one has taken.
 func (p *pager) tripCursors(root uint32, err error, seq uint64) {
 	for c := p.cursors; c != nil; c = c.nextCursor {
-		if root == 0 || c.bt.rootPage == root {
+		if root == 0 || c.bt.rootPage == root && c.state != cursorFault {
 			c.trip(err, seq)
 		}
 	}
@@ -5194,7 +5154,8 @@ func (p *pager) rootDropped(root uint32) {
 // schemaRolledBack is the rollback of a savepoint opened at schema count
 // seq: the trees dropped since are back, and their cursors go on from
 // their saved keys; the trees created since are gone, and the cursors on
-// them are ended for good.
+// them are ended for good. The count goes on from where it is: a cursor
+// opened since keeps its place in it (openedSeq).
 func (p *pager) schemaRolledBack(seq uint64) {
 	if p.schemaSeq == seq {
 		return
@@ -5206,22 +5167,33 @@ func (p *pager) schemaRolledBack(seq uint64) {
 	}
 	kept := p.createdRoots[:0]
 	for _, cr := range p.createdRoots {
-		if cr.seq > seq {
-			p.tripCursors(cr.root, ErrNamespaceNotFound, 0)
+		if cr.seq <= seq {
+			kept = append(kept, cr)
 			continue
 		}
-		kept = append(kept, cr)
+		// A cursor of a dropped tree that had this root page is back, and
+		// was opened before.
+		for c := p.cursors; c != nil; c = c.nextCursor {
+			if c.bt.rootPage == cr.root && c.openedSeq >= cr.seq && c.state != cursorFault {
+				c.trip(ErrNamespaceNotFound, 0)
+			}
+		}
 	}
 	p.createdRoots = kept
-	p.schemaSeq = seq
 }
 
-// resetCursors forgets the list and the schema events as the write
-// transaction ends: the transaction's cursors are closed by then (the
-// layer above closes an iterator's cursors before its transaction ends);
-// one that is not is unlinked here, and its Close touches no list.
+// resetCursors ends the cursors on the list and forgets the schema events as
+// the write transaction ends, before the writer's cache drops pages. The
+// layer above closes an iterator's cursors before its transaction ends; one
+// that is still open lets go of its page here, reports ErrTxClosed from then
+// on, and its Close touches no list. Left alone, it would keep the page
+// pinned while later transactions change it, or unpin it in their hands.
+// DRIFT: a cursor ends with its write transaction; SQLite's can outlive it. See docs/btree/NOTES.md#old-drift-readonly-two-state-cursor
 func (p *pager) resetCursors() {
 	for c := p.cursors; c != nil; {
+		if c.state != cursorFault {
+			c.fault(ErrTxClosed)
+		}
 		next := c.nextCursor
 		c.nextCursor = nil
 		c.linked = false

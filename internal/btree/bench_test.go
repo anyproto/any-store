@@ -339,8 +339,8 @@ func BenchmarkWriterWithReaders(b *testing.B) {
 }
 
 // BenchmarkPutOverflow measures insert throughput with overflow-sized values.
-// This exercises collectLeafCells + rebuildLeafPage during splits.
-// With raw cell passthrough, splits skip overflow I/O and allocation entirely.
+// A balance moves such cells as raw bytes: it neither reads nor writes their
+// chains.
 func BenchmarkPutOverflow(b *testing.B) {
 	db := benchDB(b)
 	tx, err := db.BeginWrite()
@@ -386,8 +386,8 @@ func BenchmarkPutOverflow(b *testing.B) {
 	}
 }
 
-// BenchmarkCollectRebuildOverflow directly benchmarks collectLeafCells + rebuildLeafPage
-// on a page full of overflow cells. This isolates the allocation improvement.
+// BenchmarkCollectRebuildOverflow benchmarks collectLeafCells and writeCells on a full
+// leaf.
 func BenchmarkCollectRebuildOverflow(b *testing.B) {
 	db := benchDB(b)
 
@@ -455,12 +455,11 @@ func BenchmarkCollectRebuildOverflow(b *testing.B) {
 			b.Fatal(err)
 		}
 
-		cells, cellBuf, cerr := bt.collectLeafCells(wpg)
+		cells, buf, cerr := bt.collectLeafCells(wpg)
 		if cerr != nil {
 			b.Fatal(cerr)
 		}
-		_ = bt.rebuildLeafPage(wpg, cells)
-		bt.pager.recycleCellBuf(cellBuf)
+		_ = bt.writeCells(wpg, buf, cells)
 		bt.pager.releasePage(wpg)
 
 		if err := txw.Rollback(); err != nil {
@@ -470,16 +469,12 @@ func BenchmarkCollectRebuildOverflow(b *testing.B) {
 }
 
 // BenchmarkInsertSepIntoInterior_DeepTree measures the cost of
-// inserting a divider into an interior page. Before commit 2 of the
-// balance_quick port, insertSepIntoInterior re-scanned the parent
-// linearly (O(nCell)) to locate the insertion slot. With cellIdx
-// threaded through pathEntry, the scan is eliminated; the improvement
-// is proportional to parent fan-out.
-//
-// SQLite's equivalent: balance_nonroot takes iIdx as a parameter
-// (btree.c:8230, 9213), populated from the cursor stack.
+// inserting a divider into an interior page. The descent leaves the slot
+// in the path, so the parent is not searched for it. SQLite's equivalent:
+// balance_nonroot takes iIdx as a parameter (btree.c:8230, 9213),
+// populated from the cursor stack.
 func BenchmarkInsertSepIntoInterior_DeepTree(b *testing.B) {
-	resetPageBufferPool()
+	freshPageBufferPool(b)
 	dir := b.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 4096})
 	if err != nil {
@@ -547,7 +542,7 @@ func BenchmarkInsertSepIntoInterior_DeepTree(b *testing.B) {
 // appends leave the left page untouched and put one cell on the new
 // sibling. Both leaf count and bytes-written-per-insert should drop.
 func BenchmarkBalanceQuick_MonotonicAppend(b *testing.B) {
-	resetPageBufferPool()
+	freshPageBufferPool(b)
 	dir := b.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 4096})
 	if err != nil {

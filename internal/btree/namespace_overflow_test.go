@@ -19,7 +19,7 @@ func longNsName(n int) string {
 }
 
 func TestCreateNamespaceLongNameOverflowCell(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	db, err := testOpen(t, path, Options{PageSize: 512})
@@ -63,7 +63,7 @@ func TestCreateNamespaceLongNameOverflowCell(t *testing.T) {
 
 func TestRenameNamespaceLongNameOverflowCell(t *testing.T) {
 	useLegacyFormat(t)
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	db, err := testOpen(t, path, Options{PageSize: 512})

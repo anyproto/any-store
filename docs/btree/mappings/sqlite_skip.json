@@ -291,7 +291,8 @@
     "funcs": [
       {
         "file": "btree.c",
-        "func": "anotherValidCursor"
+        "func": "anotherValidCursor",
+        "reason": "balance() asks it whether another cursor stands on an over-full root (btree.c:9135), as when two tables of a damaged file share one b-tree. saveAllCursors has just released every cursor of the tree, so it could never fire here; any-store tests the root's pin count, which finds a root that is its own descendant."
       },
       {
         "file": "btree.c",
@@ -603,7 +604,8 @@
       },
       {
         "file": "btree.c",
-        "func": "editPage"
+        "func": "editPage",
+        "reason": "a balance writes its pages whole (writeCells, a port of rebuildPage); editing them in place needs the freeblock chain, which any-store does not have."
       },
       {
         "file": "btree.c",
@@ -743,10 +745,6 @@
       },
       {
         "file": "btree.c",
-        "func": "btreeComputeFreeSpace"
-      },
-      {
-        "file": "btree.c",
         "func": "freeSpace"
       },
       {
@@ -874,7 +872,8 @@
       },
       {
         "file": "pager.c",
-        "func": "sqlite3PagerPageRefcount"
+        "func": "sqlite3PagerPageRefcount",
+        "reason": "the b-tree reads page.pinCount directly (pageInUse, balanceNonroot, balance)."
       },
       {
         "file": "pager.c",
@@ -891,7 +890,7 @@
       {
         "file": "pager.c",
         "func": "sqlite3PagerRekey",
-        "reason": "used by btree page-move for auto-vacuum to rewrite a page's pgno in the cache; any-store has no auto-vacuum and no cache-level rekey."
+        "reason": "used by balance_nonroot to give the output pages ascending numbers, and by the page move of auto-vacuum. balanceNonroot sorts the pages before it writes them whole, and any-store has no auto-vacuum."
       },
       {
         "file": "pager.c",
@@ -932,7 +931,7 @@
       {
         "file": "pcache.c",
         "func": "sqlite3PcachePageRefcount",
-        "reason": "exposes the nRef counter for VDBE diagnostics; any-store has no equivalent diagnostic hook."
+        "reason": "returns the references of one page; any-store reads page.pinCount directly."
       },
       {
         "file": "pcache.c",

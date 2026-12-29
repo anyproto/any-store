@@ -588,7 +588,7 @@ func TestBackup_BumpsDestinationWriteSnapshotCookie(t *testing.T) {
 // trunk pointers (offset 32/36), UserVersion, AppID, and TextEncoding revert to
 // the destination's own stale values. The freelist case is load-bearing: the
 // trunk pages now hold source content, so reverting offset 32/36 to the dst's
-// own pointers is a genuine freelist-corruption vector.
+// own pointers would leave a corrupt freelist.
 func TestBackup_PreservesSrcPage1HeaderFields(t *testing.T) {
 	dir := t.TempDir()
 	opts := DefaultOptions()

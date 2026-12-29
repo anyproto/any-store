@@ -2267,6 +2267,41 @@ func TestGroupScan_EarlyIsWhatTheProbeMet(t *testing.T) {
 	assert.True(t, early)
 }
 
+// A group too long to count that ends with the range is the range's last: the
+// scan reads the range whole, whatever the range is rated at. "x\x00a" sorts
+// behind "x", and on a descending index before it.
+func TestGroupScan_LongGroupEndsTheRange(t *testing.T) {
+	const heavy = 1400 // more than groupCount
+	for _, desc := range []bool{false, true} {
+		rtx, ns, sk := groupTree(t, desc, []any{"a", "x", "x\x00a", "z"}, []int{5, heavy, 20, 20})
+		for _, tc := range []struct {
+			cond, sort string
+			need       float64
+			early      bool
+		}{
+			{`{"m":{"$lte":"x"}}`, "m", 10, false},
+			{`{"m":{"$lte":"x\u0000a"}}`, "m", 10, true},
+			{`{"m":{"$lte":"y"}}`, "m", 10, true},
+			{"", "m", 10, true},
+			{`{"m":{"$gte":"x"}}`, "-m", 50, false},
+			{`{"m":{"$gte":"b"}}`, "-m", 50, true},
+			{"", "-m", 50, true},
+		} {
+			params := &PlanParams{Tx: rtx, Sorter: query.MustParseSort(tc.sort, "name")}
+			idx := &CBOIndex{
+				Info:   &IndexInfo{Name: "m", FieldNames: []string{"m"}, FieldPaths: [][]string{{"m"}}, Reverse: []bool{desc}},
+				Sketch: sk, Ns: ns, Reverse: []bool{desc}, PartialSort: true, GroupFields: 1, ScalarProven: true,
+			}
+			if tc.cond != "" {
+				idx.Bounds, idx.BoundFields = ComputeSingleFieldBounds(idx.Info, tightBounds(query.MustParseCondition(tc.cond), "m")), 1
+			}
+			rows, _, early := groupScan(params, idx, tc.need, 2*heavy)
+			assert.Equal(t, tc.early, early, "%s by %s, descending index %v: %v rows", tc.cond, tc.sort, desc, rows)
+			assert.InDelta(t, heavy, rows, 50, "%s by %s, descending index %v", tc.cond, tc.sort, desc)
+		}
+	}
+}
+
 // A range rated to hold a few rows is not located: the plan would cost more
 // to price than a group-wise sort of it could save (CostGroupPlan,
 // CostGroupLocate).

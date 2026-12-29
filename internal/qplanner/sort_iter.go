@@ -621,7 +621,7 @@ func (it *SortIter) admit(base int, docMK uint32, keep int, wins bool) (err erro
 
 // maybeCompact rebuilds the arena from the live heap entries when fragmentation
 // (freed-but-unreused bytes) grows beyond live data, guaranteeing the arena
-// high-water mark stays O(K * keylen) even for adversarial key-length streams
+// high-water mark stays O(K * keylen) even for worst-case key-length streams
 // (e.g. strictly decreasing keys of all-distinct lengths, where exact-size
 // reuse never hits). Compaction is O(K log K) and can only run after at least
 // liveBytes worth of appends have accumulated, so the amortized cost is O(1)

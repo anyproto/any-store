@@ -505,7 +505,7 @@ func TestParseNestedCompressedRejected(t *testing.T) {
 }
 
 func TestParseCompressedSizeLimit(t *testing.T) {
-	// hand-craft an s2 block whose header claims a huge decoded size
+	// build by hand an s2 block whose header states a huge decoded size
 	var hdr [binary.MaxVarintLen64]byte
 	n := binary.PutUvarint(hdr[:], uint64(maxDecompressedSize)+1)
 	comp := append(hdr[:n], 0x00) // header + one (bogus) literal byte

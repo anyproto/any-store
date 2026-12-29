@@ -1,6 +1,7 @@
 package btree
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand"
 	"os"
@@ -11,22 +12,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestBalanceQuick_AppendFillFactor quantifies the cost of not having a
-// balance_quick-style fast path in any-store.
+// TestBalanceQuick_AppendFillFactor measures the fill of the leaves for appends
+// and for inserts in random order.
 //
-// SQLite's balance_quick (btree.c:7992) handles the "rightmost append"
-// special case: when the page that overflows is the rightmost child of its
-// parent AND the overflow cell is the rightmost cell, SQLite keeps the full
-// left page intact and puts just the one new cell on a fresh right sibling.
+// balance_quick (btree.c:7992) handles the append at the end of the tree: when
+// the page that overflows is the last child of its parent and the overflow cell
+// is its last, the full page stays as it is and the new cell goes alone on a
+// fresh right sibling. Appends, the common pattern for time-ordered ids, then
+// leave full leaves, where a balance would leave them about two thirds full.
 //
-// Any-store's splitLeafAndInsertWithPath always runs leafSplitPoint
-// (btree.go:217), which targets ~2/3 fill on the left. For monotonic append
-// workloads (the common any-store pattern: time-ordered ids inside a
-// collection) this freezes "internal" leaves at ~2/3 fill instead of ~100%,
-// inflating leaf count by ~50%.
-//
-// This test is a measurement, not a regression check. It prints fill stats
-// and leaf counts so you can see the gap concretely. Run with:
+// Appends are checked, the rest is printed. Run with:
 //
 //	go test -run TestBalanceQuick_AppendFillFactor -v ./internal/btree/...
 func TestBalanceQuick_AppendFillFactor(t *testing.T) {
@@ -70,7 +65,7 @@ func TestBalanceQuick_AppendFillFactor(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resetPageBufferPool()
+			freshPageBufferPool(t)
 			dir := t.TempDir()
 			db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: pageSize})
 			require.NoError(t, err)
@@ -112,12 +107,8 @@ func TestBalanceQuick_AppendFillFactor(t *testing.T) {
 
 			reportFillStats(t, tc.name, stats, usable, nRows)
 
-			// Regression guard for the balance_quick fast path
-			// (splitLeafRightmostAppend / dispatch in
-			// splitLeafAndInsertWithPath). Monotonic appends must
-			// produce near-full leaves; a regression where
-			// leafSplitPoint ran on rightmost appends would drop
-			// avg fill back toward 60%.
+			// Appends must take balanceQuick and leave near-full
+			// leaves; balanceNonroot would leave them at 60-70%.
 			if tc.name == "monotonic_append" {
 				const leafHeaderSize = 8
 				leafCapacity := usable - leafHeaderSize
@@ -281,8 +272,6 @@ func reportFillStats(t *testing.T, mode string, s *leafFillStats, usable, nRows 
 // produces tightly-packed leaves on monotonic workloads. Port of
 // SQLite balance_quick (btree.c:7992-8086, dispatch btree.c:9169-9192).
 //
-// Without the fast path, leafSplitPoint (btree.go:217) targets 2/3
-// fill on the left, freezing non-rightmost leaves at ~60.6% fill.
 // The fast path keeps the left page 100% full and puts only the new
 // cell on the new right sibling, so steady-state leaf fill jumps
 // from ~60% to ~88% (with the remaining ~12% gap coming from
@@ -301,7 +290,7 @@ func TestBalanceQuick_HappyPath(t *testing.T) {
 		valSize  = 80
 	)
 
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: pageSize})
 	require.NoError(t, err)
@@ -349,43 +338,26 @@ func TestBalanceQuick_HappyPath(t *testing.T) {
 		avgFill*100, stats.leafCount)
 }
 
-// TestBalanceQuick_RootIsParent covers SQLite precondition pParent->pgno != 1
-// at btree.c:9173. When the leaf's parent is the btree root, the fast path
-// must NOT fire.
-//
-// At pageSize=1024 / valSize=80, ~11 cells per leaf. 30 rows create a
-// depth-2 tree (root interior + a few leaves). None of those splits have
-// parent != root, so the dispatch counter must remain 0.
-func TestBalanceQuick_RootIsParent(t *testing.T) {
-	resetPageBufferPool()
-	dir := t.TempDir()
-	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	tx, err := db.BeginWrite()
-	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-
-	db.pager.balanceQuickDispatchCount.Store(0)
-
-	tx, err = db.BeginWrite()
-	require.NoError(t, err)
-	ns, err := db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-	val := make([]byte, 80)
-	for i := 1; i <= 30; i++ {
-		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, val))
-	}
-	require.NoError(t, tx.Commit())
-
-	require.Equal(t, int64(0), db.pager.balanceQuickDispatchCount.Load(),
-		"fast path must not fire when parent is the btree root")
-
-	require.NoError(t, db.IntegrityCheck())
+// The append path runs under every parent but page 1 (pParent->pgno!=1,
+// btree.c:9173).
+func TestBalanceQuick_ParentIsRoot(t *testing.T) {
+	t.Run("not page 1", func(t *testing.T) {
+		db := tempDBWithPageSize(t, 1024)
+		createNamespaces(t, db, "t1")
+		db.pager.balanceQuickDispatchCount.Store(0)
+		db.pager.balanceNonrootDispatchCount.Store(0)
+		putN(t, db, "t1", 30, 80)
+		require.Positive(t, db.pager.balanceQuickDispatchCount.Load())
+		require.Zero(t, db.pager.balanceNonrootDispatchCount.Load())
+		require.NoError(t, db.IntegrityCheck())
+	})
+	t.Run("page 1", func(t *testing.T) {
+		db := tempDBWithPageSize(t, 512)
+		createNamespaces(t, db, longNames(20, 76)...)
+		require.Zero(t, db.pager.balanceQuickDispatchCount.Load())
+		require.Positive(t, db.pager.balanceNonrootDispatchCount.Load())
+		require.NoError(t, db.IntegrityCheck())
+	})
 }
 
 // TestBalanceQuick_CascadeToParentSplit exercises the case where a fast-path
@@ -393,10 +365,9 @@ func TestBalanceQuick_RootIsParent(t *testing.T) {
 // explicitly notes this: "balance_quick() inserts a new cell into pParent,
 // which may cause pParent overflow. If this happens, the next iteration of
 // the do-loop will balance pParent use either balance_nonroot() or
-// balance_deeper()." Any-store's equivalent cascade is
-// insertSepIntoInterior's slow path.
+// balance_deeper()."
 func TestBalanceQuick_CascadeToParentSplit(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 512})
 	require.NoError(t, err)
@@ -443,7 +414,7 @@ func TestBalanceQuick_CascadeToParentSplit(t *testing.T) {
 // the regular split path: middle-of-tree inserts after a fast-path split
 // must still work correctly, and later appends must still hit the fast path.
 func TestBalanceQuick_InterleavedInserts(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
 	require.NoError(t, err)
@@ -516,7 +487,7 @@ func TestBalanceQuick_InterleavedInserts(t *testing.T) {
 // every append triggers a split with an overflow-bearing cell landing
 // on the new right sibling via the fast path.
 func TestBalanceQuick_OverflowBearingCell(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 512})
 	require.NoError(t, err)
@@ -577,7 +548,7 @@ func TestBalanceQuick_OverflowBearingCell(t *testing.T) {
 // dirty pages; the fast path touches parent + allocates a new right
 // sibling, both of which must be rolled back cleanly.
 func TestBalanceQuick_SavepointRollback(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
 	require.NoError(t, err)
@@ -636,7 +607,7 @@ func TestBalanceQuick_SavepointRollback(t *testing.T) {
 // independent of which write path was used; this test pins the
 // behavior under the new fast path.
 func TestBalanceQuick_ConcurrentReader(t *testing.T) {
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	dir := t.TempDir()
 	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
 	require.NoError(t, err)
@@ -782,90 +753,33 @@ func TestBalanceQuick_AllocFreelistCorruptResilience(t *testing.T) {
 	require.NoError(t, tx.Rollback())
 }
 
-// TestBalanceQuick_ZeroCellCorruptGuard exercises the corruption guard at the
-// top of splitLeafRightmostAppend, a port of balance_quick's first statement
-// (btree.c:8020 `if( pPage->nCell==0 ) return SQLITE_CORRUPT_BKPT;`, added for
-// dbfuzz001.test). An over-full page that reports zero cells is corrupt and
-// must be rejected BEFORE any allocation or parent mutation.
+// An over-full leaf that reports no cells is corrupt (balance_quick,
+// btree.c:8002): refused before a page is allocated or the parent changed.
 func TestBalanceQuick_ZeroCellCorruptGuard(t *testing.T) {
-	resetPageBufferPool()
-	dir := t.TempDir()
-	db, err := Open(filepath.Join(dir, "test.db"), Options{PageSize: 1024})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := tempDBWithPageSize(t, 1024)
+	createNamespaces(t, db, "t1")
+	putN(t, db, "t1", 200, 80)
 
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)
-	_, err = tx.CreateNamespace("t1")
-	require.NoError(t, err)
-	require.NoError(t, tx.Commit())
-
-	// Build a depth-2+ tree via monotonic appends so a non-root leaf has a
-	// non-root parent reached through that parent's rightChild — exactly the
-	// shape splitLeafRightmostAppend operates on.
-	tx, err = db.BeginWrite()
-	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
 	ns, err := db.getNamespaceLocked("t1")
 	require.NoError(t, err)
-	val := make([]byte, 80)
-	for i := 1; i <= 2000; i++ {
-		key := binary.BigEndian.AppendUint32(nil, uint32(i))
-		require.NoError(t, tx.Put(ns, key, val))
-	}
-	require.NoError(t, tx.Commit())
-
-	tx, err = db.BeginWrite()
-	require.NoError(t, err)
-	ns, err = db.getNamespaceLocked("t1")
-	require.NoError(t, err)
-
-	// Build the btree exactly as WriteTx.Put does so reads/writes see the
-	// writer's spilled pages (walMaxFrame + writable).
 	bt := &btree{pager: tx.pager, rootPage: ns.rootPage, walMaxFrame: tx.walHdr.mxFrame, writable: true}
-
-	// Descend from the root following rightChild to the rightmost leaf,
-	// recording the path exactly as Put does (cellIdx == nCell at each hop).
-	pg, err := bt.getPage(bt.rootPage)
+	parent, err := bt.pager.getWritablePage(bt.rootPage)
 	require.NoError(t, err)
-	var path []pathEntry
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		rightChild := pg.header.rightChild
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: nCell, nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.getPage(rightChild)
-		require.NoError(t, err)
-	}
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	// Require the shape the fast path needs: a non-root parent reached via
-	// its rightChild. Otherwise the test is not exercising the guard's path.
-	require.NotEmpty(t, path)
-	require.NotEqual(t, bt.rootPage, path[len(path)-1].pgno,
-		"need a non-root parent for the rightmost-append fast path")
-
-	wpg, err := bt.pager.getWritablePage(leafPgno)
+	defer bt.pager.releasePage(parent)
+	pg, err := bt.pager.getWritablePage(parent.header.rightChild)
 	require.NoError(t, err)
-	t.Cleanup(func() { bt.pager.releasePage(wpg) })
+	defer bt.pager.releasePage(pg)
+	require.True(t, pg.header.isLeaf())
 
-	// Forge the corruption: an otherwise-real leaf reporting zero cells.
-	savedCellCount := wpg.header.cellCount
-	require.Greater(t, savedCellCount, uint16(0))
-	wpg.header.cellCount = 0
-
-	before := db.pager.balanceQuickDispatchCount.Load()
-	key := binary.BigEndian.AppendUint32(nil, uint32(2001))
-	err = bt.splitLeafRightmostAppend(wpg, key, val, path)
-
-	// Restore the header before any assertion can abort the test, so we never
-	// leave a forged zero-cell page behind in the live transaction.
-	wpg.header.cellCount = savedCellCount
-
-	require.ErrorIs(t, err, ErrCorrupt,
-		"zero-cell over-full page must be rejected as corruption")
-	require.Equal(t, before, db.pager.balanceQuickDispatchCount.Load(),
-		"guard must fire before allocation/parent mutation (no dispatch counted)")
-
-	require.NoError(t, tx.Rollback())
+	pg.header.cellCount = 0
+	pg.setCellOffset(-1, pg.getCellOffset(0)) // so that no other check finds it
+	ov, err := bt.leafOverflow(0, binary.BigEndian.AppendUint32(nil, 201), make([]byte, 80))
+	require.NoError(t, err)
+	size, before := db.pager.dbSize.Load(), bytes.Clone(parent.data)
+	require.ErrorIs(t, bt.balanceQuick(parent, pg, ov, &bt.pager.takeBalanceScratch().ovfl[1]), ErrCorrupt)
+	require.Equal(t, size, db.pager.dbSize.Load())
+	require.Equal(t, before, parent.data)
 }

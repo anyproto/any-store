@@ -12,16 +12,13 @@ import (
 	"sync/atomic"
 )
 
-// debugOverflowReadErrors is a test-only toggle retained as a stricter-debug
-// aid. collectLeafCells and collectInteriorCells now propagate overflow
-// read/parse errors directly (instead of silently ignoring them), so this flag
-// no longer gates a panic in the collectors; real error propagation supersedes
-// it. Set via atomic for test use only.
+// debugOverflowReadErrors is a test-only toggle that no code reads any more. It
+// made collectLeafCells panic on an overflow chain it could not read; that
+// function reads no chain now, and the chain readers return their errors.
 var debugOverflowReadErrors atomic.Int32
 
-// SetDebugOverflowReadErrors enables or disables the test-only debug toggle.
-// The collectors now surface overflow read errors directly, so this is a no-op
-// for production behavior; kept for test compatibility.
+// SetDebugOverflowReadErrors sets debugOverflowReadErrors. It has no effect and is
+// kept for the tests that call it.
 func SetDebugOverflowReadErrors(enabled bool) {
 	if enabled {
 		debugOverflowReadErrors.Store(1)
@@ -52,30 +49,14 @@ const (
 // read so no decision is made on truncated bytes.
 var searchLeafOverflowProbe func(event int)
 
-// pathEntry records one level of the root-to-leaf descent performed by
-// Put/Delete. It mirrors SQLite's cursor stack pair
-// (apPage[i], aiIdx[i]) at btreeInt.h:553-556.
-//
-//	pgno    — page number of the interior node at this level.
-//	cellIdx — index within that page that we descended through:
-//	            0..nCell-1  -> the i-th cell's leftChild was followed;
-//	            == nCell    -> descended via the page's rightChild.
-//	          This is exactly searchInterior's second return value
-//	          (see below).
-//	nCell   — pg.header.cellCount at descent time. Carried so that the
-//	          rightmost-child check (cellIdx == nCell) is O(1) without
-//	          re-reading the parent. Required by the balance_quick
-//	          dispatch guard in splitLeafAndInsertWithPath.
-//
-// Invariant: each cellIdx is consumed at most once, during upward
-// propagation at its own level. After a divider is inserted into
-// `pgno`, the cellIdx for `pgno` is never consulted again; higher-level
-// cellIdx values remain valid because a lower split changes a parent's
-// *contents* but not which pgno the grandparent points to.
+// pathEntry is an interior page on the way down to a leaf and the slot the
+// descent took: SQLite's apPage[i] and aiIdx[i] (btreeInt.h:553-556). A slot is
+// the index of a cell, for its left child, or the cell count, for the right
+// child. The page stays pinned, as the cursor's do in C, until the insert or the
+// delete is done: whatever would allocate or free it meanwhile finds it in use.
 type pathEntry struct {
-	pgno    uint32
-	cellIdx uint16
-	nCell   uint16
+	pg  *page
+	idx int
 }
 
 // btree represents a single B-tree (one namespace).
@@ -102,8 +83,8 @@ func (bt *btree) getPage(pgno uint32) (*page, error) {
 // descendChild fetches a child page reached from an interior cell during
 // cursor descent, after rejecting an out-of-range pgno as corruption.
 // ~ C's getAndInitPage upfront guard `if( pgno>btreePagecount(pBt) ) return
-// SQLITE_CORRUPT_BKPT` (btree.c:2396-2399), the getter used for every
-// interior->child step in moveToChild / the inlined seek (btree.c:5475,6252).
+// SQLITE_CORRUPT_BKPT` (btree.c:2386-2389), the getter used for every
+// interior->child step in moveToChild / the inlined seek (btree.c:5457,6234).
 // The pager getters keep zero-filling above-bound pages (drift-4); this guard
 // lives at the descent call site so a wild or freed child pointer fails fast
 // with ErrCorrupt instead of descending into a fabricated zero page. The bound
@@ -111,11 +92,11 @@ func (bt *btree) getPage(pgno uint32) (*page, error) {
 // reader cache's frozen snapshot bound, exactly as readerDbSizeBound resolves.
 //
 // It additionally rejects a descended INTERIOR child with cellCount<1, mirroring
-// moveToChild's `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5477-5482,
-// inlined at btree.c:6253-6258). On a valid any-store tree this is unreachable —
-// the delete-rebalance cascade (completeMergeUpward) never persists a zero-cell
-// non-root interior, and the one legal 0-cell interior is page 1 as root (the
-// skipped balance-shallower collapse), which callers route via rightChild before
+// moveToChild's `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5459-5464,
+// inlined at btree.c:6235-6240). On a valid any-store tree this is unreachable —
+// balance never leaves a zero-cell non-root interior, and the one legal 0-cell
+// interior is page 1 as root (its last child had less than 100 bytes free when
+// it was balanced, btree.c:8942), which callers route via rightChild before
 // descending — so this is pure corruption-hardening (see the drift-11 invariant
 // test, docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-).
 // Without it, searchInterior on a corrupt n==0 interior would dereference the
@@ -153,7 +134,6 @@ type cellData struct {
 	value      []byte
 	leftChild  uint32 // only for interior pages
 	overflowPg uint32 // overflow page number (0 = no overflow)
-	rawCell    []byte // raw on-page cell bytes for passthrough during splits
 }
 
 // parseLeafCell parses a leaf cell at the given offset in page data.
@@ -305,131 +285,6 @@ func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, in
 	return c, pos - offset, nil
 }
 
-// leafCellSize returns the serialized size of a leaf cell (no overflow).
-// Format: [varint(keyLen)] [varint(valLen)] [key] [value]
-// DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
-func leafCellSize(key, value []byte) int {
-	return varintSize(uint64(len(key))) + varintSize(uint64(len(value))) + len(key) + len(value)
-}
-
-// interiorSplitPoint finds the optimal split index for interior cells, targeting
-// ~2/3 fill on the left page. Returns the index of the middle cell that will be
-// promoted as the separator. The left page gets cells[:mid], the right page
-// gets cells[mid+1:], and cells[mid] is promoted to the parent.
-// The returned value is always in [1, len(cells)-2] when len(cells) >= 3,
-// or len(cells)/2 for smaller arrays.
-func interiorSplitPoint(cells []cellData, usableSize int) int {
-	if len(cells) <= 2 {
-		return len(cells) / 2
-	}
-
-	// Target: fill the left page to ~2/3 of usable space.
-	// Available space = usableSize - interiorHeaderSize (12 bytes).
-	// Each cell also needs a 2-byte cell pointer.
-	target := (usableSize - 12) * 2 / 3
-	cumSize := 0
-	bestIdx := len(cells) / 2 // fallback to 50/50
-
-	for i, c := range cells {
-		cellSz := interiorCellSizeWithOverflow(c.key, usableSize) + 2
-		if i > 0 && cumSize+cellSz > target {
-			bestIdx = i
-			break
-		}
-		cumSize += cellSz
-		if i == len(cells)-1 {
-			bestIdx = i
-		}
-	}
-
-	// For interior splits, the cell at bestIdx is promoted.
-	// Ensure at least 1 cell on left (bestIdx >= 1) and
-	// at least 1 cell on right (bestIdx <= len(cells)-2).
-	if bestIdx < 1 {
-		bestIdx = 1
-	}
-	if bestIdx > len(cells)-2 {
-		bestIdx = len(cells) - 2
-	}
-	return bestIdx
-}
-
-// interiorSplitPointFitting is interiorSplitPoint with both halves checked
-// against their pages. The 2/3 target alone looks only at the left page: when
-// the cells differ much in size (a balance below can replace short dividers
-// with long ones) it can leave more on the right than a page holds. The split
-// index nearest the target whose halves both fit is returned; ok is false when
-// no index does and the cells need three pages.
-//
-// The left half is rebuilt in the page being split, which on page 1 has
-// leftHdrOff fewer bytes; the right half goes to a fresh page.
-func interiorSplitPointFitting(cells []cellData, usableSize, leftHdrOff int) (mid int, ok bool) {
-	mid = interiorSplitPoint(cells, usableSize)
-	n := len(cells)
-	if n <= 2 {
-		return mid, true
-	}
-	before := interiorCellPrefixSizes(cells, usableSize)
-	fits := func(i int) bool {
-		return before[i] <= usableSize-12-leftHdrOff && before[n]-before[i+1] <= usableSize-12
-	}
-	for d := 0; d < n; d++ {
-		if i := mid + d; i <= n-2 && fits(i) {
-			return i, true
-		}
-		if i := mid - d; i >= 1 && fits(i) {
-			return i, true
-		}
-	}
-	return mid, false
-}
-
-// interiorCellPrefixSizes returns before, where before[i] is the page space
-// taken by cells[:i], cell pointers included.
-func interiorCellPrefixSizes(cells []cellData, usableSize int) []int {
-	before := make([]int, len(cells)+1)
-	for i, c := range cells {
-		before[i+1] = before[i] + interiorCellSizeWithOverflow(c.key, usableSize) + 2
-	}
-	return before
-}
-
-// pathToChild descends from the root by key until it meets the interior page
-// whose child is childPgno, and returns the path to that page, its entry last.
-// The balance paths carry their path down from Put or Delete; this is for the
-// one place that needs a parent again after the tree above it was rewritten.
-// The path is bounded as Put's is.
-func (bt *btree) pathToChild(key []byte, childPgno uint32) ([]pathEntry, error) {
-	var path []pathEntry
-	pg, err := bt.getPage(bt.rootPage)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		if !pg.header.isInterior() {
-			bt.pager.releasePage(pg)
-			return nil, ErrCorrupt
-		}
-		nCell := pg.header.cellCount
-		child, idx, serr := bt.searchInterior(pg, key)
-		pgno := pg.pgno
-		bt.pager.releasePage(pg)
-		if serr != nil {
-			return nil, serr
-		}
-		if len(path) >= btCursorMaxDepth-1 {
-			return nil, ErrCorrupt
-		}
-		path = append(path, pathEntry{pgno: pgno, cellIdx: uint16(idx), nCell: nCell})
-		if child == childPgno {
-			return path, nil
-		}
-		if pg, err = bt.descendChild(child); err != nil {
-			return nil, err
-		}
-	}
-}
-
 // leafCellSizeWithOverflow returns the in-page size of a leaf cell, accounting for overflow.
 // The payload (key||value) is treated as a single blob for overflow purposes.
 // DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
@@ -442,37 +297,6 @@ func leafCellSizeWithOverflow(key, value []byte, lim payloadLimits) int {
 		return hdr + nLocal + overflowPtrSize
 	}
 	return hdr + totalPayload
-}
-
-// leafCellSizeFromLengths returns the in-page size of a leaf cell from key/value lengths.
-// Same as leafCellSizeWithOverflow but takes int lengths instead of byte slices.
-// DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
-func leafCellSizeFromLengths(keyLen, valLen int, lim payloadLimits) int {
-	totalPayload := keyLen + valLen
-	hdr := varintSize(uint64(keyLen)) + varintSize(uint64(valLen))
-	maxLocal := lim.maxLocal
-	if totalPayload > maxLocal {
-		nLocal := localPayloadSize(totalPayload, lim)
-		return hdr + nLocal + overflowPtrSize
-	}
-	return hdr + totalPayload
-}
-
-// interiorCellSize returns the serialized size of an interior cell (no overflow).
-func interiorCellSize(key []byte) int {
-	return 4 + varintSize(uint64(len(key))) + len(key)
-}
-
-// interiorCellSizeWithOverflow returns the in-page size of an interior cell,
-// accounting for overflow. Matches SQLite's cellSizePtr() for index btrees.
-func interiorCellSizeWithOverflow(key []byte, usableSize int) int {
-	keyLen := len(key)
-	maxLocal := maxLocalPayload(usableSize)
-	if keyLen > maxLocal {
-		localSize := interiorLocalPayloadSize(keyLen, usableSize)
-		return 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
-	}
-	return interiorCellSize(key)
 }
 
 // writeLeafCell writes a leaf cell to buf and returns bytes written.
@@ -506,16 +330,6 @@ func writeLeafCellOverflow(buf []byte, key []byte, value []byte, nLocal int, ove
 	}
 	binary.BigEndian.PutUint32(buf[pos:], overflowPgno)
 	pos += 4
-	return pos
-}
-
-// writeInteriorCell writes an interior cell to buf and returns bytes written.
-func writeInteriorCell(buf []byte, leftChild uint32, key []byte) int {
-	binary.BigEndian.PutUint32(buf[0:4], leftChild)
-	pos := 4
-	pos += putVarint(buf[pos:], uint64(len(key)))
-	copy(buf[pos:], key)
-	pos += len(key)
 	return pos
 }
 
@@ -803,9 +617,9 @@ func (bt *btree) interiorCellFullKey(data []byte, offset int, usableSize int) (k
 func searchInteriorPage(pg *page, key []byte) (childPgno uint32, cellIdx int, err error) {
 	n := int(pg.header.cellCount)
 	// 0-cell interior: the whole tree lives under rightChild. Legal only on
-	// page 1, where collapseSingleChild may skip the balance-shallower collapse
-	// (child too full to absorb the 100-byte header offset); anywhere else it is
-	// corruption. Mirrors moveToRoot (btree.c:5606-5613): `if( pRoot->pgno!=1 )
+	// page 1, which keeps its last child if that had no room for the 100-byte
+	// file header when it was balanced (balanceNonroot, btree.c:8942); anywhere
+	// else it is corruption. Mirrors moveToRoot (btree.c:5606-5613): `if( pRoot->pgno!=1 )
 	// return SQLITE_CORRUPT_BKPT` then descend into rightChild.
 	if n == 0 {
 		if pg.pgno != 1 {
@@ -1389,7 +1203,7 @@ func (bt *btree) AppendValue(key []byte, buf []byte) ([]byte, error) {
 		}
 		depth++
 		// Reject an out-of-range child pointer as corruption before fetching
-		// (~ getAndInitPage's pgno>btreePagecount guard, btree.c:2396-2399);
+		// (~ getAndInitPage's pgno>btreePagecount guard, btree.c:2386-2389);
 		// see descendChild. Inlined here because this path reads with the
 		// spill-inclusive maxFrame, not bt.walMaxFrame.
 		if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
@@ -1456,579 +1270,275 @@ func (bt *btree) Put(key, value []byte) error {
 
 	// The cursors open on this tree are saved before a page of it changes
 	// (sqlite3BtreeInsert → saveAllCursors, btree.c:9424): the writer cache
-	// rewrites the pages they pin in place. A page a save let go can be
-	// evicted by this very descent, and key and value may be slices of it
-	// — the entry a cursor stands on, handed back by Key or Value — so they
-	// are copied first. SQLite's writing cursor keeps its pages (pExcept)
-	// and its payload is the VDBE's own; here every cursor on the tree is
-	// a reader's.
+	// rewrites the pages they pin in place. key and value may be slices of
+	// such a page, the entry a cursor stands on, handed back by Key or Value.
+	// A page is up for eviction as soon as its cursor is saved, and the save
+	// of the next cursor can read pages, so they are copied before the first.
+	// SQLite's writing cursor keeps its pages (pExcept) and its payload is the
+	// VDBE's own; here every cursor on the tree is a reader's.
 	if bt.pager.cursors != nil {
-		saved, err := bt.pager.saveAllCursors(bt.rootPage)
-		if err != nil {
-			return err
-		}
-		if saved {
+		if bt.pager.hasPinnedCursor(bt.rootPage) {
 			key, value = bytes.Clone(key), bytes.Clone(value)
 		}
+		if err := bt.pager.saveAllCursors(bt.rootPage); err != nil {
+			return err
+		}
 	}
 
-	// Descend through interior pages with read-only access to find the leaf.
-	// Only the leaf page (and parents on split) are dirtied, avoiding
-	// unnecessary page copies for the common non-split case.
+	var pathBuf [8]pathEntry
+	pg, path, err := bt.descendPath(key, pathBuf[:0])
+	if err != nil {
+		return err
+	}
+	ov, err := bt.putIntoLeaf(pg, key, value)
+	if err != nil || ov == nil {
+		bt.releasePath(pg, path)
+		return err
+	}
+	return bt.balance(pg, path, ov)
+}
+
+// descendPath goes down to the leaf for key and returns it with the path to it,
+// appended to path. All of them are pinned and none is made writable.
+func (bt *btree) descendPath(key []byte, path []pathEntry) (leaf *page, down []pathEntry, err error) {
 	pg, err := bt.getPage(bt.rootPage)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-
-	// Build path from root to leaf for potential split propagation.
-	// Use stack-allocated array for common case (tree depth ≤ 8).
-	// Each entry records (pgno, cellIdx, nCell) — see pathEntry type
-	// and btreeInt.h:553-556 for the SQLite analogue.
-	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
 	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, serr := bt.searchInterior(pg, key)
-		if serr != nil {
-			bt.pager.releasePage(pg)
-			return serr
-		}
+		child, idx, err := bt.searchInterior(pg, key)
 		// The path is SQLite's cursor stack (apPage/aiIdx): moveToChild
 		// refuses to push past it (btree.c:5448), see btCursorMaxDepth.
-		if len(path) >= btCursorMaxDepth-1 {
-			bt.pager.releasePage(pg)
-			return ErrCorrupt
+		if err == nil && len(path) >= btCursorMaxDepth-1 {
+			err = ErrCorrupt
 		}
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.descendChild(childPgno)
 		if err != nil {
-			return err
+			bt.releasePath(pg, path)
+			return nil, nil, err
+		}
+		path = append(path, pathEntry{pg, idx})
+		if pg, err = bt.descendChild(child); err != nil {
+			bt.releasePath(nil, path)
+			return nil, nil, err
 		}
 	}
+	return pg, path, nil
+}
 
-	// pg is now the target leaf page — get it writable
-	leafPgno := pg.pgno
+// releasePath gives back the pins of descendPath. pg can be nil.
+func (bt *btree) releasePath(pg *page, path []pathEntry) {
 	bt.pager.releasePage(pg)
-
-	wpg, err := bt.pager.getWritablePage(leafPgno)
-	if err != nil {
-		return err
+	for _, e := range path {
+		bt.pager.releasePage(e.pg)
 	}
-	err = bt.insertIntoLeafWithPath(wpg, key, value, path)
-	bt.pager.releasePage(wpg)
-	return err
 }
 
-// insertIntoLeafWithPath inserts into a leaf page, using path for split propagation.
-// DRIFT: the fit check counts the new cell's pointer twice (hdrSize already has its slot, then cellSize+2). See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
+// putIntoLeaf puts a record on its leaf. When the page has no room for a new
+// cell, it returns the cell as the page's overflow cell, for balance, and does
+// not make the page writable: the balance may leave it as it is (insertCellFast,
+// btree.c:7433-7450).
 // DRIFT: freed cell space is tracked as fragment bytes and reclaimed by a rebuild, not kept on a freeblock chain. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
-func (bt *btree) insertIntoLeafWithPath(pg *page, key, value []byte, path []pathEntry) error {
-	idx, found, serr := bt.searchLeaf(pg, key)
-	if serr != nil {
-		return serr
+func (bt *btree) putIntoLeaf(pg *page, key, value []byte) (*overflowCells, error) {
+	idx, found, err := bt.searchLeaf(pg, key)
+	if err != nil {
+		return nil, err
 	}
-
 	if found {
-		return bt.updateLeafCell(pg, idx, key, value, path)
+		if err := bt.pager.makeWritable(pg); err != nil {
+			return nil, err
+		}
+		return bt.updateLeafCell(pg, idx, key, value)
 	}
 
-	pageUsable := bt.usablePageSize()
-	lim := bt.leafLimits()
-	cellSize := leafCellSizeWithOverflow(key, value, lim)
+	free, err := pg.nFree(bt.usablePageSize())
+	if err != nil {
+		return nil, err
+	}
+	size := leafCellSizeWithOverflow(key, value, bt.leafLimits())
+	if size+2 > free {
+		return bt.leafOverflow(idx, key, value)
+	}
+	if err := bt.pager.makeWritable(pg); err != nil {
+		return nil, err
+	}
+	// SQLite's allocateSpace defragments the page when the gap is too small
+	// (btree.c:1882).
+	if size+2 > free-int(pg.header.fragBytes) {
+		cells, buf, err := bt.collectLeafCells(pg)
+		if err != nil {
+			return nil, err
+		}
+		if err := bt.writeCells(pg, buf, cells); err != nil {
+			return nil, err
+		}
+		// Now the free bytes are those that the cells leave. They have to be as many
+		// as the header gave (defragmentPage, btree.c:1721).
+		if gap, err := pg.nFree(bt.usablePageSize()); err != nil || gap != free {
+			return nil, ErrCorrupt
+		}
+	}
+	return nil, bt.insertLeafCellAt(pg, idx, size, key, value)
+}
 
-	hdrSize := pg.cellPointerOffset() + int(pg.header.cellCount+1)*2
-	// Validate cellContentOff before using as slice index.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentStart, err := pg.contentAreaOffset(pageUsable)
+// insertLeafCellAt puts a new cell of size bytes in slot idx of a leaf that has
+// room for it.
+func (bt *btree) insertLeafCellAt(pg *page, idx, size int, key, value []byte) error {
+	lim := bt.leafLimits()
+	contentOff, err := pg.contentAreaOffset(lim.usable)
 	if err != nil {
 		return err
 	}
-	gapSpace := contentStart - hdrSize
-
-	if cellSize+2 <= gapSpace {
-		return bt.insertLeafCellAt(pg, idx, key, value)
-	}
-
-	// Check if defragmentation would free enough space.
-	// Total free space = contiguous gap + fragmented bytes.
-	// SQLite's allocateSpace() (btree.c ~line 1882) calls defragmentPage()
-	// when the gap is insufficient but total free space is enough.
-	totalFree := gapSpace + int(pg.header.fragBytes)
-	if cellSize+2 <= totalFree {
-		cells, cellBuf, cerr := bt.collectLeafCells(pg)
-		if cerr != nil {
-			return cerr
-		}
-		err := bt.rebuildLeafPage(pg, cells)
-		bt.pager.recycleCellSlice(cells)
-		bt.pager.recycleCellBuf(cellBuf)
-		if err != nil {
-			return err
-		}
-		return bt.insertLeafCellAt(pg, idx, key, value)
-	}
-
-	// Need to split — this will propagate up through path
-	return bt.splitLeafAndInsertWithPath(pg, idx, key, value, path)
-}
-
-// insertLeafCellAt inserts a cell at position idx in a leaf page.
-// Returns an error if overflow pages need to be allocated and allocation fails.
-func (bt *btree) insertLeafCellAt(pg *page, idx int, key, value []byte) error {
-	pageUsable := bt.usablePageSize()
-	lim := bt.leafLimits()
-	totalPayload := len(key) + len(value)
-	maxLocal := lim.maxLocal
-
-	var cellSize int
-	var overflowPgno uint32
-
-	if totalPayload > maxLocal {
-		// Need overflow pages. Unified payload: (key||value) can overflow at any point.
-		nLocal := localPayloadSize(totalPayload, lim)
-		localKeyBytes := min(nLocal, len(key))
-		localValBytes := nLocal - localKeyBytes
-		// Stream key remainder + value remainder directly to overflow pages
-		// without intermediate buffer (matches SQLite fillInCell pattern).
-		var err error
-		overflowPgno, err = bt.pager.writeOverflowChainMulti(
-			key[localKeyBytes:], value[localValBytes:],
-		)
-		if err != nil {
-			return err
-		}
-		hdr := varintSize(uint64(len(key))) + varintSize(uint64(len(value)))
-		cellSize = hdr + nLocal + overflowPtrSize
-	} else {
-		cellSize = leafCellSize(key, value)
-	}
-
-	// Compute new content offset.
-	// Validate cellContentOff before using as slice index.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentStart, cerr := pg.contentAreaOffset(pageUsable)
-	if cerr != nil {
-		return cerr
-	}
-	newContentStart := contentStart - cellSize
-	if newContentStart < 0 || newContentStart >= len(pg.data) {
+	n, ptr := int(pg.header.cellCount), pg.cellPointerOffset()
+	contentOff -= size
+	if contentOff < ptr+2*n+2 { // btree.c:1888
 		return ErrCorrupt
 	}
-
-	// Write cell data
-	if overflowPgno != 0 {
-		nLocal := localPayloadSize(totalPayload, lim)
-		writeLeafCellOverflow(pg.data[newContentStart:], key, value, nLocal, overflowPgno)
-	} else {
-		writeLeafCell(pg.data[newContentStart:], key, value)
+	if err := bt.fillInCell(pg.data[contentOff:], key, value, lim); err != nil {
+		return err
 	}
-
-	// Shift cell pointers to make room
-	n := int(pg.header.cellCount)
-	for i := n; i > idx; i-- {
-		pg.setCellOffset(i, pg.getCellOffset(i-1))
-	}
-	pg.setCellOffset(idx, uint16(newContentStart))
-
-	// Update header
+	slots := pg.data[ptr+2*idx : ptr+2*n+2]
+	copy(slots[2:], slots)
+	binary.BigEndian.PutUint16(slots, uint16(contentOff))
 	pg.header.cellCount++
-	pg.header.cellContentOff = uint16(newContentStart)
-
-	// Write header back to page
-	off := 0
-	if pg.pgno == 1 {
-		off = dbHeaderSize
-	}
-	pg.header.serialize(pg.data[off:])
+	pg.header.cellContentOff = uint16(contentOff)
+	pg.header.serialize(pg.data[pg.hdrOffset():])
 	return nil
 }
 
-// updateLeafCell updates an existing leaf cell. When the new cell fits in the
-// same space as the old cell, the update is done in-place without rebuilding
-// the entire page. This avoids the O(n) cost of collectLeafCells + rebuildLeafPage
-// for the common case where the value size doesn't change significantly.
+// fillInCell writes the leaf cell of a record to dst, after the overflow chain
+// it needs (btree.c:7059).
+func (bt *btree) fillInCell(dst, key, value []byte, lim payloadLimits) error {
+	total := len(key) + len(value)
+	if total <= lim.maxLocal {
+		writeLeafCell(dst, key, value)
+		return nil
+	}
+	nLocal := localPayloadSize(total, lim)
+	localKey := min(nLocal, len(key))
+	first, err := bt.pager.writeOverflowChainMulti(key[localKey:], value[nLocal-localKey:])
+	if err != nil {
+		return err
+	}
+	writeLeafCellOverflow(dst, key, value, nLocal, first)
+	return nil
+}
+
+// updateLeafCell updates an existing leaf cell. When the new cell fits the old
+// cell's place and the bytes left over fit the page's fragment limit, it is
+// written there. Otherwise the page is written again.
 //
-// When the new cell is larger and causes the page to overflow, the page is split
-// using the path for parent propagation. This mirrors SQLite's approach in
-// sqlite3BtreeInsert (btree.c): dropCell + insertCell, then balance() if the
-// page overflows.
+// When the page has no room for the new cell, the old one is dropped and the new
+// one is returned as the page's overflow cell, for balance (sqlite3BtreeInsert,
+// btree.c:9632-9676).
 // DRIFT: space left by a smaller replacement is tracked as fragment bytes, not a freeblock. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
-func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte, path []pathEntry) error {
+// DRIFT: the old overflow chain is freed before the new one is written; SQLite writes first. See docs/btree/NOTES.md#drift-2026-12-26-1-an-update-frees-the-old-chain-before-it-writes-the-new-one
+func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflowCells, error) {
 	lim := bt.leafLimits()
 
 	// Parse old cell to get its size and overflow info
 	cellOff := int(pg.getCellOffset(idx))
 	oldCell, oldCellSize, cerr := parseLeafCellWithSize(pg.data, cellOff, lim)
 	if cerr != nil {
-		return cerr
+		return nil, cerr
 	}
 
 	// Compute new cell size
 	newCellSize := leafCellSizeWithOverflow(key, value, lim)
 
-	// Fast path: if the new cell fits in the old cell's space,
-	// overwrite in place. This avoids the full page rebuild.
-	if newCellSize <= oldCellSize {
-		// Free old overflow pages — safe here because we overwrite in place
-		// and won't call collectLeafCells (unless frag limit is hit below).
+	// Fast path: the new cell takes the old cell's place. The bytes left over
+	// are fragments, of which a page holds at most 60 (pageFindSlot,
+	// btree.c:1743-1745, 1768-1770), as in Delete. This is decided before the old
+	// chain is freed, so that the new chain is written once.
+	waste := oldCellSize - newCellSize
+	newFrag := int(pg.header.fragBytes) + waste
+	if waste == 0 || waste > 0 && newFrag <= 60 {
+		// A cell outside the content area (btree.c:9622-9627).
+		contentOff, err := pg.contentAreaOffset(lim.usable)
+		if err != nil {
+			return nil, err
+		}
+		if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
+			return nil, ErrCorrupt
+		}
 		if oldCell.overflowPg != 0 {
 			if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
-				return err
+				return nil, err
 			}
 		}
 
-		totalPayload := len(key) + len(value)
-		maxLocal := lim.maxLocal
-
-		if totalPayload > maxLocal {
-			// New cell needs overflow. Unified payload: (key||value).
-			nLocal := localPayloadSize(totalPayload, lim)
-			localKeyBytes := min(nLocal, len(key))
-			localValBytes := nLocal - localKeyBytes
-			overflowPgno, err := bt.pager.writeOverflowChainMulti(
-				key[localKeyBytes:], value[localValBytes:],
-			)
-			if err != nil {
-				return err
-			}
-			writeLeafCellOverflow(pg.data[cellOff:], key, value, nLocal, overflowPgno)
-		} else {
-			writeLeafCell(pg.data[cellOff:], key, value)
+		if err := bt.fillInCell(pg.data[cellOff:], key, value, lim); err != nil {
+			return nil, err
 		}
-
-		// Account for wasted space as fragmentation.
-		// SQLite tracks fragmentation in the page header's fragBytes field.
-		// SQLite's fragmentation budget is 60 bytes: pageFindSlot refuses to
-		// reuse a sub-4-byte slot once that would push fragBytes past 60
-		// (btree.c:1755 "may not exceed 60", btree.c:1780 aData[hdr+7]>57).
-		// Cap the in-place overwrite at the same limit so it matches both
-		// SQLite and the Delete path's threshold (btree.go:2508).
-		waste := oldCellSize - newCellSize
 		if waste > 0 {
-			newFrag := int(pg.header.fragBytes) + waste
-			if newFrag <= 60 {
-				pg.header.fragBytes = uint8(newFrag)
-				hdrOff := 0
-				if pg.pgno == 1 {
-					hdrOff = dbHeaderSize
-				}
-				pg.header.serialize(pg.data[hdrOff:])
-				return nil
-			}
-			// Too much fragmentation — fall through to full rebuild.
-			// Note: at this point the on-page cell already has the NEW data
-			// (written above), so collectLeafCells will see the new overflow
-			// pgno (if any), not the old one. No double-free.
-		} else {
-			// Exact fit, no wasted space
-			return nil
+			pg.header.fragBytes = uint8(newFrag)
+			pg.header.serialize(pg.data[pg.hdrOffset():])
 		}
+		return nil, nil
 	}
 
-	// Slow path: new cell doesn't fit or too much fragmentation.
-	// collectLeafCells preserves overflow chains (raw passthrough).
-	// Free overflow only for the cell being replaced.
-	cells, cellBuf, cerr := bt.collectLeafCells(pg)
-	if cerr != nil {
-		return cerr
-	}
-	defer bt.pager.recycleCellSlice(cells)
-	defer bt.pager.recycleCellBuf(cellBuf)
-	if cells[idx].overflowPg != 0 {
-		// clearCellOverflow's failure fails the update (btree.c:7020-7026).
-		if err := bt.pager.freeOverflowChain(cells[idx].overflowPg); err != nil {
-			return err
-		}
-	}
-	cells[idx] = cellData{key: key, value: value} // rawCell=nil → will be encoded fresh
-
-	// Check if all cells still fit on one page after replacement.
-	// This mirrors SQLite's insertCellFast (btree.c ~line 7433): if the new
-	// cell doesn't fit in nFree, it sets nOverflow and defers to balance().
-	pageUsable := bt.usablePageSize()
-	hdrOff := 0
-	if pg.pgno == 1 {
-		hdrOff = dbHeaderSize
-	}
-	hdrSize := hdrOff + 8 + len(cells)*2 // page header + cell pointers
-	totalContent := 0
-	for _, c := range cells {
-		if c.rawCell != nil {
-			totalContent += len(c.rawCell)
-		} else {
-			totalContent += leafCellSizeWithOverflow(c.key, c.value, lim)
-		}
-	}
-
-	if hdrSize+totalContent <= pageUsable {
-		return bt.rebuildLeafPage(pg, cells)
-	}
-
-	// Page overflow. SQLite's sqlite3BtreeInsert drops the old cell, inserts
-	// the new one as the page's overflow cell and calls balance()
-	// (btree.c:9632-9676). Here the page is rebuilt without the old cell and
-	// the new cell goes through the same dispatch as an insert that does not
-	// fit: balance_quick, balance_nonroot, or balance_deeper for a root leaf.
-	// The old cell's overflow chain was freed above.
-	copy(cells[idx:], cells[idx+1:])
-	cells = cells[:len(cells)-1]
-	if err := bt.rebuildLeafPage(pg, cells); err != nil {
-		return err
-	}
-	return bt.splitLeafAndInsertWithPath(pg, idx, key, value, path)
-}
-
-// collectLeafCells reads all cells from a leaf page.
-// Cell data is copied into a single contiguous buffer to avoid per-cell allocations.
-// Overflow chains are preserved: raw cell bytes (including the 4-byte overflow pointer)
-// are copied into the buffer and stored in rawCell for passthrough during rebuildLeafPage.
-// This matches SQLite's balance_nonroot which never reads or frees overflow data during
-// rebalancing — overflow chains are only created/destroyed when cell content actually changes.
-//
-// Draws its scratch buffer and descriptor slice from the pager's bounded
-// free-lists (cellBufFree/cellSliceFree, SQLite Pager.pTmpSpace / apCell). The
-// buffer/slice are "taken" on each call and "returned" by the caller via
-// pager.recycleCellBuf/recycleCellSlice after the cells are consumed. The
-// free-list (rather than a single buffer) lets the balance path keep all NB
-// gathered siblings' buffers alive at once without falling back to make() — only
-// an empty free-list allocates fresh, and recycle folds that buffer back in.
-func (bt *btree) collectLeafCells(pg *page) ([]cellData, []byte, error) {
-	n := int(pg.header.cellCount)
-
-	// Reuse pager's pooled cellData slice to avoid per-call allocation.
-	// +1 cap so split callers can append one cell without re-allocating.
-	cells := bt.pager.takeCellSlice(n + 1)
-	if cells != nil {
-		cells = cells[:n]
-	} else {
-		cells = make([]cellData, n, n+1)
-	}
-	usableSize := bt.usablePageSize()
-	lim := bt.leafLimits()
-
-	// Estimate actual content size from page header to avoid over-allocation.
-	// Validate contentOff to avoid negative capacity from corrupted headers.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentOff, coErr := pg.contentAreaOffset(usableSize)
-	if coErr != nil {
-		contentOff = usableSize
-	}
-	contentSize := usableSize - contentOff
-	if contentSize < 0 {
-		contentSize = 0
-	}
-
-	// Take pager's reusable buffer if available (set to nil so overlapping
-	// calls like the merge path each get their own buffer). Callers return
-	// the buffer via bt.pager.recycleCellBuf after consuming the cells.
-	buf := bt.pager.takeCellBuf(contentSize)
-	if buf == nil {
-		buf = make([]byte, 0, contentSize)
-	}
-
-	for i := range n {
-		off := pg.getCellOffset(i)
-		var bytesRead int
-		var perr error
-		// A malformed cell surfaces as corruption, mirroring SQLite's cell-pointer
-		// load loop where a bad cell yields SQLITE_CORRUPT (btree.c:8443-8446,
-		// 8467-8470). Recycle the taken slice/buf before returning.
-		cells[i], bytesRead, perr = parseLeafCellWithSize(pg.data, int(off), lim)
-		if perr != nil {
-			bt.pager.recycleCellSlice(cells)
-			bt.pager.recycleCellBuf(buf)
-			return nil, nil, perr
-		}
-
-		// Copy raw cell bytes into contiguous buffer for passthrough.
-		rcStart := len(buf)
-		buf = append(buf, pg.data[int(off):int(off)+bytesRead]...)
-		cells[i].rawCell = buf[rcStart : rcStart+bytesRead]
-
-		if cells[i].overflowPg != 0 {
-			// For overflow cells, parse the full key for separator extraction.
-			// The local key portion is already in cells[i].key (from parseLeafCellWithSize),
-			// but it points into pg.data. Copy it into buf so it survives page rebuild.
-			kStart := len(buf)
-			buf = append(buf, cells[i].key...)
-			cells[i].key = buf[kStart:len(buf)]
-			// value is only the local portion; not needed for separator extraction
-			cells[i].value = nil
-		} else {
-			// Non-overflow: key and value are fully on-page.
-			// Copy into buf so they survive page rebuild.
-			kStart := len(buf)
-			buf = append(buf, cells[i].key...)
-			vStart := len(buf)
-			buf = append(buf, cells[i].value...)
-			cells[i].key = buf[kStart:vStart]
-			cells[i].value = buf[vStart:len(buf)]
-		}
-	}
-	return cells, buf, nil
-}
-
-// cellFullKey returns the full key for a cell collected by collectLeafCells.
-// For non-overflow cells, c.key is already the full key.
-// For overflow cells where the key fits locally (only value overflows), c.key is full.
-// For the rare case where the key itself overflows, read the remainder from overflow pages.
-func (bt *btree) cellFullKey(c *cellData) ([]byte, error) {
-	if c.rawCell == nil || c.overflowPg == 0 {
-		return c.key, nil // already full
-	}
-	// Parse keyLen from rawCell varints
-	keyLen, kn := getVarint(c.rawCell)
-	if int(keyLen) == len(c.key) {
-		return c.key, nil // key fits locally
-	}
-	// Key overflows — read the full key from overflow pages.
-	// The overflow chain contains (keyRemainder || valueRemainder).
-	lim := bt.leafLimits()
-	valLen, _ := getVarint(c.rawCell[kn:])
-	totalPayload := int(keyLen) + int(valLen)
-	nLocal := localPayloadSize(totalPayload, lim)
-	localKeyBytes := min(nLocal, int(keyLen))
-	keyOverflow := int(keyLen) - localKeyBytes
-
-	// Only the key is read, so only the key's bytes are tested against the
-	// file, as in leafFullKey.
-	if !payloadInFile(bt.pager, bt.cache, int(keyLen)) {
-		return nil, ErrCorrupt
-	}
-	fullKey := make([]byte, int(keyLen))
-	copy(fullKey, c.key[:localKeyBytes])
-	overflowBuf := make([]byte, keyOverflow)
-	if err := bt.pager.readOverflowChainAt(c.overflowPg, overflowBuf, bt.walMaxFrame); err != nil {
-		return nil, err
-	}
-	copy(fullKey[localKeyBytes:], overflowBuf)
-	return fullKey, nil
-}
-
-// collectInteriorCellsKeepBuf reads all cells from an interior page and returns
-// the scratch content buffer to the caller INSTEAD of recycling it. Non-overflow
-// keys alias buf, so they stay valid for as long as the caller keeps buf alive;
-// the caller must return it via pager.recycleCellBuf when done.
-//
-// This is the lifetime contract the balance path needs: rewriteParentAfterBalance
-// splices the parent's existing divider keys into the rebuilt parent, and by
-// holding buf across the rebuild it can alias those keys directly instead of
-// cloning every one (the former per-divider bytes.Clone was the single largest
-// object producer of the index-build allocation profile). buf never grows past
-// the page content size (the total non-overflow key bytes are a subset of the
-// page content it was sized for), so the appends below never reallocate and the
-// returned aliases are stable.
-//
-// For cells with overflow keys the full key is read from overflow pages and the
-// overflow chain is freed (the caller will rebuild the page); such keys are
-// freshly allocated and do not alias buf.
-// DRIFT: an overflowing divider is read in full and its chain freed here, then rewritten by rebuildInteriorPage; SQLite moves the raw cell and leaves the chain alone. See docs/btree/NOTES.md#drift-2026-11-11-9-interior-collection-rewrites-overflowing-divider-chains
-func (bt *btree) collectInteriorCellsKeepBuf(pg *page) ([]cellData, []byte, error) {
-	n := int(pg.header.cellCount)
-	// Draw the descriptor slice from the pager free-list (SQLite apCell[]); this
-	// make() was the largest remaining byte producer of the interleaved index
-	// build. The caller returns it via pager.recycleCellSlice once it has read
-	// out everything it needs — rewriteParentAfterBalance does so right after
-	// splicing the dividers (it has copied each leftChild and aliased each key
-	// into oldDivs by then). The self-recycling collectInteriorCells wrapper and
-	// its callers leave it for GC, same as before (they keep the slice live).
-	cells := bt.pager.takeCellSlice(n)
-	if cells != nil {
-		cells = cells[:n]
-	} else {
-		cells = make([]cellData, n)
-	}
-	usable := bt.usablePageSize()
-	maxLocal := maxLocalPayload(usable)
-
-	// Estimate content size for non-overflow keys to use a single contiguous buffer.
-	contentOff, coErr := pg.contentAreaOffset(usable)
-	if coErr != nil {
-		contentOff = usable
-	}
-	contentSize := usable - contentOff
-	if contentSize < 0 {
-		contentSize = 0
-	}
-
-	// Take a reusable buffer from the pager's free-list.
-	buf := bt.pager.takeCellBuf(contentSize)
-	if buf == nil {
-		buf = make([]byte, 0, contentSize)
-	}
-
-	for i := range n {
-		off := pg.getCellOffset(i)
-		var perr error
-		cells[i], _, perr = parseInteriorCell(pg.data, int(off), usable)
-		if perr != nil {
-			// A malformed cell is corruption, not an empty divider to write
-			// back (rebuildPage checks its source cells, btree.c:7663-7669).
-			bt.pager.recycleCellBuf(buf)
-			return nil, nil, perr
-		}
-		if cells[i].overflowPg != 0 {
-			// Read full key from overflow pages
-			pos := int(off) + 4
-			keyLen, kn := getVarint(pg.data[pos:])
-			pos += kn
-			localSize := interiorLocalPayloadSize(int(keyLen), usable)
-			if !payloadInFile(bt.pager, bt.cache, int(keyLen)) {
-				bt.pager.recycleCellBuf(buf)
-				return nil, nil, ErrCorrupt
-			}
-			fullKey := make([]byte, int(keyLen))
-			copy(fullKey, pg.data[pos:pos+localSize])
-			overflowPg := binary.BigEndian.Uint32(pg.data[pos+localSize : pos+localSize+4])
-			if err := bt.pager.readOverflowChainAt(overflowPg, fullKey[localSize:], bt.walMaxFrame); err != nil {
-				// Surface the read error instead of swallowing it. Do NOT free the
-				// overflow chain or overwrite cells[i].key: the cell's overflow
-				// pointer must stay intact, matching C balance_nonroot which copies
-				// the raw cell bytes verbatim and never re-reads/frees overflow
-				// chains during balance (btree.c:8473-8489); errors propagate up the
-				// balance() do-loop as SQLITE_CORRUPT/IO (btree.c:9131-9242).
-				bt.pager.recycleCellBuf(buf)
-				return nil, nil, err
-			}
-			if err := bt.pager.freeOverflowChain(overflowPg); err != nil {
-				bt.pager.recycleCellBuf(buf)
-				return nil, nil, err
-			}
-			cells[i].key = fullKey
-			cells[i].overflowPg = 0
-		} else {
-			// Copy key into contiguous buffer instead of individual bytes.Clone per key
-			kStart := len(buf)
-			buf = append(buf, cells[i].key...)
-			cells[i].key = buf[kStart:len(buf)]
-		}
-		_ = maxLocal
-	}
-
-	return cells, buf, nil
-}
-
-// collectInteriorCells reads all cells from an interior page, self-recycling its
-// scratch buffer at the end. The returned keys alias the pager's shared scratch
-// buffer (now back in the free-list), so they remain valid only until the next
-// collect/take on this pager — the contract every non-balance caller relies on
-// (each rebuilds its page immediately, with no intervening collect). Callers that
-// must outlive that window use collectInteriorCellsKeepBuf instead.
-func (bt *btree) collectInteriorCells(pg *page) ([]cellData, error) {
-	cells, buf, err := bt.collectInteriorCellsKeepBuf(pg)
+	// The page is written again, with the new cell if it fits. Its cells are read
+	// before the old chain is freed: if one is damaged, nothing has changed yet.
+	cells, buf, err := bt.collectLeafCells(pg)
 	if err != nil {
 		return nil, err
 	}
-	bt.pager.recycleCellBuf(buf)
-	return cells, nil
+	if oldCell.overflowPg != 0 {
+		// clearCellOverflow's failure fails the update (btree.c:7020-7026).
+		if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
+			return nil, err
+		}
+	}
+	used := pg.cellPointerOffset() + 2*len(cells) + newCellSize - oldCellSize
+	for _, c := range cells {
+		used += int(c.size)
+	}
+	if used > lim.usable {
+		if err := bt.writeCells(pg, buf, slices.Delete(cells, idx, idx+1)); err != nil {
+			return nil, err
+		}
+		return bt.leafOverflow(idx, key, value)
+	}
+	cells[idx] = cellRef{uint32(len(buf)), uint32(newCellSize)}
+	buf = buf[:len(buf)+newCellSize]
+	if err := bt.fillInCell(cells[idx].in(buf), key, value, lim); err != nil {
+		return nil, err
+	}
+	return nil, bt.writeCells(pg, buf, cells)
 }
 
-// rebuildPageFaultHook is a test-only fault-injection point for
-// rebuildLeafPage and rebuildInteriorPage. It is nil in production, so a
-// rebuild pays one atomic load. Tests install it with setRebuildPageFaultHook
-// to fail the rebuild of a chosen page and check that the split paths release
-// the page they allocated.
+// collectLeafCells returns the cells of a leaf, for writeCells to write the page
+// again. They are in a copy of the page, in the pager's scratch memory: writeCells
+// reads them while it overwrites the page (defragmentPage, btree.c:1689-1691). The
+// copy has room for one more cell that fits the page. Both slices are valid until
+// the next call. Only putIntoLeaf compares the free bytes with those the header
+// gave (btree.c:1721); an update and a delete add up the cells.
+func (bt *btree) collectLeafCells(pg *page) (cells []cellRef, buf []byte, err error) {
+	p, lim, n := bt.pager, bt.leafLimits(), int(pg.header.cellCount)
+	if pg.cellPointerOffset()+2*n > lim.usable {
+		return nil, nil, ErrCorrupt
+	}
+	if p.leafBuf == nil {
+		p.leafBuf = make([]byte, 0, 2*lim.usable)
+	}
+	buf, cells = append(p.leafBuf, pg.data[:lim.usable]...), p.leafCells[:0]
+	for i := range n {
+		off := int(pg.getCellOffset(i))
+		size, err := pg.cellSize(off, lim)
+		if err != nil {
+			return nil, nil, err
+		}
+		if off+size > lim.usable { // btree.c:1707
+			return nil, nil, ErrCorrupt
+		}
+		cells = append(cells, cellRef{uint32(off), uint32(size)})
+	}
+	p.leafCells = cells
+	return cells, buf, nil
+}
+
+// rebuildPageFaultHook is a test-only fault-injection point for writeCells. It
+// is nil in production, so a rebuild pays one atomic load. Tests install it with
+// setRebuildPageFaultHook to fail the rebuild of a chosen page.
 var rebuildPageFaultHook atomic.Pointer[func(pg *page) error]
 
 // setRebuildPageFaultHook installs (fn != nil) or clears (fn == nil) the
@@ -2041,1530 +1551,112 @@ func setRebuildPageFaultHook(fn func(pg *page) error) {
 	rebuildPageFaultHook.Store(&fn)
 }
 
-// rebuildLeafPage rewrites a leaf page from a list of cells.
-// Cells with large values will have overflow chains written automatically.
-func (bt *btree) rebuildLeafPage(pg *page, cells []cellData) error {
-	if hook := rebuildPageFaultHook.Load(); hook != nil {
-		if err := (*hook)(pg); err != nil {
-			return err
-		}
-	}
-	pageUsable := bt.usablePageSize()
-	lim := bt.leafLimits()
-	hdrOff := 0
-	if pg.pgno == 1 {
-		hdrOff = dbHeaderSize
-	}
-
-	// Clear the page (preserve DB header if page 1)
-	if pg.pgno == 1 {
-		clear(pg.data[dbHeaderSize:])
-	} else {
-		clear(pg.data)
-	}
-
-	pg.header.pageType = pageTypeLeafIdx
-	pg.header.cellCount = uint16(len(cells))
-	pg.header.firstFreeBlk = 0
-	pg.header.fragBytes = 0
-
-	maxLocal := lim.maxLocal
-	contentOff := pageUsable
-	for i, c := range cells {
-		// pCellptr after writing this cell's pointer (C: pCellptr += 2).
-		ptrOff := hdrOff + pg.header.headerSize() + i*2
-		if c.rawCell != nil {
-			// Raw passthrough: copy cell bytes directly, preserving overflow pointer.
-			size := len(c.rawCell)
-			// Mirror C btree.c:7693: reject if content area would collide
-			// with the cell-pointer array (pData < pCellptr). Check before
-			// writing so we never emit content we cannot fit.
-			if contentOff-size < ptrOff+2 {
-				return ErrCorrupt
-			}
-			contentOff -= size
-			copy(pg.data[contentOff:], c.rawCell)
-		} else {
-			totalPayload := len(c.key) + len(c.value)
-
-			if totalPayload > maxLocal {
-				// Need overflow. Unified payload: (key||value).
-				nLocal := localPayloadSize(totalPayload, lim)
-				localKeyBytes := min(nLocal, len(c.key))
-				localValBytes := nLocal - localKeyBytes
-				overflowPgno, err := bt.pager.writeOverflowChainMulti(
-					c.key[localKeyBytes:], c.value[localValBytes:],
-				)
-				if err != nil {
-					return err
-				}
-				hdr := varintSize(uint64(len(c.key))) + varintSize(uint64(len(c.value)))
-				size := hdr + nLocal + overflowPtrSize
-				if contentOff-size < ptrOff+2 {
-					return ErrCorrupt
-				}
-				contentOff -= size
-				writeLeafCellOverflow(pg.data[contentOff:], c.key, c.value, nLocal, overflowPgno)
-			} else {
-				size := leafCellSize(c.key, c.value)
-				if contentOff-size < ptrOff+2 {
-					return ErrCorrupt
-				}
-				contentOff -= size
-				writeLeafCell(pg.data[contentOff:], c.key, c.value)
-			}
-		}
-		// Write cell pointer
-		binary.BigEndian.PutUint16(pg.data[ptrOff:], uint16(contentOff))
-	}
-
-	if contentOff < pageUsable {
-		pg.header.cellContentOff = uint16(contentOff)
-	} else {
-		pg.header.cellContentOff = uint16(pageUsable)
-	}
-
-	pg.header.serialize(pg.data[hdrOff:])
-	return nil
-}
-
-// rebuildInteriorPage rewrites an interior page from cells and a right child.
-// Keys that exceed maxLocal are written with overflow chains.
-// DRIFT: rebuildInteriorPage writes 0-cell pages; C rebuildPage asserts nCell>0 See docs/btree/NOTES.md#drift-31-rebuildinteriorpage-accepts-zero-cell-pages
-func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint32) error {
-	if hook := rebuildPageFaultHook.Load(); hook != nil {
-		if err := (*hook)(pg); err != nil {
-			return err
-		}
-	}
-	pageUsable := bt.usablePageSize()
-	hdrOff := 0
-	if pg.pgno == 1 {
-		hdrOff = dbHeaderSize
-	}
-
-	if pg.pgno == 1 {
-		clear(pg.data[dbHeaderSize:])
-	} else {
-		clear(pg.data)
-	}
-
-	pg.header.pageType = pageTypeIntIdx
-	pg.header.cellCount = uint16(len(cells))
-	pg.header.firstFreeBlk = 0
-	pg.header.fragBytes = 0
-	pg.header.rightChild = rightChild
-
-	maxLocal := maxLocalPayload(pageUsable)
-	contentOff := pageUsable
-	for i, c := range cells {
-		// pCellptr after writing this cell's pointer (C: pCellptr += 2).
-		ptrOff := hdrOff + pg.header.headerSize() + i*2
-		keyLen := len(c.key)
-		if keyLen > maxLocal {
-			localSize := interiorLocalPayloadSize(keyLen, pageUsable)
-			overflowData := c.key[localSize:]
-			overflowPgno, err := bt.pager.writeOverflowChain(overflowData)
-			if err != nil {
-				return err
-			}
-			size := 4 + varintSize(uint64(keyLen)) + localSize + overflowPtrSize
-			// Mirror C btree.c:7693: reject if content area would collide
-			// with the cell-pointer array (pData < pCellptr). Check before
-			// writing so we never emit content we cannot fit.
-			if contentOff-size < ptrOff+2 {
-				return ErrCorrupt
-			}
-			contentOff -= size
-			writeInteriorCellOverflow(pg.data[contentOff:], c.leftChild, keyLen, c.key[:localSize], overflowPgno)
-		} else {
-			size := interiorCellSize(c.key)
-			if contentOff-size < ptrOff+2 {
-				return ErrCorrupt
-			}
-			contentOff -= size
-			writeInteriorCell(pg.data[contentOff:], c.leftChild, c.key)
-		}
-		binary.BigEndian.PutUint16(pg.data[ptrOff:], uint16(contentOff))
-	}
-
-	if contentOff < pageUsable {
-		pg.header.cellContentOff = uint16(contentOff)
-	} else {
-		pg.header.cellContentOff = uint16(pageUsable)
-	}
-
-	pg.header.serialize(pg.data[hdrOff:])
-	return nil
-}
-
-// splitLeafRightmostAppend implements the rightmost-append fast path,
-// porting SQLite's balance_quick (btree.c:7992-8086).
-//
-// Pre-conditions, checked by the caller at the top of
-// splitLeafAndInsertWithPath — mirror btree.c:9170-9174:
-//   - idx == pg.header.cellCount      — new cell is rightmost on pg
-//   - len(path) > 0                   — pg is not the btree root
-//   - path[len-1].cellIdx == path[len-1].nCell
-//     — pg was reached via parent's rightChild
-//   - path[len-1].pgno != bt.rootPage — parent is not the btree root
-//     (SQLite: pParent->pgno != 1)
-//
-// Semantic adaptation from SQLite (btree.c:8066-8070): SQLite's intkey
-// tables use the largest key of pPage as divider because their separator
-// invariant is "left child keys <= separator"; any-store's interior
-// search (btree.go searchInterior) uses "left child keys < separator,
-// right child keys >= separator", so the divider is the *first* key of
-// the new right sibling — the new key itself.
-//
-// Post-condition: pg retains all its pre-insert cells unchanged (no
-// write to pg happens on this path — the whole point of the
-// optimization). rightPg contains exactly (key, value). The parent has
-// gained a new rightmost cell {leftChild=pg.pgno, key=divider} and its
-// rightChild now points to rightPg. Parent overflow cascades through
-// the standard path (insertIntoParentWithPath → insertSepIntoInterior),
-// matching SQLite's balance() do-loop (btree.c:9123).
-// Ports balance_quick's `nCell==0 -> CORRUPT` over-full-empty-page guard
-// (btree.c:8020).
-// DRIFT: the divider is the new key (first key of the right page), not the largest key of the left page. See docs/btree/NOTES.md#old-drift-balance-quick-first-key-divider
-func (bt *btree) splitLeafRightmostAppend(pg *page, key, value []byte, path []pathEntry) error {
-	// Corruption guard. Mirror balance_quick's first statement (btree.c:8020,
-	// added for dbfuzz001.test): an over-full page reporting zero cells is
-	// corrupt and is rejected before any allocation or parent mutation.
-	if pg.header.cellCount == 0 {
-		return ErrCorrupt
-	}
-
-	// Allocate new right sibling. Equiv. btree.c:8010 (allocateBtreePage).
-	rightPg, err := bt.pager.allocatePage()
-	if err != nil {
-		return err
-	}
-
-	// Initialize rightPg as a leaf holding just the new cell.
-	// rebuildLeafPage does zeroPage (btree.c:8022), writes the cell, and
-	// handles overflow allocation for oversized payloads — equivalent
-	// to btree.c:8030's rebuildPage with nCell=1. any-store has no
-	// ptrmap so btree.c:8046-8050 has no counterpart.
-	newCell := cellData{key: key, value: value}
-	if err := bt.rebuildLeafPage(rightPg, []cellData{newCell}); err != nil {
-		bt.pager.releasePage(rightPg)
-		return err
-	}
-	rightPgno := rightPg.pgno
-	bt.pager.releasePage(rightPg)
-
-	// Divider = the new key itself. See function doc for the separator-
-	// invariant divergence from SQLite's btree.c:8066-8070.
-	divider := bytes.Clone(key)
-
-	// Delegate to the standard parent-insert path. Because cellIdx ==
-	// nCell (fast-path precondition), insertSepIntoInterior's existing
-	// branch at btree.go:1889-1896 takes effect: divider is written at
-	// the end slot with leftChild=pg.pgno, and parent.rightChild is
-	// repointed to rightPgno. Equivalent to SQLite's btree.c:8074
-	// (insertCell) + btree.c:8079 (put4byte rightChild).
-	bt.pager.balanceQuickDispatchCount.Add(1)
-	return bt.insertIntoParentWithPath(pg, divider, rightPgno, path)
-}
-
-// splitLeafAndInsertWithPath rebalances an over-full leaf using the path for
-// parent propagation. Dispatches like SQLite's balance() (btree.c:9133-9256):
-// the balance_quick rightmost-append fast path first, then the general
-// balance_nonroot (3-sibling redistribution), then balance_deeper for a root
-// leaf with no parent.
-// DRIFT: missing balance() refcount>1 'page is its own ancestor' corruption guard See docs/btree/NOTES.md#drift-33-missing-balance-self-ancestor-refcount-corruption-guard
-func (bt *btree) splitLeafAndInsertWithPath(pg *page, idx int, key, value []byte, path []pathEntry) error {
-	// Rightmost-append fast path. Port of SQLite balance_quick dispatch
-	// at btree.c:9187-9210. The intKeyLeaf precondition (btree.c:9188)
-	// is intkey-specific and has no any-store equivalent; we compensate
-	// with the divider adaptation inside splitLeafRightmostAppend. The
-	// remaining four preconditions map directly. KEEP — see plan "non-goals".
-	if idx == int(pg.header.cellCount) && len(path) > 0 {
-		parent := path[len(path)-1]
-		if parent.pgno != bt.rootPage && parent.cellIdx == parent.nCell {
-			return bt.splitLeafRightmostAppend(pg, key, value, path)
-		}
-	}
-
-	// Root leaf with no parent: there is nowhere to gather siblings from. Push
-	// the leaf down one level with balance_deeper and balance the new child
-	// under the root, as SQLite's balance() does (btree.c:9134-9151).
-	if len(path) == 0 || pg.pgno == bt.rootPage {
-		return bt.splitRootLeafAndInsert(pg, idx, key, value)
-	}
-
-	// General path: balance the over-full leaf against up to two siblings via
-	// the faithful balance_nonroot port (btree.c:8248-9030). The new cell is
-	// folded into the redistribution pool through injectedCell (any-store's
-	// analogue of the over-full page's overflow cell, btree.c:8466-8482) instead
-	// of writing an over-full page to disk. Replaces the former 2-way
-	// 2-way split of the leaf.
-	parentEntry := path[len(path)-1]
-	parentPg, err := bt.pager.getWritablePage(parentEntry.pgno)
-	if err != nil {
-		return err
-	}
-	// pg (the over-full target leaf) stays pinned by the caller. balanceNonroot
-	// re-acquires it via getWritablePage as a gathered sibling — the writer cache
-	// returns the same *page with pin 2, which it releases back to 1 before
-	// returning. This matches SQLite, where the over-full page legitimately has
-	// refcount 2 during balance_nonroot (cursor + gather; btree.c:8676).
-	balanceErr := bt.balanceNonroot(parentPg, int(parentEntry.cellIdx),
-		len(path) == 1, path[:len(path)-1],
-		injectedCell{
-			active:    true,
-			childSlot: int(parentEntry.cellIdx),
-			pos:       idx,
-			key:       key,
-			value:     value,
-		})
-	bt.pager.releasePage(parentPg)
-	return balanceErr
-}
-
-// splitRootLeafAndInsert handles an over-full LEAF that is the btree root (no
-// parent to gather siblings from). It is SQLite's balance() for a root page
-// (btree.c:9134-9151): balance_deeper moves the root's cells to a new child and
-// leaves the root an interior page with no cells and that child as its right
-// child, then balance_nonroot balances the child, with the new cell folded in,
-// under the root. The child is split into as many pages as the cells need, so
-// cells of any legal size are placed.
-//
-// When the child ends up holding every cell, balance-shallower copies it back
-// into the root. On page 1 the child has dbHeaderSize more room than the root,
-// so it may not fit back: the root then stays a zero-cell interior page with
-// one child, as in SQLite (btree.c:8942).
-// DRIFT: a cell that fits the root with under two bytes to spare arrives here, because the insert fit check counts its pointer twice; balance-shallower then restores the root. See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
-func (bt *btree) splitRootLeafAndInsert(pg *page, idx int, key, value []byte) error {
-	if err := bt.balanceDeeper(pg); err != nil {
-		return err
-	}
-	err := bt.balanceNonroot(pg, 0, true, nil, injectedCell{
-		active:    true,
-		childSlot: 0,
-		pos:       idx,
-		key:       key,
-		value:     value,
-	})
-	if err != nil || pg.header.cellCount != 0 {
-		return err
-	}
-	// Balance-shallower (btree.c:8942-8967): the child took every cell, so the
-	// root is left with no cells and one child. The insert check that sent the
-	// cell here (insertIntoLeafWithPath) counts the new cell's pointer twice,
-	// so a cell that fits the root with less than two bytes to spare arrives
-	// too. Copy the child back into the root; on page 1 collapseSingleChild
-	// keeps the zero-cell root when the child does not fit it. It releases the
-	// pin it is given, so it gets its own.
-	rootPg, err := bt.pager.getWritablePage(pg.pgno)
-	if err != nil {
-		return err
-	}
-	return bt.collapseSingleChild(rootPg, rootPg.header.rightChild)
-}
-
-// balanceDeeper moves the cells of a root LEAF to a newly allocated child and
-// turns the root into an interior page with no cells whose right child is that
-// page. Port of balance_deeper (btree.c:9034-9079) for a leaf root; the caller
-// balances the child next. The root keeps its pin, the child's is released.
-// DRIFT: no anotherValidCursor check before deepening the root (btree.c:9135); cursors on the tree are saved by Put instead. See docs/btree/NOTES.md#drift-34-splitroot-missing-anothervalidcursor-corruption-guard
-func (bt *btree) balanceDeeper(root *page) error {
-	childPg, err := bt.pager.allocatePage()
-	if err != nil {
-		return err
-	}
-	cells, cellBuf, cerr := bt.collectLeafCells(root)
-	if cerr != nil {
-		bt.pager.releasePage(childPg)
-		return cerr
-	}
-	err = bt.rebuildLeafPage(childPg, cells)
-	bt.pager.recycleCellSlice(cells)
-	bt.pager.recycleCellBuf(cellBuf)
-	childPgno := childPg.pgno
-	bt.pager.releasePage(childPg)
-	if err != nil {
-		return err
-	}
-	return bt.rebuildInteriorPage(root, nil, childPgno)
-}
-
-// insertIntoParentWithPath inserts a separator key into the parent using the tracked path.
-func (bt *btree) insertIntoParentWithPath(leftPg *page, key []byte, rightPgno uint32, path []pathEntry) error {
-	if leftPg.pgno == bt.rootPage || len(path) == 0 {
-		return bt.splitRoot(leftPg, key, rightPgno)
-	}
-
-	// Get the parent page (last element of path) as writable
-	parentEntry := path[len(path)-1]
-	parentPgno := parentEntry.pgno
-	parentPath := path[:len(path)-1]
-
-	parentPg, err := bt.pager.getWritablePage(parentPgno)
-	if err != nil {
-		return err
-	}
-
-	// path[len-1].cellIdx is the slot in parentPg where the new separator
-	// goes — the same position the descent went through. Mirrors SQLite's
-	// balance_nonroot(pParent, iIdx, ...) dispatch at btree.c:9213.
-	return bt.insertSepIntoInterior(parentPg, leftPg.pgno, key, rightPgno, int(parentEntry.cellIdx), parentPath)
-}
-
-// insertSepIntoAncestor inserts a separator key into an ancestor page identified
-// by leftPgno. Unlike insertIntoParentWithPath, this takes a page number instead
-// of a page pointer, avoiding use-after-release issues during recursive splits.
-// DRIFT: root-interior overflow uses 2-way split vs balance_deeper+balance_nonroot See docs/btree/NOTES.md#drift-29-root-interior-overflow-uses-2-way-split-not-balance-deeper-p
-func (bt *btree) insertSepIntoAncestor(leftPgno uint32, key []byte, rightPgno uint32, path []pathEntry) error {
-	if leftPgno == bt.rootPage || len(path) == 0 {
-		// Need to split the root. Re-acquire as writable.
-		wpg, err := bt.pager.getWritablePage(leftPgno)
-		if err != nil {
-			return err
-		}
-		err = bt.splitRoot(wpg, key, rightPgno)
-		bt.pager.releasePage(wpg)
-		return err
-	}
-
-	// Get the parent page (last element of path) as writable
-	parentEntry := path[len(path)-1]
-	parentPgno := parentEntry.pgno
-	parentPath := path[:len(path)-1]
-
-	parentPg, err := bt.pager.getWritablePage(parentPgno)
-	if err != nil {
-		return err
-	}
-
-	return bt.insertSepIntoInterior(parentPg, leftPgno, key, rightPgno, int(parentEntry.cellIdx), parentPath)
-}
-
-// insertSepIntoInterior inserts a separator key into an interior page.
-// This is the core logic shared by insertIntoParentWithPath and insertSepIntoAncestor.
-//
-// insertIdx is the position in parentPg where the new separator is
-// inserted. It is path[len-1].cellIdx from the caller — the same slot
-// in the parent the descent went through to reach the child that just
-// split. Mirrors SQLite's balance_nonroot signature (btree.c:8230),
-// which takes iIdx as a parameter populated from
-// pCur->aiIdx[iPage-1] (btree.c:9162).
-//
-// Invariant: 0 <= insertIdx <= parentPg.header.cellCount. When
-// insertIdx == cellCount we descended via rightChild; when less, we
-// descended via the cell at that index.
-// DRIFT: the fit check counts the new divider's pointer twice, as the leaf one does. See docs/btree/NOTES.md#drift-2026-11-10-2-leaf-insert-fit-check-counts-the-cell-pointer-twice
-// DRIFT: a full ROOT interior page is split two ways here, not balanced. See docs/btree/NOTES.md#drift-29-root-interior-overflow-uses-2-way-split-not-balance-deeper-p
-func (bt *btree) insertSepIntoInterior(parentPg *page, leftPgno uint32, key []byte, rightPgno uint32, insertIdx int, parentPath []pathEntry) error {
-	// Insert separator into parent interior page
-	n := int(parentPg.header.cellCount)
-	cpOff := parentPg.cellPointerOffset()
-
-	// Defensive: guard against path staleness (should never fire in
-	// correct code but surfaces drift during development).
-	if insertIdx < 0 || insertIdx > n {
-		bt.pager.releasePage(parentPg)
-		return ErrCorrupt
-	}
-
-	pageUsable := bt.usablePageSize()
-	cellSize := interiorCellSizeWithOverflow(key, pageUsable)
-	hdrSize := cpOff + (n+1)*2
-	// Validate cellContentOff before using as slice index.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentStart, cerr := parentPg.contentAreaOffset(pageUsable)
-	if cerr != nil {
-		bt.pager.releasePage(parentPg)
-		return cerr
-	}
-	freeSpace := contentStart - hdrSize
-
-	if cellSize+2 <= freeSpace {
-		// Insert cell into parent in-place
-		maxLocal := maxLocalPayload(pageUsable)
-		newContentStart := contentStart - cellSize
-		if newContentStart < 0 || newContentStart >= len(parentPg.data) {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
-		if len(key) > maxLocal {
-			localSize := interiorLocalPayloadSize(len(key), pageUsable)
-			overflowData := key[localSize:]
-			overflowPgno, err := bt.pager.writeOverflowChain(overflowData)
-			if err != nil {
-				bt.pager.releasePage(parentPg)
-				return err
-			}
-			writeInteriorCellOverflow(parentPg.data[newContentStart:], leftPgno, len(key), key[:localSize], overflowPgno)
-		} else {
-			writeInteriorCell(parentPg.data[newContentStart:], leftPgno, key)
-		}
-
-		// Shift cell pointers
-		for i := n; i > insertIdx; i-- {
-			parentPg.setCellOffset(i, parentPg.getCellOffset(i-1))
-		}
-		parentPg.setCellOffset(insertIdx, uint16(newContentStart))
-
-		if insertIdx < n {
-			// The cell now at insertIdx+1 should have its leftChild set to rightPgno
-			off := int(parentPg.getCellOffset(insertIdx + 1))
-			binary.BigEndian.PutUint32(parentPg.data[off:off+4], rightPgno)
-		} else {
-			// Separator goes at the end, rightChild becomes rightPgno
-			parentPg.header.rightChild = rightPgno
-		}
-
-		parentPg.header.cellCount = uint16(n + 1)
-		parentPg.header.cellContentOff = uint16(newContentStart)
-		hdrOff := 0
-		if parentPg.pgno == 1 {
-			hdrOff = dbHeaderSize
-		}
-		parentPg.header.serialize(parentPg.data[hdrOff:])
-		bt.pager.releasePage(parentPg)
-		return nil
-	}
-
-	// Parent interior page is full. The new divider splits the child at
-	// insertIdx into leftPgno/rightPgno. If parentPg has a grandparent, balance
-	// parentPg against its siblings via the faithful balance_nonroot port
-	// (3-sibling interior redistribution), injecting the new divider into the
-	// pool — this is the plan's step-13 interior cascade ("balance the interior
-	// page against its siblings instead of the interiorSplitPoint 2-way split").
-	// If parentPg IS the btree root (no grandparent), there is nowhere to gather
-	// siblings, so split it 2-way and grow a new root (balance_deeper) via
-	// splitRoot, exactly as SQLite routes a root overflow through balance_deeper
-	// first (btree.c:9152-9169).
-	if len(parentPath) > 0 && parentPg.pgno != bt.rootPage {
-		grandEntry := parentPath[len(parentPath)-1]
-		grandPg, gerr := bt.pager.getWritablePage(grandEntry.pgno)
-		if gerr != nil {
-			bt.pager.releasePage(parentPg)
-			return gerr
-		}
-		// parentPg is gathered as a sibling under grandPg; release our own pin so
-		// balanceNonroot's getWritablePage re-acquisition is the standard cursor
-		// + gather double-pin (SQLite btree.c:8676), released within.
-		bt.pager.releasePage(parentPg)
-		balanceErr := bt.balanceNonroot(grandPg, int(grandEntry.cellIdx),
-			len(parentPath) == 1, parentPath[:len(parentPath)-1],
-			injectedCell{
-				active:     true,
-				interior:   true,
-				childSlot:  int(grandEntry.cellIdx),
-				pos:        insertIdx,
-				key:        key,
-				key2child:  leftPgno,
-				rightChild: rightPgno,
-			})
-		bt.pager.releasePage(grandPg)
-		return balanceErr
-	}
-
-	// Root interior page overflow: 2-way split + balance_deeper (splitRoot).
-	cells, cerr := bt.collectInteriorCells(parentPg)
-	if cerr != nil {
-		bt.pager.releasePage(parentPg)
-		return cerr
-	}
-	origRightChild := parentPg.header.rightChild
-	origCellCount := len(cells)
-
-	newCell := cellData{leftChild: leftPgno, key: bytes.Clone(key)}
-
-	expanded := make([]cellData, 0, len(cells)+1)
-	expanded = append(expanded, cells[:insertIdx]...)
-	expanded = append(expanded, newCell)
-	expanded = append(expanded, cells[insertIdx:]...)
-	cells = expanded
-
-	if insertIdx < len(cells)-1 {
-		cells[insertIdx+1].leftChild = rightPgno
-	}
-
-	// Find split point targeting ~2/3 fill on the left page (SQLite-style).
-	rootHdrOff := 0
-	if parentPg.pgno == 1 {
-		rootHdrOff = dbHeaderSize
-	}
-	// One new cell on a full page: the half past the cell that crosses the
-	// end of the left page is smaller than that one cell, so a split fits.
-	midIdx, _ := interiorSplitPointFitting(cells, bt.usablePageSize(), rootHdrOff)
-	leftCells := cells[:midIdx]
-	sepCellKey := bytes.Clone(cells[midIdx].key)
-	rightCells := cells[midIdx+1:]
-
-	var newRightChildForRightPg uint32
-	if insertIdx == origCellCount {
-		newRightChildForRightPg = rightPgno
-	} else {
-		newRightChildForRightPg = origRightChild
-	}
-
-	newRightPg, err := bt.pager.allocatePage()
-	if err != nil {
-		bt.pager.releasePage(parentPg)
-		return err
-	}
-
-	if err := bt.rebuildInteriorPage(parentPg, leftCells, cells[midIdx].leftChild); err != nil {
-		bt.pager.releasePage(newRightPg)
-		bt.pager.releasePage(parentPg)
-		return err
-	}
-	if err := bt.rebuildInteriorPage(newRightPg, rightCells, newRightChildForRightPg); err != nil {
-		bt.pager.releasePage(newRightPg)
-		bt.pager.releasePage(parentPg)
-		return err
-	}
-
-	newRightPgno := newRightPg.pgno
-	bt.pager.releasePage(newRightPg)
-
-	parentPgno := parentPg.pgno
-	bt.pager.releasePage(parentPg)
-
-	return bt.insertSepIntoAncestor(parentPgno, sepCellKey, newRightPgno, parentPath)
-}
-
-// splitRoot creates a new root page when the current root splits.
-// Modeled after SQLite's balance_deeper(): copies root content to a new child
-// page, then converts the root into an interior page pointing to the new child
-// and the right sibling. Handles both leaf and interior roots correctly.
-// Like SQLite's balance, which calls balance_deeper on an over-full root
-// (btree.c:9134-9145), it does not look at the height of the tree: a tree of
-// btCursorMaxDepth levels grows to one more, and from then on a lookup, a
-// write or a cursor that has to go below level btCursorMaxDepth (the root is
-// level 1) returns ErrCorrupt; countPage, walkSize and keyRank go one level
-// further. On a tree whose branches differ in depth, a leaf the split moves
-// to level btCursorMaxDepth or less still reads. See the known limitations in
-// docs/btree/NOTES.md#drift-2026-06-25-04-point-lookup-mutation-descent-loops-omit-sqlite-s-btcursor-max-depth-b
-// DRIFT: splitRoot omits SQLite's anotherValidCursor() guard before deepening root See docs/btree/NOTES.md#drift-34-splitroot-missing-anothervalidcursor-corruption-guard
-func (bt *btree) splitRoot(oldRoot *page, sepKey []byte, rightChildPgno uint32) error {
-	// Allocate a new page for the old root's content
-	newLeftPg, err := bt.pager.allocatePage()
-	if err != nil {
-		return err
-	}
-
-	// Copy old root content to new left page.
-	// Detect whether the root is a leaf or interior page and use the
-	// appropriate collect/rebuild path so we don't misinterpret cell formats.
-	// newLeftPg is released on every exit; balance_deeper releases pChild on
-	// its error exit (btree.c:9055-9058) and hands it to the cursor otherwise.
-	if oldRoot.header.isLeaf() {
-		// Leaf root: collect leaf cells and rebuild as leaf in the new page.
-		cells, cellBuf, cerr := bt.collectLeafCells(oldRoot)
-		if cerr != nil {
-			bt.pager.releasePage(newLeftPg)
-			return cerr
-		}
-		newLeftPg.header = oldRoot.header
-		err = bt.rebuildLeafPage(newLeftPg, cells)
-		bt.pager.recycleCellSlice(cells)
-		bt.pager.recycleCellBuf(cellBuf)
-	} else {
-		// Interior root: collect interior cells and rebuild as interior in the
-		// new page, preserving the rightChild pointer.
-		cells, cerr := bt.collectInteriorCells(oldRoot)
-		if cerr != nil {
-			bt.pager.releasePage(newLeftPg)
-			return cerr
-		}
-		newLeftPg.header = oldRoot.header
-		err = bt.rebuildInteriorPage(newLeftPg, cells, oldRoot.header.rightChild)
-	}
-	newLeftPgno := newLeftPg.pgno
-	bt.pager.releasePage(newLeftPg)
-	if err != nil {
-		return err
-	}
-
-	// Convert old root into an interior page with one cell
-	cells := []cellData{
-		{leftChild: newLeftPgno, key: bytes.Clone(sepKey)},
-	}
-	return bt.rebuildInteriorPage(oldRoot, cells, rightChildPgno)
-}
-
 // Delete removes a key from the B-tree.
-// Uses path tracking so empty leaf pages can be freed and removed from parents.
-//
-// Optimized to avoid full page rebuilds: instead of collectLeafCells + rebuildLeafPage,
-// the cell is dropped in-place by removing the cell pointer and tracking the freed
-// space as fragmentation. This is modeled after SQLite's dropCell() (btree.c line 7252)
-// which calls freeSpace() to add the cell's space to the freeblock chain. Our
-// simplified approach tracks freed space as fragBytes, which is reset to 0 on the
-// next full rebuild (split, compaction, etc.).
-//
-// When fragmentation exceeds the threshold (60 bytes, matching SQLite's limit),
-// a full rebuild is triggered to defragment the page.
-// DRIFT: a dropped cell's space becomes fragment bytes, not a freeblock. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
 func (bt *btree) Delete(key []byte) error {
 	// The cursors open on this tree are saved first (sqlite3BtreeDelete →
 	// saveAllCursors, btree.c:9917): the delete rewrites the leaf they pin in
 	// place and the rebalance frees pages their frames name. The key is
-	// copied when a page was let go: it may be a slice of it (see Put).
+	// copied first: it may be a slice of such a page (see Put).
 	if bt.pager.cursors != nil {
-		saved, err := bt.pager.saveAllCursors(bt.rootPage)
-		if err != nil {
-			return err
-		}
-		if saved {
+		if bt.pager.hasPinnedCursor(bt.rootPage) {
 			key = bytes.Clone(key)
 		}
-	}
-
-	// Phase 1: Read-only descent to find the leaf
-	pg, err := bt.getPage(bt.rootPage)
-	if err != nil {
-		return err
+		if err := bt.pager.saveAllCursors(bt.rootPage); err != nil {
+			return err
+		}
 	}
 
 	var pathBuf [8]pathEntry
-	path := pathBuf[:0]
-	for pg.header.isInterior() {
-		nCell := pg.header.cellCount
-		childPgno, cellIdx, serr := bt.searchInterior(pg, key)
-		if serr != nil {
-			bt.pager.releasePage(pg)
-			return serr
-		}
-		if len(path) >= btCursorMaxDepth-1 { // as in Put
-			bt.pager.releasePage(pg)
-			return ErrCorrupt
-		}
-		path = append(path, pathEntry{pgno: pg.pgno, cellIdx: uint16(cellIdx), nCell: nCell})
-		bt.pager.releasePage(pg)
-		pg, err = bt.descendChild(childPgno)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Phase 2: Get leaf as writable and delete
-	leafPgno := pg.pgno
-	bt.pager.releasePage(pg)
-
-	wpg, err := bt.pager.getWritablePage(leafPgno)
+	pg, path, err := bt.descendPath(key, pathBuf[:0])
 	if err != nil {
 		return err
 	}
+	err = bt.dropFromLeaf(pg, key)
+	if err == nil && len(path) > 0 {
+		// Most deletes need no balance, and so none of its memory (btree.c:9987).
+		var free int
+		usable := bt.usablePageSize()
+		if free, err = pg.nFree(usable); err == nil && free*3 > usable*2 {
+			return bt.balance(pg, path, bt.newOverflow())
+		}
+	}
+	bt.releasePath(pg, path)
+	return err
+}
 
-	idx, found, serr := bt.searchLeaf(wpg, key)
-	if serr != nil {
-		bt.pager.releasePage(wpg)
-		return serr
+// dropFromLeaf removes a key from its leaf. The cell is found and checked before
+// the page is made writable (btree.c:9858-9868, 9930), so the delete of a
+// missing key writes nothing.
+//
+// The cell is dropped in place, by its pointer, and its space is counted as
+// fragment bytes. When they would exceed 60 bytes, SQLite's limit (pageFindSlot,
+// btree.c:1743-1745), the page is rebuilt without the cell instead.
+// DRIFT: a dropped cell's space becomes fragment bytes, not a freeblock. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
+func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
+	idx, found, err := bt.searchLeaf(pg, key)
+	if err != nil {
+		return err
 	}
 	if !found {
-		bt.pager.releasePage(wpg)
 		return ErrKeyNotFound
 	}
-
-	usableSize := bt.usablePageSize()
-	lim := bt.leafLimits()
-	cellOff := int(wpg.getCellOffset(idx))
-	oldCell, oldCellSize, cerr := parseLeafCellWithSize(wpg.data, cellOff, lim)
-	if cerr != nil {
-		bt.pager.releasePage(wpg)
-		return cerr
-	}
-
-	// Reject a cell whose content runs into the reserved/codec tail
-	// [usableSize, pageSize) before freeSpace/fragmentation accounting runs.
-	// Mirrors SQLite's dropCell (btree.c:7291-7294):
-	//   if( pc+sz > pPage->pBt->usableSize ){ *pRC = SQLITE_CORRUPT_BKPT; return; }
-	if cellOff+oldCellSize > usableSize {
-		bt.pager.releasePage(wpg)
-		return ErrCorrupt
-	}
-
-	n := int(wpg.header.cellCount)
-
-	// Check if we can do a fast in-place delete
-	newFrag := int(wpg.header.fragBytes) + oldCellSize
-	needsRebuild := false
-
-	// If the cell is at the content area boundary, reclaim space directly.
-	// Validate cellContentOff before using.
-	// Matches SQLite's allocateSpace() validation (btree.c lines 1843-1853).
-	contentStart, coErr := wpg.contentAreaOffset(usableSize)
-	if coErr != nil {
-		bt.pager.releasePage(wpg)
-		return coErr
-	}
-	if cellOff == contentStart {
-		// Cell is at the start of content area — reclaim by advancing contentStart
-		newFrag -= oldCellSize
-		wpg.header.cellContentOff = uint16(contentStart + oldCellSize)
-	} else if newFrag > 60 {
-		// SQLite's fragmentation limit is 60 bytes (btree.c pageFindSlot).
-		// Too much fragmentation — need a full rebuild to defragment.
-		needsRebuild = true
-	}
-
-	if needsRebuild {
-		// Fall back to full rebuild. collectLeafCells preserves overflow chains,
-		// so we must explicitly free the deleted cell's overflow chain.
-		cells, cellBuf, cerr := bt.collectLeafCells(wpg)
-		if cerr != nil {
-			bt.pager.releasePage(wpg)
-			return cerr
-		}
-		if cells[idx].overflowPg != 0 {
-			if err := bt.pager.freeOverflowChain(cells[idx].overflowPg); err != nil {
-				bt.pager.recycleCellSlice(cells)
-				bt.pager.recycleCellBuf(cellBuf)
-				bt.pager.releasePage(wpg)
-				return err
-			}
-		}
-		cells = append(cells[:idx], cells[idx+1:]...)
-		err := bt.rebuildLeafPage(wpg, cells)
-		bt.pager.recycleCellSlice(cells)
-		bt.pager.recycleCellBuf(cellBuf)
-		if err != nil {
-			bt.pager.releasePage(wpg)
-			return err
-		}
-	} else {
-		// Fast path: free deleted cell's overflow before removing
-		if oldCell.overflowPg != 0 {
-			if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
-				bt.pager.releasePage(wpg)
-				return err
-			}
-		}
-		// Remove cell pointer and track freed space as fragmentation
-		wpg.header.fragBytes = uint8(newFrag)
-		wpg.header.cellCount = uint16(n - 1)
-
-		// Shift cell pointers to remove the deleted entry
-		for i := idx; i < n-1; i++ {
-			wpg.setCellOffset(i, wpg.getCellOffset(i+1))
-		}
-
-		// Serialize updated header
-		hdrOff := 0
-		if wpg.pgno == 1 {
-			hdrOff = dbHeaderSize
-		}
-		wpg.header.serialize(wpg.data[hdrOff:])
-	}
-
-	// Delete-time rebalancing. sqlite3BtreeDelete skips balance() iff
-	// pPage->nFree*3 <= usableSize*2 (btree.c:9987), so the leaf is balanced
-	// once more than 2/3 of it is free. nFree is every free byte on the page
-	// outside the header and the cell-pointer array: btreeComputeFreeSpace
-	// counts the fragment bytes, the gap up to the content area and every
-	// freeblock (btree.c:2117-2165), and dropCell keeps it current by adding
-	// the dropped cell's bytes (freeSpace, btree.c:2012) and its pointer
-	// (btree.c:7292). any-store keeps no freeblocks: a dropped cell's bytes
-	// become fragment bytes or go back to the gap, so nFree is the gap plus
-	// fragBytes.
-	usable := bt.usablePageSize()
-	nFree := usable - bt.leafUsedSpace(wpg) + int(wpg.header.fragBytes)
-	underfull := nFree*3 > usable*2
-
-	// Empty leaf (0 cells) on a non-root page: keep the existing free-empty-leaf
-	// fast path. This is the any-store equivalent of balance_nonroot freeing a
-	// 0-cell page as surplus (btree.c:8982-8986), reached without a gather.
-	if wpg.header.cellCount == 0 && wpg.pgno != bt.rootPage {
-		bt.pager.releasePage(wpg)
-		if err := bt.pager.freePage(leafPgno); err != nil {
-			return err
-		}
-		if err := bt.removeChildFromParent(leafPgno, path); err != nil {
-			return err
-		}
-		// Cascade the parent's own under-fullness/0-cell state upward, exactly
-		// as deleteRebalanceLeaf does after balanceNonroot (above), mirroring
-		// SQLite's balance() do-loop walking iPage up (btree.c:9250-9255).
-		// removeChildFromParent -> finishParentRemoval always releases the parent
-		// pin, so completeMergeUpward can re-acquire it fresh via getWritablePage.
-		parentEntry := path[len(path)-1]
-		return bt.completeMergeUpward(parentEntry.pgno, path[:len(path)-1])
-	}
-
-	// Underfull (but non-empty) non-root leaf: funnel it through the general
-	// balancer in its merge direction (inject.active=false). A root leaf is never
-	// balanced — SQLite's iPage==0 short-circuits balance() with no overflow
-	// (btree.c:9152). len(path)>0 means the leaf has a parent to gather from.
-	if underfull && len(path) > 0 {
-		bt.pager.releasePage(wpg)
-		return bt.deleteRebalanceLeaf(leafPgno, path)
-	}
-
-	// Not underfull (or the leaf is the root): SQLite's no-op branch
-	// (btree.c:10008). The fast in-place drop above is the whole operation.
-	//
-	// If the drop emptied the page, reset it to a pristine empty state, mirroring
-	// SQLite's dropCell when pPage->nCell reaches 0 (btree.c:7301-7306): clear the
-	// freeblock pointer and fragmentation byte and reset cellContentOff to the
-	// usable size. At this program point cellCount==0 can only be the ROOT leaf —
-	// the non-root empty case already returned at the cellCount==0 && pgno !=
-	// rootPage branch above. These values match what rebuildLeafPage writes for a
-	// 0-cell page (btree.go:1743-1747).
-	if wpg.header.cellCount == 0 {
-		wpg.header.firstFreeBlk = 0
-		wpg.header.fragBytes = 0
-		// page size <= 65536 here, so the uint16 cast is exact (C's
-		// usableSize==65536 / cellContentOff==0 special case cannot occur).
-		wpg.header.cellContentOff = uint16(bt.usablePageSize())
-		hdrOff := 0
-		if wpg.pgno == 1 {
-			hdrOff = dbHeaderSize
-		}
-		wpg.header.serialize(wpg.data[hdrOff:])
-	}
-	bt.pager.releasePage(wpg)
-	return nil
-}
-
-// deleteRebalanceLeaf drives an underfull leaf through the general balancer in
-// its merge direction. It is the delete-side dual of splitLeafAndInsertWithPath
-// (btree.go:1856-1883): both acquire the parent writable and call balanceNonroot
-// with the target child slot, differing only in the injectedCell — insert passes
-// the new over-full cell (inject.active=true), delete passes none
-// (inject.active=false), so the pooled cell count only shrinks and the balancer
-// yields nNew ∈ {nOld-1, nOld}. SQLite uses the identical path: balance() →
-// balance_nonroot() (btree.c:10010 → 9133 → 8248), with the merge being just
-// k=nOld-1 emerging from the unchanged pack loop and the surplus page freed
-// (btree.c:8563-8605, 9000-9004). There is NO separate merge routine.
-//
-// The caller (Delete) has already released its pin on leafPgno, so balanceNonroot
-// re-acquires it as a gathered sibling via getWritablePage with the standard
-// single pin — mirroring the insert path, where the over-full leaf is likewise
-// released before balanceNonroot re-pins it (btree.go:1867-1871).
-//
-// After the leaf balance, the parent may itself be empty (single child) or
-// underfull — the merge removed a divider. completeMergeUpward handles that
-// cascade (spec §4); it runs AFTER parentPg is released so it can re-read the
-// parent fresh and, if needed, release it before pooling it under its
-// grandparent (the SQLite do-loop releases pPage before balancing the parent,
-// btree.c:9251).
-func (bt *btree) deleteRebalanceLeaf(leafPgno uint32, path []pathEntry) error {
-	bt.pager.deleteRebalanceDispatchCount.Add(1)
-
-	parentEntry := path[len(path)-1]
-	parentPg, err := bt.pager.getWritablePage(parentEntry.pgno)
-	if err != nil {
-		return err
-	}
-	balanceErr := bt.balanceNonroot(parentPg, int(parentEntry.cellIdx),
-		len(path) == 1, path[:len(path)-1],
-		injectedCell{active: false})
-	bt.pager.releasePage(parentPg)
-	if balanceErr != nil {
-		return balanceErr
-	}
-	// Cascade the parent's own under-fullness/emptiness upward (spec §4).
-	return bt.completeMergeUpward(parentEntry.pgno, path[:len(path)-1])
-}
-
-// completeMergeUpward finishes a delete-side merge by handling the parent's own
-// state after a divider was removed from it (spec §4). pgno is the just-balanced
-// parent (rebuilt in place by balanceNonroot, so its page number is stable);
-// parentPath is the ancestor chain strictly above it.
-//
-//	(b) Balance-shallower (btree.c:8942-8967): if the merge emptied the parent's
-//	    divider array it now has a single child. Collapse it — absorb the child
-//	    into this page and free the child, removing one tree level. This reuses
-//	    collapseSingleChild (the same operation finishParentRemoval performs for
-//	    the empty-leaf path), satisfying spec §4b. Checked FIRST: a 0-cell page is
-//	    "empty" (collapse), not merely "underfull" (cascade), mirroring SQLite
-//	    handling balance_shallower before the do-loop re-balances the parent.
-//	(a) Underfull-parent cascade (btree.c:10012-10020, 9250-9255): the parent is
-//	    non-empty but below 2/3 fill and has a grandparent. Pool it with its own
-//	    siblings under the grandparent via balanceNonroot(inject.active=false),
-//	    then recurse to complete THAT balance. SQLite re-enters balance() on the
-//	    parent in its do-loop; any-store recurses through the path — the same
-//	    "deviation 6" already accepted on the insert path (balance.go:65-68).
-//
-// A merge that neither empties nor under-fills the parent (the parent had ample
-// dividers) terminates here. The empty/underfull checks are evaluated against a
-// fresh read of the parent, so this never holds a pin across the recursive
-// balance.
-func (bt *btree) completeMergeUpward(pgno uint32, parentPath []pathEntry) error {
-	pg, err := bt.pager.getWritablePage(pgno)
-	if err != nil {
-		return err
-	}
-
-	// The root became an empty leaf: its last child was emptied and removed
-	// (removeChildFromParent). Nothing is left to complete.
-	if pg.header.isLeaf() {
-		bt.pager.releasePage(pg)
-		return nil
-	}
-
-	nCell := int(pg.header.cellCount)
-
-	// (b) Balance-shallower — ROOT ONLY (SQLite gates on isRoot, btree.c:8942). A
-	// 0-cell root has a single child: absorb it, dropping a tree level (uniformly,
-	// so all leaves stay equidistant from the new root). A NON-root 0-cell interior
-	// must NOT be collapsed in place — collapseSingleChild copies the child's header
-	// (incl. type) into it, making its subtree one level shallower than its siblings
-	// (unequal leaf depth = corruption). It is underfull, so it falls through to the
-	// cascade below to be pooled with its siblings under the grandparent — exactly
-	// how SQLite carries a single-child parent up the balance() do-loop (btree.c:9133).
-	if nCell == 0 && len(parentPath) == 0 {
-		rightChild := pg.header.rightChild
-		return bt.collapseSingleChild(pg, rightChild)
-	}
-
-	// (a) Underfull non-root parent (0-cell included) → cascade under the grandparent.
-	if len(parentPath) > 0 && (nCell == 0 || bt.interiorUnderfull(pg)) {
-		bt.pager.releasePage(pg)
-		return bt.deleteRebalanceInterior(pgno, parentPath)
-	}
-
-	// Neither: the merge is complete at this level.
-	bt.pager.releasePage(pg)
-	return nil
-}
-
-// deleteRebalanceInterior is the interior analogue of deleteRebalanceLeaf, used
-// to cascade an underfull non-root interior parent upward after a merge removed a
-// divider from it (spec §4a). It reads the grandparent writable and drives
-// balanceNonroot on it with the underfull interior page as the target child and
-// inject.active=false. Interior pools are already fully handled by balanceNonroot
-// (balance.go:367-401, 614-628), so no balancer change is needed. After the
-// balance it recurses through completeMergeUpward to finish the grandparent's own
-// state, walking up to the root exactly as SQLite's balance() do-loop does
-// (btree.c:9250-9255).
-//
-// interiorPgno is the underfull child; path[len-1] is the grandparent slot the
-// child sits in. The caller has already released its pin on interiorPgno, so
-// balanceNonroot re-acquires it as a gathered sibling under the grandparent with
-// a single pin.
-func (bt *btree) deleteRebalanceInterior(interiorPgno uint32, path []pathEntry) error {
-	bt.pager.deleteRebalanceDispatchCount.Add(1)
-
-	parentEntry := path[len(path)-1]
-	grandPg, err := bt.pager.getWritablePage(parentEntry.pgno)
-	if err != nil {
-		return err
-	}
-	balanceErr := bt.balanceNonroot(grandPg, int(parentEntry.cellIdx),
-		len(path) == 1, path[:len(path)-1],
-		injectedCell{active: false})
-	bt.pager.releasePage(grandPg)
-	if balanceErr != nil {
-		return balanceErr
-	}
-	// Cascade the grandparent's own state upward.
-	return bt.completeMergeUpward(parentEntry.pgno, path[:len(path)-1])
-}
-
-// leafUsedSpace returns the approximate used space on a leaf page.
-func (bt *btree) leafUsedSpace(pg *page) int {
-	usable := bt.usablePageSize()
-	// Validate contentOff to avoid computing with corrupted headers.
+	usable, lim := bt.usablePageSize(), bt.leafLimits()
 	contentOff, err := pg.contentAreaOffset(usable)
 	if err != nil {
-		return usable // treat corrupted page as fully used
+		return err
 	}
-	cellPtrEnd := pg.cellPointerOffset() + int(pg.header.cellCount)*2
-	return cellPtrEnd + (usable - contentOff)
-}
-
-// interiorUnderfull reports whether an interior page has fallen below SQLite's
-// rebalance threshold — more than 2/3 of the usable space free, i.e.
-// nFree*3 > usable*2 (the same byte-exact gate as the leaf trigger in Delete,
-// negated from btree.c:10005). Used to decide the underfull-parent cascade after
-// a delete-side merge removed a divider (spec §4a).
-//
-// The used-space formula (cellPtrEnd + (usable - contentOff)) is shared with
-// leafUsedSpace; it is page-type-agnostic because cellPointerOffset() already
-// accounts for the 12-byte interior header (vs the 8-byte leaf header) and the
-// page-1 DB-header offset (page.go:354-361). A corrupt header yields used==usable
-// (nFree==0, not underfull), which is safe (no spurious cascade).
-func (bt *btree) interiorUnderfull(pg *page) bool {
-	usable := bt.usablePageSize()
-	contentOff, err := pg.contentAreaOffset(usable)
-	if err != nil {
-		return false // corrupt header: treat as full, do not cascade
-	}
-	cellPtrEnd := pg.cellPointerOffset() + int(pg.header.cellCount)*2
-	used := cellPtrEnd + (usable - contentOff)
-	nFree := usable - used
-	return nFree*3 > usable*2
-}
-
-// tryMergeLeaf attempts to merge a leaf page with a sibling.
-// Only merges if both pages' content fits in a single page.
-// DRIFT: a two-leaf merge with no production caller; deletes rebalance through balanceNonroot. See docs/btree/NOTES.md#old-drift-balance-nonroot-3sibling-index-btree-deviations
-func (bt *btree) tryMergeLeaf(leafPgno uint32, path []pathEntry) error {
-	if len(path) == 0 {
-		return nil
-	}
-
-	parentPgno := path[len(path)-1].pgno
-	parentPg, err := bt.getPage(parentPgno)
+	cellOff := int(pg.getCellOffset(idx))
+	cell, cellSize, err := parseLeafCellWithSize(pg.data, cellOff, lim)
 	if err != nil {
 		return err
 	}
-
-	// Find which child slot this leaf is in. path[len-1].cellIdx is the
-	// slot we descended through to reach leafPgno, so the linear scan is
-	// unnecessary. SQLite's delete-rebalance path uses pCur->aiIdx[iPage-1]
-	// analogously.
-	n := int(parentPg.header.cellCount)
-	if n < 1 {
-		bt.pager.releasePage(parentPg)
-		return nil // need at least 2 children to merge
-	}
-	cpOff := parentPg.cellPointerOffset()
-	childIdx := int(path[len(path)-1].cellIdx)
-
-	// Defensive: confirm the path points at the expected leaf. Drift here
-	// means the path was built incorrectly — caller bug.
-	if childIdx < 0 || childIdx > n {
-		bt.pager.releasePage(parentPg)
+	// A cell outside the content area (dropCell, btree.c:7273; freeSpace,
+	// btree.c:2001).
+	if cellOff < contentOff || cellOff+cellSize > usable {
 		return ErrCorrupt
 	}
-	if childIdx < n {
-		off := int(binary.BigEndian.Uint16(parentPg.data[cpOff+childIdx*2:]))
-		lc := binary.BigEndian.Uint32(parentPg.data[off : off+4])
-		if lc != leafPgno {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
+	if err := bt.pager.makeWritable(pg); err != nil {
+		return err
+	}
+
+	n := int(pg.header.cellCount)
+	newOff, newFrag := contentOff, int(pg.header.fragBytes)
+	if cellOff == contentOff {
+		newOff += cellSize // back to the gap
 	} else {
-		// childIdx == n: path says we reached leafPgno via rightChild.
-		if parentPg.header.rightChild != leafPgno {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
+		newFrag += cellSize
 	}
-
-	// Pick a sibling. Try right first, then left.
-	var siblingPgno uint32
-	mergeRight := false
-	if childIdx < n {
-		// This page is a leftChild entry; its right sibling is the next child
-		if childIdx+1 < n {
-			off := int(binary.BigEndian.Uint16(parentPg.data[cpOff+(childIdx+1)*2:]))
-			siblingPgno = binary.BigEndian.Uint32(parentPg.data[off : off+4])
-		} else {
-			siblingPgno = parentPg.header.rightChild
-		}
-		mergeRight = true
-	} else if n > 0 {
-		// This is the rightChild; left sibling is the last cell's leftChild
-		off := int(binary.BigEndian.Uint16(parentPg.data[cpOff+(n-1)*2:]))
-		siblingPgno = binary.BigEndian.Uint32(parentPg.data[off : off+4])
-	}
-	bt.pager.releasePage(parentPg)
-
-	if siblingPgno == 0 {
-		return nil
-	}
-
-	// Read both pages
-	leafPg, err := bt.getPage(leafPgno)
-	if err != nil {
-		return err
-	}
-	sibPg, err := bt.getPage(siblingPgno)
-	if err != nil {
-		bt.pager.releasePage(leafPg)
-		return err
-	}
-
-	// Check if merged content fits before collecting cells.
-	// collectLeafCells now preserves overflow chains (no side effects),
-	// but this check is still a useful optimization to avoid unnecessary work.
-	usableSize := bt.usablePageSize()
-	lim := bt.leafLimits()
-	totalSize := 8 // leaf header
-	for _, pg := range []*page{leafPg, sibPg} {
-		n := int(pg.header.cellCount)
-		for i := range n {
-			off := int(pg.getCellOffset(i))
-			keyLen, kn := getVarint(pg.data[off:])
-			valLen, _ := getVarint(pg.data[off+kn:])
-			totalSize += leafCellSizeFromLengths(int(keyLen), int(valLen), lim) + 2
-		}
-	}
-	if totalSize > usableSize {
-		bt.pager.releasePage(leafPg)
-		bt.pager.releasePage(sibPg)
-		return nil // doesn't fit
-	}
-
-	// Merge will proceed. Collect cells (overflow chains are preserved via raw passthrough).
-	leafCells, leafCellBuf, lerr := bt.collectLeafCells(leafPg)
-	if lerr != nil {
-		bt.pager.releasePage(leafPg)
-		bt.pager.releasePage(sibPg)
-		return lerr
-	}
-	sibCells, sibCellBuf, serr := bt.collectLeafCells(sibPg)
-	if serr != nil {
-		bt.pager.recycleCellSlice(leafCells)
-		bt.pager.recycleCellBuf(leafCellBuf)
-		bt.pager.releasePage(leafPg)
-		bt.pager.releasePage(sibPg)
-		return serr
-	}
-	bt.pager.releasePage(leafPg)
-	bt.pager.releasePage(sibPg)
-
-	allCells := make([]cellData, 0, len(leafCells)+len(sibCells))
-	if mergeRight {
-		allCells = append(allCells, leafCells...)
-		allCells = append(allCells, sibCells...)
-	} else {
-		allCells = append(allCells, sibCells...)
-		allCells = append(allCells, leafCells...)
-	}
-
-	// Merge: keep the left page, free the right page
-	var keepPgno, freePgno uint32
-	if mergeRight {
-		keepPgno = leafPgno
-		freePgno = siblingPgno
-	} else {
-		keepPgno = siblingPgno
-		freePgno = leafPgno
-	}
-
-	keepPg, err := bt.pager.getWritablePage(keepPgno)
-	if err != nil {
-		bt.pager.recycleCellSlice(leafCells)
-		bt.pager.recycleCellSlice(sibCells)
-		bt.pager.recycleCellBuf(leafCellBuf)
-		bt.pager.recycleCellBuf(sibCellBuf)
-		return err
-	}
-	rebuildErr := bt.rebuildLeafPage(keepPg, allCells)
-	bt.pager.recycleCellSlice(leafCells)
-	bt.pager.recycleCellSlice(sibCells)
-	bt.pager.recycleCellBuf(leafCellBuf)
-	bt.pager.recycleCellBuf(sibCellBuf)
-	if rebuildErr != nil {
-		bt.pager.releasePage(keepPg)
-		return rebuildErr
-	}
-	bt.pager.releasePage(keepPg)
-
-	if err := bt.pager.freePage(freePgno); err != nil {
-		return err
-	}
-
-	// Update the parent to reflect the merge. The two directions need
-	// different parent edits because the divider that must be removed is the
-	// SEPARATOR between the kept and freed children — divider D_childIdx —
-	// in both cases, but its position relative to the freed page differs.
-	//
-	// Divider semantics (searchInterior, btree.go:910; splitLeaf doc,
-	// btree.go:1780-1816): divider D_i is the smallest key of the subtree at
-	// child i+1; keys < D_i route to child i, keys >= D_i route to child i+1.
-	// Child i therefore covers [D_{i-1}, D_i).
-	//
-	//   mergeRight: keep = leafPgno at slot childIdx, freed = sibling at slot
-	//     childIdx+1 (cells[childIdx+1].leftChild, or rightChild if
-	//     childIdx+1 == n). The kept page absorbs child childIdx+1's keys, so
-	//     it now spans [D_{childIdx-1}, D_{childIdx+1}). The separator
-	//     D_childIdx (= cells[childIdx].key) no longer bounds anything and
-	//     must be removed; the surviving entry to its right (which held the
-	//     freed page) must be repointed to keep. removeChildFromParent cannot
-	//     express this — it removes the cell whose leftChild == childPgno
-	//     (i.e. D_{childIdx+1}), leaving the stale D_childIdx in front of the
-	//     merged page and misrouting keys in [D_childIdx, D_{childIdx+1}).
-	//
-	//   mergeLeft: keep = sibling at slot n-1 (cells[n-1].leftChild), freed =
-	//     leafPgno == rightChild (childIdx == n). The separator is D_{n-1} =
-	//     cells[n-1].key. removeChildFromParent's rightChild branch removes
-	//     exactly cells[n-1] and promotes its leftChild (= keep) to rightChild
-	//     — already correct — so reuse it unchanged.
-	if mergeRight {
-		return bt.removeMergedRightSeparator(parentPgno, childIdx, keepPgno, freePgno)
-	}
-	return bt.removeChildFromParent(freePgno, path)
-}
-
-// removeMergedRightSeparator updates the parent interior page after a
-// right-merge collapses child slots childIdx and childIdx+1 into the single
-// kept page (keepPgno). It removes the separator divider D_childIdx
-// (cells[childIdx]) and repoints the entry that previously referenced the
-// freed page (freePgno) — which sits immediately to the right of the removed
-// separator — to keepPgno.
-//
-// Two right-neighbor positions are possible:
-//   - childIdx+1 < len(cells): the freed page is cells[childIdx+1].leftChild.
-//     Set cells[childIdx+1].leftChild = keepPgno, then drop cells[childIdx].
-//   - childIdx+1 == len(cells): the freed page is parentPg.rightChild.
-//     Set rightChild = keepPgno, then drop cells[childIdx] (= the last cell).
-//
-// After the splice the page may have zero cells (it had exactly one divider),
-// in which case finishParentRemoval performs the same root/non-root collapse
-// as removeChildFromParent.
-func (bt *btree) removeMergedRightSeparator(parentPgno uint32, childIdx int, keepPgno, freePgno uint32) error {
-	parentPg, err := bt.pager.getWritablePage(parentPgno)
-	if err != nil {
-		return err
-	}
-
-	cells, cerr := bt.collectInteriorCells(parentPg)
-	if cerr != nil {
-		bt.pager.releasePage(parentPg)
-		return cerr
-	}
-	rightChild := parentPg.header.rightChild
-
-	// childIdx is the kept page's slot; it must address a real divider cell
-	// (the separator) — never the rightChild pseudo-slot, since mergeRight is
-	// only chosen when the kept page is a leftChild entry (childIdx < n).
-	if childIdx < 0 || childIdx >= len(cells) {
-		bt.pager.releasePage(parentPg)
-		return ErrCorrupt
-	}
-	// Defensive: the separator cell's leftChild must be the kept page.
-	if cells[childIdx].leftChild != keepPgno {
-		bt.pager.releasePage(parentPg)
-		return ErrCorrupt
-	}
-
-	if childIdx+1 < len(cells) {
-		// Freed page was the next cell's leftChild. Repoint it to keep, then
-		// drop the separator cell.
-		if cells[childIdx+1].leftChild != freePgno {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
-		cells[childIdx+1].leftChild = keepPgno
-	} else {
-		// Freed page was the rightChild. Promote keep to rightChild, then drop
-		// the (last) separator cell.
-		if rightChild != freePgno {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
-		rightChild = keepPgno
-	}
-	cells = append(cells[:childIdx], cells[childIdx+1:]...)
-
-	return bt.finishParentRemoval(parentPg, cells, rightChild)
-}
-
-// removeChildFromParent removes a child page reference from its parent interior page.
-// DRIFT (hardened): the rightChild branch's 0-cell case is now a defensive
-// corruption guard (return ErrCorrupt) rather than a silent no-op that would leave
-// a dangling rightChild into a freed page and double-free it downstream. It is
-// defensively unreachable post delete-rebalance refactor — descendChild's
-// 0-cell-interior guard and the completeMergeUpward/deleteRebalanceInterior cascade
-// prevent descend-reachable 0-cell parents.
-func (bt *btree) removeChildFromParent(childPgno uint32, path []pathEntry) error {
-	if len(path) == 0 {
-		return nil
-	}
-
-	parentPgno := path[len(path)-1].pgno
-
-	parentPg, err := bt.pager.getWritablePage(parentPgno)
-	if err != nil {
-		return err
-	}
-
-	cells, cerr := bt.collectInteriorCells(parentPg)
-	if cerr != nil {
-		bt.pager.releasePage(parentPg)
-		return cerr
-	}
-	rightChild := parentPg.header.rightChild
-
-	// Use path[len-1].cellIdx to locate the child slot directly.
-	// SQLite's delete-rebalance uses pCur->aiIdx[iPage-1] analogously.
-	childIdx := int(path[len(path)-1].cellIdx)
-
-	// Defensive: confirm the path points at the expected child.
-	if childIdx < 0 || childIdx > len(cells) {
-		bt.pager.releasePage(parentPg)
-		return ErrCorrupt
-	}
-	if childIdx < len(cells) {
-		if cells[childIdx].leftChild != childPgno {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
-		// Remove this cell.
-		cells = append(cells[:childIdx], cells[childIdx+1:]...)
-	} else {
-		// childIdx == len(cells): path says we reached childPgno via rightChild.
-		if rightChild != childPgno {
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
-		// rightChild is being removed. If there are cells, last cell's
-		// leftChild becomes the new rightChild.
-		if len(cells) > 0 {
-			rightChild = cells[len(cells)-1].leftChild
-			cells = cells[:len(cells)-1]
-		} else {
-			// A zero-cell ROOT whose only child was just emptied and freed: the
-			// tree holds nothing. Only page 1 keeps a zero-cell root (a child too
-			// full to copy back, see collapseSingleChild), and a child of one
-			// page-sized cell goes from full to empty in one delete, with no
-			// balance in between to collapse it. SQLite reaches the same state
-			// through balance-shallower copying the empty child into the root
-			// (btree.c:8942-8967).
-			if len(path) == 1 && parentPgno == bt.rootPage {
-				err = bt.rebuildLeafPage(parentPg, nil)
-				bt.pager.releasePage(parentPg)
-				return err
-			}
-			// 0-cell NON-ROOT parent whose only child (rightChild) is the just-freed
-			// childPgno. SQLite's balance() treats this configuration as an
-			// asserted impossibility (a non-root single-child interior pointing
-			// at a freed page never persists: btree.c:8982-8986 frees surplus
-			// apOld pages only after editPage re-homes their cells, and the
-			// shallower collapse is isRoot-gated, btree.c:8942). Persisting the
-			// no-op would leave rightChild dangling at the freed page and
-			// double-free it downstream (collapseSingleChild getPage(freed) +
-			// freePage(freed)). Reject as corruption instead. Defensively
-			// unreachable: descendChild's 0-cell-interior guard and the
-			// completeMergeUpward/deleteRebalanceInterior cascade eliminate
-			// 0-cell parents in the same Delete before this branch can run.
-			bt.pager.releasePage(parentPg)
-			return ErrCorrupt
-		}
-	}
-
-	return bt.finishParentRemoval(parentPg, cells, rightChild)
-}
-
-// finishParentRemoval writes the post-removal cell set back to the parent
-// interior page (parentPg, already pinned writable) and handles the
-// height-collapse cases when the removal left the page with zero cells. It is
-// the shared tail of removeChildFromParent (delete-rebalance, mergeLeft) and
-// removeMergedRightSeparator (mergeRight): both compute the surviving (cells,
-// rightChild) and hand off here. It always releases parentPg.
-//
-//   - 0 cells on the root: copy rightChild's content into the root and free
-//     rightChild, shortening the tree by one level. Page 1 needs special
-//     handling to preserve its 100-byte DB header (SQLite copyNodeContent,
-//     btree.c:8148).
-//   - 0 cells on a non-root interior: the page has a single child (rightChild);
-//     copy that child's content up and free it to avoid orphaning the subtree
-//     (SQLite balance_nonroot shallowing).
-//   - otherwise: rebuild the interior page in place.
-func (bt *btree) finishParentRemoval(parentPg *page, cells []cellData, rightChild uint32) error {
-	// If parent is now an empty interior page (0 cells = single child), collapse —
-	// but ONLY at the root. Balance-shallower (SQLite btree.c:8942-8967) shortens
-	// all leaves uniformly only when applied at the root. Collapsing a NON-root
-	// single-child interior in place (collapseSingleChild copies the child's
-	// header, incl. type) makes this subtree one level shallower than its siblings
-	// — unequal leaf depth, which IntegrityCheck flags as "child page depth
-	// differs". For a non-root 0-cell parent, leave it as a valid degenerate
-	// interior (rightChild only, via rebuildInteriorPage below): it stays
-	// equidistant from the root and a later balance can absorb it (SQLite carries
-	// a single-child parent up the balance() do-loop). Mirrors the
-	// completeMergeUpward root gate.
-	if len(cells) == 0 && parentPg.pgno == bt.rootPage {
-		return bt.collapseSingleChild(parentPg, rightChild)
-	}
-
-	if err := bt.rebuildInteriorPage(parentPg, cells, rightChild); err != nil {
-		bt.pager.releasePage(parentPg)
-		return err
-	}
-
-	bt.pager.releasePage(parentPg)
-	return nil
-}
-
-// collapseSingleChild performs the "balance-shallower" collapse: parentPg is an
-// interior page that now has zero divider cells and therefore a single child
-// (childPgno == its rightChild). Copy the child's content into parentPg and free
-// the child, removing one level from the tree. parentPg keeps its page number, so
-// the grandparent's pointer to parentPg and the divider keys bounding it stay
-// valid (the collapsed node covers exactly the same key range, one level
-// shallower) — no ancestor edit is needed and the collapse is terminal.
-//
-// This is the shared body of finishParentRemoval's old 0-cell branches (the
-// empty-leaf-removal path) AND the delete-rebalance merge path
-// (rewriteParentAfterBalance), satisfying spec §4b ("reuse finishParentRemoval
-// for balance-shallower"). It is the any-store analogue of SQLite copyNodeContent
-// + freePage (btree.c:8966-8967 for the root, the do-loop grandparent gather for
-// a non-root). It always releases parentPg.
-//
-// Page 1 needs special handling: it carries the 100-byte DB header, so cell
-// content (which uses absolute offsets) must stay at the same position while the
-// page header + cell pointers shift from offset 0 (child) to offset 100 (page 1).
-// The child was just rebuilt by rebuildInteriorPage / rebuildLeafPage and is
-// therefore already defragmented (content packed at the top), so SQLite's
-// explicit defragmentPage(apNew[0]) before the copy (btree.c:8960) is
-// unnecessary — spec §4b adaptation.
-//
-// When the child lacks the free bytes to absorb page 1's header offset, the
-// collapse is skipped (SQLite's `hdrOffset<=nFree` gate, btree.c:8942): parentPg
-// is rebuilt as a 0-cell interior whose rightChild is childPgno — page 1's legal
-// "virtual root" shape — and the child is NOT freed.
-// DRIFT: on page 1 the child's contiguous gap is compared with the header size, without defragmenting; SQLite compares nFree. See docs/btree/NOTES.md#drift-2026-11-11-4-root-collapse-tests-the-contiguous-gap-only
-func (bt *btree) collapseSingleChild(parentPg *page, childPgno uint32) error {
-	childPg, err := bt.getPage(childPgno)
-	if err != nil {
-		bt.pager.releasePage(parentPg)
-		return err
-	}
-	if parentPg.pgno == 1 {
-		// Page 1 has a 100-byte DB header. Cell content uses absolute offsets,
-		// so content must stay at the same position. Only the page header and
-		// cell pointers are shifted from offset 0 (child) to offset 100 (page 1).
-		pageSize := bt.usablePageSize()
-		iData := int(binary.BigEndian.Uint16(childPg.data[5:7]))
-		if iData == 0 {
-			iData = pageSize
-		}
-
-		// The child must have >= dbHeaderSize free bytes between its cell-pointer
-		// array and content area to absorb page 1's header offset — otherwise the
-		// shifted pointer array would overwrite cell content. SQLite gates the
-		// collapse on `pParent->hdrOffset <= apNew[0]->nFree` (btree.c:8942) and
-		// skips it when the child is too full: the root stays a legal 0-cell
-		// interior page with a single right child (moveToRoot's page-1-only
-		// virtual-root case, btree.c:5606-5613), and a later balance retries the
-		// collapse once the child has drained. The gap below equals SQLite's
-		// post-defragment nFree (btree.c:8960-8964 assert) when the child was
-		// just rebuilt packed (the merge path); on the empty-leaf-removal path
-		// the child may carry fragment bytes, making the gap an undercount of
-		// nFree — the skip is then merely conservative and a later balance
-		// collapses once the child drains. The copy itself is layout-exact
-		// either way (content bytes stay at their absolute offsets).
-		cpEnd := childPg.header.headerSize() + int(childPg.header.cellCount)*2
-		if iData-cpEnd < dbHeaderSize {
-			bt.pager.releasePage(childPg)
-			err = bt.rebuildInteriorPage(parentPg, nil, childPgno)
-			bt.pager.releasePage(parentPg)
+	// The cells are read before the chain is freed: if one is damaged, nothing has
+	// changed yet.
+	rebuild := newFrag > 60
+	var cells []cellRef
+	var buf []byte
+	if rebuild {
+		if cells, buf, err = bt.collectLeafCells(pg); err != nil {
 			return err
 		}
-
-		// Clear page 1 content area (preserve DB header).
-		clear(parentPg.data[dbHeaderSize:pageSize])
-
-		// Step 1: Copy cell content at the SAME absolute offset.
-		copy(parentPg.data[iData:pageSize], childPg.data[iData:pageSize])
-
-		// Step 2: Copy header + cell pointers with offset adjustment.
-		cpSize := childPg.header.headerSize() + int(childPg.header.cellCount)*2
-		copy(parentPg.data[dbHeaderSize:dbHeaderSize+cpSize], childPg.data[0:cpSize])
-	} else {
-		copy(parentPg.data, childPg.data)
 	}
-	parentPg.header = childPg.header
-	hdrOff := 0
-	if parentPg.pgno == 1 {
-		hdrOff = dbHeaderSize
+	if cell.overflowPg != 0 {
+		if err := bt.pager.freeOverflowChain(cell.overflowPg); err != nil {
+			return err
+		}
 	}
-	parentPg.header.serialize(parentPg.data[hdrOff:])
-	bt.pager.releasePage(childPg)
-	bt.pager.releasePage(parentPg)
-	return bt.pager.freePage(childPgno)
+	if rebuild {
+		return bt.writeCells(pg, buf, slices.Delete(cells, idx, idx+1))
+	}
+	if n == 1 {
+		// dropCell starts over on a page without cells (btree.c:7283-7288).
+		bt.zeroPage(pg, pg.header.pageType)
+		return nil
+	}
+	for i := idx; i < n-1; i++ {
+		pg.setCellOffset(i, pg.getCellOffset(i+1))
+	}
+	pg.header.cellCount--
+	pg.header.cellContentOff = uint16(newOff)
+	pg.header.fragBytes = uint8(newFrag)
+	pg.header.serialize(pg.data[pg.hdrOffset():])
+	return nil
 }
 
 // Count returns the total number of key-value pairs in the B-tree.
@@ -3702,6 +1794,9 @@ type Cursor struct {
 	// or a failed write transaction.
 	faultErr error
 	faultSeq uint64
+	// openedSeq is the schema event the cursor was opened after: one opened
+	// before a tree was created is not on that tree, whatever its root page.
+	openedSeq uint64
 	// savedKey is the key the cursor stood on as it was saved
 	// (BtCursor.pKey); its buffer is kept across saves. A tripped cursor
 	// keeps it: the rollback of the drop that tripped it restores the key.
@@ -3752,7 +1847,7 @@ func (c *Cursor) releasePages() {
 		}
 	}
 	// Logically empty the stack so the cursor no longer claims a tree position.
-	// Mirrors SQLite's pCur->iPage = -1 in btreeReleaseAllCursorPages (btree.c:707):
+	// Mirrors SQLite's pCur->iPage = -1 in btreeReleaseAllCursorPages (btree.c:697):
 	// after releasing pinned pages the cursor must report no position, otherwise
 	// post-close Next/Previous (whose guard is an invalid cursor with an empty
 	// stack) would re-pin released, possibly-repurposed pages. Capacity-preserving
@@ -3775,6 +1870,30 @@ func (c *Cursor) enterGate() error {
 		c.gated = true
 	}
 	return err
+}
+
+// enterMove is enterGate for a call that moves the cursor. DB.Close ending the
+// transaction ends the cursor's pin too (abandon), and a cursor off the
+// writer's list is refused.
+func (c *Cursor) enterMove() error {
+	if err := c.enterGate(); err != nil {
+		c.abandon()
+		return err
+	}
+	if c.offList() {
+		c.leaveGate()
+		return ErrTxClosed
+	}
+	return nil
+}
+
+// offList reports that a write transaction's cursor is off the writer's list:
+// it was closed, or its transaction has ended. It takes no page any more: no
+// write would save it, and no end of a transaction would take the pin of its
+// leaf back. A cursor that an error ended does not count, on the list or off it:
+// it reports that error.
+func (c *Cursor) offList() bool {
+	return !c.linked && c.state != cursorFault
 }
 
 // readsPinnedLeaf reports whether a read or an in-leaf step of this write
@@ -3812,8 +1931,7 @@ func (c *Cursor) leaveGate() {
 // pinned leaf (readsPinnedLeaf).
 
 func (c *Cursor) gatedMove(move func(*Cursor) error) error {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3824,8 +1942,7 @@ func (c *Cursor) gatedNext() error {
 	if testGatedPinnedLeafHook != nil {
 		testGatedPinnedLeafHook(c, 1)
 	}
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3836,8 +1953,7 @@ func (c *Cursor) gatedPrevious() error {
 	if testGatedPinnedLeafHook != nil {
 		testGatedPinnedLeafHook(c, -1)
 	}
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3845,8 +1961,7 @@ func (c *Cursor) gatedPrevious() error {
 }
 
 func (c *Cursor) gatedSeek(seek func(*Cursor, []byte) error, key []byte) error {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3854,8 +1969,7 @@ func (c *Cursor) gatedSeek(seek func(*Cursor, []byte) error, key []byte) error {
 }
 
 func (c *Cursor) gatedSkip(skip func(*Cursor, int) error, n int) error {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return err
 	}
 	defer c.leaveGate()
@@ -3913,8 +2027,7 @@ func (c *Cursor) gatedAppendValue(buf []byte) ([]byte, error) {
 }
 
 func (c *Cursor) gatedAppendValueByKey(key, buf []byte) ([]byte, error) {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return buf, err
 	}
 	defer c.leaveGate()
@@ -3922,8 +2035,7 @@ func (c *Cursor) gatedAppendValueByKey(key, buf []byte) ([]byte, error) {
 }
 
 func (c *Cursor) gatedCountUntil(endKey []byte, endInclusive bool) (int, error) {
-	if err := c.enterGate(); err != nil {
-		c.abandon()
+	if err := c.enterMove(); err != nil {
 		return 0, err
 	}
 	defer c.leaveGate()
@@ -3935,6 +2047,9 @@ func (c *Cursor) gatedRangeFraction(low, high []byte) (float64, error) {
 		return 0, err
 	}
 	defer c.leaveGate()
+	if c.offList() {
+		return 0, ErrTxClosed
+	}
 	return c.RangeFraction(low, high)
 }
 
@@ -3970,9 +2085,8 @@ func (c *Cursor) clearSaved() {
 // (saveCursorPosition, btree.c:756): the key it stands on is copied, its
 // pages released, and the next move or read restores it. A cursor without
 // a position has nothing to save, and one already saved keeps its key
-// (saveCursorsOnList, btree.c:823). Reports whether a pinned page was let
-// go: the writer's own key and value may be slices of it.
-func (c *Cursor) savePosition() (saved bool, err error) {
+// (saveCursorsOnList, btree.c:823).
+func (c *Cursor) savePosition() error {
 	switch c.state {
 	case cursorValid:
 		c.skipNext = 0
@@ -3981,16 +2095,16 @@ func (c *Cursor) savePosition() (saved bool, err error) {
 		c.state = cursorValid
 	default:
 		c.releasePages()
-		return false, nil
+		return nil
 	}
 	k, err := c.Key()
 	if err != nil {
-		return false, err
+		return err
 	}
 	c.savedKey = append(c.savedKey[:0], k...)
 	c.releasePages()
 	c.state = cursorRequireSeek
-	return true, nil
+	return nil
 }
 
 // trip ends the cursor (sqlite3BtreeTripAllCursors, btree.c:4467): its
@@ -3998,7 +2112,7 @@ func (c *Cursor) savePosition() (saved bool, err error) {
 // first, so that the rollback of the drop that tripped it can revive it;
 // a position that cannot be saved is lost.
 func (c *Cursor) trip(err error, seq uint64) {
-	if _, serr := c.savePosition(); serr != nil {
+	if serr := c.savePosition(); serr != nil {
 		c.releasePages()
 		c.clearSaved()
 	}
@@ -4096,6 +2210,15 @@ func (c *Cursor) restorePosition() error {
 	return nil
 }
 
+// ended returns the error of a cursor that is over, for a call that has
+// nothing to move or read.
+func (c *Cursor) ended() error {
+	if c.state == cursorFault {
+		return c.faultErr
+	}
+	return nil
+}
+
 // restored is the check every move and read begins with
 // (restoreCursorPosition, btree.c:922): nil once the cursor stands on its
 // saved key or its neighbour.
@@ -4137,7 +2260,7 @@ func (c *Cursor) first() error {
 	for pg.header.isInterior() {
 		if pg.header.cellCount == 0 {
 			// 0-cell interior: page 1 only — the tree lives under rightChild
-			// (collapseSingleChild may skip the page-1 collapse); anywhere else
+			// (see searchInteriorPage); anywhere else
 			// it is corruption. Mirrors moveToRoot (btree.c:5606-5613). cellIdx
 			// 0 == cellCount is the rightChild position, matching Next/Prev
 			// frame semantics; descendChild rejects rightChild==0.
@@ -5026,7 +3149,7 @@ func (c *Cursor) Skip(n int) error {
 		return c.gatedSkip((*Cursor).Skip, n)
 	}
 	if n <= 0 {
-		return nil
+		return c.ended()
 	}
 	if c.state != cursorValid {
 		if err := c.restored(); err != nil {
@@ -5071,7 +3194,7 @@ func (c *Cursor) SkipBackward(n int) error {
 		return c.gatedSkip((*Cursor).SkipBackward, n)
 	}
 	if n <= 0 {
-		return nil
+		return c.ended()
 	}
 	if c.state != cursorValid {
 		if err := c.restored(); err != nil {
@@ -5117,7 +3240,7 @@ func (c *Cursor) Valid() bool {
 // CountUntil counts entries from the current position until the end key,
 // using page-level batch counting to avoid per-entry key extraction.
 // The cursor must be positioned at or after the start of the range.
-// After this call, the cursor is positioned past the end key (or invalid).
+// After this call, the cursor is invalid and holds no page.
 func (c *Cursor) CountUntil(endKey []byte, endInclusive bool) (int, error) {
 	if c.bt.writable && !c.gated {
 		return c.gatedCountUntil(endKey, endInclusive)
@@ -5197,6 +3320,7 @@ func (c *Cursor) CountUntil(endKey []byte, endInclusive bool) (int, error) {
 		if len(endKey) > 0 {
 			cmp := bytes.Compare(k, endKey)
 			if cmp > 0 || (cmp == 0 && !endInclusive) {
+				c.releasePages()
 				c.state = cursorInvalid
 				return count, nil
 			}
@@ -5209,17 +3333,37 @@ func (c *Cursor) CountUntil(endKey []byte, endInclusive bool) (int, error) {
 	return count, nil
 }
 
+// childCells returns the number of cells of the page a child pointer leads to.
+func (c *Cursor) childCells(pgno uint32) (int, error) {
+	pg, err := c.bt.descendChild(pgno)
+	if err != nil {
+		return 0, err
+	}
+	defer c.bt.pager.releasePage(pg)
+	return int(pg.header.cellCount), nil
+}
+
 // keyRank returns the approximate fraction (0..1) of the tree's entries that sort
-// strictly before key, via SQLite-style B-tree page interpolation. At each
-// interior node it takes the descended child index over the child count, weighted
+// strictly before key, interpolated from the pages on the way to it. It is
+// any-store's own: SQLite estimates a range from ANALYZE data or by constants. At
+// each interior node it takes the descended child index over the child count, weighted
 // by the product of the ancestors' inverse fanouts; the leaf contributes its
 // in-page position. This assumes uniform fanout (each child subtree holds roughly
-// the same number of entries) — exact subtree counts are not stored. Because a
-// self-balancing B-tree devotes pages in proportion to data density, the estimate
-// tracks skew far better than a value-domain min/max interpolation would, and is
-// more than accurate enough for the planner's "is this range selective enough to
-// beat a full scan" decision. It reads one page per level (tree depth ≈ 3–5),
-// exactly the pages a Seek touches, and holds no page across the call.
+// the same number of entries) — exact subtree counts are not stored.
+//
+// The last two leaves of the tree are weighed by their cell counts instead:
+// appends fill a leaf before they start the next one (balance_quick), so the
+// last leaf can hold a single entry, and the newest entries are what a range
+// often asks for. Every key under the parent of these two gets the same weights,
+// so that the ranks keep the order of the keys.
+//
+// Because a self-balancing B-tree devotes pages in proportion to data density,
+// the estimate tracks skew far better than a value-domain min/max interpolation
+// would, and is more than accurate enough for the planner's "is this range
+// selective enough to beat a full scan" decision. It reads one page per level
+// (tree depth ≈ 3–5), exactly the pages a Seek touches, and up to two leaves
+// more under the last parent of leaves, which in a tree of two levels is the
+// root, so every key pays for them there; it holds no page across the call.
 func (c *Cursor) keyRank(key []byte) (float64, error) {
 	if c.state == cursorFault {
 		return 0, c.faultErr
@@ -5230,6 +3374,12 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 	}
 	var r, weight float64 = 0, 1
 	depth := 0
+	// The page above the one reached: r and weight at it, the slot descended
+	// through, and on the right edge of the tree its cells and last two children.
+	var up, upWeight float64
+	var nUp, slot int
+	var tail [2]uint32
+	edge := true // on the way down the right edge of the tree
 	for pg.header.isInterior() {
 		if depth >= btCursorMaxDepth {
 			c.bt.pager.releasePage(pg)
@@ -5244,6 +3394,15 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 		}
 		// fanout = n separators + the right child = n+1 children. cellIdx is the
 		// number of children entirely to the left of the descended child.
+		up, upWeight, nUp, slot = r, weight, 0, cellIdx
+		if edge && n > 0 {
+			nUp, tail[1] = n, pg.header.rightChild
+			if tail[0], serr = pg.childAt(n-1, c.bt.usablePageSize()); serr != nil {
+				c.bt.pager.releasePage(pg)
+				return 0, serr
+			}
+		}
+		edge = edge && cellIdx == n
 		fanout := float64(n + 1)
 		r += weight * float64(cellIdx) / fanout
 		weight /= fanout
@@ -5254,12 +3413,29 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 	}
 	n := int(pg.header.cellCount)
 	idx, _, serr := c.bt.searchLeaf(pg, key)
+	leafPgno := pg.pgno
 	c.bt.pager.releasePage(pg)
 	if serr != nil {
 		return 0, serr
 	}
+	var cnt [2]int // the cells of the last two leaves, under their parent
+	if nUp > 0 {
+		for i, pgno := range tail {
+			if pgno == leafPgno {
+				cnt[i] = n
+			} else if cnt[i], err = c.childCells(pgno); err != nil {
+				return 0, err
+			}
+		}
+	}
+	within := 0.0
 	if n > 0 {
-		r += weight * float64(idx) / float64(n)
+		within = float64(idx) / float64(n)
+	}
+	if cnt[0]+cnt[1] > 0 {
+		r = up + upWeight*lastLeavesRank(slot, nUp, within, cnt)
+	} else {
+		r += weight * within
 	}
 	if r < 0 {
 		r = 0
@@ -5284,6 +3460,9 @@ func (c *Cursor) RangeFraction(low, high []byte) (float64, error) {
 	if c.bt.writable && !c.gated {
 		return c.gatedRangeFraction(low, high)
 	}
+	if err := c.ended(); err != nil {
+		return 0, err
+	}
 	var lo, hi float64 = 0, 1
 	if len(low) > 0 {
 		r, err := c.keyRank(low)
@@ -5306,6 +3485,25 @@ func (c *Cursor) RangeFraction(low, high []byte) (float64, error) {
 		f = 1
 	}
 	return f, nil
+}
+
+// lastLeavesRank returns the rank (0..1) of a key among the entries under the
+// parent of the tree's last two leaves, which has n cells. The key is in the leaf
+// at slot, after the share within of its entries. The last two leaves hold cnt
+// entries and weigh as much as they hold, against the fuller of the two; the
+// leaves before them weigh one each.
+func lastLeavesRank(slot, n int, within float64, cnt [2]int) float64 {
+	full := float64(max(cnt[0], cnt[1]))
+	w0, w1 := float64(cnt[0])/full, float64(cnt[1])/full
+	before := float64(n - 1)
+	pos := float64(slot) + within
+	switch slot {
+	case n - 1:
+		pos = before + within*w0
+	case n:
+		pos = before + w0 + within*w1
+	}
+	return pos / (before + w0 + w1)
 }
 
 // NewCursor creates a new cursor for the B-tree.

@@ -25,7 +25,7 @@ Deviations from original:
   - corrupt-7: Original uses 39 rows which fit on one page in SQLite's format.
     Our cell format is larger (26 vs ~23 bytes), so we use 35 rows instead.
     Key 36 triggers balance-deeper (instead of key 40). Cell-offset array
-    corruption logic and fake cell header approach are the same.
+    corruption logic and look-alike cell header approach are the same.
   - corrupt-8.1: Overflow pointer offset and change counter corruption offsets
     computed empirically for our page layout. INSERT OR REPLACE maps to Put (upsert).
     secure_delete and auto_vacuum pragmas not applicable.
@@ -374,9 +374,9 @@ func TestSqlite_Corrupt_6_FreeblockSize(t *testing.T) {
 
 // Port of corrupt-7.1 through corrupt-7.3 (lines 258-310 in corrupt.test)
 // Original: Insert 39 rows of 20-byte values, corrupt the first cell-pointer
-// in the cell-offset array to point to the data for key=10's value (which
+// in the cell-offset array so that it points at key=10's value bytes (which
 // happens to look like a valid cell header), then update key=10 to break
-// the fake header, then insert key=40 to trigger balance-deeper which
+// the look-alike header, then insert key=40 to trigger balance-deeper which
 // detects the corruption.
 // DEVIATION: Original uses 39 rows which fit on one page in SQLite's format.
 // Our cell format is larger (26 bytes vs ~23 bytes), so 39 rows cause a page
@@ -489,7 +489,7 @@ func TestSqlite_Corrupt_7_CellOffsetArray(t *testing.T) {
 	defer func() { _ = db.Close() }()
 
 	// corrupt-7.2: UPDATE t1 SET x = ... WHERE rowid = 10
-	// Overwrite key 10 with a different 20-byte value so the fake cell header
+	// Overwrite key 10 with a different 20-byte value so the look-alike cell header
 	// (which pointed into the old value) now contains different bytes, making
 	// the corruption detectable during balance-deeper.
 	// Original: UPDATE t1 SET x = X'870400020003000400050006000700080009000A' WHERE rowid = 10

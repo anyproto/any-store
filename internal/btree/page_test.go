@@ -127,7 +127,7 @@ func TestOpenRejectsUsableSizeBelow480(t *testing.T) {
 	// (reserved cannot exceed 32 there).
 	corruptByte(t, path, 20, 64)
 
-	resetPageBufferPool()
+	freshPageBufferPool(t)
 	db2, err := Open(path, Options{PageSize: 512})
 	if db2 != nil {
 		_ = db2.Close()
@@ -339,7 +339,7 @@ func TestLeafCellParseWrite(t *testing.T) {
 	buf := make([]byte, 100)
 
 	n := writeLeafCell(buf, key, value)
-	assert.Equal(t, leafCellSize(key, value), n)
+	assert.Equal(t, leafCellSizeWithOverflow(key, value, indexLimits(4096)), n)
 
 	cell, m, err := parseLeafCell(buf, 0)
 	assert.NoError(t, err)
