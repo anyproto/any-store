@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -2611,13 +2612,9 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 		return nil, p.writeStateErr()
 	}
 
-	// Check freelist first. Matches SQLite allocateBtreePage
-	// (btree.c:6543 freelist branch): when the freelist is non-empty we
-	// allocate from it and PROPAGATE any error (including ErrCorrupt)
-	// rather than swallowing it and growing the DB. The grow-the-DB
-	// fallback (btree.c:6758-6815 else branch) only runs when the
-	// freelist is empty (n==0, here FirstFreelistPg == 0).
-	if p.header.FirstFreelistPg != 0 {
+	// A free page is taken if there is one, and an error of that is returned.
+	// The file grows only when the freelist is empty (btree.c:6525, 6740).
+	if p.hasFreelist() {
 		return p.allocateFromFreelist(nearby)
 	}
 
@@ -2708,25 +2705,20 @@ func (p *pager) freelistFillLeaves() int {
 }
 
 // freePage adds a page to the freelist.
-// DRIFT: freePage2 trunk decision uses offset 32 not nFree; freed-leaf isInit not cleared See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
+// DRIFT: a page freed as a leaf keeps its parsed header until it is allocated. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: secure_delete page-zeroing on free unsupported and undocumented See docs/btree/NOTES.md#drift-74-secure-delete-page-zeroing-on-free-unsupported
 func (p *pager) freePage(pgno uint32) error {
 	if pagerState(p.state.Load()) != pagerWriter {
 		return p.writeStateErr()
 	}
-	if pgno == 0 || pgno == 1 {
-		return ErrInvalidPage
-	}
-	// Bounds check: page number must be within database size (fix 5.1).
-	if pgno > p.dbSize.Load() {
+	if pgno < 2 || pgno > p.dbSize.Load() { // btree.c:6833
 		return ErrCorrupt
 	}
 
 	trunkPgno := p.header.FirstFreelistPg
-
-	if trunkPgno != 0 {
-		// Validate trunk page number (fix 5.1). The trunk itself is free already.
-		if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || trunkPgno == pgno {
+	if p.hasFreelist() {
+		// The trunk itself is free already.
+		if p.header.TotalFreelistPgs == 0 || trunkPgno < 2 || trunkPgno > p.dbSize.Load() || trunkPgno == pgno {
 			return ErrCorrupt
 		}
 		// Read the current trunk page. It is made writable only if the page is
@@ -2771,41 +2763,14 @@ func (p *pager) freePage(pgno uint32) error {
 		p.releasePage(trunkPg)
 	}
 
-	// No trunk or trunk is full — freed page becomes new trunk.
-	// Must use getWritablePage to ensure savepoint copy is saved for potential
-	// rollback. Falls back to cache.create only when no savepoints are active
-	// (since no rollback can occur).
+	// No trunk or trunk is full — freed page becomes new trunk. If it can't be
+	// read, the free fails, as in freePage2 (btree.c:6935).
 	newTrunkPg, err := p.getWritablePage(pgno)
 	if err != nil {
-		if len(p.savepoints) > 0 {
-			// With active savepoints, we MUST have a savepoint copy for rollback.
-			// If getWritablePage fails, propagate the error rather than silently
-			// creating a page without a savepoint copy (a rollback would then
-			// leave the page with stale content — zero-content overflow-page
-			// corruption).
-			if debugTrace {
-				trace("freePage: getWritablePage(%d) failed with savepoints active: %v", pgno, err)
-			}
-			return err
-		}
-		// The fetch ended the transaction (a failed spill): nothing more
-		// is written in it.
-		if pagerState(p.state.Load()) != pagerWriter {
-			return err
-		}
-		// No savepoints: safe to use cache.create (no rollback possible).
-		if debugTrace {
-			trace("freePage: getWritablePage(%d) failed: %v — using cache.create (no savepoints)", pgno, err)
-		}
-		newTrunkPg, err = p.writerCache.create(pgno, 2)
-		if err != nil {
-			return err
-		}
-		p.writerCache.makeDirty(newTrunkPg)
-	} else {
-		if debugTrace {
-			trace("freePage: pg=%d becomes new trunk (old trunk=%d), savepoint copy saved via getWritablePage", pgno, trunkPgno)
-		}
+		return err
+	}
+	if debugTrace {
+		trace("freePage: pg=%d becomes new trunk (old trunk=%d)", pgno, trunkPgno)
 	}
 	clear(newTrunkPg.data)
 	binary.BigEndian.PutUint32(newTrunkPg.data[0:4], trunkPgno) // next trunk = old trunk
@@ -2818,166 +2783,130 @@ func (p *pager) freePage(pgno uint32) error {
 	return nil
 }
 
+// hasFreelist reports whether the header names free pages. SQLite asks the count
+// alone (btree.c:6525, 6876). A count of 0 beside a trunk page is damage, and
+// counts as a list here so that it is refused.
+// DRIFT: SQLite starts a new list there and loses the pages of the old one. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
+func (p *pager) hasFreelist() bool {
+	return p.header.TotalFreelistPgs != 0 || p.header.FirstFreelistPg != 0
+}
+
 // allocateFromFreelist pops a page from the freelist and returns it.
 // The first leaf is taken, or with nearby > 0 the first of those with minimum
 // |leafPgno - nearby| (btree.c:6678-6702, BTALLOC_ANY).
+//
+// The pages are fetched and checked before the list is changed: if the
+// allocation fails, the list is as it was. SQLite counts down first and leaves
+// the rest to its statement journal.
 // DRIFT: only BTALLOC_ANY; EXACT/LE absent (any-store has no auto-vacuum, their sole consumer) See docs/btree/NOTES.md#old-drift-no-btalloc-exact-le-modes
-// DRIFT: a NOCONTENT freelist realloc under a savepoint is journaled; C skips the sub-journal via the savepoint bitvecs See docs/btree/NOTES.md#drift-nocontent-realloc-savepoint-copy
 func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
-	trunkPgno := p.header.FirstFreelistPg
-	if trunkPgno == 0 {
-		return nil, ErrInvalidPage
-	}
-	// Aggregate freelist-count corruption guard. C allocateBtreePage rejects the
-	// whole allocation if the recorded freelist page count is >= the DB page count
-	// (btree.c:6538-6542, n>=mxPage). page-1 offset 36 == header.TotalFreelistPgs.
-	// A count of none beside a trunk page would wrap around below.
-	if n := p.header.TotalFreelistPgs; n == 0 || n >= p.dbSize.Load() {
+	trunkPgno, dbSize := p.header.FirstFreelistPg, p.dbSize.Load()
+	// btree.c:6522. A count of 0 here is one beside a trunk page.
+	if n := p.header.TotalFreelistPgs; n == 0 || n >= dbSize {
 		return nil, ErrCorrupt
 	}
-	// Validate trunk page number (fix 5.1). Page 1 is not always pinned here.
-	if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || p.pageInUse(trunkPgno) {
+	// Page 1 is not always pinned here.
+	if trunkPgno < 2 || trunkPgno > dbSize || p.pageInUse(trunkPgno) {
 		return nil, ErrCorrupt
 	}
-
-	trunkPg, err := p.getWritablePage(trunkPgno)
+	trunkPg, err := p.getPage(trunkPgno)
 	if err != nil {
 		return nil, err
 	}
-
 	leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
-	maxLeaves := p.freelistMaxLeaves()
-
-	// Validate leaf count (fix 5.1): must be in range [0, maxLeaves].
-	if leafCount < 0 || leafCount > maxLeaves {
+	if leafCount < 0 || leafCount > p.freelistMaxLeaves() {
 		p.releasePage(trunkPg)
 		return nil, ErrCorrupt
 	}
 
-	if leafCount > 0 {
-		pickIdx := 0
-		if nearby > 0 {
-			bestDist := int64(-1)
-			for i := 0; i < leafCount; i++ {
-				lp := binary.BigEndian.Uint32(trunkPg.data[8+i*4:])
-				d := int64(lp) - int64(nearby)
-				if d < 0 {
-					d = -d
-				}
-				if bestDist < 0 || d < bestDist {
-					bestDist = d
-					pickIdx = i
-				}
-			}
-		}
-		leafPgno := binary.BigEndian.Uint32(trunkPg.data[8+pickIdx*4:])
-
-		// Validate leaf page number (fix 5.1). The trunk is pinned, so a leaf
-		// that names it is refused as well.
-		if leafPgno < 2 || leafPgno > p.dbSize.Load() || p.pageInUse(leafPgno) {
+	if leafCount == 0 {
+		// The trunk page itself is taken (btree.c:6591-6605).
+		nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4]) // 0 at the end of the list
+		if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > dbSize {
 			p.releasePage(trunkPg)
 			return nil, ErrCorrupt
 		}
-
-		// Compact: move the last leaf into the picked slot, then shrink
-		// (btree.c:6721-6724).
-		if pickIdx != leafCount-1 {
-			lastLeaf := binary.BigEndian.Uint32(trunkPg.data[8+(leafCount-1)*4:])
-			binary.BigEndian.PutUint32(trunkPg.data[8+pickIdx*4:], lastLeaf)
+		if err := p.makeWritable(trunkPg); err != nil {
+			p.releasePage(trunkPg)
+			return nil, err
 		}
-		binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount-1))
-		p.releasePage(trunkPg)
-
+		p.header.FirstFreelistPg = nextTrunk
 		p.header.TotalFreelistPgs--
+		clear(trunkPg.data)
+		trunkPg.header = pageHeader{}
+		return trunkPg, nil
+	}
 
-		// Check if this page had meaningful content before being freed
-		// in the current transaction. If so, we must NOT use the NOCONTENT
-		// optimization — the page must go through getWritablePage so its
-		// content is saved in the savepoint journal for potential rollback.
-		// Matches SQLite's btreeGetHasContent() check (btree.c:6725):
-		//   noContent = !btreeGetHasContent(pBt, *pPgno)? PAGER_GET_NOCONTENT : 0;
-		//   rc = btreeGetUnusedPage(pBt, *pPgno, ppPage, noContent);
-		//   if( rc==SQLITE_OK ){
-		//     rc = sqlite3PagerWrite((*ppPage)->pDbPage);
-		//   }
-		if p.getHasContent(leafPgno) {
-			// Page was freed in this transaction — fetch with content so
-			// savepoint journaling captures the pre-free data.
-			if debugTrace {
-				trace("allocateFromFreelist: leaf pg=%d hasContent=true → getWritablePage (savepoint copy)", leafPgno)
+	defer p.releasePage(trunkPg)
+	leaves := trunkPg.data[8 : 8+4*leafCount]
+	pick := 0
+	if nearby > 0 {
+		bestDist := int64(math.MaxInt64)
+		for i := range leafCount {
+			d := int64(binary.BigEndian.Uint32(leaves[4*i:])) - int64(nearby)
+			if d = max(d, -d); d < bestDist {
+				bestDist, pick = d, i
 			}
-			pg, err := p.getWritablePage(leafPgno)
-			if err != nil {
-				return nil, err
-			}
-			clear(pg.data)
-			pg.header = pageHeader{}
-			return pg, nil
 		}
+	}
+	leafPgno := binary.BigEndian.Uint32(leaves[4*pick:])
+	// The trunk is pinned, so a leaf that names it is refused as well.
+	if leafPgno < 2 || leafPgno > dbSize || p.pageInUse(leafPgno) {
+		return nil, ErrCorrupt
+	}
+	if err := p.makeWritable(trunkPg); err != nil {
+		return nil, err
+	}
+	pg, err := p.getFreeLeaf(leafPgno)
+	if err != nil {
+		return nil, err
+	}
+	// The last leaf moves into the picked slot (btree.c:6721-6724).
+	copy(leaves[4*pick:4*pick+4], leaves[4*(leafCount-1):])
+	binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount-1))
+	p.header.TotalFreelistPgs--
+	return pg, nil
+}
 
-		// With a savepoint open, C fetches the leaf NOCONTENT too; the fetch
-		// marks the page in every open savepoint's bitvec (getPageNormal,
-		// pager.c:5599-5611), so the sqlite3PagerWrite that follows
-		// (btree.c:6728) does not sub-journal it and ROLLBACK TO leaves the
-		// post-allocation bytes on the freelist leaf. Go copies the zeroed page
-		// into the innermost savepoint instead (see the DRIFT on this func): the
-		// rollback restores it as a dirty page, so the leaf keeps readable bytes
-		// without C's short-read zero-fill.
-		if len(p.savepoints) > 0 {
-			if debugTrace {
-				trace("allocateFromFreelist: leaf pg=%d hasContent=false but savepoints=%d → getPageNoContent + savepoint copy", leafPgno, len(p.savepoints))
-			}
-			// hasContent==false: the leaf's bytes are irrelevant, so fetch it
-			// NOCONTENT (no read), matching SQLite's
-			// `noContent = !btreeGetHasContent(...)` (btree.c:6725), then copy
-			// the zeroed page into the innermost savepoint.
-			pg, err := p.getPageNoContent(leafPgno)
-			if err != nil {
-				return nil, err
-			}
-			sp := &p.savepoints[len(p.savepoints)-1]
-			if _, exists := sp.pages[leafPgno]; !exists {
-				dataCopy := allocPageBuffer(int(p.pageSize), false)
-				copy(dataCopy, pg.data)
-				sp.pages[leafPgno] = dataCopy
-			}
-			clear(pg.data)
-			pg.header = pageHeader{}
-			p.writerCache.makeDirty(pg)
-			return pg, nil
-		}
-
-		// No savepoints: use getPageNoContent since old freelist leaf content
-		// is irrelevant and doesn't need savepoint journaling (fix 5.4).
-		if debugTrace {
-			trace("allocateFromFreelist: leaf pg=%d hasContent=false, no savepoints → getPageNoContent", leafPgno)
-		}
-		pg, err := p.getPageNoContent(leafPgno)
+// getFreeLeaf fetches a leaf of the freelist, zeroed and writable. Its content is
+// read only if the page was freed in this transaction, because a rollback to a
+// savepoint may need it (btreeGetHasContent, btree.c:6725).
+// DRIFT: a NOCONTENT freelist realloc under a savepoint is journaled; C skips the sub-journal via the savepoint bitvecs See docs/btree/NOTES.md#drift-nocontent-realloc-savepoint-copy
+func (p *pager) getFreeLeaf(pgno uint32) (*page, error) {
+	hasContent := p.getHasContent(pgno)
+	if debugTrace {
+		trace("getFreeLeaf: pg=%d hasContent=%v savepoints=%d", pgno, hasContent, len(p.savepoints))
+	}
+	if hasContent {
+		pg, err := p.getWritablePage(pgno)
 		if err != nil {
 			return nil, err
 		}
 		clear(pg.data)
 		pg.header = pageHeader{}
-		p.writerCache.makeDirty(pg)
 		return pg, nil
 	}
-
-	// Trunk has no leaves — use the trunk page itself
-	nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4])
-
-	// Validate next trunk page number (fix 5.1): 0 means end of list.
-	if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > p.dbSize.Load() {
-		p.releasePage(trunkPg)
-		return nil, ErrCorrupt
+	pg, err := p.getPageNoContent(pgno)
+	if err != nil {
+		return nil, err
 	}
-
-	p.header.FirstFreelistPg = nextTrunk
-	p.header.TotalFreelistPgs--
-
-	// Reuse the trunk page
-	clear(trunkPg.data)
-	trunkPg.header = pageHeader{}
-	return trunkPg, nil
+	// With a savepoint open, C fetches the leaf NOCONTENT too; the fetch
+	// marks the page in every open savepoint's bitvec (getPageNormal,
+	// pager.c:5599-5611), so the sqlite3PagerWrite that follows
+	// (btree.c:6728) does not sub-journal it and ROLLBACK TO leaves the
+	// post-allocation bytes on the freelist leaf. Go copies the zeroed page
+	// into the innermost savepoint instead: the rollback restores it as a dirty
+	// page, so the leaf keeps readable bytes without C's short-read zero-fill.
+	if n := len(p.savepoints); n > 0 {
+		sp := &p.savepoints[n-1]
+		if _, exists := sp.pages[pgno]; !exists {
+			dataCopy := allocPageBuffer(int(p.pageSize), false)
+			copy(dataCopy, pg.data)
+			sp.pages[pgno] = dataCopy
+		}
+	}
+	p.writerCache.makeDirty(pg)
+	return pg, nil
 }
 
 // acquireTempPage returns a page from the pool or allocates a new one.

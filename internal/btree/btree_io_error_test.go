@@ -1284,13 +1284,13 @@ func TestIO_FreePage_InvalidPageNumbers(t *testing.T) {
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)
 
-	// freePage(0) should return ErrInvalidPage
+	// freePage(0) should return ErrCorrupt
 	err = db.pager.freePage(0)
-	require.ErrorIs(t, err, ErrInvalidPage)
+	require.ErrorIs(t, err, ErrCorrupt)
 
-	// freePage(1) should return ErrInvalidPage
+	// freePage(1) should return ErrCorrupt
 	err = db.pager.freePage(1)
-	require.ErrorIs(t, err, ErrInvalidPage)
+	require.ErrorIs(t, err, ErrCorrupt)
 
 	// freePage with page beyond dbSize should return ErrCorrupt
 	err = db.pager.freePage(db.pager.dbSize.Load() + 100)

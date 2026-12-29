@@ -2468,7 +2468,7 @@ Tests: `TestReadDBPage_PageCutShortIsCorrupt` (`pager_test.go`), `TestReadDBPage
 <a id="drift-nocontent-realloc-savepoint-copy"></a>
 ### Drift: NOCONTENT Freelist Reallocation Under A Savepoint Is Journaled
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.allocateFromFreelist` (the `hasContent==false`, savepoint-open branch).
+- **Affected functions:** `pager.go:*pager.getFreeLeaf` (the `hasContent==false`, savepoint-open branch).
 
 C fetches the leaf NOCONTENT and the fetch marks the page in every open savepoint's bitvec
 (`getPageNormal`, `pager.c:5599-5611`), so the `sqlite3PagerWrite` that follows
@@ -3413,7 +3413,7 @@ pressure signal that would otherwise prompt it to shed pages.
 
 `freeOverflowChain` is `clearCellOverflow` (`btree.c:6964-7030`): it frees as many pages as the payload of the cell
 needs, `nOvfl = (nPayload - nLocal + ovflPageSize - 1)/ovflPageSize` (`btree.c:6987`), and does not read the pointer
-of the last one. A page outside `2..dbSize` or in use is `ErrCorrupt` (`btree.c:6990-6995`, `7005-7018`), so a cell
+of the last one. A page outside `2..dbSize` or in use is `ErrCorrupt` (`btree.c:6994-6999`, `7005-7018`), so a cell
 that needs a chain and names page 0 is too. `NamespaceSize` counts the pages by the same rule. Up to v2.7.0 the chain
 was followed to a pointer of 0, so a damaged last pointer had pages freed that the tree still used, and a cell that
 named page 0 had its chain left on no list.
@@ -3428,24 +3428,26 @@ free before it writes a page. A page that names itself as the next one is refuse
 <a id="drift-73-freepage2-trunk-decision-and-page-invalidation-drifts"></a>
 ### Drift: freePage2 Trunk Decision And Page Invalidation Drifts
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.freePage` (`internal/btree/pager.go:1527-1617`),
-  decision at `internal/btree/pager.go:1548-1550`, leaf path at `internal/btree/pager.go:1569-1589`.
+- **Affected functions:** `pager.go:*pager.freePage`, `pager.go:*pager.allocateFromFreelist`,
+  `pager.go:*pager.hasFreelist`.
 
-C's `freePage2` decides whether to append a freed page as a leaf of the existing first trunk or to
-start a new trunk by testing the page-1 free-page COUNT -- `if( nFree!=0 )` where
-`nFree = get4byte(&pPage1->aData[36])` (the total-freelist-pages counter at offset 36,
-`btree.c:6846,6876`). Go's `freePage` instead branches on the FIRST-TRUNK POINTER at offset 32 (the
-field C reads as `iTrunk = get4byte(&pPage1->aData[32])` at `btree.c:6879`),
-`trunkPgno := p.header.FirstFreelistPg` with `if trunkPgno != 0` (`pager.go:1548-1550`); the two
-predicates only coincide in a header that is consistent between offsets 32 and 36. Additionally, C
-always reaches `freepage_out:` and sets `pPage->isInit = 0` on the freed page for both the leaf and
-new-trunk cases (`btree.c:6947-6949`), invalidating any cached parse of that page. Go's new-trunk
-path does clear the freed page's header (`clear(newTrunkPg.data)`/`newTrunkPg.header = pageHeader{}`,
-`pager.go:1619-1622`), so the missing-invalidation gap applies only to Go's leaf
-path (`pager.go:1569-1589`), which never fetches or touches the freed page object -- it only updates the
-trunk's leaf array and records `setHasContent` by page number. The consequence is that
-on an inconsistent header Go can pick the wrong free-list shape, and a stale cached header parse for
-a freed leaf page can survive where SQLite would have discarded it.
+SQLite asks the count of free pages on page 1 whether there is a freelist (`btree.c:6525`, `6876`) and takes the
+number of the first trunk page after that; page 0 as the trunk is `SQLITE_CORRUPT` from the pager. any-store does the
+same since 2026-12-29; up to v2.7.0 it asked the trunk's number alone and started a new list beside a count that was
+not 0.
+
+What differs is a count of 0 beside a trunk page. SQLite does not look at the trunk then: an allocation grows the
+file, a free starts a new list, and the pages of the old one are lost. any-store returns `ErrCorrupt` for both. No
+release writes such a header: the count and the trunk change together, and v2.5.0 to v2.7.0 refuse it at the
+allocation after the one that would take the count below 0.
+
+An allocation fetches and checks the pages before it changes the trunk page or the header, and SQLite counts down
+first (`btree.c:6555-6557`), because its statement journal undoes the statement. Here a write that fails without a
+savepoint would leave a page on no list.
+
+SQLite sets `isInit = 0` on each freed page (`btree.c:6947-6949`). any-store does so for a page that becomes a trunk.
+A page freed as a leaf keeps its parsed header until it is allocated, which clears it; nothing reads it in between but
+a tree that is damaged and still names it. Tests: `TestFreelist_Damage`, `TestFreelist_FailedRead`.
 
 <a id="drift-74-secure-delete-page-zeroing-on-free-unsupported"></a>
 ### Drift: secure_delete Page Zeroing On Free Unsupported

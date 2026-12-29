@@ -2129,6 +2129,13 @@
     ],
     "note": "usableSize/4 - 2; more is corruption"
   },
+  "pager.go:*pager.getFreeLeaf": {
+    "sqlite": [
+      "btree.c:allocateBtreePage",
+      "btree.c:btreeGetUnusedPage"
+    ],
+    "note": "the fetch of a leaf taken from the trunk (btree.c:6725-6733)"
+  },
   "pager.go:*pager.getHasContent": {
     "sqlite": [
       "btree.c:btreeGetHasContent"
@@ -2178,6 +2185,13 @@
   "pager.go:*pager.halt": {
     "sqlite": [],
     "note": "sqlite3VdbeHalt's end of the cursors (closeAllCursors, vdbeaux.c:3335; sqlite3RollbackAll's trip, vdbeaux.c:3378, through sqlite3BtreeTripAllCursors, btree.c:4467-4492) as a call of the write transaction returns in the error state: every writer cursor faulted with pager.errCode, none saved"
+  },
+  "pager.go:*pager.hasFreelist": {
+    "sqlite": [
+      "btree.c:allocateBtreePage",
+      "btree.c:freePage2"
+    ],
+    "note": "n>0 and nFree!=0"
   },
   "pager.go:*pager.hasPinnedCursor": {
     "sqlite": [],

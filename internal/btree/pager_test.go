@@ -241,8 +241,8 @@ func TestFreePage_InvalidPageZero(t *testing.T) {
 	p.walMaxFrame.Store(mf)
 	require.NoError(t, p.beginWrite(WalIndexHdr{}))
 
-	assert.ErrorIs(t, p.freePage(0), ErrInvalidPage)
-	assert.ErrorIs(t, p.freePage(1), ErrInvalidPage)
+	assert.ErrorIs(t, p.freePage(0), ErrCorrupt)
+	assert.ErrorIs(t, p.freePage(1), ErrCorrupt)
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
@@ -431,7 +431,7 @@ func TestAllocateFromFreelist_EmptyFreelist(t *testing.T) {
 	require.NoError(t, p.beginWrite(WalIndexHdr{}))
 
 	_, err = p.allocateFromFreelist(0)
-	assert.ErrorIs(t, err, ErrInvalidPage)
+	assert.ErrorIs(t, err, ErrCorrupt)
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
