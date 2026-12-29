@@ -867,6 +867,7 @@ func (p *pager) open() (err error) {
 	p.wal.onIntegrityError = p.onIntegrityError
 	p.wal.keySalt = p.keySalt
 	// END ENCRYPTION
+	p.wal.onTruncate = p.dbMmap.truncated
 	if err := p.wal.open(); err != nil {
 		// The log that does not fit can be the other database's.
 		if merr := p.unmovedNow(f); errors.Is(merr, ErrDatabaseMoved) {

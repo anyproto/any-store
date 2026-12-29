@@ -24,18 +24,21 @@ var errMmapNotRealFile = errors.New("btree: mmap unavailable: file is not a real
 //
 // Modeled on SQLite's unixFile mmap fields (sqlitec/src/os_unix.c:272-275):
 //   - maxSize   ~ mmapSizeMax   (configured cap; 0 disables)
-//   - region    ~ pMapRegion    (the base pointer of the mapping)
-//   - len(region) ~ mmapSize    (bytes currently addressable)
+//   - mapped    ~ pMapRegion    (the base pointer of the mapping)
+//   - len(mapped) ~ mmapSizeActual (bytes the mapping has)
+//   - len(region) ~ mmapSize    (bytes of it that reads may use)
 //
 // Unlike SQLite, we do NOT expose a zero-copy fetch — callers copy bytes
 // out. That skips SQLite's nFetchOut reference counting
 // (os_unix.c:5750-5772 unixUnfetch) at the cost of not saving the memcpy.
 // Measurement shows pread-syscall overhead dominates on large-blob reads,
 // so the memcpy cost is secondary.
+// DRIFT: the mapping is kept when a reader begins on a changed snapshot; SQLite unmaps it (pager.c:3261-3264). See docs/btree/NOTES.md#drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot
 type dbMmap struct {
 	mu      sync.RWMutex
 	file    fileHandle
-	region  []byte // mmap'd bytes; len() == curSize
+	region  []byte // the start of mapped that reads may use; len() == curSize
+	mapped  []byte // the slice syscall.Mmap returned, which Munmap needs whole
 	maxSize int64  // configured cap (Config.MmapSize)
 }
 
@@ -95,11 +98,11 @@ func (m *dbMmap) remap(need int64) error {
 	// Unmap the old region if any (linux/darwin have mremap but Go's
 	// syscall package doesn't expose it; unmap+remap is simpler).
 	// SQLite's non-HAVE_MREMAP branch does the same: os_unix.c:5610-5625.
-	if m.region != nil {
-		if err := syscall.Munmap(m.region); err != nil {
+	if m.mapped != nil {
+		if err := syscall.Munmap(m.mapped); err != nil {
 			return fmt.Errorf("btree: munmap old db region: %w", err)
 		}
-		m.region = nil
+		m.region, m.mapped = nil, nil
 	}
 	fd, err := fdFromFile(m.file)
 	if err != nil {
@@ -123,8 +126,21 @@ func (m *dbMmap) remap(need int64) error {
 		// xWrite() methods" note at os_unix.c:5579-5582.
 		return fmt.Errorf("btree: mmap db %d bytes: %w", target, err)
 	}
-	m.region = b
+	m.region, m.mapped = b, b
 	return nil
+}
+
+// truncated lowers the size reads may use to size, that of the file, which
+// the caller has just truncated: the mapping beyond the end of its file cannot
+// be read (SIGBUS). A file that grows again is mapped anew by remap. ~ the end
+// of unixTruncate, which lowers mmapSize and leaves mmapSizeActual
+// (os_unix.c:3994-4001).
+func (m *dbMmap) truncated(size int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if size < int64(len(m.region)) {
+		m.region = m.region[:size]
+	}
 }
 
 // unmap tears down the mapping. Matches SQLite's unixUnmapfile
@@ -132,11 +148,11 @@ func (m *dbMmap) remap(need int64) error {
 func (m *dbMmap) unmap() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.region == nil {
+	if m.mapped == nil {
 		return nil
 	}
-	err := syscall.Munmap(m.region)
-	m.region = nil
+	err := syscall.Munmap(m.mapped)
+	m.region, m.mapped = nil, nil
 	return err
 }
 

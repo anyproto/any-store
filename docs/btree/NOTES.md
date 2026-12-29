@@ -1729,11 +1729,17 @@ the backing memory mid-copy. Covered by
 `TestDBMmap_ConcurrentReadVsRemap` which fails under `-race` in the
 earlier `fetch(off, n) → slice` design and passes post-fix.
 
-**Known follow-ups:** (1) If VACUUM / DB-file shrink is ever added,
-`dbMmap.remap` must also shrink the mapping to avoid SIGBUS on the
-now-unbacked tail (SQLite handles this in `unixTruncate` at
-`os_unix.c:3999-4001`). (2) Dynamic resize via FCNTL is not
-supported — `MmapSize` is fixed at `Open`. (3) The copy-out model
+**A file that shrinks:** a checkpoint that truncates the file (after a
+vacuum, or a backup of a smaller database into this one) calls
+`dbMmap.truncated` before it syncs. It lowers the size reads may use
+to that of the file, because reading a mapping past the end of its
+file is a SIGBUS, and leaves the mapping as it is, as `unixTruncate`
+lowers `mmapSize` and not `mmapSizeActual` (`os_unix.c:3994-4001`).
+Another process keeps its larger window: see
+[drift-2026-12-25-6](#drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot).
+
+**Known follow-ups:** (1) Dynamic resize via FCNTL is not
+supported — `MmapSize` is fixed at `Open`. (2) The copy-out model
 loses SQLite's zero-copy win; a follow-up could add a zero-copy path
 with `nFetchOut`-style refcounting if the memcpy cost becomes
 material (measurement shows it is secondary to syscall cost).
@@ -4858,7 +4864,7 @@ SQLite's cksumvfs, by contrast, checksums the entire page including page 1's 100
 
 Go's `remap` grows the database mapping by computing `target = need` capped at `maxSize` (`internal/btree/mmap_db.go:87-90`), and whenever the target exceeds the current region it unconditionally `munmap`s the entire existing region (`internal/btree/mmap_db.go:98-103`) and re-`mmap`s the whole `[0, target)` range from offset 0 (`internal/btree/mmap_db.go:119`). The sole grower, `readDBPage`, requests `need = offset + len(buf)` — just past the page being fetched (`internal/btree/pager.go:351`) — so every miss extends the window by only a single page-end. SQLite instead maps the whole file at once: `unixMapfile` `fstat`s the file and maps `st_size` (capped at `mmapSizeMax`) when `nMap < 0` (`os_unix.c:5682-5696`), and its non-`HAVE_MREMAP` branch extends in place — it keeps the reusable prefix and `mmap`s only the new tail at `pReq = &pOrig[nReuse]` with file offset `nReuse` (`os_unix.c:5607-5645`), fully unmapping the old region only if that in-place extension fails (`os_unix.c:5637-5639`). The code comment at `internal/btree/mmap_db.go:95-97` asserting that "SQLite's non-HAVE_MREMAP branch does the same: unmap+remap" misreads the C: that branch extends the mapping rather than tearing it down wholesale.
 
-The consequence is that a forward scan over N pages not yet in the window triggers N separate `munmap`+`mmap` syscall pairs, each re-mapping the entire growing region from scratch and flushing the TLB, where SQLite maps once (or cheaply extends in place); for sequential reads this can make the mmap fast-path slower than plain `pread`, undermining the feature, and the misleading comment overstates the alignment with SQLite.
+The consequence is that a forward scan over N pages not yet in the window triggers N separate `munmap`+`mmap` syscall pairs, each re-mapping the entire growing region from scratch and flushing the TLB, where SQLite maps once (or cheaply extends in place); for sequential reads this can make the mmap fast-path slower than plain `pread`, undermining the feature, and the misleading comment overstates the alignment with SQLite. Measured on a database of 100 MB: the first scan took 300 ms with the mapping, in 14,681 maps, against 30 ms with `pread`; with the whole file mapped at the first miss it took 13 to 16 ms. A scan with the mapping in place took 8 to 10 ms.
 
 <a id="drift-2026-06-25-16-mmap-syscall-failure-does-not-permanently-disable-mmap-sqlite-sets-mma"></a>
 ### Drift: mmap() Syscall Failure Does Not Permanently Disable mmap (SQLite Sets mmapSizeMax=0 To Stop Retrying)
@@ -5423,3 +5429,29 @@ Tests: `TestBuildImage_Again`, `TestBuildImage_NamesOnPageOne`, `TestBuildImage_
 A chain that ends early is `ErrCorrupt`, as in SQLite. One that is longer than the payload, or runs in a circle, is copied as every read of the row returns it.
 
 Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` (vacuum_test.go).
+
+<a id="drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot"></a>
+### Drift: The Mapping Of The Database File Outlives A Changed Snapshot
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `mmap_db.go:*dbMmap.readAt`, `mmap_db.go:*dbMmap.truncated`.
+
+When a read transaction begins on a snapshot other than the last one, SQLite gives its mapping back (`sqlite3OsUnfetch(pPager->fd, 0, 0)`, `pager.c:3261-3264`): another process may have truncated the file and extended it again since, and the mapping would look right in size and not be valid (`pager.c:5421-5426`). any-store keeps the mapping, because that is the fastest for every number of reads, while a new mapping after each commit is slower than none at all up to some hundred reads. Measured on a file of 100 MB, a commit before each read transaction, medians, all three in any-store (the last one a prototype):
+
+| Reads in the transaction | `pread` | mapping kept | SQLite's rule: whole file mapped, unmapped at a changed snapshot |
+|---|---|---|---|
+| 1 get | 14 us | 12 us | 56 us |
+| 10 gets | 32 us | 22 us | 102 us |
+| 100 gets | 189 us | 115 us | 301 us |
+| A scan of the whole file | 31 ms | 8 ms | 14 ms |
+
+The mapping here also grows by one page with each miss ([drift-2026-06-25-15](#drift-2026-06-25-15-remap-grows-mapping-to-a-single-page-end-and-always-full-unmaps-re-mma)), so that with the unmap a scan after each commit would map the file once per page. That makes it worse, but is not the reason: the table has the whole file mapped at once.
+
+The process that truncates the file lowers its own window at once (`dbMmap.truncated`). A peer's window can be larger than the file, and what keeps the peer from reading there is the snapshot:
+
+- a page above the snapshot's page count is refused, or made as an empty page, before the file is read;
+- a checkpoint truncates the file only when the whole log is in it and it holds the lock of read slot 0, so no reader is left that uses an older snapshot and the file. A reader that comes later has the new page count;
+- `readAt` copies, so no pointer into the mapping outlives a read.
+
+What is left is a page that was cut off and written again while a peer's mapping covered it. POSIX does not say what such a mapping shows. Linux and macOS, the only systems on which `MmapSize` has an effect, show the page of the file.
+
+Tests: `TestDBMmap_Truncated`, `TestDBMmap_BackupShrinks` (mmap_db_test.go).

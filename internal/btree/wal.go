@@ -1721,6 +1721,9 @@ type wal struct {
 	// the header they pin from then on (as DB.beginRead normalizes it). The
 	// write lock is held.
 	onPublish func(hdr WalIndexHdr)
+	// onTruncate, when set, runs directly after a checkpoint has truncated the
+	// database file to size bytes.
+	onTruncate func(size int64)
 
 	mu       sync.RWMutex // protects memFrames slice; readers use RLock, writer uses Lock
 	file     fileHandle
@@ -4761,6 +4764,9 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 		szDb := int64(mxPage) * int64(w.pageSize)
 		if err := dbFile.Truncate(szDb); err != nil {
 			return err
+		}
+		if w.onTruncate != nil {
+			w.onTruncate(szDb)
 		}
 		if err := fdatasync(dbFile); err != nil {
 			return err

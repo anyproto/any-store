@@ -1519,6 +1519,10 @@
     "sqlite": [],
     "note": "mirrors os_unix.c unixRemapfile (not citable: os_unix.c is shm-filtered in the C allowlist)"
   },
+  "mmap_db.go:*dbMmap.truncated": {
+    "sqlite": [],
+    "note": "mirrors the end of os_unix.c unixTruncate, which lowers mmapSize (os_unix.c:3994-4001; not citable: os_unix.c is shm-filtered in the C allowlist)"
+  },
   "mmap_db.go:*dbMmap.unmap": {
     "sqlite": [],
     "note": "mirrors os_unix.c unixUnmapfile/unixUnfetch (not citable: os_unix.c is shm-filtered in the C allowlist)"
@@ -1542,6 +1546,10 @@
   "mmap_db_other.go:*dbMmap.remap": {
     "sqlite": [],
     "note": ""
+  },
+  "mmap_db_other.go:*dbMmap.truncated": {
+    "sqlite": [],
+    "note": "no-op platform stub of mmap_db.go:*dbMmap.truncated"
   },
   "mmap_db_other.go:*dbMmap.unmap": {
     "sqlite": [],
