@@ -28,10 +28,10 @@ func (m *image) createTree() (*appendCursor, error) {
 }
 
 // cursor returns a cursor at the end of the tree at root, which is empty. All
-// trees are filled by the balance of ordinary writes.
+// trees are filled by the balance of ordinary writes, which here cuts long dividers.
 // DRIFT: no bulk mode; SQLite fills indexes with BTREE_BULKLOAD. See docs/btree/NOTES.md#drift-2026-12-29-1-the-copy-is-made-without-bulk-mode
 func (m *image) cursor(root uint32) *appendCursor {
-	return &appendCursor{bt: btree{pager: m.tx.pager, rootPage: root, writable: true}, leaf: root}
+	return &appendCursor{bt: btree{pager: m.tx.pager, rootPage: root, writable: true, cutDividers: true}, leaf: root}
 }
 
 // allocatePage returns a new page, writable and all zero, for the caller to

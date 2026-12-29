@@ -5294,6 +5294,45 @@ The temporary database of a database with checksums has checksums as well, verif
 
 Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead` (tempdb_vfs_test.go), `TestImage_ErrorsAreItsOwn` (vacuum_test.go).
 
+<a id="drift-2026-12-25-7-the-copy-cuts-long-dividers"></a>
+### Drift: The Copy Of A Vacuum Cuts Long Dividers
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `balance.go:*btree.dividerKey`, `balance.go:*btree.cutDivider`.
+
+The divider between two leaves is the last key on the left and a zero byte ([its entry](#old-drift-balance-quick-first-key-divider)). An interior page holds a key of up to `maxLocalPayload(usable)` bytes whole: 997 on a 4,096-byte page with checksums, which are the default, and 1,002 on one without. Of a longer key it holds 487 to 997 bytes, and the rest takes an overflow chain, also where the row has none in its leaf, whose cells hold up to 4,045 bytes in format 6. SQLite does not have this: the dividers of a rowid table are integers, and in an index the entry itself moves up.
+
+So in the copy of a vacuum (`btree.cutDividers`) a balance cuts a divider that would need a chain. It is then the first key on the right without the pages at the end of its overflow chain that it can do without, being greater than the last key on the left. Mostly that is all of them. A search and `IntegrityCheck` need no more than `max(left) < divider <= min(right)`, and so does every release that opens the file.
+
+What an interior page holds of the divider is what it would hold of the whole key. `Cursor.keyRank` takes the children of a page for equally large, so a group of keys with longer dividers than the rest, and therefore fewer on a page, is taken for more than it is, once more at every level. This was measured in 36 trees of 11,000 to 66,000 rows, each with keys of one size between 60 and 12,000 bytes, where one row in eleven belongs to a group of keys with the same start. The range of the group, 0.091 of all rows, is estimated as 0.061 to 0.096 in the sources. Two ways to make dividers shorter still were tried:
+
+- Only the bytes that a divider needs. The copies are the smallest, but the estimate goes up to 0.99.
+- These, but at least a 16th of a page. The estimate goes up to 0.85.
+
+With the rule here it is 0.069 to 0.121, as with whole keys, but for one exception. When the divider needs more bytes than the page would hold of the whole key, but not more than 997, it has just these, and takes more room than the rest. The tree can be a level deeper than its source then: 76 rows with keys of 1,100 bytes, 980 of them alike, have 4 levels instead of 3. With a chain it would be back at that size, but that is a page for every leaf. With keys of 1,500 bytes the estimate is 0.12 to 0.14 with 600 bytes alike, 0.24 to 0.28 with 800 and 0.33 to 0.51 with 980, and as much with keys of 1,100 bytes and 1,000 alike. When the group's keys have another size than the rest, the estimate can be wrong in the source too: with keys of 990 bytes beside others of 1,100 it is 0.40 to 0.42 there, and 0.32 to 0.33 in the copy.
+
+The table has the pages of 60 trees of keys alone in format 6, on 4,096-byte pages, of 1,000 to 13,000 rows each. A long key has 512 to 2,559 bytes, one near the limit 984 to 1,043, a short one 8 to 31. On 512-byte pages, with keys an eighth as long, the pages of the last three rows are 49,079 and 39,702, 199,848 and 113,486, 104,887 and 63,063.
+
+| Keys | put in any order | copy, whole keys | copy, long ones cut |
+|---|---|---|---|
+| short | 2,998 | 2,745 | 2,745 |
+| 3% long | 12,545 | 9,141 | 8,955 |
+| 30% long | 115,786 | 83,267 | 68,391 |
+| all long | 437,495 | 401,591 | 243,313 |
+| near the limit | 266,224 | 225,715 | 144,077 |
+
+With checksums, 15 kinds of keys were measured: of 600 bytes to 110 KB, each once or in runs of rows with one value, alone or among short ones, or many with one start. Each kind was put in random and in key order, with 8 seeds, 240 databases in all. The sources use 330,149 pages, copies with whole keys 321,262, and copies with cut ones 239,492. No copy is larger than its source, and none has a free page.
+
+What it costs:
+
+- **A leaf that ends between two long keys that begin alike.** When the two are the same for 997 bytes or more, the divider needs a chain, of about as many pages as what they have alike. It is needed only where a leaf ends between them, so not when both cells are in one leaf. If no leaf of the source ends there, the copy can be larger: of 960 small trees with one such pair one grew with 1,200 bytes alike and 20 with 5,000, by one page of 7 at the worst. It is much more when most leaves end inside a pair, which takes rows of nearly one size. An index of 3,000 rows on a text of 2,000 bytes that two documents each have, put in any order, has 3,610 pages. Its copy has 1,717, or 3,218 with one more row in front of the others.
+- **Reads.** For a divider that can be cut, the overflow chains of both keys are read when the cells do not tell the two keys apart, and that of the right one when its cell holds less than the divider. That is at most once for each leaf.
+
+`Put` and the balances of ordinary writes keep whole keys as dividers. Shorter ones would change the layout of every tree that regular writes make, so only the copy has them. When the leaves of a copy are balanced later, their dividers are whole keys again.
+
+Rows that a damaged source has out of order have no sound divider. The copy has them as they were read, as the row transfer of SQLite does not compare keys either (`insert.c:3295-3309`), and its `IntegrityCheck` fails.
+
+Tests: `TestBalance_CutDividersModel` (balance_cut_test.go), `TestDividerKey_Cut`, `TestAppendCell_FullLeaves`, `TestAppendCell_RowShapes`, `TestAppendCell_LargeTree`, `TestAppendCell_RowsOutOfOrder` (vacuum_test.go).
+
 <a id="drift-2026-12-29-1-the-copy-is-made-without-bulk-mode"></a>
 ### Drift: The Copy Of A Vacuum Is Made Without Bulk Mode
 - **Category:** changed-logic  -  **Severity:** low

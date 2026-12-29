@@ -648,6 +648,140 @@ func TestAppendCell_FullLeaves(t *testing.T) {
 	}
 }
 
+// divided is a divider of a tree and the two keys it stands between: the last one
+// of a leaf and the first one of the next.
+type divided struct{ left, divider, right []byte }
+
+// wrong says what is wrong with a divider of a vacuum's copy. It is the key to its left
+// and a zero byte, if that needs no overflow page. Otherwise it is the start of the key
+// to its right and greater than the one to its left. In its page it takes the room the
+// whole key would take, and it has no overflow page that it can do without.
+//
+// The one exception: it needs more bytes than its page would hold of the whole key,
+// which has a chain, but not so many that it needs a chain itself. Then it has these.
+func (d divided) wrong(usable int) string {
+	if len(d.left) < maxLocalPayload(usable) {
+		if !bytes.Equal(d.divider, append(slices.Clone(d.left), 0)) {
+			return "is not the key to its left and a zero byte"
+		}
+		return ""
+	}
+	perPage := overflowPageUsable(usable)
+	cell := func(key []byte) (local, pages int) {
+		local = interiorLocalPayloadSize(len(key), usable)
+		return local, (len(key) - local + perPage - 1) / perPage
+	}
+	local, pages := cell(d.divider)
+	wholeLocal, _ := cell(d.right)
+	needed := commonPrefix(d.left, d.right) + 1
+	switch {
+	case !bytes.HasPrefix(d.right, d.divider):
+		return "is not the start of the key to its right"
+	case bytes.Compare(d.left, d.divider) >= 0:
+		return "is not greater than the key to its left"
+	case needed > wholeLocal && needed <= maxLocalPayload(usable):
+		if len(d.divider) != needed {
+			return fmt.Sprintf("is not of the %d bytes it needs", needed)
+		}
+	case local != wholeLocal:
+		return fmt.Sprintf("has %d bytes in its page, the whole key would have %d", local, wholeLocal)
+	case pages != (max(needed, wholeLocal)-wholeLocal+perPage-1)/perPage:
+		return fmt.Sprintf("has %d overflow pages, but needs only %d bytes", pages, needed)
+	}
+	return ""
+}
+
+// The divider in the copy of a vacuum is the last key on the left and a zero byte, or, if that
+// needs a chain, the first key on the right without the overflow pages that the divider
+// can do without. No chain is read that is not needed: with damaged ones it is the same
+// divider or an error.
+func TestDividerKey_Cut(t *testing.T) {
+	defer resetPageBufferPool()
+	tempFilesIn(t)
+	for _, opts := range []Options{
+		{PageSize: 512, SchemaFormat: 5},
+		{PageSize: 512, SchemaFormat: 6, Checksum: true},
+		{PageSize: 512, SchemaFormat: 6, Key: make([]byte, KeyLen)},
+		{PageSize: 4096, SchemaFormat: 6},
+	} {
+		_, m := newImage(t, opts)
+		bt := &newNamespace(t, m, "t").bt
+		usable := bt.usablePageSize()
+		lim, perPage := bt.leafLimits(), overflowPageUsable(usable)
+		dividerOf := func(left, right []byte) ([]byte, error) {
+			key, tail, err := bt.dividerKey(left, right)
+			return slices.Concat(key, tail), err
+		}
+		// The part of its key that a cell holds, and whether it is all of it.
+		inCell := func(cell []byte) (local []byte, whole bool) {
+			local, size, err := leafLocalKey(cell, 0, lim)
+			require.NoError(t, err)
+			return local, size == len(local)
+		}
+		// An interior page holds a key of up to limit bytes whole, and of a longer
+		// one least bytes or, if the rest fills overflow pages, up to limit.
+		limit, least := maxLocalPayload(usable), minLocalPayload(usable)
+		sizes := []int{least, limit - 1, limit, limit + 1, limit + perPage/2}
+		for _, n := range []int{1, 2} {
+			sizes = append(sizes, least+n*perPage-1, least+n*perPage, least+n*perPage+30, limit+n*perPage, limit+n*perPage+1)
+		}
+		// By how the divider is made: from a short key on the left (0), a long one and
+		// a short one on the right (1), two long ones (2).
+		var fromCells, fromChains [3]int
+		long := make([]byte, 4*perPage)
+		rand.New(rand.NewSource(1)).Read(long)
+		for _, common := range slices.Concat([]int{0, least - 2, lim.maxLocal - 1, lim.maxLocal}, sizes) {
+			for _, more := range []int{0, 1, 2 * perPage} { // of the last key
+				for _, size := range slices.Concat(sizes, []int{common + 1, common + 2, common + perPage}) { // of the new one
+					if size <= common {
+						continue
+					}
+					for _, value := range []int{0, 100, perPage - 100, perPage} {
+						last := slices.Concat(long[:common], make([]byte, more))
+						key := slices.Concat(long[:common], []byte{1}, make([]byte, size-common-1))
+						a, b := cellOf(t, m, row{last, make([]byte, value)}), cellOf(t, m, row{key, make([]byte, value)})
+						what := fmt.Sprintf("%d bytes alike, then %d, a new key of %d, values of %d", common, more, size, value)
+						divider, err := dividerOf(a, b)
+						require.NoError(t, err, what)
+						require.Empty(t, divided{last, divider, key}.wrong(usable), "%s: a divider of %d", what, len(divider))
+
+						localA, wholeA := inCell(a)
+						localB, wholeB := inCell(b)
+						kind, inCells := 0, wholeA
+						if len(last) >= limit {
+							kind, inCells = 1, len(divider) <= len(localB)
+							if size > limit {
+								kind, inCells = 2, inCells && common < len(localB) && (common < len(localA) || wholeA)
+							}
+						}
+						for _, cell := range []struct {
+							b     []byte
+							whole bool
+						}{{a, wholeA}, {b, wholeB}} {
+							if !cell.whole {
+								clear(cell.b[len(cell.b)-overflowPtrSize:])
+							}
+						}
+						got, err := dividerOf(a, b)
+						if inCells {
+							fromCells[kind]++
+							require.NoError(t, err, what)
+							require.True(t, bytes.Equal(divider, got), what)
+						} else {
+							fromChains[kind]++
+							require.ErrorIs(t, err, ErrCorrupt, what)
+						}
+					}
+				}
+			}
+		}
+		for kind := range fromCells {
+			require.Greater(t, fromCells[kind], 20, "%d", kind)
+			require.Greater(t, fromChains[kind], 5, "%d", kind)
+		}
+	}
+}
+
 // Rows that a damaged source has out of order are copied as they were read. The
 // copy does not hide it: its IntegrityCheck fails.
 func TestAppendCell_RowsOutOfOrder(t *testing.T) {

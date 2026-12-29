@@ -33,6 +33,8 @@ func TestLeafCodeTakesLimitsFromPager(t *testing.T) {
 		"interiorFullKey":          true,
 		"maxInteriorCell":          true,
 		"btree.dividerFor":         true,
+		"btree.dividerKey":         true,
+		"btree.cutDivider":         true,
 	}
 	// interiorLocalPayloadSize is the index rule too: only interior-cell code
 	// may call it. checkTreePage walks both kinds of page and uses it in its
@@ -42,6 +44,7 @@ func TestLeafCodeTakesLimitsFromPager(t *testing.T) {
 		"interiorFullKey":                true,
 		"integrityChecker.checkTreePage": true,
 		"btree.dividerFor":               true,
+		"btree.cutDivider":               true,
 	}
 	guarded := map[string]map[string]bool{
 		"maxLocalPayload":          indexRule,

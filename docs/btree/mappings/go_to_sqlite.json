@@ -136,6 +136,10 @@
     ],
     "note": ""
   },
+  "balance.go:*btree.cutDivider": {
+    "sqlite": [],
+    "note": "DRIFT: the start of a long key as the divider in the copy of a vacuum (drift-2026-12-25-7)"
+  },
   "balance.go:*btree.dividerFor": {
     "sqlite": [
       "btree.c:balance_nonroot",
@@ -143,6 +147,13 @@
       "btree.c:fillInCell"
     ],
     "note": "the divider of two leaves: the last key on the left and a zero byte"
+  },
+  "balance.go:*btree.dividerKey": {
+    "sqlite": [
+      "btree.c:balance_nonroot",
+      "btree.c:balance_quick"
+    ],
+    "note": "DRIFT: the divider's key, the last one on the left and a zero byte where SQLite has a rowid (old-drift-balance-quick-first-key-divider), or a cut one in the copy of a vacuum (drift-2026-12-25-7)"
   },
   "balance.go:*btree.dropInteriorCell": {
     "sqlite": [
@@ -214,6 +225,10 @@
   "balance.go:cellRef.overlaps": {
     "sqlite": [],
     "note": "freeSpace's check that a freed range touches no other, for two dividers"
+  },
+  "balance.go:commonPrefix": {
+    "sqlite": [],
+    "note": "no C counterpart: how far two keys are the same, for cutDivider"
   },
   "balance.go:maxInteriorCell": {
     "sqlite": [],
