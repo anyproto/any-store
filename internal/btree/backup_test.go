@@ -94,6 +94,30 @@ func TestBackup_OnePage_CopiesPageDataAndClearsMemPageFlag(t *testing.T) {
 	require.Equal(t, srcPg1.data[32:], dstPg1.data[32:], "dst page 1 bytes [32:] must match src")
 }
 
+// A leaf of the destination that is overwritten by a page with a zero first byte, as a
+// free or an overflow page has, is no page of a tree any more.
+func TestBackup_OnePage_LeafBecomesAnotherPage(t *testing.T) {
+	src, dst := backupPair(t)
+	createPutRow(t, dst, "x")
+	b, err := dst.BackupInit(src)
+	require.NoError(t, err)
+	dtx, err := dst.BeginWrite()
+	require.NoError(t, err)
+	defer dtx.Rollback()
+	b.dstWriteTx, b.dstLocked = dtx, true
+
+	p := dst.pager
+	isTreePage := func() bool {
+		pg, err := p.getPage(2)
+		require.NoError(t, err)
+		defer p.releasePage(pg)
+		return pg.validTreePage(p.usableSize())
+	}
+	require.True(t, isTreePage())
+	require.NoError(t, b.onePage(2, make([]byte, p.pageSize), false, 2))
+	require.False(t, isTreePage())
+}
+
 func TestBackup_Step_OfflineCopy(t *testing.T) {
 	src, dst := backupPair(t)
 
