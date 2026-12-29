@@ -396,6 +396,59 @@ func TestWrite_DamagedChildPointer(t *testing.T) {
 	}
 }
 
+// A drop holds the pages above the one it clears, so a child that is one of them
+// is found before anything of it is freed (btree.c:10215-10220). A cell pointer
+// into the header or into the cell pointers is damage.
+func TestDeleteNamespace_DamagedPointers(t *testing.T) {
+	f := newTreeFile(t)
+	for name, damage := range map[string]struct {
+		page uint32
+		off  int
+		b    []byte
+	}{
+		"child is the root":           {f.near, f.cell(f.near, 2), binary.BigEndian.AppendUint32(nil, f.root)},
+		"child is the page":           {f.near, f.cell(f.near, 2), binary.BigEndian.AppendUint32(nil, f.near)},
+		"last child is the root":      {f.near, 8, binary.BigEndian.AppendUint32(nil, f.root)},
+		"interior cell in the header": {f.near, 12 + 2*2, []byte{0, 4}},
+		"leaf cell in the header":     {f.leaf, 8 + 2*2, []byte{0, 4}},
+		"leaf cell in the pointers":   {f.leaf, 8 + 2*2, []byte{0, 9}},
+		"leaf cell at the page's end": {f.leaf, 8 + 2*2, []byte{0xff, 0xff}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := f.damaged(t, damage.page, damage.off, damage.b).open(t)
+			defer func() { require.NoError(t, db.Close()) }()
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+
+			err = tx.DeleteNamespace("t")
+
+			requireCacheUnpinned(t, db.pager.writerCache, "drop")
+			free := freePages(t, db.pager)
+			require.NoError(t, tx.Rollback())
+			require.ErrorIs(t, err, ErrCorrupt)
+			slices.Sort(free)
+			require.Len(t, slices.Compact(slices.Clone(free)), len(free), "a page was freed twice")
+		})
+	}
+}
+
+// freePages returns the pages of the freelist, trunks and leaves.
+func freePages(t *testing.T, p *pager) (free []uint32) {
+	t.Helper()
+	for trunk := p.header.FirstFreelistPg; trunk != 0; {
+		require.LessOrEqual(t, len(free), int(p.dbSize.Load()), "the freelist has no end")
+		pg, err := p.getPage(trunk)
+		require.NoError(t, err)
+		free = append(free, trunk)
+		for i := range binary.BigEndian.Uint32(pg.data[4:]) {
+			free = append(free, binary.BigEndian.Uint32(pg.data[8+4*i:]))
+		}
+		trunk = binary.BigEndian.Uint32(pg.data)
+		p.releasePage(pg)
+	}
+	return free
+}
+
 // The namespace lookup and the list of names go through the master tree, whose
 // root is page 1.
 func TestGetNamespace_DamagedMasterTree(t *testing.T) {

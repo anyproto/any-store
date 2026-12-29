@@ -1804,8 +1804,8 @@ func (bt *btree) countPage(ctx context.Context, pgno uint32, depth int) (int, er
 // lookup and the descents of Put and Delete. SQLite's seeks, inserts and
 // deletes all go down through a cursor, so that one line bounds them. The
 // walks over a whole tree are not held to it: countPage, walkSize and keyRank
-// stop one level later, freeTreePages at its own bound, as SQLite's
-// clearDatabasePage recurses without a cursor (btree.c:10225).
+// stop one level later, freeTreePages where a page is its own ancestor, as
+// SQLite's clearDatabasePage recurses without a cursor (btree.c:10225).
 const btCursorMaxDepth = 20
 
 // Cursor provides ordered iteration over a B-tree.

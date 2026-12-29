@@ -1751,129 +1751,61 @@ func (db *DB) RenameNamespace(tx *WriteTx, oldName, newName string) error {
 	return nil
 }
 
-// maxTreeDepth bounds freeTreePages recursion. It is a conservative cap far
-// above any real B-tree height for this page size; exceeding it implies a
-// cyclic/self-referencing child pointer and is treated as corruption.
-// clearDatabasePage finds such a page by its reference count
-// (btree.c:10215-10220), because it holds each page while it clears the children.
-// freeTreePagesDepth lets go of the page first, which is simpler and pins one
-// page at a time, so the pins show no cycle. The depth limit ends it instead.
-const maxTreeDepth = 64
-
 // freeTreePages recursively frees all pages in a B-tree, including the root
-// and any overflow page chains attached to leaf cells. Its only caller is
+// and the overflow chains of its cells. Its only caller is
 // DeleteNamespace, which also removes the namespace's master-table entry, so
 // this implements drop-table semantics (root reclaimed) matching SQLite's
 // sqlite3BtreeDropTable (btree.c:10331), not clear-table (root retained).
+//
+// It is clearDatabasePage (btree.c:10196-10249): a page stays pinned until all
+// below it is free, so a page that is its own ancestor is found in use.
 func (db *DB) freeTreePages(pgno uint32) error {
-	return db.freeTreePagesDepth(pgno, 0)
-}
-
-// freeTreePagesDepth is the recursive worker for freeTreePages. The depth
-// parameter bounds recursion against a cyclic child pointer.
-func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
-	// Up-front page-count guard, mirroring clearDatabasePage's
-	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10210).
-	// Catching an out-of-range child up front matches C and avoids touching a
-	// zero-filled buffer (getPageWriter zero-fills pages within dbSize).
-	// Page 1, the root of the catalog, is neither a child nor a tree to drop.
-	if pgno <= 1 || pgno > db.pager.dbSize.Load() {
+	p := db.pager
+	// Page 1, the root of the catalog, is neither a child nor a tree to drop. The
+	// number is checked first, because the pager gives a zero page for one past the
+	// end (btree.c:10210).
+	if pgno <= 1 || pgno > p.dbSize.Load() {
 		return ErrCorrupt
 	}
-	// Bound recursion to prevent infinite recursion / stack overflow on a
-	// cyclic child pointer (stand-in for the C refcount guard at
-	// btree.c:10215-10220).
-	if depth > maxTreeDepth {
+	// A page in use is one of those above, or of another tree (btree.c:10215-10220).
+	if p.pageInUse(pgno) {
 		return ErrCorrupt
 	}
-
-	pg, err := db.pager.verifyTreePage(db.pager.getPage(pgno))
+	pg, err := p.verifyTreePage(p.getPage(pgno))
 	if err != nil {
 		return err
 	}
+	defer p.releasePage(pg)
 
-	if pg.header.isInterior() {
-		// Collect child page numbers before freeing
-		usableSize := db.pager.usableSize()
-		n := int(pg.header.cellCount)
-		cpOff := pg.cellPointerOffset()
-		children := make([]uint32, 0, n+1)
-		var chains []cellData
-		for i := range n {
-			// Bounds-check the interior child-pointer read: a corrupt 16-bit
-			// cell offset near page end must yield ErrCorrupt, not a panic in
-			// the writer goroutine (C equivalent: btreeInitPage validation via
-			// getAndInitPage, btree.c:10213).
-			off, oerr := pg.getCellOffsetSafe(i)
-			if oerr != nil {
-				db.pager.releasePage(pg)
-				return oerr
-			}
-			if int(off) < cpOff+(n*2) || int(off)+4 > len(pg.data) {
-				db.pager.releasePage(pg)
-				return ErrCorrupt
-			}
-			childPgno := binary.BigEndian.Uint32(pg.data[off : off+4])
-			children = append(children, childPgno)
-			// Free the overflow chain hanging off this interior divider cell.
-			// clearDatabasePage runs BTREE_CLEAR_CELL on EVERY cell including
-			// interior dividers (btree.c:10222-10230); the macro frees the
-			// cell's overflow chain whenever the payload spills off-page
-			// (btree.c:7038-7044). Collect the cells while the page is held;
-			// free their chains after releasing the page.
-			c, _, perr := parseInteriorCell(pg.data, int(off), usableSize)
-			if perr != nil {
-				db.pager.releasePage(pg)
-				return perr
-			}
-			if c.spilled != 0 {
-				chains = append(chains, c)
-			}
+	lim := p.leafLimits()
+	n := int(pg.header.cellCount)
+	for i := range n {
+		off := pg.getCellOffset(i) // validTreePage has checked the count
+		if int(off) < pg.cellPointerOffset()+2*n {
+			return ErrCorrupt // the cell starts in the header or in the pointers
 		}
-		children = append(children, pg.header.rightChild)
-		db.pager.releasePage(pg)
-
-		// Free the divider-cell overflow chains collected above.
-		for _, c := range chains {
-			if err := db.pager.freeOverflowChain(c); err != nil {
-				return err
+		var c cellData
+		var err error
+		if pg.header.isInterior() {
+			if c, _, err = parseInteriorCell(pg.data, int(off), lim.usable); err == nil {
+				err = db.freeTreePages(c.leftChild)
 			}
+		} else {
+			c, _, err = parseLeafCellWithSize(pg.data, int(off), lim)
 		}
-
-		// Recurse into children first (free leaves before interior)
-		for _, child := range children {
-			if err := db.freeTreePagesDepth(child, depth+1); err != nil {
-				return err
-			}
+		if err == nil {
+			err = p.freeOverflowChain(c)
 		}
-	} else {
-		// Leaf page: free any overflow chains
-		lim := db.pager.leafLimits()
-		n := int(pg.header.cellCount)
-		for i := range n {
-			off := pg.getCellOffset(i)
-			cell, _, cerr := parseLeafCellWithSize(pg.data, int(off), lim)
-			if cerr != nil {
-				db.pager.releasePage(pg)
-				return cerr
-			}
-			if cell.spilled != 0 {
-				db.pager.releasePage(pg)
-				if err := db.pager.freeOverflowChain(cell); err != nil {
-					return err
-				}
-				// Re-get page since we released it
-				pg, err = db.pager.verifyTreePage(db.pager.getPage(pgno))
-				if err != nil {
-					return err
-				}
-			}
+		if err != nil {
+			return err
 		}
-		db.pager.releasePage(pg)
 	}
-
-	// Free this page
-	return db.pager.freePage(pgno)
+	if pg.header.isInterior() {
+		if err := db.freeTreePages(pg.header.rightChild); err != nil {
+			return err
+		}
+	}
+	return p.freePage(pgno)
 }
 
 // GetNamespace returns a Namespace handle for the given name.
