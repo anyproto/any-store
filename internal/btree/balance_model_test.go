@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -829,7 +830,7 @@ func TestCursor_AcrossBalances(t *testing.T) {
 func TestBalance_BesideReaders(t *testing.T) {
 	globalPageSlab.Reset()
 	globalPageSlab.Init(4096, 256)
-	defer globalPageSlab.Reset()
+	t.Cleanup(globalPageSlab.Reset) // after the database is closed
 	db, err := testOpen(t, filepath.Join(t.TempDir(), "t.db"), Options{CacheSize: 20, UsePageSlab: true, NoCommitSync: true})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
@@ -879,15 +880,19 @@ func TestBalance_BesideReaders(t *testing.T) {
 	require.NoError(t, err)
 	commit(tx, 0)
 	readers := make(chan error, 3)
-	defer done.Store(true)
+	var wg sync.WaitGroup
+	defer func() {
+		done.Store(true)
+		wg.Wait()
+	}()
 	for range cap(readers) {
-		go func() {
+		wg.Go(func() {
 			var err error
 			for err == nil && !done.Load() {
 				err = walk()
 			}
 			readers <- err
-		}()
+		})
 	}
 
 	r := rand.New(rand.NewSource(1))
