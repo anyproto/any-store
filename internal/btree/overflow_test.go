@@ -2,6 +2,7 @@ package btree
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"path/filepath"
@@ -995,4 +996,147 @@ func TestUpdateLeafCell_WritesChainOnce(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte{1}, short), v)
 	require.NoError(t, tx.Commit())
 	require.NoError(t, db.IntegrityCheck())
+}
+
+// A chain has as many pages as the payload of its cell needs. They are freed and
+// no others: the pointer of the last page is not read (btree.c:6987-7030).
+func TestFreeOverflowChain_PageCount(t *testing.T) {
+	const pages = 3
+	for _, tc := range []struct {
+		name string
+		page int // whose pointer is changed
+		to   func(chain []uint32) uint32
+		want error
+	}{
+		{"sound", pages - 1, func([]uint32) uint32 { return 0 }, nil},
+		{"last page names the first", pages - 1, func(chain []uint32) uint32 { return chain[0] }, nil},
+		{"last page names another page", pages - 1, func(chain []uint32) uint32 { return chain[pages] }, nil},
+		{"last page names no page", pages - 1, func([]uint32) uint32 { return 1 << 30 }, nil},
+		{"chain ends early", 0, func([]uint32) uint32 { return 0 }, ErrCorrupt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := tempDBWithPageSize(t, 512)
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			p := db.pager
+			ns, err := tx.CreateNamespace("t")
+			require.NoError(t, err)
+			require.NoError(t, tx.Put(ns, []byte("a"), make([]byte, pages*508)))
+			require.NoError(t, tx.Put(ns, []byte("b"), make([]byte, 508)))
+			var chain []uint32 // of "a", and then the page of "b"
+			root, err := p.getPage(ns.rootPage)
+			require.NoError(t, err)
+			for i := range 2 {
+				c, _, err := parseLeafCellWithSize(root.data, int(root.getCellOffset(i)), p.leafLimits())
+				require.NoError(t, err)
+				for next := c.overflowPg; next != 0; {
+					chain = append(chain, next)
+					pg, err := p.getPage(next)
+					require.NoError(t, err)
+					next = binary.BigEndian.Uint32(pg.data)
+					p.releasePage(pg)
+				}
+			}
+			p.releasePage(root)
+			require.Len(t, chain, pages+1)
+			pg, err := p.getWritablePage(chain[tc.page])
+			require.NoError(t, err)
+			binary.BigEndian.PutUint32(pg.data, tc.to(chain))
+			p.releasePage(pg)
+
+			size, err := tx.NamespaceSize(ns)
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == nil {
+				require.Equal(t, pages+1, size.OverflowPages)
+			}
+			require.ErrorIs(t, tx.Delete(ns, []byte("a")), tc.want)
+			if tc.want == nil {
+				require.EqualValues(t, pages, p.header.TotalFreelistPgs)
+				requireFreeCount(t, p)
+				v, err := tx.Get(ns, []byte("b"))
+				require.NoError(t, err)
+				require.Len(t, v, 508)
+			}
+			requireNoPins(t, p)
+		})
+	}
+}
+
+// A payload that needs as many pages as the file has is refused before a page of
+// the chain is freed, and when they are counted: a chain can go in a circle.
+func TestFreeOverflowChain_LongerThanTheFile(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+	p := db.pager
+	pg, err := p.allocatePage()
+	require.NoError(t, err)
+	binary.BigEndian.PutUint32(pg.data, pg.pgno)
+	p.releasePage(pg)
+	c := cellData{overflowPg: pg.pgno, spilled: 508 * p.dbSize.Load()}
+	require.ErrorIs(t, p.freeOverflowChain(c), ErrCorrupt)
+	require.Zero(t, p.header.TotalFreelistPgs)
+	_, err = writerBtree(tx, &Namespace{}).countOverflowChain(c)
+	require.ErrorIs(t, err, ErrCorrupt)
+}
+
+// A divider whose key needs a chain and which names no page of the file is damaged
+// (btree.c:6994-6999). A drop, a balance and the size of the namespace end with
+// ErrCorrupt, a balance before it changes a page.
+func TestOverflow_DividerWithoutChain(t *testing.T) {
+	key := func(format string, args ...any) []byte {
+		return append(fmt.Appendf(nil, format, args...), make([]byte, 900)...)
+	}
+	for name, op := range map[string]func(tx *WriteTx, ns *Namespace, rows int) error{
+		"DeleteNamespace": func(tx *WriteTx, _ *Namespace, _ int) error { return tx.DeleteNamespace("t") },
+		"NamespaceSize":   func(tx *WriteTx, ns *Namespace, _ int) error { _, err := tx.NamespaceSize(ns); return err },
+		"balance": func(tx *WriteTx, ns *Namespace, rows int) error {
+			// Into the last leaf, before its last row, until it is full.
+			for i := range 20 {
+				if err := tx.Put(ns, key("k%06da%02d", rows-2, i), nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	} {
+		for _, chain := range []uint32{0, 1, 1 << 20} {
+			t.Run(fmt.Sprintf("%s/page %d", name, chain), func(t *testing.T) {
+				db := tempDBWithPageSize(t, 512)
+				tx, err := db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { require.NoError(t, tx.Rollback()) }()
+				ns, err := tx.CreateNamespace("t")
+				require.NoError(t, err)
+				// The root gets two dividers. A descent to its last child reads the
+				// second one only, a balance there takes both.
+				rows := 0
+				for dividers := uint16(0); dividers != 2; rows++ {
+					require.NoError(t, tx.Put(ns, key("k%06d", rows), nil))
+					root, err := db.pager.getPage(ns.rootPage)
+					require.NoError(t, err)
+					if root.header.isInterior() {
+						dividers = root.header.cellCount
+					}
+					db.pager.releasePage(root)
+				}
+				root, err := db.pager.getWritablePage(ns.rootPage)
+				require.NoError(t, err)
+				c, err := root.cellAt(0, db.pager.leafLimits())
+				require.NoError(t, err)
+				binary.BigEndian.PutUint32(c.in(root.data)[c.size-overflowPtrSize:], chain)
+				before := bytes.Clone(root.data)
+				db.pager.releasePage(root)
+
+				require.ErrorIs(t, op(tx, ns, rows), ErrCorrupt)
+				root, err = db.pager.getPage(ns.rootPage)
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(before, root.data), "the root has changed")
+				db.pager.releasePage(root)
+				requireNoPins(t, db.pager)
+			})
+		}
+	}
 }

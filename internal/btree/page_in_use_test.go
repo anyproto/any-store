@@ -14,9 +14,6 @@ import (
 // all entries are there after a rollback. SQLite tests the reference count
 // (btreeGetUnusedPage, btree.c:2457; clearCellOverflow, btree.c:7005).
 func TestAllocate_PageInUse(t *testing.T) {
-	key := func(i int) []byte {
-		return append(binary.BigEndian.AppendUint16(nil, uint16(i)), bytes.Repeat([]byte{'k'}, 300)...)
-	}
 	const n = 160
 	for _, tc := range []struct {
 		damage string // what names the page
@@ -43,6 +40,13 @@ func TestAllocate_PageInUse(t *testing.T) {
 			name += "/append"
 		}
 		t.Run(name, func(t *testing.T) {
+			keyLen := 300 // a divider's chain has one page
+			if tc.damage == "chain's second page" {
+				keyLen = 800
+			}
+			key := func(i int) []byte {
+				return append(binary.BigEndian.AppendUint16(nil, uint16(i)), bytes.Repeat([]byte{'k'}, keyLen)...)
+			}
 			if tc.damage == "free leaves" && (tc.page == "left" || tc.page == "right") {
 				// The new cell has a chain there, which is written while
 				// nobody holds the siblings, in SQLite too.
@@ -171,6 +175,9 @@ func TestFreelist_Damage(t *testing.T) {
 		p.releasePage(pg)
 	}
 	alloc := func(p *pager, _ uint32) error { _, err := p.allocatePage(); return err }
+	free := func(p *pager, chain uint32) error {
+		return p.freeOverflowChain(cellData{overflowPg: chain, spilled: 600}) // two pages
+	}
 	for _, tc := range []struct {
 		name   string
 		damage func(t *testing.T, p *pager, trunk, chain uint32)
@@ -182,7 +189,7 @@ func TestFreelist_Damage(t *testing.T) {
 		{"count is zero", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 0 }, alloc},
 		{"free the trunk", func(_ *testing.T, p *pager, _, chain uint32) { p.header.FirstFreelistPg = chain }, (*pager).freePage},
 		{"free beside a trunk on page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, (*pager).freePage},
-		{"chain names itself", func(t *testing.T, p *pager, _, chain uint32) { put(t, p, chain, 0, chain) }, (*pager).freeOverflowChain},
+		{"chain names itself", func(t *testing.T, p *pager, _, chain uint32) { put(t, p, chain, 0, chain) }, free},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given

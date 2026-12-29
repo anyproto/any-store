@@ -1559,7 +1559,7 @@
   },
   "namespace_size.go:*btree.countOverflowChain": {
     "sqlite": [],
-    "note": "counts pages in an overflow chain by following the 4-byte next pointer, for NamespaceSize; any-store-specific (cf. the overflow walk in checkList)"
+    "note": "counts the pages of a cell's chain, as many as its payload needs, and follows their pointers, for NamespaceSize; any-store-specific (cf. the overflow walk in checkList)"
   },
   "namespace_size.go:*btree.walkSize": {
     "sqlite": [],
@@ -2257,6 +2257,12 @@
       "pager.c:sqlite3PagerReadFileheader"
     ],
     "note": "page 1 and the page count are read at one snapshot in readPage1AtOpen; the first read of the header, under the DB-file lock, that comes up short is judged by the file's size: the read's error when the file holds the header, ErrHeaderCorrupt when it is shorter (drift-7)"
+  },
+  "pager.go:*pager.overflowPages": {
+    "sqlite": [
+      "btree.c:clearCellOverflow"
+    ],
+    "note": "nOvfl"
   },
   "pager.go:*pager.page1FrameHeader": {
     "sqlite": [],

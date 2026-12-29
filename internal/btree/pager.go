@@ -4605,49 +4605,48 @@ func (p *pager) readOverflowAt(firstPgno uint32, skip, amt int, dst []byte, walM
 	return nil
 }
 
-// freeOverflowChain frees all pages in an overflow chain.
-// DRIFT: the chain is followed to its end; SQLite frees the number of pages the payload takes (nOvfl). See docs/btree/NOTES.md#drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term
-func (p *pager) freeOverflowChain(firstPgno uint32) error {
-	if debugTrace {
-		trace("freeOverflowChain: start firstPg=%d", firstPgno)
+// freeOverflowChain frees the overflow chain of a cell, if it has one: as many
+// pages as the cell's payload needs. The last page's pointer is not read
+// (clearCellOverflow, btree.c:6964-7030).
+func (p *pager) freeOverflowChain(c cellData) error {
+	if c.spilled == 0 {
+		return nil
 	}
-	pgno := firstPgno
-
-	// Max iteration counter to prevent infinite loops on circular chains (fix 8.2).
-	// Use dbSize as an upper bound — a chain cannot have more pages than the database.
-	maxIter := int(p.dbSize.Load())
-	if maxIter < 10 {
-		maxIter = 10
+	n, pgno := p.overflowPages(c.spilled), c.overflowPg
+	// A chain has fewer pages than the file. SQLite finds out as it frees them, and
+	// has a statement journal to undo it.
+	if n >= p.dbSize.Load() {
+		return ErrCorrupt
 	}
-	iter := 0
-
-	for pgno != 0 {
-		// Bounds checking (fix 8.2): page numbers must be >= 2 and <= dbSize.
+	for ; n > 0; n-- {
 		if pgno < 2 || pgno > p.dbSize.Load() || p.pageInUse(pgno) {
 			return ErrCorrupt
 		}
-
-		// Max iteration counter (fix 8.2).
-		iter++
-		if iter > maxIter {
-			return ErrCorrupt
-		}
-
-		pg, err := p.getPage(pgno)
-		if err != nil {
-			return err
-		}
-		nextPgno := binary.BigEndian.Uint32(pg.data[0:4])
-		p.releasePage(pg)
-		if nextPgno == pgno {
-			return ErrCorrupt
+		next := uint32(0)
+		if n > 1 {
+			pg, err := p.getPage(pgno)
+			if err != nil {
+				return err
+			}
+			next = binary.BigEndian.Uint32(pg.data)
+			p.releasePage(pg)
+			if next == pgno {
+				return ErrCorrupt
+			}
 		}
 		if err := p.freePage(pgno); err != nil {
 			return err
 		}
-		pgno = nextPgno
+		pgno = next
 	}
 	return nil
+}
+
+// overflowPages is the number of overflow pages that hold size bytes (nOvfl,
+// btree.c:6987).
+func (p *pager) overflowPages(size uint32) uint32 {
+	perPage := uint32(overflowPageUsable(p.usableSize()))
+	return (size + perPage - 1) / perPage
 }
 
 // truncateTo shrinks the database to the given page count. Matches

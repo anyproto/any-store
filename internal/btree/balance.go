@@ -408,8 +408,8 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 	s := p.takeBalanceScratch()
 	s.arena, s.cells = s.arena[:0], s.cells[:0]
 	pk := packing{n: nOld}
-	var oldDiv [nbSiblings - 1]cellRef  // the dividers in the parent
-	var oldChain [nbSiblings - 1]uint32 // their chains, if they go
+	var oldDiv [nbSiblings - 1]cellRef    // the dividers in the parent
+	var oldChain [nbSiblings - 1]cellData // they themselves, if their chains go
 	leaf := false
 	for i := range nOld {
 		slot := nxDiv + i
@@ -451,7 +451,11 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 			if err != nil {
 				return err
 			}
-			oldChain[i] = c.overflowPg
+			// Asked before the first change; freeOverflowChain asks again.
+			if c.spilled != 0 && (c.overflowPg < 2 || c.overflowPg > p.dbSize.Load()) {
+				return ErrCorrupt
+			}
+			oldChain[i] = c
 			continue
 		}
 		// Between interior pages the divider is one of the cells. Its child is the
@@ -539,11 +543,9 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 		}
 	}
 
-	for _, first := range oldChain {
-		if first != 0 {
-			if err := p.freeOverflowChain(first); err != nil {
-				return err
-			}
+	for _, c := range oldChain {
+		if err := p.freeOverflowChain(c); err != nil {
+			return err
 		}
 	}
 	// Balance-shallower (btree.c:8942): a root with one child takes over its

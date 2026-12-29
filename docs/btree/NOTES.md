@@ -3408,22 +3408,22 @@ pressure signal that would otherwise prompt it to shed pages.
 
 <a id="drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term"></a>
 ### Drift: freeOverflowChain Omits Refcount And Fixed Count Versus Terminator Walk
-- **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.freeOverflowChain` (`pager.go:3046-3086`),
-  `pager.go:*pager.freeOverflowChain` (`pager.go:3062-3084`).
+- **Category:** changed-logic  -  **Severity:** none  -  **Status:** RESOLVED 2026-12-29.
+- **Affected functions:** `pager.go:*pager.freeOverflowChain`.
 
-C's `clearCellOverflow` computes the exact expected overflow-page count from parsed payload
-metadata -- `nOvfl = (nPayload - nLocal + ovflPageSize - 1)/ovflPageSize` (`btree.c:6987`) --
-and frees exactly that many via a `while(nOvfl--)` loop, skipping `getOverflowPage` on the final
-iteration (guarded by `if( nOvfl )`, `btree.c:7000-7002`) so it never reads the next-pointer of the last
-page; additionally, for each page already in the cache it checks
-`sqlite3PagerPageRefcount(pOvfl->pDbPage)!=1` and returns `SQLITE_CORRUPT_BKPT` instead of freeing
-a page with more than one outstanding reference (`btree.c:7005-7018`), detecting a mis-typed or
-shared "overflow" page still in use. Go's `freeOverflowChain` makes that check too, since 2026-12-26
-(`pager.pageInUse`, test `TestAllocate_PageInUse`). What differs is the count: it walks next-pointers to a zero
-terminator, so it reads the last page's next-pointer, and frees a chain that is longer or shorter than the payload
-needs, where SQLite leaves the rest or returns `SQLITE_CORRUPT`. Bounds (`pgno >= 2 && pgno <= dbSize`) and a limit of as many steps as the file has pages
-catch out-of-range and circular chains.
+`freeOverflowChain` is `clearCellOverflow` (`btree.c:6964-7030`): it frees as many pages as the payload of the cell
+needs, `nOvfl = (nPayload - nLocal + ovflPageSize - 1)/ovflPageSize` (`btree.c:6987`), and does not read the pointer
+of the last one. A page outside `2..dbSize` or in use is `ErrCorrupt` (`btree.c:6990-6995`, `7005-7018`), so a cell
+that needs a chain and names page 0 is too. `NamespaceSize` counts the pages by the same rule. Up to v2.7.0 the chain
+was followed to a pointer of 0, so a damaged last pointer had pages freed that the tree still used, and a cell that
+named page 0 had its chain left on no list.
+
+All releases write a chain with exactly that many pages (`writeOverflowChainMulti` allocates a page when there are
+bytes left for it), so no chain of a sound file is longer.
+
+Two tests come before the first change, because there is no statement journal to undo it: a payload that needs as many
+pages as the file has is refused at once, and a balance looks at the first page number of the chains it is going to
+free before it writes a page. A page that names itself as the next one is refused too, where SQLite frees it twice.
 
 <a id="drift-73-freepage2-trunk-decision-and-page-invalidation-drifts"></a>
 ### Drift: freePage2 Trunk Decision And Page Invalidation Drifts

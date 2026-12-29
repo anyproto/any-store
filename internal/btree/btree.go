@@ -183,6 +183,7 @@ type cellData struct {
 	value      []byte
 	leftChild  uint32 // only for interior pages
 	overflowPg uint32 // overflow page number (0 = no overflow)
+	spilled    uint32 // bytes of the payload on overflow pages
 }
 
 // parseLeafCell parses a leaf cell at the given offset in page data.
@@ -253,6 +254,7 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 			pos += localValBytes
 		}
 		c.overflowPg = binary.BigEndian.Uint32(data[pos : pos+4])
+		c.spilled = uint32(totalPayload - nLocal)
 		pos += 4
 		// The payload does not fit the page, so a chain must follow. Page 0
 		// is no page: callers tell an overflowing cell by overflowPg != 0,
@@ -283,6 +285,8 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 // When keyLen exceeds maxLocal, only localPayloadSize bytes of key are stored
 // in-page and the rest is on overflow pages (matching SQLite's index btree interior cells).
 // If usableSize is 0, overflow detection is skipped.
+// A key that spills and names page 0 as its chain is left to the caller to
+// refuse, as in SQLite: c.spilled is not 0 then (clearCellOverflow, btree.c:6994).
 // keyLen is validated against maxPayloadAlloc (mirroring parseLeafCellWithSize and
 // C's btreeParseCellPtrIndex u32 nPayload truncation) to reject oversized/negative lengths.
 func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, int, error) {
@@ -322,6 +326,7 @@ func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, in
 		c.key = data[pos : pos+localSize]
 		pos += localSize
 		c.overflowPg = binary.BigEndian.Uint32(data[pos : pos+4])
+		c.spilled = uint32(int(keyLen) - localSize)
 		pos += 4
 	} else {
 		if int(keyLen) < 0 || pos+int(keyLen) > dataLen {
@@ -1517,10 +1522,8 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 		if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
 			return nil, ErrCorrupt
 		}
-		if oldCell.overflowPg != 0 {
-			if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
-				return nil, err
-			}
+		if err := bt.pager.freeOverflowChain(oldCell); err != nil {
+			return nil, err
 		}
 
 		if err := bt.fillInCell(pg.data[cellOff:], key, value, lim); err != nil {
@@ -1539,11 +1542,9 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	if err != nil {
 		return nil, err
 	}
-	if oldCell.overflowPg != 0 {
-		// clearCellOverflow's failure fails the update (btree.c:7020-7026).
-		if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
-			return nil, err
-		}
+	// clearCellOverflow's failure fails the update (btree.c:7020-7026).
+	if err := bt.pager.freeOverflowChain(oldCell); err != nil {
+		return nil, err
 	}
 	used := pg.cellPointerOffset() + 2*len(cells) + newCellSize - oldCellSize
 	for _, c := range cells {
@@ -1696,10 +1697,8 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 			return err
 		}
 	}
-	if cell.overflowPg != 0 {
-		if err := bt.pager.freeOverflowChain(cell.overflowPg); err != nil {
-			return err
-		}
+	if err := bt.pager.freeOverflowChain(cell); err != nil {
+		return err
 	}
 	if rebuild {
 		return bt.writeCells(pg, buf, slices.Delete(cells, idx, idx+1))

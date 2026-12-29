@@ -1798,7 +1798,7 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 		n := int(pg.header.cellCount)
 		cpOff := pg.cellPointerOffset()
 		children := make([]uint32, 0, n+1)
-		var overflowHeads []uint32
+		var chains []cellData
 		for i := range n {
 			// Bounds-check the interior child-pointer read: a corrupt 16-bit
 			// cell offset near page end must yield ErrCorrupt, not a panic in
@@ -1819,23 +1819,23 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 			// clearDatabasePage runs BTREE_CLEAR_CELL on EVERY cell including
 			// interior dividers (btree.c:10222-10230); the macro frees the
 			// cell's overflow chain whenever the payload spills off-page
-			// (btree.c:7038-7044). Collect the chain heads while the page is
-			// held; free them after releasing the page.
+			// (btree.c:7038-7044). Collect the cells while the page is held;
+			// free their chains after releasing the page.
 			c, _, perr := parseInteriorCell(pg.data, int(off), usableSize)
 			if perr != nil {
 				db.pager.releasePage(pg)
 				return perr
 			}
-			if c.overflowPg != 0 {
-				overflowHeads = append(overflowHeads, c.overflowPg)
+			if c.spilled != 0 {
+				chains = append(chains, c)
 			}
 		}
 		children = append(children, pg.header.rightChild)
 		db.pager.releasePage(pg)
 
 		// Free the divider-cell overflow chains collected above.
-		for _, ovfl := range overflowHeads {
-			if err := db.pager.freeOverflowChain(ovfl); err != nil {
+		for _, c := range chains {
+			if err := db.pager.freeOverflowChain(c); err != nil {
 				return err
 			}
 		}
@@ -1857,9 +1857,9 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 				db.pager.releasePage(pg)
 				return cerr
 			}
-			if cell.overflowPg != 0 {
+			if cell.spilled != 0 {
 				db.pager.releasePage(pg)
-				if err := db.pager.freeOverflowChain(cell.overflowPg); err != nil {
+				if err := db.pager.freeOverflowChain(cell); err != nil {
 					return err
 				}
 				// Re-get page since we released it
