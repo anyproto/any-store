@@ -1498,6 +1498,15 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	if cerr != nil {
 		return nil, cerr
 	}
+	// A cell outside the content area (btree.c:9622-9627; dropCell, btree.c:7273;
+	// freeSpace, btree.c:2001).
+	contentOff, err := pg.contentAreaOffset(lim.usable)
+	if err != nil {
+		return nil, err
+	}
+	if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
+		return nil, ErrCorrupt
+	}
 
 	// Compute new cell size
 	newCellSize := leafCellSizeWithOverflow(key, value, lim)
@@ -1514,14 +1523,6 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	}
 	newFrag := int(pg.header.fragBytes) + waste
 	if waste == 0 || waste > 0 && newFrag <= 60 {
-		// A cell outside the content area (btree.c:9622-9627).
-		contentOff, err := pg.contentAreaOffset(lim.usable)
-		if err != nil {
-			return nil, err
-		}
-		if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
-			return nil, ErrCorrupt
-		}
 		if err := bt.pager.freeOverflowChain(oldCell); err != nil {
 			return nil, err
 		}

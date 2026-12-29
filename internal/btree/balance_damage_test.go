@@ -479,6 +479,42 @@ func TestLeaf_FragmentBytes(t *testing.T) {
 	require.NoError(t, bt.Put([]byte{1}, bytes.Repeat([]byte{1}, 30)))
 }
 
+// TestLeaf_CellOutsideContentArea: a cell that begins before the content area
+// takes no other value, whatever its size, and is not deleted (dropCell,
+// btree.c:7273-7281; freeSpace, btree.c:2001). The overflow chain of the old value stays.
+func TestLeaf_CellOutsideContentArea(t *testing.T) {
+	key, old := []byte{4}, bytes.Repeat([]byte{1}, 4600) // 515 bytes on the leaf
+	for name, change := range map[string]func(bt *btree) error{
+		"no room on the leaf": func(bt *btree) error { return bt.Put(key, make([]byte, 1000)) },
+		"longer":              func(bt *btree) error { return bt.Put(key, make([]byte, 600)) },
+		"same size":           func(bt *btree) error { return bt.Put(key, make([]byte, 4600)) },
+		"shorter":             func(bt *btree) error { return bt.Put(key, make([]byte, 500)) },
+		"much shorter":        func(bt *btree) error { return bt.Put(key, make([]byte, 100)) },
+		"delete":              func(bt *btree) error { return bt.Delete(key) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bt := initLeafBtree(t, tempPager(t))
+			for i := range byte(4) {
+				require.NoError(t, bt.Put([]byte{i}, make([]byte, 800)))
+			}
+			require.NoError(t, bt.Put(key, old))
+			pg, err := bt.pager.getWritablePage(bt.rootPage)
+			require.NoError(t, err)
+			defer bt.pager.releasePage(pg)
+			pg.header.cellContentOff = pg.getCellOffset(3)
+			pg.header.serialize(pg.data[pg.hdrOffset():])
+			before := bytes.Clone(pg.data)
+
+			require.ErrorIs(t, change(bt), ErrCorrupt)
+			require.True(t, bytes.Equal(before, pg.data), "the leaf has changed")
+			require.Zero(t, bt.pager.header.TotalFreelistPgs, "the old chain is free")
+			val, err := bt.Get(key)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(old, val))
+		})
+	}
+}
+
 // TestWriteCells_DoNotFit: cells read from a damaged leaf can be longer than the
 // page. They are refused before one is written over the cell pointers
 // (btree.c:7675).
