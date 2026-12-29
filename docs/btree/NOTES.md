@@ -2058,6 +2058,14 @@ page copied into the root (`btree.c:8175`) the content start is enough, because 
 page. The first-freeblock field, which no release writes, is not looked at. A fragment count that is too high but
 fits the page passes, as it does there.
 
+A cell that is dropped or made shorter in place leaves its bytes to the gap or to the fragments. With a wrong count
+the content start and the fragments behind it can then add up to more than the usable size, and `page.nFree` refuses
+such a header from then on. So the new header is computed and tested before the page or the overflow chain is changed,
+and that write is `ErrCorrupt`. `freeSpace` (`btree.c:1918-2014`) compares the count only with the fragments it joins to
+a freeblock (`btree.c:1987`). With no freeblock beside the cell it writes the header, and the next
+`btreeComputeFreeSpace` finds the damage. A leaf that is written again or loses its last cell gets a new count.
+Test: `TestLeaf_FragmentsBesideTheCell`.
+
 ### Freelist
 
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>

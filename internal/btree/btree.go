@@ -1520,6 +1520,9 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	}
 	newFrag := int(pg.header.fragBytes) + waste
 	if waste == 0 || waste > 0 && newFrag <= 60 {
+		if waste > 0 && contentOff+newFrag > lim.usable {
+			return nil, ErrCorrupt // the fragment count is wrong, as in dropFromLeaf
+		}
 		if err := bt.pager.freeOverflowChain(oldCell); err != nil {
 			return nil, err
 		}
@@ -1674,9 +1677,6 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 	if cellOff < contentOff || cellOff+cellSize > usable {
 		return ErrCorrupt
 	}
-	if err := bt.pager.makeWritable(pg); err != nil {
-		return err
-	}
 
 	n := int(pg.header.cellCount)
 	newOff, newFrag := contentOff, int(pg.header.fragBytes)
@@ -1685,9 +1685,18 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 	} else {
 		newFrag += cellSize
 	}
+	rebuild := newFrag > 60
+	// The content area has no room for the cell and as many fragments as the header
+	// counts: its count is wrong, and would be written again.
+	// DRIFT: freeSpace checks the count only where it joins freeblocks. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
+	if !rebuild && n > 1 && newOff+newFrag > usable {
+		return ErrCorrupt
+	}
+	if err := bt.pager.makeWritable(pg); err != nil {
+		return err
+	}
 	// The cells are read before the chain is freed: if one is damaged, nothing has
 	// changed yet.
-	rebuild := newFrag > 60
 	var cells []cellRef
 	var buf []byte
 	if rebuild {
