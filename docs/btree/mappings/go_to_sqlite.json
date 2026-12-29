@@ -842,6 +842,10 @@
     ],
     "note": "the commit point: the journal is closed and deleted with no directory sync; SQLite passes extraSync to its delete"
   },
+  "creation_journal.go:*creationJournal.disown": {
+    "sqlite": [],
+    "note": "ends the journal of a creation whose file has lost its name: the name is deleted if it is still this journal's, and the journal is emptied"
+  },
   "creation_journal.go:*creationJournal.sync": {
     "sqlite": [
       "os_unix.c:unixSync",
@@ -2496,6 +2500,13 @@
       "pager.c:databaseIsUnmoved"
     ],
     "note": "before a creation touches the journal or the WAL, for an empty file too; DRIFT: SQLite asks before it opens a journal to write, and not for a database of zero pages"
+  },
+  "pager.go:*pager.unmovedNow": {
+    "sqlite": [
+      "os_unix.c:fileHasMoved",
+      "pager.c:databaseIsUnmoved"
+    ],
+    "note": "unmovedAtCreate for the file as it is now: after a playback's sync, before a creation's commit, before and after the open of the WAL; DRIFT: SQLite does not ask there"
   },
   "pager.go:*pager.usableSize": {
     "sqlite": [],

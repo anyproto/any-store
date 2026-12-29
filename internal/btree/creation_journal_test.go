@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -248,6 +249,9 @@ func filesOf(t *testing.T, dir string) map[string]string {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "._") {
+			continue // of macOS, on FAT and exFAT
+		}
 		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
 		require.NoError(t, err)
 		files[e.Name()] = string(b)
@@ -303,6 +307,90 @@ func TestOpen_FileMovedDuringTheWait(t *testing.T) {
 				require.ErrorIs(t, err, ErrDatabaseMoved)
 				require.Nil(t, holder, "the open has waited")
 				require.Equal(t, want, filesOf(t, dir))
+			})
+		}
+	}
+}
+
+// The file is removed, or another one is renamed over it, at some point of the
+// creation of its database. The open ends with ErrDatabaseMoved, whatever is at the
+// path then keeps its rows and its journal, and no journal of the creation is left
+// that would empty it.
+func TestOpen_FileMovedDuringItsCreation(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("an open file cannot be removed on every platform")
+	}
+	withRow := func(t *testing.T, path string) *DB {
+		db, err := testOpen(t, path, DefaultOptions())
+		require.NoError(t, err)
+		createPutRow(t, db, "other")
+		return db
+	}
+	requireRow := func(t *testing.T, path string) {
+		db, err := testOpen(t, path, DefaultOptions())
+		require.NoError(t, err)
+		createRequireRow(t, db, "other")
+		require.NoError(t, db.Close())
+	}
+	// Each puts something at the path and returns the check of it.
+	for name, replace := range map[string]func(t *testing.T, path string) func(){
+		"nothing": func(t *testing.T, path string) func() {
+			require.NoError(t, os.Remove(path))
+			return func() { require.Empty(t, filesOf(t, filepath.Dir(path))) }
+		},
+		"a database in use": func(t *testing.T, path string) func() {
+			require.NoError(t, os.Remove(path))
+			db := withRow(t, path)
+			return func() {
+				createRequireRow(t, db, "other")
+				require.NoError(t, db.Close())
+				requireRow(t, path)
+			}
+		},
+		"a database that was renamed": func(t *testing.T, path string) func() {
+			finished := filepath.Join(t.TempDir(), "finished.db")
+			require.NoError(t, withRow(t, finished).Close())
+			require.NoError(t, os.Rename(finished, path))
+			return func() {
+				require.NoFileExists(t, path+creationJournalSuffix)
+				requireRow(t, path)
+			}
+		},
+		"another creation": func(t *testing.T, path string) func() {
+			want := map[string]string{"test.db": "a part of page 1", "test.db-journal": string(creationJournalHdr(DefaultPageSize))}
+			for name, content := range want {
+				name = filepath.Join(filepath.Dir(path), name)
+				require.NoError(t, os.WriteFile(name+".new", []byte(content), 0o644))
+				require.NoError(t, os.Rename(name+".new", name))
+			}
+			return func() { require.Equal(t, want, filesOf(t, filepath.Dir(path))) }
+		},
+	} {
+		for _, at := range []string{
+			"journal-playback", "journal-opened", "before-journal-sync", "before-page1-write",
+			"before-page1-sync", "before-journal-delete", "journal-deleted", "after-page1-sync",
+		} {
+			t.Run(name+"/"+at, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "test.db")
+				if at == "journal-playback" {
+					require.NoError(t, os.WriteFile(path, make([]byte, DefaultPageSize), 0o644))
+					require.NoError(t, os.WriteFile(path+creationJournalSuffix, creationJournalHdr(DefaultPageSize), 0o644))
+				}
+				var check func()
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage == at {
+						testOpenStageHook = nil
+						if at == "journal-playback" { // who replaces the file removes a dead creator's journal
+							require.NoError(t, os.Remove(path+creationJournalSuffix))
+						}
+						check = replace(t, path)
+					}
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+				_, err := testOpen(t, path, DefaultOptions())
+				require.NotNil(t, check, "the open has not come to that point")
+				require.ErrorIs(t, err, ErrDatabaseMoved)
+				check()
 			})
 		}
 	}

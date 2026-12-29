@@ -274,6 +274,56 @@ func TestOpen_EmptyFileReplacedWhereItsInodeSaysNothing(t *testing.T) {
 	require.NoError(t, db.Close())
 }
 
+// The file is renamed, and another database is at the path, when an open is about to
+// open the log and the wal-index by name. They are that one's: the open fails, and with
+// ErrDatabaseMoved where that log does not fit its own file.
+func TestOpen_FileMovedBeforeItsLogOpens(t *testing.T) {
+	forEachLockMode(t, func(t *testing.T, inProcess bool) {
+		for _, pageSize := range []uint32{DefaultPageSize, 2 * DefaultPageSize} {
+			path, other := filepath.Join(t.TempDir(), "a.db"), filepath.Join(t.TempDir(), "other.db")
+			opts := DefaultOptions()
+			opts.InProcess = inProcess
+			otherOpts := opts
+			otherOpts.PageSize = pageSize
+			require.NoError(t, os.WriteFile(path, referenceEmptyPage1(t, opts), 0o644))
+			freshPageBufferPool(t)
+			db, err := testOpen(t, other, otherOpts)
+			require.NoError(t, err)
+			createPutRow(t, db, "other")
+			files := map[string][]byte{} // as a killed process leaves them
+			for _, suffix := range []string{"", "-wal"} {
+				files[suffix], err = os.ReadFile(other + suffix)
+				require.NoError(t, err)
+				require.NotEmpty(t, files[suffix])
+			}
+			require.NoError(t, db.Close())
+
+			freshPageBufferPool(t)
+			moved := false
+			SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+				if name == path+"-wal" && !moved {
+					moved = true
+					require.NoError(t, os.Rename(path, path+".moved"))
+					for suffix, content := range files {
+						require.NoError(t, os.WriteFile(path+suffix, content, 0o644))
+					}
+				}
+				return os.OpenFile(name, flag, perm)
+			}})
+			t.Cleanup(ResetVFS)
+			_, err = testOpen(t, path, opts)
+			require.ErrorIs(t, err, ErrDatabaseMoved)
+			require.NotErrorIs(t, err, ErrCorrupt)
+			require.True(t, moved)
+			freshPageBufferPool(t)
+			db, err = testOpen(t, path, otherOpts)
+			require.NoError(t, err)
+			createRequireRow(t, db, "other")
+			require.NoError(t, db.Close())
+		}
+	})
+}
+
 // Nor does it take something that is not a file for its own.
 func TestOpen_EmptyFileReplacedByADevice(t *testing.T) {
 	dir := t.TempDir()

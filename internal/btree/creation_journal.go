@@ -200,11 +200,16 @@ func (p *pager) deleteJournalOfEmptyDatabase(f fileHandle) error {
 // and then deletes the journal beside it. The sync comes first because the
 // journal may be the hot journal of a playback that was killed after its
 // truncation: until a sync covers the truncation, the disk may still hold the
-// dead creator's page 1, and the journal is what marks it.
+// dead creator's page 1, and the journal is what marks it. The sync takes its time,
+// so it is asked again whether the file has its name, before anything is deleted by
+// name.
 // DRIFT: an empty database file is synced before a journal found beside it is deleted, where hasHotJournal deletes the journal at once. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
 func (p *pager) finalizeJournalOfEmptyDatabase(f fileHandle) error {
 	if err := fdatasync(f); err != nil {
 		return fmt.Errorf("btree: roll back an interrupted database creation: %w", err)
+	}
+	if err := p.unmovedNow(f); err != nil {
+		return err
 	}
 	if err := osRemove(p.path + creationJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("btree: delete the journal beside an empty database file: %w", err)
@@ -261,6 +266,23 @@ func (j *creationJournal) sync() error {
 // point. The file stays: hot, if its header reached it, and then the next
 // open rolls back whatever the creation put in the database file.
 func (j *creationJournal) abandon() {
+	_ = j.f.Close()
+}
+
+// disown ends the journal of a creation whose file has lost its name, with page 1
+// synced. The next file at the path can be a finished database, which a hot journal
+// beside it would empty: the name is removed, unless it is another creation's journal
+// by now, and the journal is emptied, durably, in case the name comes back after a
+// power loss.
+func (j *creationJournal) disown() {
+	if info, err := j.f.Stat(); err == nil {
+		if dev, ino, ok := statIdentity(info); ok && dbFileUnmoved(j.name, dev, ino) {
+			_ = osRemove(j.name)
+		}
+	}
+	if j.f.Truncate(0) == nil {
+		_ = fdatasync(j.f)
+	}
 	_ = j.f.Close()
 }
 

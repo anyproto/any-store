@@ -716,3 +716,27 @@ func TestCreationJournal_HeaderCutDuringTheLook(t *testing.T) {
 		require.Equal(t, left == creationJournalHdrSize, hot)
 	}
 }
+
+// The file of a creation is renamed, and the name of its journal comes back after a
+// power loss: the journal is empty, and does nothing to a database at the path.
+func TestCreation_JournalOfAMovedFileSurvivesPowerLossEmpty(t *testing.T) {
+	forEachLockMode(t, func(t *testing.T, inProcess bool) {
+		dir, after := t.TempDir(), t.TempDir()
+		path := filepath.Join(dir, "test.db")
+		fs := newPowerLossFS(t, dir)
+		testOpenStageHook = func(_ *pager, stage string) {
+			if stage == "before-journal-delete" {
+				require.NoError(t, os.Rename(path, path+".moved"))
+			}
+		}
+		defer func() { testOpenStageHook = nil }()
+		_, err := testOpen(t, path, powerLossOpts(inProcess))
+		require.ErrorIs(t, err, ErrDatabaseMoved)
+		require.NoFileExists(t, path+creationJournalSuffix)
+
+		fs.image(t, after)
+		journal, ok := filesOf(t, after)["test.db"+creationJournalSuffix]
+		require.True(t, ok, "setup: the journal came back")
+		require.Empty(t, journal)
+	})
+}

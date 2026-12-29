@@ -206,10 +206,12 @@ var (
 	ErrDBOpenInOtherProcess = btree.ErrInProcessLocked
 
 	// ErrDatabaseMoved is returned by Open, and (wrapped) by Backup for its destination, when
-	// the file was removed or renamed after the call had opened it and before the call created a
-	// database in it, for example while it waited for another process that was doing so. What is
-	// at the path now is another database, or nothing, and has not been changed. The call can be
-	// made again. It is not returned on Windows, js/wasm, wasip1 and plan9, where a file is not
+	// the file was removed or renamed while the call opened it or created a database in it, for
+	// example while it waited for another process that was doing so. What is at the path now is
+	// another database, or nothing. The call has not written to that file, but it can have
+	// created an empty -wal there, and created the -wal-shm or built it again. The call can be
+	// made again; it fails each time on a volume where an open file and its name have different
+	// inodes. It is not returned on Windows, js/wasm, wasip1 and plan9, where a file is not
 	// recognised by its identity.
 	ErrDatabaseMoved = btree.ErrDatabaseMoved
 

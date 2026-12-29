@@ -717,6 +717,10 @@ func (p *pager) open() (err error) {
 			break
 		}
 		if created {
+			// The journal can be that of another file, which is at the path now.
+			if err := p.unmovedNow(f); err != nil {
+				return err
+			}
 			return fmt.Errorf("btree: database file is still empty after page 1 was written")
 		}
 		if created, err = p.createIfEmpty(f, dbLockBusy); err != nil {
@@ -837,6 +841,15 @@ func (p *pager) open() (err error) {
 	p.writerCache.useSlab = p.useSlab
 	p.writerCache.xStress = p.pagerStress
 
+	// The log and the wal-index are found by name. The file can have lost its own
+	// while this open waited for the DB-file lock or created the database, and they
+	// are another database's then. It is asked again when they are open: a file that
+	// has its name then had it when they were opened.
+	// DRIFT: SQLite asks before it opens a journal to write (pager.c:5867-5869), and not before it opens a WAL. See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
+	if err := p.unmovedNow(f); err != nil {
+		return err
+	}
+
 	// Open WAL
 	p.wal = newWal(p.path+"-wal", p.pageSize)
 	p.wal.inProcess = p.inProcess
@@ -853,6 +866,13 @@ func (p *pager) open() (err error) {
 	p.wal.keySalt = p.keySalt
 	// END ENCRYPTION
 	if err := p.wal.open(); err != nil {
+		// The log that does not fit can be the other database's.
+		if merr := p.unmovedNow(f); errors.Is(merr, ErrDatabaseMoved) {
+			return merr
+		}
+		return err
+	}
+	if err := p.unmovedNow(f); err != nil {
 		return err
 	}
 
@@ -1492,7 +1512,8 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 // unmovedAtCreate returns ErrDatabaseMoved unless the file at the path is
 // still the open one, whose FileInfo is info. The journal and the WAL are found by name:
 // beside a file that has lost it they are another database's, perhaps one that
-// is being created. ~ databaseIsUnmoved (pager.c:4142-4159), fileHasMoved
+// is being created. It is asked again before each use of these names that comes later
+// (unmovedNow). ~ databaseIsUnmoved (pager.c:4142-4159), fileHasMoved
 // (os_unix.c:1623-1632), which take any error of the stat for a move; here only
 // a missing file is one, and another error fails the open too. Without an inode
 // the file counts as unmoved, as where SQLITE_FCNTL_HAS_MOVED is not implemented.
@@ -1521,6 +1542,15 @@ func (p *pager) unmovedAtCreate(info os.FileInfo) error {
 		return ErrDatabaseMoved
 	}
 	return nil
+}
+
+// unmovedNow is unmovedAtCreate for f as it is now.
+func (p *pager) unmovedNow(f fileHandle) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	return p.unmovedAtCreate(info)
 }
 
 // lockDBForCreate is called with the shared DB-file lock held on a file
@@ -1689,6 +1719,16 @@ func (p *pager) createPage1() error {
 	}
 	if h := testOpenStageHook; h != nil {
 		h(p, "before-journal-delete")
+	}
+	// Three syncs after createIfEmpty has asked: the journal at the name can be that
+	// of another creation, and nobody would find this database.
+	if err := p.unmovedNow(p.file); err != nil {
+		if errors.Is(err, ErrDatabaseMoved) {
+			j.disown()
+		} else {
+			j.abandon()
+		}
+		return err
 	}
 	return j.commit(p)
 }
