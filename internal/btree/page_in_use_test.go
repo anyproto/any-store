@@ -198,6 +198,7 @@ func TestFreelist_Damage(t *testing.T) {
 		{"free beside a count without a trunk", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 0 }, (*pager).freePage},
 		{"free the trunk", func(_ *testing.T, p *pager, _, chain uint32) { p.header.FirstFreelistPg = chain }, (*pager).freePage},
 		{"free beside a trunk on page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, (*pager).freePage},
+		{"free beside a count of all pages but the first", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = p.dbSize.Load() - 1 }, (*pager).freePage},
 		{"chain names itself", func(t *testing.T, p *pager, _, chain uint32) { put(t, p, chain, 0, chain) }, free},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -232,6 +233,42 @@ func TestFreelist_Damage(t *testing.T) {
 			requireNoPins(t, p)
 		})
 	}
+}
+
+// TestFreePage_TrunkInUse: the header names a page of a tree as the trunk, and the
+// drop of that tree has it pinned. On a page of 64 KiB without cells the bytes of a
+// leaf count are zero: the free of the child would be written into it.
+func TestFreePage_TrunkInUse(t *testing.T) {
+	// given
+	db := tempDBWithPageSize(t, 65536)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	p := db.pager
+	child, err := p.allocatePage()
+	require.NoError(t, err)
+	bt := writerBtree(tx, ns)
+	bt.zeroPage(child, pageTypeLeafIdx)
+	root, err := p.getWritablePage(ns.rootPage)
+	require.NoError(t, err)
+	bt.zeroPage(root, pageTypeIntIdx)
+	root.setChild(0, child.pgno)
+	p.releasePage(child)
+	p.releasePage(root)
+	p.header.FirstFreelistPg, p.header.TotalFreelistPgs = root.pgno, 1
+	before := bytes.Clone(root.data)
+
+	// when
+	err = db.freeTreePages(root.pgno)
+
+	// then
+	require.ErrorIs(t, err, ErrCorrupt)
+	require.True(t, bytes.Equal(before, root.data), "the free is written into the page of the tree")
+	require.EqualValues(t, 1, p.header.TotalFreelistPgs)
+	requireNoPins(t, p)
 }
 
 // TestUpdate_CellOutsideTheContentArea: an update writes a cell in its place

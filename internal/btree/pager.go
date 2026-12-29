@@ -2772,6 +2772,7 @@ func (p *pager) freelistFillLeaves() int {
 }
 
 // freePage adds a page to the freelist.
+// DRIFT: a count of free pages that can't be and a trunk that is in use are refused; SQLite checks neither. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: a page freed as a leaf keeps its parsed header until it is allocated. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: secure_delete page-zeroing on free unsupported and undocumented See docs/btree/NOTES.md#drift-74-secure-delete-page-zeroing-on-free-unsupported
 func (p *pager) freePage(pgno uint32) error {
@@ -2779,6 +2780,10 @@ func (p *pager) freePage(pgno uint32) error {
 		return p.writeStateErr()
 	}
 	if pgno < 2 || pgno > p.dbSize.Load() { // btree.c:6833
+		return ErrCorrupt
+	}
+	// Page 1 and this one are not free yet.
+	if p.header.TotalFreelistPgs >= p.dbSize.Load()-1 {
 		return ErrCorrupt
 	}
 
@@ -2793,6 +2798,12 @@ func (p *pager) freePage(pgno uint32) error {
 		trunkPg, err := p.getPage(trunkPgno)
 		if err != nil {
 			return err
+		}
+		// A page of a tree that is in use is no trunk. One the running balance has freed
+		// is still pinned too, and can be: its parsed header was cleared below.
+		if trunkPg.pinCount > 1 && trunkPg.header.pageType != 0 {
+			p.releasePage(trunkPg)
+			return ErrCorrupt
 		}
 		leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
 

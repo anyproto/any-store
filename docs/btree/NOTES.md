@@ -3504,13 +3504,21 @@ the headers above. Here every allocation and every free after that one would be 
 the file is as it was. Any other wrong count is found when the list or the count comes to its end. In the files that
 v2.5.0 to v2.7.0 write the count is the number of trunks and leaves.
 
+A free checks two things more than `freePage2` (`btree.c:6821-6954`). The count of free pages is at most the size of the
+file without page 1 and the page to be freed: with a higher one the next allocation would find as many free pages as the
+file has, and SQLite refuses that one (`btree.c:6522`). The trunk is not a page of a tree that is in use: the page would
+be entered into it. Only a page of 64 KiB without cells has zeros where a trunk counts its leaves, and is not refused by
+the count. That the trunk is pinned does not say enough. A balance keeps the pages it frees pinned to its end, as SQLite
+does, and the first of them can be the trunk for the next ones; it has no parsed header then.
+
 An allocation fetches and checks the pages before it changes the trunk page or the header, and SQLite counts down
 first (`btree.c:6555-6557`), because its statement journal undoes the statement. Here a write that fails without a
 savepoint would leave a page on no list.
 
-SQLite sets `isInit = 0` on each freed page (`btree.c:6947-6949`). any-store does so for a page that becomes a trunk.
-A page freed as a leaf keeps its parsed header until it is allocated, which clears it; nothing reads it in between but
-a tree that is damaged and still names it. Tests: `TestFreelist_Damage`, `TestFreelist_FailedRead`.
+SQLite sets `isInit = 0` on each freed page (`btree.c:6947-6949`). any-store does so for a page that becomes a trunk. A
+page freed as a leaf keeps its parsed header until it is allocated, which clears it; nothing reads it in between but a
+tree that is damaged and still names it. Tests: `TestFreelist_Damage`, `TestFreelist_FailedRead`,
+`TestFreePage_TrunkInUse`.
 
 <a id="drift-74-secure-delete-page-zeroing-on-free-unsupported"></a>
 ### Drift: secure_delete Page Zeroing On Free Unsupported
