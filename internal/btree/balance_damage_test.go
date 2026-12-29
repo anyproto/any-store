@@ -63,6 +63,14 @@ func (s *smallTree) setChild(t *testing.T, pgno uint32, i int, child uint32) {
 	s.db.pager.releasePage(pg)
 }
 
+// image is a copy of a page as the writer has it.
+func (s *smallTree) image(t *testing.T, pgno uint32) []byte {
+	pg, err := s.db.pager.getPage(pgno)
+	require.NoError(t, err)
+	defer s.db.pager.releasePage(pg)
+	return bytes.Clone(pg.data)
+}
+
 // firstKey is the number of the first key on a leaf.
 func (s *smallTree) firstKey(t *testing.T, pgno uint32) int {
 	pg, err := s.db.pager.getPage(pgno)
@@ -92,6 +100,7 @@ func TestBalance_RefusesChildPointer(t *testing.T) {
 					"the leaf itself": leaf, "the other sibling": other, "an interior page": uncle,
 				}[bad])
 				pages := s.db.pager.dbSize.Load()
+				names, above := s.image(t, 1), s.image(t, parent)
 				var err error
 				for i := 0; i < 9 && err == nil; i++ {
 					if op == "insert" {
@@ -102,6 +111,8 @@ func TestBalance_RefusesChildPointer(t *testing.T) {
 				}
 				require.ErrorIs(t, err, ErrCorrupt)
 				require.Equal(t, pages, s.db.pager.dbSize.Load())
+				require.True(t, bytes.Equal(names, s.image(t, 1)), "page 1 has changed")
+				require.True(t, bytes.Equal(above, s.image(t, parent)), "the parent has changed")
 				requireNoPins(t, s.db.pager)
 				require.NoError(t, s.tx.Rollback())
 				require.NoError(t, s.db.IntegrityCheck())
@@ -110,16 +121,15 @@ func TestBalance_RefusesChildPointer(t *testing.T) {
 	}
 }
 
-// TestBalance_ChildIsPage1: the slot of the leaf an insert goes to names page
-// 1, the namespaces' root. Entries that fit go there, as in SQLite; the
-// balance refuses it.
-func TestBalance_ChildIsPage1(t *testing.T) {
+// TestPut_ChildIsPage1: the slot of the leaf an insert goes to names page
+// 1, the namespaces' root. The descent refuses it, and no entry goes there.
+func TestPut_ChildIsPage1(t *testing.T) {
 	for _, last := range []bool{false, true} {
 		t.Run(fmt.Sprintf("last=%v", last), func(t *testing.T) {
 			s := newSmallTree(t)
 			slot, key := 1, 0
 			if last {
-				slot, key = -1, 40000 // after the names: balance_quick
+				slot, key = -1, 40000 // after the names
 			}
 			parent, n := s.child(t, s.ns.rootPage, slot)
 			if last {

@@ -204,6 +204,7 @@ func TestCursor_DamagedTree(t *testing.T) {
 	}{
 		{"child out of range", f.near, f.cell(f.near, 2), pointer(1 << 20)},
 		{"child 0", f.near, f.cell(f.near, 2), pointer(0)},
+		{"child is page 1", f.near, f.cell(f.near, 2), pointer(1)},
 		{"child is an ancestor", f.near, f.cell(f.near, 2), pointer(f.root)},
 		{"child is the page itself", f.near, f.cell(f.near, 2), pointer(f.near)},
 		{"leaf zeroed", f.leaf, 0, make([]byte, treeFilePageSize)},
@@ -365,7 +366,7 @@ func TestIntegrityCheck_PageWithoutCells(t *testing.T) {
 // sibling and to the pages of a dropped tree, so the number is checked too.
 func TestWrite_DamagedChildPointer(t *testing.T) {
 	f := newTreeFile(t)
-	for name, child := range map[string]uint32{"out of range": 1 << 20, "0": 0} {
+	for name, child := range map[string]uint32{"out of range": 1 << 20, "0": 0, "1": 1} {
 		d := f.damaged(t, f.near, f.cell(f.near, 2), binary.BigEndian.AppendUint32(nil, child))
 		for op, run := range map[string]func(tx *WriteTx, ns *Namespace) error{
 			"balance beside it": func(tx *WriteTx, ns *Namespace) error {

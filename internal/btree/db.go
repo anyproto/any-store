@@ -1776,7 +1776,8 @@ func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
 	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10210).
 	// Catching an out-of-range child up front matches C and avoids touching a
 	// zero-filled buffer (getPageWriter zero-fills pages within dbSize).
-	if pgno == 0 || pgno > db.pager.dbSize.Load() {
+	// Page 1, the root of the catalog, is neither a child nor a tree to drop.
+	if pgno <= 1 || pgno > db.pager.dbSize.Load() {
 		return ErrCorrupt
 	}
 	// Bound recursion to prevent infinite recursion / stack overflow on a
@@ -2146,9 +2147,9 @@ func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
 // into a fabricated zero page. The bound is the snapshot page count: the
 // writer's live p.dbSize (cache==nil) or the reader cache's frozen snapshot
 // bound, exactly as readerDbSizeBound resolves. A child without cells is
-// ErrCorrupt as well, as in descendChild.
+// ErrCorrupt as well, as in descendChild, and so is page 1.
 func (tx *ReadTx) txDescendChild(childPgno uint32) (*page, error) {
-	if childPgno == 0 || childPgno > tx.pager.readerDbSizeBound(tx.cache) {
+	if childPgno <= 1 || childPgno > tx.pager.readerDbSizeBound(tx.cache) {
 		if debugTrace {
 			trace("txDescendChild: CORRUPT childPgno=%d bound=%d walMaxFrame=%d hdr.nPage=%d",
 				childPgno, tx.pager.readerDbSizeBound(tx.cache), tx.walHdr.mxFrame, tx.walHdr.nPage)

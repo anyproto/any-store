@@ -29,8 +29,8 @@ import (
 //     SQLite takes the dividers out as it goes. There is no statement journal
 //     here, so an error had better come before the first change.
 //  8. A root in use is found by its pin count, not by anotherValidCursor: the
-//     cursors on the tree have just been saved. Page 1 as a child is refused by
-//     its number: no pBt->pPage1 holds a reference to it.
+//     cursors on the tree have just been saved. Page 1 as a sibling is refused
+//     by its number: no pBt->pPage1 holds a reference to it.
 //  9. There is no pointer map, no secure delete and no bulk load.
 //  10. A leaf cell can be smaller than four bytes, which is SQLite's minimum
 //     (btree.c:1341). See
@@ -239,8 +239,8 @@ func (bt *btree) balance(pg *page, path []pathEntry, ov *overflowCells) error {
 				return err
 			}
 		}
-		// A page that is its own ancestor (btree.c:9155), or page 1 as a child.
-		if pg.pinCount > 1 || len(path) > 0 && pg.pgno == 1 {
+		// A page that is its own ancestor (btree.c:9155).
+		if pg.pinCount > 1 {
 			return ErrCorrupt
 		}
 		if len(path) == 0 {

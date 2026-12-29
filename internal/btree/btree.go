@@ -134,6 +134,9 @@ func (bt *btree) walkPage(pgno uint32, depth int) (*page, error) {
 // with ErrCorrupt instead of descending into a fabricated zero page. The bound
 // is the snapshot page count: the writer's live p.dbSize (cache==nil) or the
 // reader cache's frozen snapshot bound, exactly as readerDbSizeBound resolves.
+// Page 1 is the root of the catalog and no page's child. SQLite refuses it in an
+// index by its type, the catalog's being intkey (btree.c:5460); here all trees
+// have one type, so the number is refused.
 //
 // The page itself is checked as in treePage, and a child without cells is
 // ErrCorrupt too, moveToChild's `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO`
@@ -143,7 +146,7 @@ func (bt *btree) walkPage(pgno uint32, depth int) (*page, error) {
 // not fetched here. validTreePage is called and not treePage: every step of a
 // scan and of a lookup comes through here, and the check has to be inlined.
 func (bt *btree) descendChild(childPgno uint32) (*page, error) {
-	if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
+	if childPgno <= 1 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
 		return nil, ErrCorrupt
 	}
 	var pg *page
@@ -1251,7 +1254,7 @@ func (bt *btree) AppendValue(key []byte, buf []byte) ([]byte, error) {
 		// (~ getAndInitPage's pgno>btreePagecount guard, btree.c:2386-2389);
 		// see descendChild. Inlined here because this path reads with the
 		// spill-inclusive maxFrame, not bt.walMaxFrame.
-		if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
+		if childPgno <= 1 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
 			return buf, ErrCorrupt
 		}
 		if bt.writable {
