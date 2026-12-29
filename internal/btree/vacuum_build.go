@@ -236,13 +236,11 @@ func (tr *rowTransfer) row(cur *Cursor) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The cells of a page end with its usable part, not with its buffer.
-	data := frame.pg.data[:src.usablePageSize()]
-	c, _, err := parseLeafCellWithSize(data, int(off), src.leafLimits())
+	c, _, err := parseLeafCellWithSize(frame.pg.data, int(off), src.leafLimits())
 	if err != nil {
 		return nil, err
 	}
-	keyLen, _, err := getVarintSafe(data[off:])
+	keyLen, _, err := getVarintSafe(frame.pg.data[off:])
 	if err != nil {
 		return nil, err
 	}

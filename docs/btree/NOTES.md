@@ -5643,7 +5643,7 @@ Tests: `TestBuildImage_Again`, `TestBuildImage_NamesOnPageOne`, `TestBuildImage_
 
 - **A payload larger than the database.** It is refused before a page of the copy is allocated. In SQLite a read of an index has this test (`sqlite3VdbeMemFromBtree`, `vdbemem.c:1428`), and a read of a long column of a table has none (`vdbe.c:734-762`). Every tree here is read by the first rule, so a read reports such a row.
 - **A page number past the end of the database**, which a read refuses here too. `sqlite3PagerGet` returns zeros for such a page (`pager.c:5590-5615`), and they become part of the row when it is the last page of the chain. Before that the zeros name page 0 as the next one, which is an error (`pager.c:5551`).
-- **A cell that ends in the reserved bytes.** A read returns it, with bytes of the page's checksum or tag in the row; only `IntegrityCheck` reports it.
+- **A cell that ends in the reserved bytes.** The cell parser refuses it, for a vacuum as for every read ([its entry](#drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes)). `sqlite3BtreeTransferRow` tests the end of the page (`btree.c:9728-9730`), and copies bytes of the page's checksum or tag into the row.
 
 A chain that ends early is `ErrCorrupt`, as in SQLite. One that is longer than the payload, or runs in a circle, is copied as every read of the row returns it.
 

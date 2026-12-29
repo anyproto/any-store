@@ -1010,7 +1010,8 @@ func TestRowTransfer_CorruptSource(t *testing.T) {
 			root := pages[0]
 			off := int(root.getCellOffset(0))
 			root.data[off+1]++ // the length of the value
-			_, n, err := parseLeafCellWithSize(root.data, off, lim)
+			// Without limits the parser takes the cell to the end of the page.
+			_, n, err := parseLeafCellWithSize(root.data, off, payloadLimits{})
 			require.NoError(t, err)
 			require.Equal(t, usable+1, off+n)
 		}, false},
