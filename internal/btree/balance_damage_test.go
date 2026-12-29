@@ -479,6 +479,61 @@ func TestLeaf_FragmentBytes(t *testing.T) {
 	require.NoError(t, bt.Put([]byte{1}, bytes.Repeat([]byte{1}, 30)))
 }
 
+// TestLeaf_FragmentsBesideTheCell: the content area holds the cell and the
+// fragment bytes. When a damaged count leaves no room for both, a write in place
+// would make a header that no write accepts any more: it is refused before the
+// page changes and before the chain of the cell is free.
+func TestLeaf_FragmentsBesideTheCell(t *testing.T) {
+	const cell = 23 // of a value of 20 bytes
+	for _, tc := range []struct {
+		name  string
+		frag  uint8
+		chain bool // the last record, the first of the content area, has one
+		do    func(bt *btree) error
+	}{
+		{"delete at the content start", cell + 1, false, func(bt *btree) error { return bt.Delete([]byte{1}) }},
+		{"delete with a chain", cell + 1, true, func(bt *btree) error { return bt.Delete([]byte{1}) }},
+		{"delete behind it", cell + 1, false, func(bt *btree) error { return bt.Delete([]byte{0}) }},
+		{"shorter value", 2*cell - 14, false, func(bt *btree) error { return bt.Put([]byte{1}, make([]byte, 5)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			p := tempPager(t)
+			bt := initLeafBtree(t, p)
+			require.NoError(t, bt.Put([]byte{0}, make([]byte, 20)))
+			last := make([]byte, 20)
+			if tc.chain {
+				last = make([]byte, 5000)
+			}
+			require.NoError(t, bt.Put([]byte{1}, last))
+			pg, err := p.getWritablePage(bt.rootPage)
+			require.NoError(t, err)
+			defer p.releasePage(pg)
+			pg.header.fragBytes = tc.frag
+			pg.header.serialize(pg.data)
+			_, err = pg.nFree(p.usableSize())
+			require.NoError(t, err)
+			before := bytes.Clone(pg.data)
+
+			// when
+			err = tc.do(bt)
+
+			// then
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.True(t, bytes.Equal(before, pg.data), "the leaf has changed")
+			require.Zero(t, p.header.TotalFreelistPgs, "the chain is free")
+
+			// when: one fragment byte less fits
+			pg.header.fragBytes--
+			pg.header.serialize(pg.data)
+			require.NoError(t, tc.do(bt))
+			// then
+			_, err = pg.nFree(p.usableSize())
+			require.NoError(t, err)
+		})
+	}
+}
+
 // TestLeaf_CellOutsideContentArea: a cell that begins before the content area
 // takes no other value, whatever its size, and is not deleted (dropCell,
 // btree.c:7273-7281; freeSpace, btree.c:2001). The overflow chain of the old value stays.

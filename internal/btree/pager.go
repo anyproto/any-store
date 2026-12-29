@@ -592,6 +592,9 @@ func (p *pager) open() (err error) {
 	// caller that recovers would otherwise find the file held by this
 	// pager's openDBs entry for the life of the process.
 	opened := false
+	// unstableOpenMu is given back last. Until the file is closed and its entry gone,
+	// another open of it would find it locked, by this process.
+	defer p.releaseUnstable()
 	defer func() {
 		if !opened {
 			if p.dbMmap != nil {
@@ -649,7 +652,6 @@ func (p *pager) open() (err error) {
 	if p.unstableVolume {
 		unstableOpenMu.Lock()
 		p.unstableLocked = true
-		defer p.releaseUnstable()
 	}
 	fi, err := f.Stat()
 	if err != nil {
@@ -2876,6 +2878,7 @@ func (p *pager) freelistFillLeaves() int {
 }
 
 // freePage adds a page to the freelist.
+// DRIFT: a count of free pages that can't be and a trunk that is in use are refused; SQLite checks neither. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: a page freed as a leaf keeps its parsed header until it is allocated. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: secure_delete page-zeroing on free unsupported and undocumented See docs/btree/NOTES.md#drift-74-secure-delete-page-zeroing-on-free-unsupported
 func (p *pager) freePage(pgno uint32) error {
@@ -2883,6 +2886,10 @@ func (p *pager) freePage(pgno uint32) error {
 		return p.writeStateErr()
 	}
 	if pgno < 2 || pgno > p.dbSize.Load() { // btree.c:6833
+		return ErrCorrupt
+	}
+	// Page 1 and this one are not free yet.
+	if p.header.TotalFreelistPgs >= p.dbSize.Load()-1 {
 		return ErrCorrupt
 	}
 
@@ -2897,6 +2904,12 @@ func (p *pager) freePage(pgno uint32) error {
 		trunkPg, err := p.getPage(trunkPgno)
 		if err != nil {
 			return err
+		}
+		// A page of a tree that is in use is no trunk. One the running balance has freed
+		// is still pinned too, and can be: its parsed header was cleared below.
+		if trunkPg.pinCount > 1 && trunkPg.header.pageType != 0 {
+			p.releasePage(trunkPg)
+			return ErrCorrupt
 		}
 		leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
 
@@ -2969,11 +2982,17 @@ func (p *pager) hasFreelist() bool {
 // The pages are fetched and checked before the list is changed: if the
 // allocation fails, the list is as it was. SQLite counts down first and leaves
 // the rest to its statement journal.
+//
+// A count of free pages that does not fit the trunk is refused as well. After the
+// allocation it would be 0 beside a trunk, or not 0 without one, and no further
+// page could be allocated or freed.
+// DRIFT: SQLite does not compare the count with the trunk. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: only BTALLOC_ANY; EXACT/LE absent (any-store has no auto-vacuum, their sole consumer) See docs/btree/NOTES.md#old-drift-no-btalloc-exact-le-modes
 func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	trunkPgno, dbSize := p.header.FirstFreelistPg, p.dbSize.Load()
+	total := p.header.TotalFreelistPgs
 	// btree.c:6522. A count of 0 here is one beside a trunk page.
-	if n := p.header.TotalFreelistPgs; n == 0 || n >= dbSize {
+	if total == 0 || total >= dbSize {
 		return nil, ErrCorrupt
 	}
 	// Page 1 is not always pinned here.
@@ -2985,7 +3004,8 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 		return nil, err
 	}
 	leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
-	if leafCount < 0 || leafCount > p.freelistMaxLeaves() {
+	// The trunk itself is counted too.
+	if leafCount < 0 || leafCount > p.freelistMaxLeaves() || uint32(leafCount) >= total {
 		p.releasePage(trunkPg)
 		return nil, ErrCorrupt
 	}
@@ -2993,7 +3013,7 @@ func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
 	if leafCount == 0 {
 		// The trunk page itself is taken (btree.c:6591-6605).
 		nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4]) // 0 at the end of the list
-		if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > dbSize {
+		if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > dbSize || (nextTrunk == 0) != (total == 1) {
 			p.releasePage(trunkPg)
 			return nil, ErrCorrupt
 		}

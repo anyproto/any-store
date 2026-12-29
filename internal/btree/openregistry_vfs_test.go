@@ -4,6 +4,7 @@ package btree
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -71,11 +72,12 @@ func modelUnstableEmptyInode(t *testing.T) {
 // that FileInfo; on an unstable volume the first stat of an empty file is
 // unlocked and the second runs under unstableOpenMu) and onFirstWrite
 // before its first WriteAt (a creator, holding the mutex, about to write
-// page 1).
+// page 1). onClose runs before the file is closed.
 type stallingFile struct {
 	emptyFileFakeIno
 	onStat       func(n int32)
 	onFirstWrite func()
+	onClose      func()
 	statN        atomic.Int32
 	writeN       atomic.Int32
 }
@@ -93,6 +95,13 @@ func (s *stallingFile) WriteAt(b []byte, off int64) (int, error) {
 		s.onFirstWrite()
 	}
 	return s.emptyFileFakeIno.WriteAt(b, off)
+}
+
+func (s *stallingFile) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return s.emptyFileFakeIno.Close()
 }
 
 // fakeVolume installs a VFS where every .db file reports the shared
@@ -627,6 +636,52 @@ func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
 	}
 }
 
+// An open that fails keeps the mutex until its file is closed and its entry is gone.
+// One that comes while it ends would find the file locked, by this process and not by
+// another one, as its error says in in-process mode.
+func TestOpen_FailedCreationKeepsTheMutexToItsEnd(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in-process %v", inProcess), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "a.db")
+			opts := Options{InProcess: inProcess}
+			failed := errors.New("injected: input/output error")
+			var second *DB
+			var secondErr error
+			done := make(chan struct{})
+			free := false
+			fakeVolume(t, "a.db", func(s *stallingFile) {
+				s.onClose = func() {
+					if free = unstableOpenMu.TryLock(); free {
+						unstableOpenMu.Unlock()
+					}
+					go func() {
+						defer close(done)
+						second, secondErr = Open(path, opts)
+					}()
+					select {
+					case <-done:
+					case <-time.After(20 * time.Millisecond): // it waits
+					}
+				}
+			}, func(f File) error {
+				if _, first := f.(*stallingFile); first { // page 1 is written, the entry has the path yet
+					return failed
+				}
+				return f.Sync()
+			})
+
+			_, err := Open(path, opts)
+			<-done
+			closeIfOpen(t, second)
+
+			require.ErrorIs(t, err, failed)
+			require.NoError(t, secondErr)
+			require.False(t, free, "the mutex is free, the file is open")
+			createPutRow(t, second, "x")
+		})
+	}
+}
+
 // The open that takes the mutex again has the lock on the file, and the one that has
 // the mutex waits for that lock, because another process had emptied the file when it
 // came. Its busy handler ends that wait, and the first one creates the database.
@@ -660,4 +715,36 @@ func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
 	require.ErrorIs(t, second, ErrBusy)
 	createPutRow(t, db, "x")
 	require.NoError(t, db.Close())
+}
+
+// A playback empties the file, and while it syncs that, the file is renamed and another
+// creation begins at the path. Two empty files cannot be told apart on such a volume,
+// but the journals can: that of the other creation stays.
+func TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	journal := path + creationJournalSuffix
+	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+	require.NoError(t, os.WriteFile(journal, creationJournalHdr(4096), 0o600))
+	replaced := false
+	fakeVolume(t, "", nil, func(f File) error {
+		if !replaced {
+			replaced = true
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Zero(t, info.Size())
+			require.NoError(t, os.Rename(path, path+".moved"))
+			require.NoError(t, os.WriteFile(path, nil, 0o600))
+			require.NoError(t, os.Remove(journal))
+			require.NoError(t, os.WriteFile(journal, creationJournalHdr(512), 0o600))
+		}
+		return f.Sync()
+	})
+
+	_, err := Open(path, Options{})
+
+	require.ErrorIs(t, err, ErrDatabaseMoved)
+	require.True(t, replaced)
+	require.Equal(t, map[string]string{
+		"a.db": "", "a.db.moved": "", "a.db" + creationJournalSuffix: string(creationJournalHdr(512)),
+	}, filesOf(t, filepath.Dir(path)))
 }

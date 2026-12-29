@@ -57,11 +57,15 @@ func (bt *btree) walkSize(pgno uint32, depth int, res *NamespaceSize) error {
 	}
 	res.Pages++
 	n := int(pg.header.cellCount)
+	first := pg.cellPointerOffset() + 2*n // where a cell can start, as in freeTreePages
 	usable := bt.usablePageSize()
 
 	if pg.header.isLeaf() {
 		for i := range n {
 			off, oErr := pg.getCellOffsetSafe(i)
+			if oErr == nil && int(off) < first {
+				oErr = ErrCorrupt
+			}
 			if oErr != nil {
 				bt.pager.releasePage(pg)
 				return oErr
@@ -92,6 +96,9 @@ func (bt *btree) walkSize(pgno uint32, depth int, res *NamespaceSize) error {
 	// Interior page: recurse into each child, then the right-most child.
 	for i := range n {
 		off, oErr := pg.getCellOffsetSafe(i)
+		if oErr == nil && int(off) < first {
+			oErr = ErrCorrupt
+		}
 		if oErr != nil {
 			bt.pager.releasePage(pg)
 			return oErr

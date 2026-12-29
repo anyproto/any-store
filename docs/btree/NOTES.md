@@ -2112,6 +2112,14 @@ page copied into the root (`btree.c:8175`) the content start is enough, because 
 page. The first-freeblock field, which no release writes, is not looked at. A fragment count that is too high but
 fits the page passes, as it does there.
 
+A cell that is dropped or made shorter in place leaves its bytes to the gap or to the fragments. With a wrong count
+the content start and the fragments behind it can then add up to more than the usable size, and `page.nFree` refuses
+such a header from then on. So the new header is computed and tested before the page or the overflow chain is changed,
+and that write is `ErrCorrupt`. `freeSpace` (`btree.c:1918-2014`) compares the count only with the fragments it joins to
+a freeblock (`btree.c:1987`). With no freeblock beside the cell it writes the header, and the next
+`btreeComputeFreeSpace` finds the damage. A leaf that is written again or loses its last cell gets a new count.
+Test: `TestLeaf_FragmentsBesideTheCell`.
+
 ### Freelist
 
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>
@@ -2698,7 +2706,27 @@ tracked as fragment bytes, not as freeblocks. Such cells are real: a one-byte ke
 empty value is a three-byte cell, placed at `usableSize-3` on an empty leaf. The integrity
 check used to keep SQLite's `usableSize-4` bound on cell offsets (`btree.c:10954`) and
 reported that cell as out of range; it now bounds the offset by the page end and relies on
-the per-cell extent check (2026-11-11, `TestIntegrityCheck_ThreeByteCell`).
+the check of the cell's end in the parsers (2026-11-11, `TestIntegrityCheck_ThreeByteCell`).
+
+<a id="drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes"></a>
+### Drift: The Cell Parsers Refuse A Cell That Ends In The Reserved Bytes
+- **Category:** error-handling  -  **Severity:** low
+- **Affected functions:** `btree.go:parseLeafCellWithSize`, `btree.go:parseInteriorCell`.
+
+In a file with checksums or encryption a page ends in reserved bytes, and no cell reaches them. SQLite's cell parsers
+check no end. `accessPayload` tests the local payload against the usable size (`btree.c:5150`), but not the overflow
+page number behind it, and `clearCellOverflow`, by which a drop frees a chain, tests the cell against the end of the
+page, reserved bytes included (`aDataEnd`, `btree.c:2238`, `6979`). `PRAGMA cell_size_check` and the integrity check
+test the whole cell against the usable size (`btree.c:2198`, `10962`).
+
+Here the parsers hold a cell to the usable size, its overflow page number included. So a read of a value, a drop and
+`NamespaceSize` return `ErrCorrupt` where a damaged cell would take bytes of the checksum for a value or for a page
+number. Up to v2.7.0 the parsers tested the end of the page. The integrity check reports such a cell as `corrupt cell
+data`, as it does in a file without reserved bytes. A search compares a key up to the end of the page, as SQLite does
+with one that has no chain (`btree.c:6131-6146`). `parseLeafCellWithSize` asks once, when it knows where the cell ends,
+because every row of a scan goes through it.
+
+Test: `TestCell_InReservedBytes`.
 
 <a id="drift-28-searchleafpage-missing-overflow-cell-compare-guard"></a>
 ### Drift: searchLeafPage Missing Overflow Cell Compare Guard
@@ -3615,13 +3643,28 @@ file, a free starts a new list, and the pages of the old one are lost. any-store
 release writes such a header: the count and the trunk change together, and v2.5.0 to v2.7.0 refuse it at the
 allocation after the one that would take the count below 0.
 
+An allocation compares the count with the trunk it reads, and SQLite does not (`btree.c:6522-6606`). `ErrCorrupt` is a
+count that is not above the number of leaves, because the trunk is counted too, and at a trunk without leaves a count of
+1 beside a next trunk or a higher one at the end of the list. SQLite takes the page, counts down and is left with one of
+the headers above. Here every allocation and every free after that one would be refused, so it is refused itself, while
+the file is as it was. Any other wrong count is found when the list or the count comes to its end. In the files that
+v2.5.0 to v2.7.0 write the count is the number of trunks and leaves.
+
+A free checks two things more than `freePage2` (`btree.c:6821-6954`). The count of free pages is at most the size of the
+file without page 1 and the page to be freed: with a higher one the next allocation would find as many free pages as the
+file has, and SQLite refuses that one (`btree.c:6522`). The trunk is not a page of a tree that is in use: the page would
+be entered into it. Only a page of 64 KiB without cells has zeros where a trunk counts its leaves, and is not refused by
+the count. That the trunk is pinned does not say enough. A balance keeps the pages it frees pinned to its end, as SQLite
+does, and the first of them can be the trunk for the next ones; it has no parsed header then.
+
 An allocation fetches and checks the pages before it changes the trunk page or the header, and SQLite counts down
 first (`btree.c:6555-6557`), because its statement journal undoes the statement. Here a write that fails without a
 savepoint would leave a page on no list.
 
-SQLite sets `isInit = 0` on each freed page (`btree.c:6947-6949`). any-store does so for a page that becomes a trunk.
-A page freed as a leaf keeps its parsed header until it is allocated, which clears it; nothing reads it in between but
-a tree that is damaged and still names it. Tests: `TestFreelist_Damage`, `TestFreelist_FailedRead`.
+SQLite sets `isInit = 0` on each freed page (`btree.c:6947-6949`). any-store does so for a page that becomes a trunk. A
+page freed as a leaf keeps its parsed header until it is allocated, which clears it; nothing reads it in between but a
+tree that is damaged and still names it. Tests: `TestFreelist_Damage`, `TestFreelist_FailedRead`,
+`TestFreePage_TrunkInUse`.
 
 <a id="drift-74-secure-delete-page-zeroing-on-free-unsupported"></a>
 ### Drift: secure_delete Page Zeroing On Free Unsupported
@@ -4838,9 +4881,11 @@ In-process mode is not part of this: its index is heap memory that only this pro
 - **Category:** changed-logic  -  **Severity:** low
 - **Affected functions:** `pager.go:*pager.open` (registration and the create/existing decision), `pager.go:*pager.rekeyRegistry`, `pager.go:*pager.lockUnstable`, `pager.go:*pager.createIfEmpty`, `db.go:registryKey`, `db.go:unstableOpenMu`, `inode_unstable_darwin.go`.
 
-SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). A `VACUUM INTO` writes for as long as its database is large, so it does what SQLite does: under its journal it writes one byte, moves the entry to the inode and releases the mutex before it writes the copy (`createFilled`). When it fails it empties the file, and has the mutex again until the entry is under the path. Both have the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`, `TestVacuumInto_UnstableVolume`, `TestVacuumInto_UnstableVolumeOpenDuringTheRollback`.
+SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. An open that fails lets go of it last, when its file is closed and its entry is gone. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). A `VACUUM INTO` writes for as long as its database is large, so it does what SQLite does: under its journal it writes one byte, moves the entry to the inode and releases the mutex before it writes the copy (`createFilled`). When it fails it empties the file, and has the mutex again until the entry is under the path. Both have the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`, `TestOpen_FailedCreationKeepsTheMutexToItsEnd`, `TestVacuumInto_UnstableVolume`, `TestVacuumInto_UnstableVolumeOpenDuringTheRollback`.
 
 *What an empty file's inode says there.* Measured 2026-12-29 on macOS 27.2 with FAT32 and exFAT disk images: each empty file has a number of its own near 2^64, the same by descriptor and by name. It did not change while 4000 other files were made. The file gets another one with its first byte (its first cluster), a third when it is emptied, and an empty file gets a new one when it is renamed. So an empty file that another empty file has replaced could be told from it on this system. `unmovedAtCreate` still does not compare the two. The number is no property of the file, nothing says that it stays, and older systems reported a wrong one (ticket #3260). If that is the same one for every empty file, an empty output of a `VACUUM INTO` is taken for the source's empty log and refused (`outsideDatabases`). A difference taken for a move would refuse every creation on such a volume (`TestOpen_CreatesWhereAnEmptyFilesInodeChanges`). A move that is not seen costs less: the creation asks again when page 1 is written and the inode is a real one, and the open fails with `ErrDatabaseMoved`. By then it has deleted the journal of a creation that runs at the path in another process. That one's open fails, and only if its process is killed while it writes page 1 a part of a page stays without a journal. The case "empty, and a creator begins" of `TestOpen_FileMovedDuringTheWait` fails on such a volume for that reason. Some other tests are not meant to run there either (`TestCreateFilled`, `TestOpen_FileMovedDuringItsCreation`, `TestVacuumInto_StopsInTheLastWrites`, `_DeadCopyMovedMeanwhile`, `_TwoCallers`, `_RemovedUnderTheOpen`): their hooks open a second file while the first open holds the mutex, or they expect an empty file where a copy has written its one byte.
+
+A playback knows more: its file has content and an inode when it begins, and only the truncation takes them. So it holds the journal it plays back open, and after the sync of the file it deletes the journal at the path only if it is still that one (`TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing`). The journal has to stay open for that: on a FAT32 image a new journal got the inode of the one deleted just before in 20 of 20 tries, and in none while the old one was open (exFAT: in none either way). What is left is the open that finds its file empty.
 
 <a id="drift-2026-06-25-01-transient-busy-locked-equivalent-errors-are-made-sticky-in-b-rc-so-a-b"></a>
 ### Drift: Transient BUSY/LOCKED-Equivalent Errors Are Made Sticky In b.rc So A Backup Cannot Be Retried Or Resumed
