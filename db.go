@@ -548,16 +548,20 @@ func collKey(name string) []byte {
 	return []byte("coll:" + name)
 }
 
+// catalogIDLen is the length of a token of newCatalogID.
+const catalogIDLen = 8
+
 // newCatalogID returns a fresh identity token stored as the coll: record
 // value and cached on the handle at init. It distinguishes a recreated
 // same-named collection from the one a cached handle was opened against —
-// the data-namespace root page alone is unreliable for that (an immediate
-// drop+recreate typically gets the same root back from the freelist).
+// the data-namespace root page is unreliable for that (an immediate
+// drop+recreate typically gets the same root back from the freelist, and a
+// vacuum moves the root of a collection that stays).
 // renameCollection moves the value verbatim, so identity survives a rename.
-// Legacy files store "1" for every collection; any post-fix recreate writes a
-// fresh token, so the comparison still detects recreation of legacy entries.
+// Every release from v2.0.0 on writes one of this length; a collection with
+// another is refused (loadSchema).
 func newCatalogID() []byte {
-	id := make([]byte, 8)
+	id := make([]byte, catalogIDLen)
 	_, _ = rand.Read(id) // crypto/rand never fails on supported platforms
 	return id
 }

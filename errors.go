@@ -291,6 +291,10 @@ var (
 	// has a version this release does not read, or a process that has the file open uses an
 	// index of the log (path+"-wal-shm") of a version this release does not use. The files are
 	// left unchanged; open them with the release that wrote them. It does not match ErrCorrupt.
+	//
+	// Whatever uses a collection returns it too when the catalog has no valid id for the
+	// collection, which only a pre-release version or damage leaves: its documents may be
+	// intact, and CopyToLatestFormat copies them.
 	ErrIncompatibleVersion = errors.New("any-store: incompatible version")
 
 	// ErrV1Database is returned by Open when the file was created by any-store

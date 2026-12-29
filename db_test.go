@@ -1284,6 +1284,16 @@ func (fx *fixture) finish() {
 	}
 }
 
+// beginRead begins a read transaction that ends with the test at the latest: the
+// Close of a fixture waits for it.
+func beginRead(t testing.TB, db DB) ReadTx {
+	t.Helper()
+	tx, err := db.ReadTx(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Commit() })
+	return tx
+}
+
 func TestInspectIndexSketch_BasicReturnsCount(t *testing.T) {
 	fx := newFixture(t)
 	coll, err := fx.CreateCollection(ctx, "test")
