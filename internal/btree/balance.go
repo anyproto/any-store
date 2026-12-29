@@ -31,7 +31,9 @@ import (
 //  8. A root in use is found by its pin count, not by anotherValidCursor: the
 //     cursors on the tree have just been saved. Page 1 as a sibling is refused
 //     by its number: no pBt->pPage1 holds a reference to it.
-//  9. There is no pointer map, no secure delete and no bulk load.
+//  9. There is no pointer map and no secure delete, and no bulk load, also not in
+//     the copy of a vacuum. See
+//     docs/btree/NOTES.md#drift-2026-12-29-1-the-copy-is-made-without-bulk-mode
 //  10. A leaf cell can be smaller than four bytes, which is SQLite's minimum
 //     (btree.c:1341). See
 //     docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp

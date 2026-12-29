@@ -942,10 +942,9 @@
   },
   "db.go:*DB.CreateNamespace": {
     "sqlite": [
-      "btree.c:btreeCreateTable",
       "btree.c:sqlite3BtreeCreateTable"
     ],
-    "note": ""
+    "note": "with the row of the master tree, which the layer above writes in SQLite (build.c:1376-1380, 2902-2913)"
   },
   "db.go:*DB.DatabaseSize": {
     "sqlite": [
@@ -2032,6 +2031,12 @@
     ],
     "note": "page 1 is written after the creation journal and its directory are synced and before the journal's delete commits the creation, as a PGHDR_NEED_SYNC page is"
   },
+  "pager.go:*pager.createTree": {
+    "sqlite": [
+      "btree.c:btreeCreateTable"
+    ],
+    "note": "without its auto-vacuum branch"
+  },
   "pager.go:*pager.databaseIsUnmoved": {
     "sqlite": [
       "pager.c:databaseIsUnmoved"
@@ -2969,6 +2974,82 @@
   "testseam.go:TestSeam.TearHeader": {
     "sqlite": [],
     "note": "test seam: the header as a writer between its two copies leaves it"
+  },
+  "vacuum_build.go:*appendCursor.addToLeaf": {
+    "sqlite": [
+      "btree.c:insertCellFast"
+    ],
+    "note": "behind the last cell; no freeblock to look for on a page only filled this way"
+  },
+  "vacuum_build.go:*appendCursor.append": {
+    "sqlite": [
+      "btree.c:insertCell",
+      "btree.c:sqlite3BtreeInsert"
+    ],
+    "note": "with BTREE_APPEND|BTREE_PREFORMAT; a cell the leaf has no room for goes to balance() as its overflow cell"
+  },
+  "vacuum_build.go:*appendCursor.seekEnd": {
+    "sqlite": [
+      "btree.c:moveToRightmost",
+      "btree.c:sqlite3BtreeLast"
+    ],
+    "note": "the path to the last leaf (OP_SeekEnd); an empty root is a valid end"
+  },
+  "vacuum_build.go:*image.allocatePage": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "its allocateBtreePage call (btree.c:9787)"
+  },
+  "vacuum_build.go:*image.appendCell": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeInsert"
+    ],
+    "note": "with BTREE_APPEND|BTREE_PREFORMAT"
+  },
+  "vacuum_build.go:*image.appendRow": {
+    "sqlite": [
+      "btree.c:fillInCell",
+      "btree.c:sqlite3BtreeInsert"
+    ],
+    "note": "a row the copy makes itself, a name or a record with another value; with BTREE_APPEND"
+  },
+  "vacuum_build.go:*image.createTree": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeCreateTable"
+    ],
+    "note": "OP_CreateBtree, and the OP_SeekEnd of the copy (insert.c:3296, 3358)"
+  },
+  "vacuum_build.go:*image.cursor": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeCursor"
+    ],
+    "note": "DRIFT: at the end of an empty tree, without BTREE_BULKLOAD (drift-2026-12-29-1): page 1 for the names, whose rows SQLite appends to sqlite_schema (build.c:1376-1380)"
+  },
+  "vacuum_build.go:*image.page": {
+    "sqlite": [
+      "btree.c:btreeGetPage"
+    ]
+  },
+  "vacuum_build.go:*image.release": {
+    "sqlite": [
+      "btree.c:releasePage"
+    ]
+  },
+  "vacuum_build.go:*image.setMeta": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "aCopy (vacuum.c:358-376); in place also main's change counter, which SQLite's pager keeps apart from page 1 (dbFileVers, pager_write_changecounter)"
+  },
+  "vacuum_build.go:*image.size": {
+    "sqlite": [
+      "btree.c:btreePagecount"
+    ]
+  },
+  "vacuum_build.go:imageErr": {
+    "sqlite": [],
+    "note": "DRIFT: damage of the database being built does not match ErrCorrupt (drift-2026-12-25-1)"
   },
   "wal.go:*WalIndexHdr.computeCksum": {
     "sqlite": [

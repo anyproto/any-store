@@ -377,3 +377,13 @@ func (bt *btree) rebuildInteriorPage(pg *page, cells []cellData, rightChild uint
 	pg.header = pageHeader{pageType: pageTypeIntIdx, rightChild: rightChild}
 	return bt.writeCells(pg, buf, refs)
 }
+
+// beginRead begins a read that also ends with a test that fails, before the
+// database is closed, which waits for it.
+func beginRead(t testing.TB, db *DB) *ReadTx {
+	t.Helper()
+	tx, err := db.BeginRead()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	return tx
+}

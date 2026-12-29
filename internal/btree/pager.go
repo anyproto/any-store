@@ -2709,6 +2709,22 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 	return pg, nil
 }
 
+// createTree allocates the root page of a new tree, an empty leaf near the start
+// of the file, and returns its number. ~ btreeCreateTable (btree.c:10039-10183)
+func (p *pager) createTree() (uint32, error) {
+	pg, err := p.allocatePageNear(1)
+	if err != nil {
+		return 0, err
+	}
+	defer p.releasePage(pg)
+	p.rootCreated(pg.pgno)
+	pg.header.pageType = pageTypeLeafIdx
+	pg.header.cellCount = 0
+	pg.header.cellContentOff = uint16(p.usableSize())
+	pg.header.serialize(pg.data)
+	return pg.pgno, nil
+}
+
 // Freelist format (SQLite-compatible trunk/leaf linked list):
 //
 //	Trunk page:

@@ -1961,7 +1961,10 @@ The numbers are those at the top of `balance.go`:
 8. **A root in use is found by its pin count.** SQLite asks `anotherValidCursor` (`btree.c:9135`), which could never fire
    here: `saveAllCursors` has just released the tree's cursors. The pin count finds a root that is its own descendant.
    Page 1 as a child is refused by its number, because no reference is held to it all the time.
-9. **There is no pointer map, no secure delete and no bulk load** (`BTREE_BULKLOAD`).
+9. **There is no pointer map, no secure delete and no bulk load** (`BTREE_BULKLOAD`). SQLite fills an index in key order in
+   that mode: in `CREATE INDEX` and `REINDEX` (`build.c:3826`), and where a `VACUUM` or an `INSERT ... SELECT` copies the
+   indexes of a table (`insert.c:3334`). Why the copy of a vacuum does not is in
+   [its entry](#drift-2026-12-29-1-the-copy-is-made-without-bulk-mode).
 10. **A leaf cell can be smaller than four bytes**, SQLite's minimum ([its
    entry](#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp)). It takes its own size when cells are packed.
 
@@ -5271,9 +5274,9 @@ An update to the same payload size is another case. SQLite overwrites the record
 A failure between the two steps leaves a cell that points at freed pages. The b-tree opens no savepoint of its own ([its entry](#drift-2026-06-25-30-b-tree-mutations-open-no-implicit-per-statement-savepoint-a-mid-balanc)), so the caller has to roll back, as after a failure in SQLite's order. Test: `overflow_test.go` (`TestUpdateLeafCell_WritesChainOnce`: the new chain is allocated once, also when the cell cannot take the old one's place).
 
 <a id="drift-2026-12-25-1-vacuum-temporary-file"></a>
-### Drift: Where The Temporary File Of A Vacuum Goes
+### Drift: Where The Temporary File Of A Vacuum Goes, And What Its Errors Say
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `tempdb.go:openTempFile`, `tempdb.go:createTempFile`, `tempdb.go:*DB.openTemp`, `systemTempDirs` (tempfile_other.go, tempfile_windows.go, tempfile_js.go).
+- **Affected functions:** `tempdb.go:openTempFile`, `tempdb.go:createTempFile`, `tempdb.go:*DB.openTemp`, `systemTempDirs` (tempfile_other.go, tempfile_windows.go, tempfile_js.go), `vacuum_build.go:imageErr`.
 
 A vacuum builds its copy in a temporary database whose pages go to a file once its page cache is full. SQLite puts such a file into the first directory that exists and is writable of `sqlite3_temp_directory`, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and `.` (`os_unix.c:6262-6303`), names it `etilqs_` and random characters (`os_unix.c:6310-6342`), opens it with mode 0600 (`os_unix.c:6501-6502`) and unlinks it at once (`os_unix.c:6749`). On Windows the directory is `sqlite3_temp_directory` or `GetTempPathW`'s and the file is deleted when it is closed (`os_win.c:5036-5234`, `5425-5432`). The mode, the unlink and the deletion on close are the same here. What differs:
 
@@ -5285,7 +5288,28 @@ A vacuum builds its copy in a temporary database whose pages go to a file once i
 - **An in-memory database's temporary database has no file.** SQLite's has one: whether it does depends on `SQLITE_TEMP_STORE` and `PRAGMA temp_store` alone (`btree.c:2552-2554`), not on the database that is vacuumed. Here nothing of a database the application chose to hold in memory goes to a disk, and no directory is needed. The cost is memory for the whole second copy.
 - **`js/wasm`** keeps the temporary database in memory, as `SQLITE_TEMP_STORE=3` does. The file systems of that build cannot remove an open file.
 - **A page that the file does not hold in full is an error.** `readDbPage` zero-fills a short read ([drift-7](#drift-7-short-db-file-read-treated-as-hard-error)).
+- **Errors.** An error of the temporary database never matches `ErrCorrupt` or `ErrPageIntegrity`, and `OnIntegrityError` is not called for it. SQLite returns `SQLITE_CORRUPT` for either database. Here `ErrCorrupt` tells the application that the files of its database are damaged and may be discarded. Damage of the file that still parses goes unnoticed in a database without checksums, as in SQLite.
 
 The temporary database of a database with checksums has checksums as well, verified whatever `ContinueOnIntegrityError` says, and that of an encrypted one shares its codec, as `ATTACH` without a `KEY` does in SQLCipher (`attach.c:250-260`).
 
-Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead` (tempdb_vfs_test.go).
+Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead` (tempdb_vfs_test.go), `TestImage_ErrorsAreItsOwn` (vacuum_test.go).
+
+<a id="drift-2026-12-29-1-the-copy-is-made-without-bulk-mode"></a>
+### Drift: The Copy Of A Vacuum Is Made Without Bulk Mode
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `vacuum_build.go:*image.cursor`, `balance.go:*btree.balanceNonroot`, `balance.go:*packing.pack`.
+
+SQLite fills the indexes of a `VACUUM` in key order with `BTREE_BULKLOAD` (`insert.c:3334`). A balance then takes one sibling less (`btree.c:8300-8308`), moves cells to the right only if the last page is empty (`btree.c:8616`), and takes new pages near page 1 (`btree.c:8666`). The interior pages are filled from the left, and the last one gets what is left, which can be one child beside full pages. There that costs nothing: a range is estimated from `ANALYZE` data or by constants.
+
+Here `Cursor.keyRank` takes the children of a page for equally large. It weighs the last two leaves by what they hold, but not the pages above them. So the newest rows of a tree, the range many a query asks for, were estimated as up to 30 times what they are, and the planner could scan the whole collection instead of the index. The copy is made by the balance of ordinary writes, which shares the cells among the siblings.
+
+Measured in copies of 240 trees of 5,000 to 46,300 rows, with keys of 24, 60, 150 and 300 bytes on 4,096-byte pages. The table has the estimate for the newest hundredth of the rows, as a multiple of what is true:
+
+| | median, by size of the keys | highest | pages |
+|---|---|---|---|
+| the sources | 1.0, 1.1, 1.3, 1.3 | 2.3 | |
+| the copy | 1.0, 1.0, 1.0, 1.2 | 2.3 | 226,268 |
+| in bulk mode | 1.3, 1.9, 2.5, 3.9 | 30 | 225,226 |
+| in bulk mode, the last pages balanced once more at the end | 1.0, 1.5, 1.8, 2.1 | 5.0 | 225,226 |
+
+So bulk mode would save half a percent of the pages. By the size of the keys it is 0 to 0.6%, and up to 0.8% on 512-byte pages. The leaves are the same: a full one stays as it is and the next row begins a new one (`balance_quick`).

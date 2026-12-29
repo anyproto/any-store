@@ -1606,22 +1606,10 @@ func (db *DB) CreateNamespace(tx *WriteTx, name string) error {
 		return err
 	}
 
-	// Allocate a new page for the namespace's B-tree root, near the start of
-	// the file (btreeCreateTable, btree.c:10168).
-	rootPg, err := db.pager.allocatePageNear(1)
+	rootPgno, err := db.pager.createTree()
 	if err != nil {
 		return tx.halt(err)
 	}
-	db.pager.rootCreated(rootPg.pgno)
-
-	// Initialize as empty leaf page
-	hdrOff := 0
-	rootPg.header.pageType = pageTypeLeafIdx
-	rootPg.header.cellCount = 0
-	rootPg.header.cellContentOff = uint16(db.pager.usableSize())
-	rootPg.header.serialize(rootPg.data[hdrOff:])
-	rootPgno := rootPg.pgno
-	db.pager.releasePage(rootPg)
 
 	// Store namespace -> root page mapping in master table using proper
 	// btree Put which handles multi-level trees and splits correctly.
