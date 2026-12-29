@@ -363,6 +363,9 @@ func TestVacuum_IntegrityError(t *testing.T) {
 		require.ErrorIs(t, err, ErrCorrupt)
 		require.Len(t, reported, 1)
 		require.Equal(t, damaged, reported[0].PageNo)
+		require.ErrorIs(t, db.VacuumInto(ctx, filepath.Join(t.TempDir(), "copy.db")), ErrPageIntegrity)
+		require.Len(t, reported, 2)
+		require.Equal(t, damaged, reported[1].PageNo)
 		report, err := db.VerifyIntegrity(ctx)
 		require.NoError(t, err)
 		require.Equal(t, []IntegrityError{{PageNo: damaged, Kind: IntegrityChecksumMismatch}}, report.Errors)
@@ -376,7 +379,8 @@ func TestVacuum_IntegrityError(t *testing.T) {
 
 // The settled record goes with the cookie of the vacuum, and the next Open does
 // not walk the catalog. One that does not speak for the catalog is copied as it
-// is, and the next Open walks.
+// is, and the next Open walks. In the output of VacuumInto both are those of the
+// snapshot, whatever is committed while it runs.
 func TestVacuum_SettledRecord(t *testing.T) {
 	skipIfInMemory(t, "the index format stamp is written and the database reopened")
 	otherVersion := func(ahead uint32) func(*testing.T, *fixture, *collection) {
@@ -399,32 +403,49 @@ func TestVacuum_SettledRecord(t *testing.T) {
 		"of another version":                        {otherVersion(0), true},
 		"of another version, at the cookie to come": {otherVersion(1), true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			dir := legacyFixture(t)
-			fx := newFixturePath(t, dir)
-			c, err := fx.OpenCollection(ctx, "test")
-			require.NoError(t, err)
-			tt.prepare(t, fx, c.(*collection))
-			format, cookie, _ := readSettled(t, fx.DB.(*db))
+		for _, into := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, into another file %v", name, into), func(t *testing.T) {
+				dir := legacyFixture(t)
+				fx := newFixturePath(t, dir)
+				c, err := fx.OpenCollection(ctx, "test")
+				require.NoError(t, err)
+				tt.prepare(t, fx, c.(*collection))
+				format, cookie, _ := readSettled(t, fx.DB.(*db))
 
-			require.NoError(t, fx.Vacuum(ctx))
-			if tt.walks {
-				gotFormat, gotCookie, _ := readSettled(t, fx.DB.(*db))
-				require.Equal(t, [2]int{format, int(cookie)}, [2]int{gotFormat, int(gotCookie)})
-			} else {
+				if into {
+					dir = t.TempDir()
+					path := filepath.Join(dir, "any-store-test.db")
+					want := schemaCookie(t, fx) + 1
+					atOutputStage(t, path, "journal-opened", func() {
+						_, err := fx.CreateCollection(ctx, "later") // moves the cookie, and the record
+						require.NoError(t, err)
+					})
+					require.NoError(t, fx.VacuumInto(ctx, path))
+					raw, err := btree.Open(path, fx.DB.(*db).btreeDB.BackupDestinationOptions())
+					require.NoError(t, err)
+					require.Equal(t, want, raw.LocalSchemaCookie())
+					require.NoError(t, raw.Close())
+				} else {
+					require.NoError(t, fx.Vacuum(ctx))
+					if tt.walks {
+						gotFormat, gotCookie, _ := readSettled(t, fx.DB.(*db))
+						require.Equal(t, [2]int{format, int(cookie)}, [2]int{gotFormat, int(gotCookie)})
+					} else {
+						assertSettled(t, fx)
+					}
+				}
+				require.NoError(t, fx.Close())
+				fx = newFixturePath(t, dir)
+				c, err = fx.OpenCollection(ctx, "test")
+				require.NoError(t, err)
+				if tt.walks {
+					assertRebuilt(t, c, "sparse")
+				} else {
+					assertUntouched(t, c, "sparse")
+				}
 				assertSettled(t, fx)
-			}
-			require.NoError(t, fx.Close())
-			fx = newFixturePath(t, dir)
-			c, err = fx.OpenCollection(ctx, "test")
-			require.NoError(t, err)
-			if tt.walks {
-				assertRebuilt(t, c, "sparse")
-			} else {
-				assertUntouched(t, c, "sparse")
-			}
-			assertSettled(t, fx)
-		})
+			})
+		}
 	}
 }
 
@@ -452,6 +473,9 @@ func TestVacuum_SystemRootMoved(t *testing.T) {
 	before := schemaCookie(t, fx)
 	require.ErrorIs(t, fx.Vacuum(ctx), ErrCorrupt)
 	require.Equal(t, before, schemaCookie(t, fx))
+	out := filepath.Join(dir, "copy.db")
+	require.ErrorIs(t, fx.VacuumInto(ctx, out), ErrCorrupt)
+	require.NoFileExists(t, out)
 	insertID(ctx, t, c[1], "second")
 	requireIDs(ctx, t, c[0], "first")
 	require.NoError(t, fx.IntegrityCheck(ctx))

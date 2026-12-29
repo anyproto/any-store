@@ -192,6 +192,71 @@ type DB interface {
 	// commit.
 	Vacuum(ctx context.Context) error
 
+	// VacuumInto writes a copy of the database without its free pages into a
+	// new file at path: SQLite's VACUUM INTO. The copy is one committed state
+	// of the database, which is only read: writers go on while the call runs,
+	// and what they commit is not in the copy. It is a database of the same
+	// kind and format, with the same encryption, and opens with the same
+	// Config; Backup says more of that. An in-memory database gets a file too,
+	// which opens without Config.InMemory. The pages are laid out and
+	// verified, and queries planned on them, as after Vacuum. When to take
+	// Backup or CopyToLatestFormat instead is in the README, "Reclaiming
+	// space".
+	//
+	// Nothing is replaced: whatever is at path is refused with
+	// ErrDestinationExists, unless it is an empty file, or what is left of a
+	// copy or a database whose creation did not end. A link is refused whatever
+	// it leads to. path+"-wal", path+"-wal-shm" and path+"-journal" belong to the
+	// file at path: without a database there, what is under these names is
+	// discarded, another database too. So let nothing else create files under the
+	// name of path while the call runs.
+	//
+	// Refused with ErrDestinationExists is also a path that is the name of a
+	// file another database keeps beside its own: "a-wal", "a-wal-shm",
+	// "a.lock" or "a-journal", in any case of letters, while there is an "a".
+	// So is the reverse, "a" for a copy of the database at "a-wal". This
+	// database counts as being at the name it was opened by and at the one its
+	// file has now, and another name of its file, its WAL or its wal-index is
+	// refused too. Nothing is made or changed then.
+	//
+	// The call holds one read transaction until it ends. No checkpoint passes
+	// its snapshot until then, and the WAL can grow; a Flush that truncates it
+	// waits, and can end in ErrBusy, as beside any long reader. The copy is
+	// written into the file at path itself, so it needs its own size on the
+	// disk, and it takes up to two page caches (Config.CacheSize) of memory.
+	//
+	// When it returns nil, path alone is the complete copy, closed, and synced
+	// whatever Config.CommitSync says. Where the directory of path cannot be
+	// synced, because its file system has no such sync or this process may not
+	// read the directory, it is up to the file system whether the copy survives
+	// a power loss soon after.
+	//
+	// After an error there is no copy, and nothing to remove: if the call has
+	// made the file, it is empty, and the next call takes it. There are two
+	// exceptions. A process that is killed, files that cannot be written any
+	// more, or a journal that cannot be deleted leave path+"-journal" beside a
+	// part of the copy or an empty file. The next call, or an Open of path, then
+	// empties the file at path, also when you have put another database there:
+	// remove path+"-journal" before you do that. And when the call failed at its
+	// last step and the file could not be emptied, the complete copy is there: a
+	// power loss can still empty it, and the next call refuses it. After a failure
+	// at that step, the sync of the directory, a power loss can also bring back
+	// the path+"-journal" that the call has deleted.
+	//
+	// An Open of path by another process, or its VacuumInto, waits while the
+	// copy is written, for the busy timeout at the most, and ends in ErrBusy
+	// then. Where a database is used by one process only, both end in
+	// ErrDBOpenInOtherProcess at once. In this process both end in
+	// ErrDBAlreadyOpen at once. An Open that has waited ends in ErrDatabaseMoved
+	// when the copy has been renamed or removed by then.
+	//
+	// An error that matches ErrCorrupt means damage of this database, never of
+	// the copy. ErrBusy is returned when the read transaction cannot begin, and
+	// when another process has the file at path locked. The end of ctx or Close
+	// ends the call soon, unless it has written all pages, or waits for such a
+	// lock. Close waits for it until then.
+	VacuumInto(ctx context.Context, path string) error
+
 	// ReadTx starts a new read-only transaction.
 	// Returns a ReadTx or an error if there is an issue starting the transaction.
 	ReadTx(ctx context.Context) (ReadTx, error)

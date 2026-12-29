@@ -5016,10 +5016,9 @@ func (w *wal) doResetWAL(truncate bool) error {
 
 // fileInfos returns the FileInfo, from fstat, of the open log file and of
 // the log's index file; index is nil when the index is in memory
-// (DB.OpenFiles).
+// (DB.OpenFiles). The caller holds pager.mu, under which both are opened and
+// closed: w.mu is not taken, as a checkpoint has it while it waits for readers.
 func (w *wal) fileInfos() (log, index os.FileInfo, err error) {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
 	if w.file == nil {
 		return nil, nil, ErrClosed
 	}

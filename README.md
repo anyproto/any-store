@@ -206,7 +206,7 @@ defer res.Close()
 
 ## Multi-process
 
-On Linux (Android included) and Darwin (macOS, iOS), on amd64 and arm64, the database file behaves like SQLite in WAL mode: any process may open it at any moment and read or write concurrently. Coordination runs through file locks and a shared-memory WAL index; a snapshot read is not blocked by a writer or a checkpoint, and writers serialize. A lock another process holds, where a transaction's begin, `Open`, or a `Full`, `Restart` or `Truncate` checkpoint waits for one, is retried by the busy handler, with SQLite's backoff, for a fixed 5 seconds before it returns a busy error; there is no option to change it. `Open`, `Backup`, `Vacuum` and `IntegrityCheck` return every busy error as one that matches `ErrBusy`. A transaction's begin (`ReadTx`, `WriteTx`, and the transaction an operation begins for itself) returns `ErrBusy` when another process's writer or checkpoint held the lock, and the storage layer's other busy errors as they are: that of a begin that waited out another process's rebuild of the shared-memory index after a crash, and that of a write begin whose snapshot other processes' commits kept overtaking. Not every lock goes through the busy handler, as in SQLite: a passive checkpoint waits for none, a checkpoint (`Flush`) that finds another process checkpointing returns `ErrBusy` at once, and an `Open` that finds another process setting up the shared-memory index retries for about a second. A read waits too, as in SQLite, when it begins while another process rebuilds the shared-memory index after a crash: through the busy handler, and it fails with that rebuild's busy error once the 5 seconds pass. DDL from a peer process (created/dropped collections and indexes), and a peer's `Vacuum`, is reconciled automatically on the next transaction.
+On Linux (Android included) and Darwin (macOS, iOS), on amd64 and arm64, the database file behaves like SQLite in WAL mode: any process may open it at any moment and read or write concurrently. Coordination runs through file locks and a shared-memory WAL index; a snapshot read is not blocked by a writer or a checkpoint, and writers serialize. A lock another process holds, where a transaction's begin, `Open`, or a `Full`, `Restart` or `Truncate` checkpoint waits for one, is retried by the busy handler, with SQLite's backoff, for a fixed 5 seconds before it returns a busy error; there is no option to change it. `Open`, `Backup`, `Vacuum`, `VacuumInto` and `IntegrityCheck` return every busy error as one that matches `ErrBusy`. A transaction's begin (`ReadTx`, `WriteTx`, and the transaction an operation begins for itself) returns `ErrBusy` when another process's writer or checkpoint held the lock, and the storage layer's other busy errors as they are: that of a begin that waited out another process's rebuild of the shared-memory index after a crash, and that of a write begin whose snapshot other processes' commits kept overtaking. Not every lock goes through the busy handler, as in SQLite: a passive checkpoint waits for none, a checkpoint (`Flush`) that finds another process checkpointing returns `ErrBusy` at once, and an `Open` that finds another process setting up the shared-memory index retries for about a second. A read waits too, as in SQLite, when it begins while another process rebuilds the shared-memory index after a crash: through the busy handler, and it fails with that rebuild's busy error once the 5 seconds pass. DDL from a peer process (created/dropped collections and indexes), and a peer's `Vacuum`, is reconciled automatically on the next transaction.
 
 Every other target runs a database in one process at a time, with its WAL index in that process's memory. On Windows and the other Unix systems — FreeBSD and the other BSDs, illumos, and Linux on other architectures, 32-bit ones included — the process that opens the file first holds an exclusive lock on it, and another process's `Open` fails. On `js/wasm`, `wasip1` and Plan 9 any-store takes no lock: it does not stop a second process, or a second browser tab, from opening the file. The file system can: the OPFS file system of the [wasm](wasm) example opens a file through an exclusive sync access handle, which the browser refuses to a second opener. Where the file system does not, the application has to prevent it. AIX and Solaris are not supported: their `syscall` package has no `flock`, and the library does not build there.
 
@@ -281,6 +281,34 @@ The package never vacuums by itself. Call it outside a transaction (a context th
 
 For scale, on an Apple M2 with the default `Config`: a file of 507 MB, 400,000 documents of which a fifth was deleted, 8% of its pages free, became one of 350 MB in 2.0 s. The temporary file took 330 MB, the WAL 350 MB, and the heap went from 22 MB to 68 MB at its peak.
 
+### A compact copy in another file
+
+`VacuumInto` is SQLite's `VACUUM INTO`: it writes what `Vacuum` would leave into a new file, and only reads the database it copies.
+
+```go
+if err := db.VacuumInto(ctx, "copy.db"); err != nil {
+    return err // there is no copy, and nothing to remove
+}
+// copy.db alone is the copy.
+```
+
+The path has to be free: whatever is there is refused with `ErrDestinationExists`, except an empty file or what a killed copy has left. The names of the files beside a database count as taken too: with an `a.db` there, `a.db-wal`, `a.db-wal-shm`, `a.db.lock` and `a.db-journal` are refused, and a database at `a.db-wal` cannot be copied to `a.db`.
+
+The copy is one committed state. Writers go on while it is made, and what they commit is not in it. The call is a reader until it returns: checkpoints cannot empty the WAL, which can grow. The copy is written into its file directly: it needs its own size on the disk, and no temporary file. It is synced before the call returns, whatever `Config.CommitSync` says. A process that is killed meanwhile, or a disk that fails, can leave a part of the copy and a `-journal` beside it. The next `VacuumInto` or `Open` of the path empties the file there, also when you have put another database in its place: remove the `-journal` before you do that.
+
+Which call to take for a copy:
+
+| | `Backup` | `VacuumInto` | `CopyToLatestFormat` |
+|---|---|---|---|
+| Copies | pages as they are, free ones too | entries, into data pages filled one after the other | documents, and builds each index anew |
+| File format | the source's | the source's | the latest |
+| A database at the path | is replaced, in one commit | is refused | is refused |
+| Writers of this process | go on between its steps; one that stays open for 5 seconds ends it | go on | go on; the copy is of the moment it began |
+| After a failure | a new file is empty, an old one is as it was, or the commit is made | there is an empty file at most, which the next call takes | removes its files |
+| Take it for | regular backups to one path | a small file to send or to keep | moving to a new format |
+
+To make the database itself smaller, use `Vacuum`, not a copy put in its place: other handles would go on with the old file.
+
 ## Integrity
 
 Every non-encrypted database carries an XXH3-128 page-trailer checksum (16 bytes/page) by default — corruption is caught on read. There is no opt-out; the cost is <1% on writes and effectively zero on reads. Encrypted databases derive integrity from the cipher's AEAD tag instead. File state is authoritative on reopen — existing plain databases stay plain, existing checksum databases keep their checksums, whatever the caller's config. An in-memory database has no checksums: its `Backup` is a plain file, or an encrypted one when the database was opened with `Encryption`. `Backup` copies a database as the kind of file it is, and returns an error, leaving the destination as it was, when the file at the destination path is a database of another kind (plain, checksummed, encrypted).
@@ -303,7 +331,7 @@ rep, _ := db.VerifyIntegrity(ctx)
 fmt.Printf("scanned %d pages, %d errors\n", rep.Pages, len(rep.Errors))
 ```
 
-`Vacuum` checks the checksum, or the encryption tag, of every page it copies, also with `ContinueOnIntegrityError`, and fails at a damaged one with an error that matches `ErrCorrupt`: the copy would give the damage a valid checksum.
+`Vacuum` and `VacuumInto` check the checksum, or the encryption tag, of every page they copy, also with `ContinueOnIntegrityError`, and fail at a damaged one with an error that matches `ErrCorrupt`: the copy would give the damage a valid checksum.
 
 To save the documents of such a database, first copy its file and its `-wal` while no process has it open. Keep the originals and work on the copy, with `ContinueOnIntegrityError` off:
 
@@ -321,7 +349,7 @@ The page-1 DB header (first 100 bytes) is outside the per-page hash; its invaria
 
 ### Corruption errors
 
-`ErrCorrupt` means damage that is in the files and will still be there at the next `Open`; a caller may discard and rebuild the database on it. Match it with `errors.Is`. The damage is in the database the call read: `Backup` also reads the file at its path, and can return `ErrCorrupt` or `ErrHeaderCorrupt` for a damaged destination while the source is sound, so rule that out before discarding the source. An error of the temporary file of a `Vacuum` never matches it. The kinds of damage match it too:
+`ErrCorrupt` means damage that is in the files and will still be there at the next `Open`; a caller may discard and rebuild the database on it. Match it with `errors.Is`. The damage is in the database the call read: `Backup` also reads the file at its path, and can return `ErrCorrupt` or `ErrHeaderCorrupt` for a damaged destination while the source is sound, so rule that out before discarding the source. An error of the temporary file of a `Vacuum`, or of the copy a `VacuumInto` makes, never matches it. The kinds of damage match it too:
 
 | Error | When |
 |---|---|
@@ -347,7 +375,7 @@ db, _ := anystore.Open(ctx, "data.db", &anystore.Config{
 Whole-file page-level AEAD with a built-in cipher, keyed by a `Passphrase` or by a raw `Key`. Set one of them; with both nil the database is not encrypted.
 
 - `Passphrase` is stretched with PBKDF2-HMAC-SHA256 against a salt stored in the file, at `KDFIterations` rounds (256,000 by default, at most 2,147,483,647, or 2,147,483,646 on a 32-bit target), whatever its length. An empty non-nil one fails `Open`.
-- `Key` is the cipher key itself, exactly 32 bytes, used with no key derivation; `KDFIterations` does not apply to it. It is for a key from a key store, or one the application derives itself, for example with HKDF from a master key, one per database. Every database encrypted with one key, its `Backup` copies included, draws a random nonce under it for each page it encrypts. AES-256-GCM's nonces are 96 bits, and with random ones NIST SP 800-38D §8.3 limits a key to 2^32 encryptions. ChaCha20-Poly1305's nonces are 96 bits too, too short to draw at random past 2^32 encryptions under one key, so the same ceiling holds for it. XChaCha20-Poly1305's 192-bit nonces have no practical limit: use it, or a fresh key, past that count. A key per database is the safer use.
+- `Key` is the cipher key itself, exactly 32 bytes, used with no key derivation; `KDFIterations` does not apply to it. It is for a key from a key store, or one the application derives itself, for example with HKDF from a master key, one per database. Every database encrypted with one key, its `Backup` and `VacuumInto` copies included, draws a random nonce under it for each page it encrypts. AES-256-GCM's nonces are 96 bits, and with random ones NIST SP 800-38D §8.3 limits a key to 2^32 encryptions. ChaCha20-Poly1305's nonces are 96 bits too, too short to draw at random past 2^32 encryptions under one key, so the same ceiling holds for it. XChaCha20-Poly1305's 192-bit nonces have no practical limit: use it, or a fresh key, past that count. A key per database is the safer use.
 
 `Open` returns `ErrInvalidConfig` for a `Key` that is not 32 bytes long, an empty non-nil one included, and for `Key` and `Passphrase` both set. A `Passphrase` never becomes a raw key by its length, and a `Passphrase` and a `Key` of the same bytes are two different keys. SQLCipher never takes a password as a raw key by its length either: it takes a raw key only as an explicit blob literal, `x'...'`, of exactly 64, 96 or 160 hex digits, which hold the key; the key and the salt; or the key, the HMAC key and the salt. With 64 or 96 digits it still derives the HMAC key from the key when HMAC is on, its default. Any other key material goes through PBKDF2.
 
@@ -365,7 +393,7 @@ The cipher and the count are not stored in the file: a database opens only with 
 
 A damaged first page under the right key is not `ErrWrongKey`: `Open` proves the key on other pages and reports `ErrPageIntegrity`, which matches `ErrCorrupt`. See `ErrWrongKey` for the cases it cannot tell apart, which it reports as a wrong key.
 
-`Backup` of an encrypted database writes an encrypted copy that opens with the source's `EncryptionConfig`: the same passphrase or key and `CipherType`, and with a passphrase the same effective `KDFIterations`. A copy that `Backup` creates has a salt of its own, so with a passphrase its derived key differs from the source's; with a `Key` it is the same key. A file that already exists at the path keeps the salt it has, which is the source's when that file is a copy of the source made outside `Backup`.
+`Backup` of an encrypted database writes an encrypted copy that opens with the source's `EncryptionConfig`: the same passphrase or key and `CipherType`, and with a passphrase the same effective `KDFIterations`. A copy that `Backup` creates has a salt of its own, so with a passphrase its derived key differs from the source's; with a `Key` it is the same key. A file that already exists at the path keeps the salt it has, which is the source's when that file is a copy of the source made outside `Backup`. The same goes for the copy `VacuumInto` creates.
 
 An independent Go implementation following design conventions from [SQLCipher](https://www.zetetic.net/sqlcipher/) (BSD-3-Clause) — reserved-tail page overhead, the page-1 plaintext-prefix rule, PBKDF2-HMAC-SHA256 key derivation. No SQLCipher code is included; the cryptography is Go-native and uses AEAD rather than SQLCipher's encrypt-then-MAC construction. Not SQLCipher-compatible on disk. See [NOTICE.md](NOTICE.md).
 
@@ -382,7 +410,7 @@ Format 6 keeps a document or index entry of up to about one page (4,045 bytes on
 
 Opening a format 6 file with v2.4.4 fails with `ErrIncompatibleVersion` and leaves the file unchanged. Releases before v2.4.4 refuse it as a corrupt file and do not read it either: do not go back past v2.4.4 once a release that creates format 6 files has run.
 
-`Backup` writes a copy in the source's format: a backup of a format 5 database is a format 5 file.
+`Backup` writes a copy in the source's format: a backup of a format 5 database is a format 5 file. So does `VacuumInto`.
 
 `SchemaFormat` reports the format of an open database, and `CopyToLatestFormat` copies a database into a new file in the latest format. Moving a format 5 database onto format 6 is optional; [docs/migration-format-5-to-6.md](docs/migration-format-5-to-6.md) describes when to do it, what can differ in the copy, and how to put the copy in the old file's place.
 

@@ -507,6 +507,8 @@ func TestVacuum_LongIDs(t *testing.T) {
 	before := stats(fx)
 	require.Zero(t, before.FreePageCount)
 
+	dir := t.TempDir()
+	require.NoError(t, fx.VacuumInto(ctx, filepath.Join(dir, "any-store-test.db")))
 	require.NoError(t, fx.Vacuum(ctx))
 	after := stats(fx)
 	require.Greater(t, after.PageCount, before.PageCount)
@@ -517,12 +519,16 @@ func TestVacuum_LongIDs(t *testing.T) {
 	require.Zero(t, after.FreePageCount)
 	require.NoError(t, fx.Vacuum(ctx))
 	require.Equal(t, after, stats(fx), "a second vacuum changes nothing")
+	copied := stats(newFixturePath(t, dir))
+	require.Equal(t, after.PageCount, copied.PageCount)
+	require.Equal(t, copied.PageCount*copied.PageSize, copied.TotalSizeBytes)
+	require.Zero(t, copied.FreePageCount)
 	assertCollCount(t, c, n+1)
 }
 
 // A second vacuum finds every collection and index where the first one has put it, with
 // long names too: the file has the same pages. What differs is the header, and the
-// catalog's record that has the schema cookie in it.
+// catalog's record that has the schema cookie in it. VacuumInto makes the same pages.
 func TestVacuum_Again(t *testing.T) {
 	skipIfInMemory(t, "reads the file")
 	fx := newFixture(t)
@@ -563,7 +569,10 @@ func TestVacuum_Again(t *testing.T) {
 		}
 		return pages
 	}
+	path := filepath.Join(t.TempDir(), "copy.db")
+	require.NoError(t, fx.VacuumInto(ctx, path))
 	first := vacuumed()
+	require.Equal(t, []int{1}, other(file(path), first))
 	for range 2 {
 		again := vacuumed()
 		require.LessOrEqual(t, len(other(first, again)), 2)
@@ -774,7 +783,7 @@ func TestVacuum_Concurrent(t *testing.T) {
 }
 
 // A database whose file has lost its end, beside a log with a commit, opens. A
-// read, a check, a vacuum and a backup of it are the same ErrCorrupt with MmapSize
+// read, a check, a vacuum and a copy of it are the same ErrCorrupt with MmapSize
 // as without it, and not the end of the process.
 func TestVacuum_FileCutShort(t *testing.T) {
 	ops := []struct {
@@ -799,6 +808,9 @@ func TestVacuum_FileCutShort(t *testing.T) {
 		}},
 		{"IntegrityCheck", func(db anystore.DB, _ string) error { return db.IntegrityCheck(ctx) }},
 		{"Vacuum", func(db anystore.DB, _ string) error { return db.Vacuum(ctx) }},
+		{"VacuumInto", func(db anystore.DB, dir string) error {
+			return db.VacuumInto(ctx, filepath.Join(dir, "into.db"))
+		}},
 		{"Backup", func(db anystore.DB, dir string) error {
 			return db.Backup(ctx, filepath.Join(dir, "backup.db"))
 		}},
