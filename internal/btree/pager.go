@@ -4189,9 +4189,9 @@ func (p *pager) rollbackToSavepoint(id int) error {
 				if pgno == 1 {
 					off = dbHeaderSize
 				}
-				if pg.data[off] != 0 {
-					pg.header.deserialize(pg.data[off:])
-				}
+				// Whatever the page is now: a header that stayed would be that
+				// of the discarded content (pageReinit, btree.c:2478-2495).
+				pg.header.deserialize(pg.data[off:])
 				// Also restore the database header if this is page 1 (fix 9.3),
 				// and dbFileVers from the restored image (pager.c:2481-2484).
 				// The oldest copy is restored last, so it is the one kept.

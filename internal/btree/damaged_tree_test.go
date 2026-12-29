@@ -567,6 +567,33 @@ func requireSoundTree(t *testing.T, p *pager, root uint32) int {
 	return pages
 }
 
+// A page that started with a zero byte at the savepoint, as an overflow page does, and
+// is a leaf after it, is no page of a tree when it is restored.
+func TestValidTreePage_AfterSavepointRollback(t *testing.T) {
+	db := tempDBWithPageSize(t, 512)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+	p := db.pager
+	pg, err := p.allocatePage()
+	require.NoError(t, err)
+	p.releasePage(pg)
+	sp, err := tx.Savepoint()
+	require.NoError(t, err)
+
+	leaf, err := p.getWritablePage(pg.pgno)
+	require.NoError(t, err)
+	writerBtree(tx, &Namespace{}).zeroPage(leaf, pageTypeLeafIdx)
+	require.True(t, leaf.validTreePage(p.usableSize()))
+	p.releasePage(leaf)
+	require.NoError(t, tx.RollbackToSavepoint(sp))
+
+	pg, err = p.getPage(pg.pgno)
+	require.NoError(t, err)
+	defer p.releasePage(pg)
+	require.False(t, pg.validTreePage(p.usableSize()))
+}
+
 // The fullest leaf there can be has exactly as many cells as validTreePage
 // allows: the smallest rows of the format fill the page to its last byte.
 func TestTreePage_FullestPagesPass(t *testing.T) {
