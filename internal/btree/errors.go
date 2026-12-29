@@ -45,11 +45,11 @@ var (
 	// ErrReadOnly indicates a write was attempted on a read-only transaction.
 	ErrReadOnly = errors.New("btree: read-only transaction")
 
-	// ErrVacuumInTransaction reports a vacuum of a write transaction that has
+	// ErrVacuumInTransaction reports a vacuum in a write transaction that has
 	// changed something or was marked by MarkSchemaChanged, or that a savepoint
-	// or a cursor is open in. SQLite refuses it the same ("cannot VACUUM from
-	// within a transaction", "SQL statements in progress", vacuum.c:169-176).
-	// Nothing has been changed.
+	// or a cursor is open in, and a ReadTx.VacuumInto from a write transaction.
+	// SQLite refuses it the same ("cannot VACUUM from within a transaction",
+	// "SQL statements in progress", vacuum.c:169-176). Nothing has been changed.
 	ErrVacuumInTransaction = errors.New("btree: a vacuum needs a write transaction without changes, savepoints and open cursors")
 
 	// ErrTxClosed indicates the transaction has already been closed.
@@ -145,8 +145,14 @@ var (
 	// ErrDatabaseMoved is returned by an Open whose file was removed or renamed
 	// before the Open had its log open. The file at the path has not been changed;
 	// an empty -wal can be new there, and the -wal-shm new or built again.
-	// ~ SQLITE_READONLY_DBMOVED
+	// ReadTx.VacuumInto returns it too when that happened while it wrote the file:
+	// the copy is not at its path. ~ SQLITE_READONLY_DBMOVED
 	ErrDatabaseMoved = errors.New("btree: the database file was removed or renamed while it was opened")
+
+	// ErrDatabaseExists is returned by ReadTx.VacuumInto when a database is at its
+	// path, or anything else. Nothing has been changed.
+	// ~ "output file already exists" (vacuum.c:236-242)
+	ErrDatabaseExists = errors.New("btree: the file holds a database already")
 
 	// ErrDatabaseOpen indicates the database file is already open in this process.
 	ErrDatabaseOpen = errors.New("btree: database already open in this process")

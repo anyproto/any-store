@@ -3122,14 +3122,24 @@ database file is fdatasynced; (5) the journal is deleted, which is the commit po
 file — nothing, a whole page 1 that was never synced, or part of one after a power loss — the
 next open finds the journal hot and truncates the file before it creates the database itself, so
 no process ever attaches to a page 1 whose sync did not complete, and no acknowledged commit rests
-on one. The directory sync of step 2 comes after the stale WAL's removal and before page 1
-exists, so it also makes that removal durable on a file system whose directory fsync covers every
-change to the directory made before it (the POSIX reading, and what ext4, XFS and APFS do; not
-measured here, and SQLite, which deletes the WAL with `dirSync` 0 at `pager.c:3356`, relies on the
-same).
+on one. A `VACUUM INTO` creates its output in the same transaction: `ReadTx.VacuumInto` opens the
+path with `pager.fill` set, and `createFilled` has all pages of the copy written in step 3, for as
+long as that takes, under the exclusive lock. An open that has `fill` creates the database or
+fails (`ErrDatabaseExists`), and returns with the file closed: it opens no WAL. What a killed one
+leaves is a dead creator's file, however large.
 
-The delete of step 5 syncs no directory; SQLite passes `pPager->extraSync` to its delete
-(`pager.c:2109`). A power loss
+The directory sync of step 2 comes after the stale WAL's removal and before page 1
+exists, so it also makes that removal durable on a file system whose directory fsync covers every
+change to the directory made before it (the POSIX reading, and what ext4 and XFS do; not
+measured here, and SQLite, which deletes the WAL with `dirSync` 0 at `pager.c:3356`, relies on the
+same). On APFS and HFS+ that fsync does nothing by itself (measured 2026-12-27 on disk images whose
+backing file was cloned at some time after a call: up to 15 s later a deleted name was back). There
+an `F_FULLFSYNC` of any file made all names durable in every trial, so that of the journal in step 2
+does it. Apple does not promise that.
+
+The delete of step 5 syncs no directory, but for a `VACUUM INTO` (point 6 of
+[drift-2026-11-21-7](#drift-2026-11-21-7-creation-journal)); SQLite passes `pPager->extraSync` to its
+delete (`pager.c:2109`). A power loss
 before the directory is synced again can bring the journal back, hot, beside the committed
 page 1, and the open after it rolls the creation back and creates the database again. Nothing is
 lost by that as long as nothing was committed to the database, and nothing is durable in the
@@ -3246,7 +3256,9 @@ if this open is the one that writes page 1.
    the WAL by name whatever has become of the file (`pagerOpenWal`, `pager.c:7581`). Without these
    questions an open returned a handle of a file that has no name, attached to the WAL and the
    wal-index of the database that is at the path, and its checkpoint moved that one's commits into
-   its own file. A creator that finds its file moved before the commit deletes its journal
+   its own file. An open also waits for as long as another process writes a `VACUUM INTO`, whose
+   caller can rename the copy at once and make the next one at the path.
+   A creator that finds its file moved before the commit deletes its journal
    only if the file at that name is still the one it has open, and empties it, durably
    (`creationJournal.disown`): a finished database that is renamed to the path later must not meet a
    hot journal. Between a question and the use of the name some microseconds stay.
@@ -3311,7 +3323,8 @@ passphrase, both wal-index modes), `TestCreationJournal_CreatorKilled` (a creato
 SIGKILL at each step of its creation, plain and passphrase),
 `TestCreationJournal_WaitingOpenerRollsBack` (the creator is killed once the opener has been
 refused the lock), `TestOpen_CreatesBesideTheWALIndexOfAMovedDatabase` (the old handle in another
-process or in this one); `TestInitNewDB_Page1_CrashRecoverable`,
+process or in this one); `TestCreateFilled` (`creation_journal_test.go`), with the tests of
+a `VACUUM INTO` listed under drift-2026-12-25-3; `TestInitNewDB_Page1_CrashRecoverable`,
 `TestInitNewDB_Page1_CrossProcessSerialization` (`pager_test.go`); the single-process tests of
 the journal, `TestOpen_FileMovedDuringTheWait` and `TestOpen_FileMovedDuringItsCreation`, in
 `creation_journal_test.go`; and, under the `vfs` tag, `TestOpen_FileMovedBeforeItsLogOpens`
@@ -3324,7 +3337,7 @@ synced it), `TestCreation_CommitAfterTheCreationsLastJournalStepSurvivesPowerLos
 not yet durable when a peer commits), `TestCreation_PowerLossBeforeAnyCommitCreatesTheDatabaseAgain`,
 `TestCreation_PowerLossAfterAKilledPlayback`, `TestCreation_JournalOfAMovedFileSurvivesPowerLossEmpty`,
 `TestCreationJournal_JournalFoundIsDeletedAfterTheDatabaseFilesSync`,
-`TestCreationJournal_OrderOfTheSyncs` (the writes and syncs as the file system sees them: one
+`TestCreation_EveryCallFails`, `TestCreationJournal_OrderOfTheSyncs` (the writes and syncs as the file system sees them: one
 directory sync at the first sync of each journal and WAL descriptor, and none after) and
 `TestOpen_FirstLookRacingARecoveryDoesNotFail`; `TestDirSync_DirectoryIsTheOneResolvedAtOpen`,
 `TestOpen_ChdirBeforeTheFilesOpenKeepsThemInTheResolvedDirectory` (`syncdir_unix_test.go`);
@@ -3340,7 +3353,11 @@ directory sync at the first sync of each journal and WAL descriptor, and none af
   `creation_journal.go:*pager.finalizeJournalOfEmptyDatabase`,
   `creation_journal.go:*pager.openCreationJournal`,
   `creation_journal.go:*creationJournal.sync`, `creation_journal.go:*creationJournal.commit`,
-  `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`.
+  `creation_journal.go:*creationJournal.commitFilled`, `creation_journal.go:*creationJournal.remove`,
+  `creation_journal.go:*creationJournal.rollback`, `creation_journal.go:*creationJournal.named`,
+  `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`, `pager.go:*pager.createFilled`,
+  `syncdir_unix.go:*dirSync.removed`, `syncdir_unix.go:noDirSync`, `syncdir_unix.go:syncDir`,
+  `fullfsync_darwin.go:fullFsync`.
 
 The creation of a database is a port of SQLite's rollback-journal transaction around
 `newDatabase` in `journal_mode=DELETE` (see
@@ -3404,13 +3421,71 @@ point. It differs from `pager.c` in these points.
    the database the handle commits to, and the next open would play it back and truncate the
    database to nothing. `readJournalHdr` reads a header only within the journal's size
    (`pager.c:1597-1599`) and returns a failed read's code (`pager.c:1608-1611`).
+6. *A `VACUUM INTO` commits with a sync of the directory* (`creationJournal.commitFilled`). In SQLite
+   its output has the default mode, DELETE, whose delete syncs no directory unless `synchronous` is
+   EXTRA (`pager.c:2109`), so a power loss can bring the journal back, hot, and the open after it
+   empties the file. For a new page 1 that loses nothing (drift-63). Here it would lose a copy whose
+   call has returned nil, and whose source the caller may have removed since. An emptied journal
+   (`journal_mode=TRUNCATE`, `pager.c:2075-2089`) would not do: no later sync covers its size, and a
+   power loss could empty a file that others had committed to.
+   - A process killed before that sync leaves the whole copy, and the first sync of the WAL makes the
+     delete durable before a commit of the next process is (drift-63). A process that only finds that
+     copy, by reading it or by the `ErrDatabaseExists` of another `VACUUM INTO`, makes nothing
+     durable: a power loss can still empty it.
+   - On Darwin the sync is an `F_FULLFSYNC`, where `unixDelete` has a plain fsync (`os_unix.c:6858`):
+     after that the journal was back on APFS and HFS+ when the power went up to 15 s after nil, and
+     the copy was emptied (disk images, as in drift-63). The system's `sqlite3` 3.54.0 lost its copy
+     the same way with `synchronous=EXTRA` and `fullfsync=1`, and without `fullfsync` the whole file.
+     FAT32 and exFAT have this sync for a directory too: in an image copied right after nil the copy
+     was whole and the journal gone (macOS 27.2, one trial each).
+     `fullFsync` asks the kernel, not Go's `File.Sync`: that tries a plain fsync after `ENOTSUP`, as
+     `full_fsync` does after any error (`os_unix.c:3829`), which can succeed for a directory and do
+     nothing.
+   - A sync that fails is an error of the call, as in `unixDelete` (`SQLITE_IOERR_DIR_FSYNC`,
+     `os_unix.c:6858-6860`), and the file is emptied (point 7). A power loss can then bring the
+     journal back, hot, beside the empty file or a database that somebody has put there since, which
+     the next open empties. In SQLite it can come back too, beside its own copy.
+   - A directory that cannot be synced is no error. That is one that does not open, as in `unixDelete`
+     (`os_unix.c:6862-6865`), unless the descriptors have run out, and one whose sync gives an error
+     that says that the file system has none (`noDirSync`), where `unixDelete` returns every error.
+     SQLite's delete syncs no directory by default, and succeeds there; here every `VACUUM INTO` would
+     fail, after all of the copying. A FUSE server without such a sync can answer `EIO`, which is
+     taken for a failure. On Darwin the database file gets an `F_FULLFSYNC` instead. On APFS and HFS+
+     that made the names durable too; no file system that refuses the directory's was tried.
+     Elsewhere it is up to the file system how long the copy stands after nil, as with SQLite's own
+     directory syncs.
+   - Where no sync of a directory can be relied on (`dirSyncs`) the journal is emptied and synced
+     before the delete, so that one that comes back is not hot. That is on Windows and js/wasm, which
+     have none, and on wasip1, where it is the host's: wasmtime answers it with `EBADF` and wasmer with
+     `EISDIR` for every directory. What is said of an emptied
+     journal above can happen there, after a kill between the two. When that sync or the delete fails
+     and the file cannot be emptied either, the complete copy stays, after a failed sync in the same
+     danger.
+7. *A failed creation is rolled back by the call that made it if it is a `VACUUM INTO`*
+   (`creationJournal.rollback`): the file is truncated and synced, then the journal
+   emptied and removed. If the truncation of the file or its sync fails, the journal stays hot, or,
+   when it is deleted already, the complete copy stays. A journal is closed before its delete, on
+   every platform, so one whose delete has failed can no longer be emptied: a second delete is tried,
+   and if that fails too it stays, hot, beside the empty file, where the next open deletes it.
+   The file or the journal can have lost its name to another creation by then. Both are asked for
+   before anything is truncated (`unmovedNow`, `creationJournal.named`), because an empty file can have
+   no inode to tell it by. The other one's journal stays, and this one's is emptied and removed only
+   if the name is still its own (`disown`).
+   SQLite does it for an error of the last writes and syncs (`pager_playback`, `pager.c:6799`). Not
+   for one of the journal's delete or the directory's sync (`pager.c:6738-6739`), nor for a write that
+   failed while the cache spilled (`pagerStress`, `pager.c:4680`): each puts the pager into its error
+   state (`pager.c:1955-1959`), in which `pagerUnlockAndRollback` rolls nothing back
+   (`pager.c:2191-2207`), and what is in the file stays with a hot journal until the next open. After
+   the directory's sync that is the complete copy, and no journal (seen with 3.54.0). A failed
+   creation of page 1 leaves its journal to the next open, unless its file has lost its name.
 
 Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_HotJournalRollsBackWhateverIsInTheFile`, `_JournalThatIsNotHotIsLeftAlone`,
 `_JournalBesideEmptyFileIsDeleted`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
 (`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`, `_HeaderCutDuringTheLook`
-(`creation_journal_vfs_test.go`), and the process-kill and power-loss tests listed under
-drift-63.
+(`creation_journal_vfs_test.go`), `TestSyncDir_FileSystemHasNone`, `TestSyncDir_Errors`,
+`TestSyncDir_NoDescriptorLeft` (`syncdir_unix_test.go`), `TestVacuumInto_UnstableVolumeNextJournal`
+(`openregistry_vfs_test.go`), and the process-kill and power-loss tests listed under drift-63.
 
 <a id="drift-68-pageslab-and-configpagecache-idempotent-versus-reconfigurabl"></a>
 ### Drift: pageSlab And ConfigPageCache Idempotent Versus Reconfigurable Setup
@@ -4727,7 +4802,7 @@ In-process mode is not part of this: its index is heap memory that only this pro
 - **Category:** changed-logic  -  **Severity:** low
 - **Affected functions:** `pager.go:*pager.open` (registration and the create/existing decision), `pager.go:*pager.rekeyRegistry`, `pager.go:*pager.lockUnstable`, `pager.go:*pager.createIfEmpty`, `db.go:registryKey`, `db.go:unstableOpenMu`, `inode_unstable_darwin.go`.
 
-SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). It has the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`.
+SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). A `VACUUM INTO` writes for as long as its database is large, so it does what SQLite does: under its journal it writes one byte, moves the entry to the inode and releases the mutex before it writes the copy (`createFilled`). When it fails it empties the file, and has the mutex again until the entry is under the path. Both have the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`, `TestVacuumInto_UnstableVolume`, `TestVacuumInto_UnstableVolumeOpenDuringTheRollback`.
 
 *What an empty file's inode says there.* Measured 2026-12-29 on macOS 27.2 with FAT32 and exFAT disk images: each empty file has a number of its own near 2^64, the same by descriptor and by name. It did not change while 4000 other files were made. The file gets another one with its first byte (its first cluster), a third when it is emptied, and an empty file gets a new one when it is renamed. So an empty file that another empty file has replaced could be told from it on this system. `unmovedAtCreate` still does not compare the two. The number is no property of the file, nothing says that it stays, and older systems reported a wrong one (ticket #3260). A difference taken for a move would refuse every creation on such a volume (`TestOpen_CreatesWhereAnEmptyFilesInodeChanges`). A move that is not seen costs less: the creation asks again when page 1 is written and the inode is a real one, and the open fails with `ErrDatabaseMoved`. By then it has deleted the journal of a creation that runs at the path in another process. That one's open fails, and only if its process is killed while it writes page 1 a part of a page stays without a journal. The case "empty, and a creator begins" of `TestOpen_FileMovedDuringTheWait` fails on such a volume for that reason.
 
@@ -5316,21 +5391,21 @@ A failure between the two steps leaves a cell that points at freed pages. The b-
 - **Category:** changed-logic  -  **Severity:** low
 - **Affected functions:** `tempdb.go:openTempFile`, `tempdb.go:createTempFile`, `tempdb.go:*DB.openTemp`, `systemTempDirs` (tempfile_other.go, tempfile_windows.go, tempfile_js.go), `vacuum_build.go:imageErr`.
 
-A vacuum builds its copy in a temporary database whose pages go to a file once its page cache is full. SQLite puts such a file into the first directory that exists and is writable of `sqlite3_temp_directory`, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and `.` (`os_unix.c:6262-6303`), names it `etilqs_` and random characters (`os_unix.c:6310-6342`), opens it with mode 0600 (`os_unix.c:6501-6502`) and unlinks it at once (`os_unix.c:6749`). On Windows the directory is `sqlite3_temp_directory` or `GetTempPathW`'s and the file is deleted when it is closed (`os_win.c:5036-5234`, `5425-5432`). The mode, the unlink and the deletion on close are the same here. What differs:
+A vacuum builds its copy in a temporary database whose pages go to a file once its page cache is full. For a `VACUUM INTO` that file is the output (`tempStore.out`), here as in SQLite, and only the last two points below concern it. SQLite puts such a file into the first directory that exists and is writable of `sqlite3_temp_directory`, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and `.` (`os_unix.c:6262-6303`), names it `etilqs_` and random characters (`os_unix.c:6310-6342`), opens it with mode 0600 (`os_unix.c:6501-6502`) and unlinks it at once (`os_unix.c:6749`). On Windows the directory is `sqlite3_temp_directory` or `GetTempPathW`'s and the file is deleted when it is closed (`os_win.c:5036-5234`, `5425-5432`). The mode, the unlink and the deletion on close are the same here. What differs:
 
 - **The name** begins with `anystore_`, for whoever finds one left behind. When a file has it already, up to eleven are tried, as SQLite does on Unix (`os_unix.c:6327-6338`). On Windows SQLite makes one and does not look (`os_win.c:5218-5233`); here eleven are tried there as well.
-- **The last directory** is the database's own. On Unix it takes the place of the working one: a library must not write into whatever the working directory happens to be, and the database's directory is known to be writable, because the WAL is there. On Windows it replaces nothing and is tried after the one directory SQLite has.
+- **The last directory** is the database's own. On Unix it takes the place of the working one: a library must not write into whatever the working directory happens to be. On Windows it replaces nothing and is tried after the one directory SQLite has.
 - **On Windows the file is not marked** `FILE_ATTRIBUTE_TEMPORARY` and `FILE_ATTRIBUTE_HIDDEN` (`os_win.c:5430-5431`). `os.OpenFile` passes the file flags on, but no attributes. The first asks the system to keep the pages in its cache when it can, the second leaves the file out of listings; neither changes what is read or when the file goes.
 - **No setting of its own.** `sqlite3_temp_directory` and `SQLITE_TMPDIR` have no counterpart; `TMPDIR` does the same.
-- **A directory is tried by creating the file in it**, not by `stat` and `access`. One where that fails is passed over, and with none left the last error is returned, SQLite's being `SQLITE_IOERR_GETTEMPPATH`. The file system under a VFS build has no `access`, and one that knows only the application's directory gets to the database's this way.
-- **An in-memory database's temporary database has no file.** SQLite's has one: whether it does depends on `SQLITE_TEMP_STORE` and `PRAGMA temp_store` alone (`btree.c:2552-2554`), not on the database that is vacuumed. Here nothing of a database the application chose to hold in memory goes to a disk, and no directory is needed. The cost is memory for the whole second copy.
+- **A directory is tried by creating the file in it**, not by `stat` and `access`. One where that fails is passed over, and with none left the last error is returned, which hides an earlier one, such as a full `TMPDIR` behind a database's directory without write permission. SQLite's is `SQLITE_IOERR_GETTEMPPATH`. The file system under a VFS build has no `access`, and one that knows only the application's directory gets to the database's this way.
+- **An in-memory database's temporary database has no file.** SQLite's has one unless `SQLITE_TEMP_STORE`, `PRAGMA temp_store` or a connection opened with `SQLITE_OPEN_MEMORY` says otherwise (`btree.c:2552-2554`), whatever database is vacuumed. Here nothing of a database the application chose to hold in memory goes to a disk, and no directory is needed. The cost is memory for the whole second copy.
 - **`js/wasm`** keeps the temporary database in memory, as `SQLITE_TEMP_STORE=3` does. The file systems of that build cannot remove an open file.
 - **A page that the file does not hold in full is an error.** `readDbPage` zero-fills a short read ([drift-7](#drift-7-short-db-file-read-treated-as-hard-error)).
-- **Errors.** An error of the temporary database never matches `ErrCorrupt` or `ErrPageIntegrity`, and `OnIntegrityError` is not called for it. SQLite returns `SQLITE_CORRUPT` for either database. Here `ErrCorrupt` tells the application that the files of its database are damaged and may be discarded. Damage of the file that still parses goes unnoticed in a database without checksums, as in SQLite.
+- **Errors.** An error of the temporary database, or of the output of a `VACUUM INTO`, never matches `ErrCorrupt` or `ErrPageIntegrity`, and `OnIntegrityError` is not called for it. SQLite returns `SQLITE_CORRUPT` for either database. Here `ErrCorrupt` tells the application that the files of its database are damaged and may be discarded. As in SQLite, the damage itself can go unnoticed, and the copy has it: in a database without checksums any that the build does not trip over, because the copy back parses nothing, and with every codec a write that the disk lost, because the page from before it is a valid one.
 
-The temporary database of a database with checksums has checksums as well, verified whatever `ContinueOnIntegrityError` says, and that of an encrypted one shares its codec, as `ATTACH` without a `KEY` does in SQLCipher (`attach.c:250-260`).
+The temporary database of a database with checksums has checksums as well, verified whatever `ContinueOnIntegrityError` says; SQLite's has none, because `cksmOpen` passes on every file but a main database (`cksumvfs.c:674-676`). That of an encrypted one shares its codec, as `ATTACH` without a `KEY` does in SQLCipher (`attach.c:250-260`).
 
-Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead` (tempdb_vfs_test.go), `TestImage_ErrorsAreItsOwn` (vacuum_test.go).
+Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_Damage` (vacuum_build_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead` (tempdb_vfs_test.go), `TestImage_ErrorsAreItsOwn` (vacuum_test.go).
 
 <a id="drift-2026-12-25-7-the-copy-cuts-long-dividers"></a>
 ### Drift: The Copy Of A Vacuum Cuts Long Dividers
@@ -5460,7 +5535,7 @@ Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` 
 <a id="drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction"></a>
 ### Drift: A Vacuum Is A Call In A Write Transaction, Not A Statement
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `vacuum.go:*WriteTx.Vacuum`, `vacuum.go:*WriteTx.requireNew`, `vacuum.go:*WriteTx.copyFrom`.
+- **Affected functions:** `vacuum.go:*WriteTx.Vacuum`, `vacuum.go:*WriteTx.requireNew`, `vacuum.go:*WriteTx.copyFrom`, `vacuum.go:*WriteTx.failVacuum`, `vacuum.go:*ReadTx.VacuumInto`, `vacuum.go:wouldCreate`.
 
 `VACUUM` is a statement that begins its own transaction (`vacuum.c:268-271`) and commits it, in `sqlite3BtreeCopyFile` (`backup.c:718-767`). `WriteTx.Vacuum` works in a write transaction the caller has begun and commits.
 
@@ -5475,9 +5550,15 @@ Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize` 
 - **The temporary database is not committed.** SQLite commits it once main is (`vacuum.c:382`), before it closes it. Here the image is built and copied in one write transaction, which is rolled back when the copy back is done, and the file goes with it.
 - **A failed copy back leaves the transaction failed, not rolled back.** SQLite rolls main back before `sqlite3BtreeCopyFile` returns (`backup.c:600`). Here the transaction is the caller's. Once `copyFrom` has replaced a page, an error, a cancellation or a panic puts the pager into its error state, as a failed spill does (`pagerStress`). Reads and writes in the transaction, savepoints and `Commit` return that error from then on, and the end of the transaction rolls it back. Without it a caller who ignores the error of `Vacuum` could commit a database made of pages of two. An error before that, in the build, changes nothing, and the transaction can be used.
 - **The format stays.** The first `CREATE TABLE` in SQLite's temporary database writes the newest file format (`build.c:1348-1353`), so a `VACUUM` can raise a database's. In any-store the format of a file does not change as long as the file exists, because every open handle holds the rule for its leaves ([drift-2026-11-11-8](#drift-2026-11-11-8-backup-refuses-a-destination-of-another-schema-format)).
-- **Interruption.** `sqlite3_interrupt` stops the statements that fill the temporary database, not the copy back, which runs in one `sqlite3_backup_step`. Here the context and `DB.Close` are looked at every 256 pages in both. For the context a backup's step does the same ([drift-2026-11-16-1](#drift-2026-11-16-1-a-long-backup-step-ends-early-when-its-ctx-ends)).
+- **Interruption.** `sqlite3_interrupt` stops the statements that fill the temporary database, not the copy back, which runs in one `sqlite3_backup_step`. Here the context and `DB.Close` are looked at every 256 pages in both, and in the copy of a `VACUUM INTO`, and while what its cache still has is written. For the context a backup's step does the same ([drift-2026-11-16-1](#drift-2026-11-16-1-a-long-backup-step-ends-early-when-its-ctx-ends)). A `VACUUM INTO` looks once more before it touches a file.
+- **`VACUUM INTO` is `ReadTx.VacuumInto`**, a call on a read transaction of the caller's. The output is written as in SQLite: the pages go into the file itself, in one transaction with a rollback journal, which begins with the file empty and is committed before the read transaction ends (`vacuum.c:382`, `414`). After an error the file is empty again, but for what points 6 and 7 of [drift-2026-11-21-7](#drift-2026-11-21-7-creation-journal) say, and the next `VACUUM INTO` takes it. An error of the directory sync after the journal's first sync is dropped, as in SQLite (`os_unix.c:3937-3954`). When the journal's name is not durable for that reason, a power loss during the copy can leave a part of it without a journal: it looks like a damaged database, and the next `VACUUM INTO` refuses the path. The transaction is that of a creation ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), [drift-2026-11-21-7](#drift-2026-11-21-7-creation-journal)). What differs:
+  - The output is synced whatever `NoCommitSync` says. SQLite gives it the pager flags of main (`vacuum.c:248`), and with `synchronous=NORMAL`, the setting that `NoCommitSync` stands for, a rollback-journal commit syncs too. There is no counterpart to `synchronous=OFF`.
+  - The path is looked at once without opening it (`wouldCreate`), and again when the file is locked. SQLite opens the file first (`vacuum.c:226`). The open here would create a file for a call that is refused, and the open of a named pipe can wait for its other end. What is no regular file is refused like a file with something in it. A link is one, also to an empty or a missing file, which SQLite would open: the journal of a creation lies beside the name that was given ([drift-2026-11-23-1](#drift-2026-11-23-1-full-pathname-follows-no-symbolic-link)), and an open by the file's own name would take a part of a copy for a database. What is in a file is not looked at: one that is no database, a database that another process has locked, and a directory are `ErrDatabaseExists`, like any other. In SQLite the `ATTACH` fails first, with "file is not a database", "database is locked" and "unable to open database". A file of one byte is refused too. SQLite takes it for an empty one (`unixFileSize`, `os_unix.c:4029`). An error of the look is returned as it is. SQLite calls a size it cannot read "output file already exists" (`vacuum.c:238`).
+  - The file is locked exclusively from the beginning. In SQLite the output has a RESERVED lock until its first page is written, and two calls that have both found the file empty go on until one has it. Here the second waits for the busy timeout and gets `ErrBusy`, or finds the finished copy (`ErrDatabaseExists`). One of the same process ends at once (`ErrDatabaseOpen`).
+  - The output keeps the format, the page size, the reserved space and the kind of codec of the source, as a backup's destination ([drift-2026-11-11-8](#drift-2026-11-11-8-backup-refuses-a-destination-of-another-schema-format)). SQLite's `INTO` takes a new `PRAGMA page_size`, also from a WAL database, whose page size a plain `VACUUM` cannot change (`vacuum.c:273-284`), and `reserve=N` from the name of the output (`vacuum.c:250-257`). Here all databases of a process have the page size of its buffer pool, and the reserved bytes are the codec's.
+  - An error of the output never matches `ErrCorrupt`, as one of the temporary database does not ([drift-2026-12-25-1](#drift-2026-12-25-1-vacuum-temporary-file)) and for the same reason.
 
-Tests: `TestVacuum_Refusals`, `TestVacuum_WritesAfterInTransaction`, `TestVacuum_ChangesAfter`, `TestVacuum_FailedCopyBack`, `TestVacuum_FailedBeforeCopyBack`, `TestVacuum_Panic`, `TestVacuum_CancelAndClose`, `TestVacuum_Header`, `TestVacuum_BackupAttached` (vacuum_copy_test.go), `TestVacuumFault_EveryCall` (vacuum_vfs_test.go), `TestVacuum_PowerLoss` (vacuum_power_vfs_test.go), `TestVacuumCrash_Killed`, `TestVacuum_PeerProcess` (vacuum_crash_test.go).
+Tests: `TestVacuum_Refusals`, `TestVacuum_WritesAfterInTransaction`, `TestVacuum_ChangesAfter`, `TestVacuum_FailedCopyBack`, `TestVacuum_FailedBeforeCopyBack`, `TestVacuum_Panic`, `TestVacuum_CancelAndClose`, `TestVacuum_Header`, `TestVacuum_BackupAttached` (vacuum_copy_test.go), `TestVacuumFault_EveryCall` (vacuum_vfs_test.go), `TestVacuum_PowerLoss`, `TestVacuumInto_PowerLoss`, `TestVacuumInto_PowerLossOfAFailedCall`, `TestVacuumInto_PowerLossAfterAKilledCommit` (vacuum_power_vfs_test.go), `TestVacuumCrash_Killed`, `TestVacuumInto_Killed`, `TestVacuum_PeerProcess`, `TestVacuumInto_PeerWrites` (vacuum_crash_test.go), `TestVacuumInto_Copy`, `TestVacuumInto_FreePages`, `TestVacuumInto_WritersGoOn`, `TestVacuumInto_Refusals`, `TestVacuumInto_StopsAnywhere`, `TestVacuumInto_StopsBeforeTheFile`, `TestVacuumInto_StopsInTheLastWrites`, `TestVacuumInto_DamagedSource`, `TestVacuumInto_FileMovedMeanwhile`, `TestVacuumInto_LeavesTheNextJournal`, `TestVacuumInto_DeadCopyMovedMeanwhile`, `TestWouldCreate` (vacuum_into_test.go), `TestVacuumIntoFault_EveryCall`, `TestVacuumInto_DirectoryDoesNotOpen`, `TestVacuumInto_RollbackFails`, `TestVacuumInto_OutputErrorIsNoDamage` (vacuum_into_vfs_test.go).
 
 <a id="drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces"></a>
 ### Drift: The Copy Back Of A Vacuum Does Not Read The Pages It Replaces

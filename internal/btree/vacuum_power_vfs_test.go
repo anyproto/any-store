@@ -234,3 +234,210 @@ func TestVacuum_MmapSyncFails(t *testing.T) {
 	requireNow(t, db, want)
 	require.EqualValues(t, small, len(m.region))
 }
+
+// powerLossInto cuts the power at every write, truncate and sync of a VacuumInto,
+// and after it. What is left at the path is no database, which the next open takes
+// for a new one, or the complete copy, and that alone once the call has returned.
+// lost names a sync that does nothing: the "journal"'s first, that of the "file", or
+// that of the directory after the "commit". fails names a step at which the call fails,
+// and then there is never a copy; if that is the sync of the "directory", there is none
+// once the call has returned. With an even seed the directory is synced as on APFS,
+// and from seed 2 on an empty file is there already. It returns the first thing found
+// wrong.
+func powerLossInto(t *testing.T, opts Options, lost, fails string, seed int64) (wrong error) {
+	t.Helper()
+	rnd := rand.New(rand.NewSource(seed))
+	db, _ := holedFile(t, opts, 160)
+	tx := beginRead(t, db)
+	model := filepath.Join(t.TempDir(), "out.db")
+	looks := 0
+	require.NoError(t, vacuumInto(tx, model, nil, func(n int) error { looks = n; return nil }))
+	stateAt := func(path string) (st committedState, err error) {
+		out, err := Open(path, Options{InProcess: true, Checksum: true})
+		if err != nil {
+			return st, err
+		}
+		st, err = stateOfDB(out)
+		require.NoError(t, out.Close())
+		return st, err
+	}
+	whole, err := stateAt(model)
+	require.NoError(t, err)
+	none, err := stateAt(filepath.Join(t.TempDir(), "new.db"))
+	require.NoError(t, err)
+
+	path := filepath.Join(t.TempDir(), "out.db")
+	if seed >= 2 {
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+	}
+	fs := newPowerLossFS(t, filepath.Dir(path))
+	plain := VFS{Fdatasync: func(File) error { return nil }}
+	dir := filepath.Join(t.TempDir(), "image")
+	images, found, returned := 0, map[string]int{}, false
+	cut := func(event string) {
+		ResetVFS()
+		SetVFS(plain)
+		defer SetVFS(fs.vfs())
+		for range 6 {
+			if wrong != nil {
+				return
+			}
+			require.NoError(t, os.RemoveAll(dir))
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			fs.randomImage(t, dir, rnd)
+			images++
+			image := filepath.Join(dir, "out.db")
+			free, err := wouldCreate(image)
+			require.NoError(t, err)
+			st, err := stateAt(image)
+			switch {
+			case err != nil:
+				wrong = fmt.Errorf("%s: %w", event, err)
+			case st == whole && !free && (fails == "" || fails == "directory" && !returned):
+				found["the copy"]++
+			case st == none && free && (!returned || fails != ""):
+				found["none"]++
+			default:
+				wrong = fmt.Errorf("%s: free %v, returned %v, %+v", event, free, returned, st)
+			}
+		}
+	}
+	fs.unsynced = map[int][]lossyWrite{}
+	fs.wrote = cut
+	journalSyncs := 0
+	fs.lie = func(name string) bool {
+		if strings.HasSuffix(name, creationJournalSuffix) {
+			journalSyncs++
+			return lost == "journal" && journalSyncs == 1
+		}
+		return lost == "file"
+	}
+	dirsSynced := 0
+	fs.lazyDirs = seed%2 == 0
+	testSyncDirHook = func(d *os.File, full bool) error {
+		if info, err := d.Stat(); err != nil || !os.SameFile(info, fs.dir) {
+			return nil // an image's
+		}
+		dirsSynced++
+		if dirsSynced == 2 && fails == "directory" {
+			return errInjectedFault
+		}
+		if dirsSynced == 1 || lost != "commit" {
+			return fs.dirSynced(d, full)
+		}
+		return nil
+	}
+	testOpenStageHook = func(p *pager, stage string) {
+		if p.fill == nil {
+			return
+		}
+		if stage == fails {
+			panic(errInjectedFault)
+		}
+		if stage == "journal-deleted" {
+			for range 4 { // half of the images have the copy
+				cut("the commit")
+			}
+		}
+	}
+	defer func() { testOpenStageHook = nil }()
+	err = func() (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = r.(error)
+			}
+		}()
+		return vacuumInto(tx, path, nil, func(n int) error {
+			if fails == "the last look" && n == looks {
+				return errInjectedFault
+			}
+			return nil
+		})
+	}()
+	if fails != "" {
+		require.ErrorIs(t, err, errInjectedFault)
+	} else {
+		require.NoError(t, err)
+		require.Equal(t, map[bool][2]int{true: {1, 2}, false: {2, 1}}[dirSyncs], [2]int{journalSyncs, dirsSynced})
+	}
+	returned = true
+	for range 10 {
+		cut("the return")
+	}
+	ResetVFS()
+	testSyncDirHook = nil
+	t.Logf("%d images: %v", images, found)
+	if wrong == nil {
+		require.NotZero(t, found["none"])
+		require.Equal(t, fails == "", found["the copy"] > 60)
+		require.Equal(t, fails == "" || fails == "directory", found["the copy"] != 0)
+	}
+	return wrong
+}
+
+// A power loss leaves the whole copy or none, and the whole one once VacuumInto has
+// returned, whatever Options.NoCommitSync says. Without any of its syncs it leaves
+// something else. Where the platform syncs no directory, the last one is not needed.
+func TestVacuumInto_PowerLoss(t *testing.T) {
+	for _, opts := range []Options{{Checksum: true, CacheSize: 20}, {Checksum: true, NoCommitSync: true}, {InMemory: true, Checksum: true, CacheSize: 20}} {
+		for seed := range int64(4) {
+			require.NoError(t, powerLossInto(t, opts, "", "", seed))
+		}
+	}
+	for _, lost := range []string{"journal", "file", "commit"} {
+		wrong := powerLossInto(t, Options{Checksum: true, CacheSize: 20}, lost, "", 1)
+		require.Error(t, wrong, lost)
+		what, _, _ := strings.Cut(wrong.Error(), "\n")
+		t.Logf("without the sync of the %s: %s", lost, what)
+	}
+	defer func(was bool) { dirSyncs = was }(dirSyncs)
+	dirSyncs = false
+	for seed := range int64(4) {
+		require.NoError(t, powerLossInto(t, Options{Checksum: true, CacheSize: 20}, "", "", seed))
+	}
+}
+
+// The call fails with most of the copy, or all of it, in the file, and the power goes
+// at some point of its rollback, or later: there is no part of a copy that the next
+// open takes for a database.
+func TestVacuumInto_PowerLossOfAFailedCall(t *testing.T) {
+	for _, fails := range []string{"the last look", "filled", "directory"} {
+		for seed := range int64(4) {
+			require.NoError(t, powerLossInto(t, Options{Checksum: true, CacheSize: 20}, "", fails, seed))
+		}
+	}
+}
+
+// A process is killed at the commit of its VacuumInto, before the sync of the
+// directory. Another one finds the copy, commits a row to it, and the power goes. The
+// journal must not come back, hot, and empty the file: the copy is there with the row.
+func TestVacuumInto_PowerLossAfterAKilledCommit(t *testing.T) {
+	db, want := holedFile(t, Options{Checksum: true, CacheSize: 20}, 160)
+	path := filepath.Join(t.TempDir(), "out.db")
+	fs := newPowerLossFS(t, filepath.Dir(path))
+	testOpenStageHook = func(_ *pager, stage string) {
+		if stage == "journal-deleted" {
+			testSyncDirHook = nil // killed
+		}
+	}
+	defer func() { testOpenStageHook = nil }()
+	require.NoError(t, vacuumInto(beginRead(t, db), path, nil, nil))
+	testOpenStageHook, testSyncDirHook = nil, fs.dirSynced
+	left, there := fs.durableFile(path + creationJournalSuffix)
+	require.True(t, there)
+	require.Equal(t, creationJournalHdr(4096), left)
+
+	opts := Options{Checksum: true, DisableAutoCheckpoint: true}
+	out, err := testOpen(t, path, opts)
+	require.NoError(t, err)
+	defer func() { _ = out.Close() }()
+	putRows(t, out, "a", lastRows(1, 100)...)
+	dir := t.TempDir()
+	fs.image(t, dir)
+	ResetVFS()
+	testSyncDirHook = nil
+	after, err := testOpen(t, filepath.Join(dir, "out.db"), opts)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, after.Close()) }()
+	requireNow(t, after, want.with("a", lastRows(1, 100)...))
+}

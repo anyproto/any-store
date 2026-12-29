@@ -13,10 +13,10 @@ import (
 // appending its cells.
 
 // image is the database a vacuum builds: a temporary one, whose pages go to a
-// temporary file (openTemp). A vacuum touches it through these methods only, and
-// they read nothing of the database the vacuum is of: whose an error is, is known
-// by where it comes from. tx is a write transaction of the image that nothing else
-// uses, and that is never committed.
+// temporary file or to the output of a VACUUM INTO (openTemp). A vacuum touches
+// it through these methods only, and they read nothing of the database the
+// vacuum is of: whose an error is, is known by where it comes from. tx is a write
+// transaction of the image that nothing else uses, and that is never committed.
 type image struct{ tx *WriteTx }
 
 // createTree creates a tree, which has no name yet, and returns a cursor at its
@@ -105,6 +105,24 @@ func (m *image) setMeta(main *dbHeader, cookie uint32, inPlace bool) error {
 		h.VersionValidFor = h.FileChangeCount
 	}
 	h.serialize(pg.data[:dbHeaderSize])
+	return nil
+}
+
+// writeOut writes the pages the cache still has, page 1 among them, into the
+// output, which has the others. ~ pager_write_pagelist (pager.c:4442-4530) in the
+// order of sqlite3PcacheDirtyList. poll is called for every page.
+func (m *image) writeOut(poll func() error) error {
+	p := m.tx.pager
+	pages := p.writerCache.dirtyPages()
+	slices.SortFunc(pages, func(a, b *page) int { return cmp.Compare(a.pgno, b.pgno) })
+	for _, pg := range pages {
+		if err := poll(); err != nil {
+			return err
+		}
+		if err := p.temp.writePage(pg.pgno, pg.data); err != nil {
+			return imageErr(err)
+		}
+	}
 	return nil
 }
 

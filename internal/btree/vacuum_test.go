@@ -494,7 +494,7 @@ func rowsOf(rnd *rand.Rand, shape rowShape, usable, n int) []row {
 // with endImage.
 func newTree(t testing.TB, main *DB) (*image, *appendCursor) {
 	t.Helper()
-	tmp, err := main.openTemp()
+	tmp, err := main.openTemp(nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tmp.Close() })
 	m := beginImage(t, tmp)

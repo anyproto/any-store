@@ -21,20 +21,31 @@ var errInjectedFault = errors.New("injected failure of a file")
 
 // callFS counts the calls on the files opened through it and fails the one at
 // failAt: that one alone, every one from there on (sticky), or that one after
-// half of what it had to write or read (torn). The wal-index is not among them.
+// half of what it had to write or read (torn); flips has a read return a wrong
+// byte instead. Of the calls on the wal-index only its removal is among them, and of
+// the syncs of a directory only the full ones.
 type callFS struct {
 	on     bool
 	calls  []string // "write main.db"
 	failAt int      // 0 for none
 	sticky bool
 	torn   bool
-	silent bool // the caller of the one at failAt need not report it
+	flips  bool
+	silent bool  // the caller of the one at failAt need not report it
+	dirs   error // what the full sync of a directory says
+	jrnl   bool  // a creation journal is open
+
+	traced bool     // phases are recorded
+	phases []string // of buildImage that made the calls: "root", "name" or ""
 }
 
+// callFile is a file of a callFS. As a handle of a browser's store does, it panics
+// when it is used after its close.
 type callFile struct {
 	File
-	fs   *callFS
-	name string
+	fs     *callFS
+	name   string
+	closed bool
 }
 
 // fails counts a call and reports whether it is to fail.
@@ -43,6 +54,15 @@ func (fs *callFS) fails(call string) bool {
 		return false
 	}
 	fs.calls = append(fs.calls, call)
+	if fs.traced {
+		phase := ""
+		if calledFrom(".createTree") {
+			phase = "root"
+		} else if calledFrom(".appendRow") {
+			phase = "name"
+		}
+		fs.phases = append(fs.phases, phase)
+	}
 	n := len(fs.calls)
 	if n == fs.failAt {
 		fs.silent = !fs.sticky && (call == "open temp" || calledFrom(".committedPage1"))
@@ -67,6 +87,11 @@ func calledFrom(fn string) bool {
 
 func (f *callFile) ReadAt(b []byte, off int64) (int, error) {
 	if f.fs.fails("read " + f.name) {
+		if f.fs.flips {
+			n, err := f.File.ReadAt(b, off)
+			b[n/2] ^= 0x10
+			return n, err
+		}
 		n := 0
 		if f.fs.torn {
 			n, _ = f.File.ReadAt(b[:len(b)/2], off)
@@ -88,10 +113,30 @@ func (f *callFile) WriteAt(b []byte, off int64) (int, error) {
 }
 
 func (f *callFile) Truncate(size int64) error {
+	f.mustBeOpen()
 	if f.fs.fails("truncate " + f.name) {
 		return errInjectedFault
 	}
 	return f.File.Truncate(size)
+}
+
+func (f *callFile) Stat() (os.FileInfo, error) {
+	f.mustBeOpen()
+	return f.File.Stat()
+}
+
+func (f *callFile) mustBeOpen() {
+	if f.closed {
+		panic("a closed handle is used: " + f.name)
+	}
+}
+
+func (f *callFile) Close() error {
+	f.closed = true
+	if strings.HasSuffix(f.name, creationJournalSuffix) {
+		f.fs.jrnl = false
+	}
+	return f.File.Close()
 }
 
 func (fs *callFS) install(t *testing.T) {
@@ -111,16 +156,41 @@ func (fs *callFS) install(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			return &callFile{f, fs, base}, nil
+			if strings.HasSuffix(base, creationJournalSuffix) {
+				fs.jrnl = true
+			}
+			return &callFile{File: f, fs: fs, name: base}, nil
+		},
+		Remove: func(name string) error {
+			base := filepath.Base(name)
+			if strings.HasSuffix(base, creationJournalSuffix) {
+				require.False(t, fs.jrnl, "the journal is closed before it is deleted")
+			}
+			if !strings.HasPrefix(base, tempFilePrefix) && fs.fails("remove "+base) {
+				return errInjectedFault
+			}
+			return os.Remove(name)
 		},
 		Fdatasync: func(f File) error {
-			if ff, ok := f.(*callFile); ok && fs.fails("sync "+ff.name) {
-				return errInjectedFault
+			if ff, ok := f.(*callFile); ok {
+				ff.mustBeOpen()
+				if fs.fails("sync " + ff.name) {
+					return errInjectedFault
+				}
 			}
 			return nil
 		},
 	})
-	t.Cleanup(ResetVFS)
+	testSyncDirHook = func(_ *os.File, full bool) error {
+		if !full || fs.fails("sync dir") { // nobody looks at a plain one
+			return errInjectedFault
+		}
+		return fs.dirs
+	}
+	t.Cleanup(func() {
+		testSyncDirHook = nil
+		ResetVFS()
+	})
 }
 
 // vacuumAndCheckpoint returns the step that failed.
@@ -159,7 +229,8 @@ func TestVacuumFault_EveryCall(t *testing.T) {
 		{SchemaFormat: 6, Checksum: true},
 		{SchemaFormat: 5, InProcess: true},
 	} {
-		opts.CacheSize, opts.DisableAutoCheckpoint = 20, true
+		// Less than the overflow chain of a last key: it is read back for the divider.
+		opts.CacheSize, opts.DisableAutoCheckpoint = 10, true
 		seed, want := holedFile(t, opts, 160)
 		require.NoError(t, seed.Close())
 		more := lastRows(5, 3000)
@@ -258,6 +329,92 @@ func TestVacuumFault_EveryCall(t *testing.T) {
 		}
 		ResetVFS()
 	}
+}
+
+// The calls made while the roots are made and the names written fail the same way,
+// and a page read back there has a wrong byte. The tree of the names does not fit into
+// the cache.
+func TestVacuumFault_RootsAndNames(t *testing.T) {
+	defer resetPageBufferPool()
+	resetPageBufferPool()
+	temps := tempFilesIn(t)
+	opts := Options{PageSize: 512, Checksum: true, CacheSize: 10, DisableAutoCheckpoint: true}
+	db, names := namedTrees(t, opts, 70, 700)
+	want := content{}
+	tx := beginRead(t, db)
+	for _, name := range names {
+		want[name] = scanned(t, tx, name)
+	}
+	require.NoError(t, tx.Rollback())
+	path, old := db.Path(), versionOf(t, db)
+	require.NoError(t, db.Close())
+	fs := &callFS{}
+	fs.install(t)
+	db, err := testOpen(t, path, opts)
+	require.NoError(t, err)
+
+	for _, into := range []bool{false, true} {
+		run := func(kind callFS) (out string, err error) {
+			out = filepath.Join(t.TempDir(), "out.db")
+			*fs = kind
+			defer func() { fs.on = false }()
+			if into {
+				tx, err := db.BeginRead()
+				require.NoError(t, err)
+				defer func() { require.NoError(t, tx.Rollback()) }()
+				fs.on = true
+				return out, vacuumInto(tx, out, nil, nil)
+			}
+			tx, err := db.BeginWrite()
+			require.NoError(t, err)
+			defer func() { require.NoError(t, tx.Rollback()) }()
+			fs.on = true
+			return out, tx.Vacuum(context.Background(), nil)
+		}
+		_, err := run(callFS{traced: true})
+		require.NoError(t, err)
+		calls, phases := fs.calls, fs.phases
+		for _, kind := range []callFS{{}, {sticky: true}, {torn: true}, {flips: true}} {
+			failed := map[string]int{}
+			for i, call := range calls {
+				read := strings.HasPrefix(call, "read ")
+				if phases[i] == "" || kind.flips && !read {
+					continue
+				}
+				kind.failAt = i + 1
+				out, err := run(kind)
+				what := []any{"into %v, call %d (%s) at a %s, %+v: %v", into, i + 1, call, phases[i], kind, err}
+				require.Equal(t, calls[:i+1], fs.calls[:i+1], what...)
+				if fs.silent { // the temporary file is in another directory
+					require.NoError(t, err, what...)
+					continue
+				}
+				require.Error(t, err, what...)
+				require.NotErrorIs(t, err, ErrCorrupt, what...)
+				if !kind.flips {
+					require.ErrorIs(t, err, errInjectedFault, what...)
+				}
+				failed[phases[i]+", "+strings.Fields(call)[0]]++
+				require.Equal(t, old, versionOf(t, db), what...)
+				requireNow(t, db, want)
+				require.Empty(t, fileNames(t, temps), what...)
+				if into {
+					free, err := wouldCreate(out)
+					require.NoError(t, err, what...)
+					require.True(t, free, what...)
+				}
+			}
+			t.Logf("into %v, %+v: %v", into, kind, failed)
+			require.NotZero(t, failed["name, read"])
+			if !kind.flips {
+				require.NotZero(t, failed["root, write"])
+				require.NotZero(t, failed["name, write"])
+			}
+		}
+	}
+	vacuum(t, db)
+	requireNow(t, db, want)
+	requireReopened(t, db, opts, want)
 }
 
 // The close of the temporary file, or the removal of a name that could not be

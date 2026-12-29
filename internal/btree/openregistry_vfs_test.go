@@ -3,6 +3,7 @@
 package btree
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -449,6 +451,138 @@ func TestOpen_TwoSpellingsSettleBeforeWAL(t *testing.T) {
 	require.NoError(t, err, "the surviving handle's WAL sits next to its spelling")
 	_, err = os.Stat(link + "-wal")
 	require.True(t, os.IsNotExist(err), "the refused spelling opened a WAL")
+}
+
+// On such a volume every open waits for one that creates. A VACUUM INTO writes for as
+// long as its database is large, and lets them go on as soon as its file has an
+// inode: another database is opened meanwhile, and its own path is refused. So it is
+// where a killed one has left a part of its copy.
+func TestVacuumInto_UnstableVolume(t *testing.T) {
+	db, want := holedFile(t, Options{Checksum: true, CacheSize: 20}, 160)
+	tx := beginRead(t, db)
+	dir := t.TempDir()
+	path, link := filepath.Join(dir, "a.db"), filepath.Join(dir, "s.db")
+	require.NoError(t, os.Symlink(path, link))
+	fakeVolume(t, "", nil)
+	defer func() { testOpenStageHook = nil }()
+	for i, fails := range []bool{true, false, true, false} {
+		if i >= 2 {
+			require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+			require.NoError(t, os.WriteFile(path+creationJournalSuffix, creationJournalHdr(4096), 0o600))
+		}
+		reached := false
+		ending, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		meanwhile := func() {
+			reached = true
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				other, err := Open(filepath.Join(dir, "b.db"), Options{})
+				if err == nil {
+					err = other.Close()
+				}
+				assert.NoError(t, err)
+				for _, p := range []string{path, link} {
+					_, err := Open(p, Options{})
+					assert.ErrorIs(t, err, ErrDatabaseOpen, p)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				assert.Fail(t, "the opens wait")
+			}
+			if fails {
+				cancel()
+			}
+		}
+		err := vacuumInto(tx, path, nil, func(n int) error {
+			if n == 1 {
+				meanwhile()
+			}
+			return ending.Err()
+		})
+		require.True(t, reached)
+		if fails {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, fileSize(t, path))
+			continue
+		}
+		require.NoError(t, err)
+		require.NoFileExists(t, path+creationJournalSuffix)
+		out, err := Open(path, db.BackupDestinationOptions())
+		require.NoError(t, err)
+		requireNow(t, out, want)
+		require.NoError(t, out.Close())
+	}
+}
+
+// The file of a copy is renamed at its end, and another creation has begun at the path:
+// its file is still empty, and has no inode of its own. The copy that fails empties its
+// file, which has none then either, and leaves the journal of the other one.
+func TestVacuumInto_UnstableVolumeNextJournal(t *testing.T) {
+	db, _ := holedFile(t, Options{InMemory: true}, 10)
+	for _, at := range []string{"filled", "journal-deleted"} {
+		t.Run(at, func(t *testing.T) {
+			path, moved := filepath.Join(t.TempDir(), "a.db"), filepath.Join(t.TempDir(), "moved.db")
+			fakeVolume(t, "", nil)
+			testOpenStageHook = func(_ *pager, stage string) {
+				if stage == at {
+					require.NoError(t, os.Rename(path, moved))
+					require.NoError(t, os.WriteFile(path, nil, 0o600))
+					require.NoError(t, os.WriteFile(path+creationJournalSuffix+".new", creationJournalHdr(4096), 0o600))
+					require.NoError(t, os.Rename(path+creationJournalSuffix+".new", path+creationJournalSuffix))
+				}
+			}
+			testSyncDirHook = failedFullSync
+			defer func() { testOpenStageHook, testSyncDirHook = nil, nil }()
+			require.Error(t, vacuumInto(beginRead(t, db), path, nil, nil))
+			require.Zero(t, fileSize(t, moved))
+			require.Equal(t, map[string]string{"a.db": "", "a.db-journal": string(creationJournalHdr(4096))}, filesOf(t, filepath.Dir(path)))
+		})
+	}
+}
+
+// A copy that fails empties its file, which loses its inode with that. An open of the
+// path meanwhile waits: it is refused as one of a file that is open, or, when all is
+// over, makes a database there.
+func TestVacuumInto_UnstableVolumeOpenDuringTheRollback(t *testing.T) {
+	db, _ := holedFile(t, Options{InMemory: true}, 10)
+	for _, inProcess := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in-process %v", inProcess), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "a.db")
+			opts := Options{InProcess: inProcess}
+			var other *DB
+			var openErr error
+			var done chan struct{}
+			failing := false
+			fakeVolume(t, "", nil, func(f File) error {
+				if info, err := f.Stat(); failing && done == nil && err == nil && info.Size() == 0 {
+					done = make(chan struct{})
+					go func() {
+						defer close(done)
+						other, openErr = Open(path, opts)
+					}()
+					time.Sleep(20 * time.Millisecond)
+				}
+				return nil
+			})
+			err := vacuumInto(beginRead(t, db), path, nil, func(int) error {
+				failing = true
+				return errInjectedFault
+			})
+			require.ErrorIs(t, err, errInjectedFault)
+			require.NotNil(t, done)
+			<-done
+			if openErr != nil {
+				require.ErrorIs(t, openErr, ErrDatabaseOpen)
+				other, openErr = Open(path, opts)
+			}
+			require.NoError(t, openErr)
+			require.NoError(t, other.Close())
+		})
+	}
 }
 
 // The first look of an open finds a database, and lets go of the mutex. By the time it

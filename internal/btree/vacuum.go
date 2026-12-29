@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"io/fs"
 )
 
 // vacuum.go is vacuum.c: a database is copied into a new one without its free pages
@@ -55,7 +56,7 @@ func (tx *WriteTx) vacuum(ctx context.Context, rec *VacuumRecord) error {
 		return err
 	}
 	poll := vacuumPoll(ctx, tx.db)
-	m, end, err := tx.openImage()
+	m, end, err := tx.openImage(nil)
 	if err != nil {
 		return err
 	}
@@ -139,10 +140,88 @@ func (tx *WriteTx) failVacuum(err error) {
 	}
 }
 
-// openImage opens an empty image for a vacuum of tx's database. end closes it; whatever becomes of a temporary database does not change
+// VacuumInto writes a compact copy of what tx, a read transaction, sees into a
+// new database file at path: the trees, the meta values with the schema cookie
+// raised by one, and rec's value for its record, if rec is not nil. The file is a
+// database of the options tx's gives a backup (BackupDestinationOptions).
+//
+// What is at path must be no database (wouldCreate), else it is
+// ErrDatabaseExists. The file is written as the one transaction of a creation
+// (createFilled), under the exclusive DB-file lock, and closed. Its pages are
+// synced whatever Options.NoCommitSync says, as SQLite syncs a rollback-journal
+// commit with synchronous=NORMAL too.
+//
+// The call runs until it is done, ctx ends or tx's database is closing, whose
+// Close waits for tx. After an error there is no copy: the file is empty again, or
+// its journal is hot and the next open, or VacuumInto, empties it. The whole copy
+// stays only if the last step failed (a sync, or the delete of an emptied journal)
+// and the file could not be emptied then. An error that matches ErrCorrupt is
+// damage of tx's database.
+// ~ sqlite3RunVacuum with pOut!=0 (vacuum.c:140-427)
+// DRIFT: VACUUM INTO is a call on the caller's read transaction, and its output is synced whatever NoCommitSync says. See docs/btree/NOTES.md#drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction
+func (tx *ReadTx) VacuumInto(ctx context.Context, path string, rec *VacuumRecord) error {
+	if tx.closed {
+		return ErrTxClosed
+	}
+	if tx.writable {
+		return ErrVacuumInTransaction
+	}
+	poll := vacuumPoll(ctx, tx.db)
+	if err := poll(); err != nil { // before a file is made or deleted
+		return err
+	}
+	free, err := wouldCreate(path)
+	if err != nil {
+		return imageErr(err)
+	}
+	if !free {
+		return ErrDatabaseExists
+	}
+	opts := tx.db.BackupDestinationOptions()
+	out, _, err := preparePager(path, &opts)
+	if err != nil {
+		return err
+	}
+	copyFailed := false // with an error that says itself whose it is
+	out.fill = func() error {
+		err := tx.vacuumInto(out, rec, vacuumPoll(ctx, tx.db))
+		copyFailed = err != nil
+		return err
+	}
+	if err = out.open(); !copyFailed {
+		err = imageErr(err)
+	}
+	return err
+}
+
+func (tx *ReadTx) vacuumInto(out *pager, rec *VacuumRecord, poll func() error) error {
+	m, end, err := tx.openImage(out)
+	if err != nil {
+		return err
+	}
+	defer end()
+	view, release := tx.sourceView()
+	defer release()
+	if err = buildImage(m, view, rec, poll); err != nil {
+		return err
+	}
+	// The header of the snapshot. The pager's is that of the last commit, and
+	// the writer's.
+	h, err := view.snapshotHeader()
+	if err != nil {
+		return err
+	}
+	if err = m.setMeta(&h, tx.snapSchemaCookie+1, false); err != nil {
+		return err
+	}
+	return m.writeOut(poll)
+}
+
+// openImage opens an empty image for a vacuum of tx's database, see openTemp for
+// out. end closes it; whatever becomes of a temporary database does not change
 // what the vacuum has done (vacuum.c:416-420, pager.c:4171-4233).
-func (tx *ReadTx) openImage() (m *image, end func(), err error) {
-	tmp, err := tx.db.openTemp()
+func (tx *ReadTx) openImage(out *pager) (m *image, end func(), err error) {
+	tmp, err := tx.db.openTemp(out)
 	if err != nil {
 		return nil, nil, imageErr(err)
 	}
@@ -158,7 +237,7 @@ func (tx *ReadTx) openImage() (m *image, end func(), err error) {
 }
 
 // vacuumPoll returns what a vacuum calls again and again while it runs, the poll of
-// buildImage and copyFrom: the first and then every backupCtxPages-th call
+// buildImage, copyFrom and writeOut: the first and then every backupCtxPages-th call
 // returns ErrClosed once db is closing, and ctx's error once it has ended.
 func vacuumPoll(ctx context.Context, db *DB) func() error {
 	n := 0
@@ -172,4 +251,29 @@ func vacuumPoll(ctx context.Context, db *DB) func() error {
 		}
 		return ctx.Err()
 	}
+}
+
+// wouldCreate reports whether an open of path would create a database there: no
+// file is there, or an empty one, or a creation that was not committed, whose
+// journal is hot. It is false for what is not a regular file: the open of a named
+// pipe can wait for its other end, and the journal of a creation through a link lies
+// beside the link, where an open by the file's own name does not look. It looks
+// where the open would, also under a VFS, without a lock: when the open comes there
+// can be a database.
+// ~ the look at the output file of VACUUM INTO (vacuum.c:236-242). The file is open
+// there: what is no file has failed by then, and a hot journal is rolled back
+// (sqlite3Init, attach.c:238)
+// DRIFT: the path is looked at before it is opened, and a link is refused; SQLite opens the file a link leads to. See docs/btree/NOTES.md#drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction
+func wouldCreate(path string) (bool, error) {
+	fi, err := osLstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil || !fi.Mode().IsRegular() {
+		return false, err
+	}
+	if fi.Size() == 0 {
+		return true, nil
+	}
+	return (&pager{path: path}).hasHotCreationJournal()
 }

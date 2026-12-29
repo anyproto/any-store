@@ -28,7 +28,7 @@ import (
 // the test closes, as a vacuum does.
 func buildOf(t testing.TB, tx *ReadTx, rec *VacuumRecord, poll func(tmp *DB) error) (*image, error) {
 	t.Helper()
-	tmp, err := tx.db.openTemp()
+	tmp, err := tx.db.openTemp(nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tmp.Close() })
 	m := beginImage(t, tmp)
@@ -1036,7 +1036,7 @@ func TestBuildImage_Caches(t *testing.T) {
 	tx := beginRead(t, db)
 	require.Greater(t, db.pager.dbSize.Load(), uint32(10*cache))
 	before := inUse()
-	tmp, err := db.openTemp()
+	tmp, err := db.openTemp(nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tmp.Close() })
 	m := beginImage(t, tmp)
@@ -1098,7 +1098,7 @@ func TestBuildImage_StopsAnywhere(t *testing.T) {
 	buffers := inUse()
 
 	build := func(stop int, panics bool) (polls int, err error) {
-		tmp, err := db.openTemp()
+		tmp, err := db.openTemp(nil)
 		require.NoError(t, err)
 		defer func() {
 			require.NoError(t, tmp.Close())

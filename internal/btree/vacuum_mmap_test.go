@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,13 +61,10 @@ func TestVacuum_Mmap(t *testing.T) {
 			readers.Go(func() {
 				for ctx.Err() == nil {
 					tx, err := db.BeginRead()
-					if err != nil {
-						t.Error(err)
+					if !assert.NoError(t, err) {
 						return
 					}
-					if err = tx.IntegrityCheck(); err != nil {
-						t.Error(err)
-					}
+					assert.NoError(t, tx.IntegrityCheck())
 					_ = tx.Rollback()
 				}
 			})

@@ -5,6 +5,9 @@ package btree
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -19,10 +22,11 @@ func TestDirSync_DirectoryIsTheOneResolvedAtOpen(t *testing.T) {
 	homeInfo, err := os.Stat(home)
 	require.NoError(t, err)
 	var synced []os.FileInfo
-	testSyncDirHook = func(d *os.File) {
+	testSyncDirHook = func(d *os.File, _ bool) error {
 		info, err := d.Stat()
 		require.NoError(t, err)
 		synced = append(synced, info)
+		return nil
 	}
 	t.Cleanup(func() { testSyncDirHook = nil })
 
@@ -53,10 +57,11 @@ func TestOpen_ChdirBeforeTheFilesOpenKeepsThemInTheResolvedDirectory(t *testing.
 	homeInfo, err := os.Stat(home)
 	require.NoError(t, err)
 	var synced []os.FileInfo
-	testSyncDirHook = func(d *os.File) {
+	testSyncDirHook = func(d *os.File, _ bool) error {
 		info, err := d.Stat()
 		require.NoError(t, err)
 		synced = append(synced, info)
+		return nil
 	}
 	t.Cleanup(func() { testSyncDirHook = nil })
 
@@ -99,4 +104,52 @@ func TestOpen_ChdirBeforeTheFilesOpenKeepsThemInTheResolvedDirectory(t *testing.
 	fi, err := os.Stat(files.Path)
 	require.NoError(t, err)
 	require.True(t, os.SameFile(fi, files.DB), "OpenFiles.Path does not name the open database file")
+}
+
+// A file system that has no sync for a directory says so, which is no error. On Darwin
+// /dev refuses the full sync alone: the plain one succeeds and does nothing.
+func TestSyncDir_FileSystemHasNone(t *testing.T) {
+	dir := map[string]string{"darwin": "/dev", "linux": "/proc"}[runtime.GOOS]
+	if dir == "" {
+		t.Skip("no such directory is known here")
+	}
+	synced, err := syncDir(dir, true)
+	require.NoError(t, err)
+	require.False(t, synced)
+}
+
+// Only the errors that say that there is no such sync are none.
+func TestSyncDir_Errors(t *testing.T) {
+	var synced *os.File
+	var result syscall.Errno
+	testSyncDirHook = func(d *os.File, _ bool) error {
+		synced = d
+		return result
+	}
+	defer func() { testSyncDirHook = nil }()
+	none := []syscall.Errno{syscall.EINVAL, syscall.ENOTTY, syscall.ENOTSUP, syscall.EOPNOTSUPP, syscall.ENOSYS}
+	dir := t.TempDir()
+	for result = 1; result < 150; result++ {
+		ok, err := syncDir(dir, false)
+		require.False(t, ok, result)
+		if slices.Contains(none, result) {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, result)
+		}
+		require.ErrorIs(t, synced.Close(), os.ErrClosed)
+	}
+}
+
+// A process with no descriptor left has not synced the directory.
+func TestSyncDir_NoDescriptorLeft(t *testing.T) {
+	dir := t.TempDir()
+	var limit syscall.Rlimit
+	require.NoError(t, syscall.Getrlimit(syscall.RLIMIT_NOFILE, &limit))
+	low := limit
+	low.Cur = 0
+	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low))
+	_, err := syncDir(dir, true)
+	require.NoError(t, syscall.Setrlimit(syscall.RLIMIT_NOFILE, &limit))
+	require.ErrorIs(t, err, syscall.EMFILE)
 }

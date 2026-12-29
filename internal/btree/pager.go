@@ -256,6 +256,11 @@ type pager struct {
 	unstableLocked bool
 	unstableVolume bool // emptyFileInodeUnstable of the file
 
+	// fill, if not nil, makes open a VACUUM INTO: it creates the database or
+	// fails, fill writes all of its pages into file, and open returns with the
+	// file closed again (createFilled). No WAL is opened.
+	fill func() error
+
 	// noCommitSync skips fdatasync on WAL commit (deferred durability)
 	noCommitSync bool
 
@@ -570,6 +575,9 @@ func (p *pager) open() (err error) {
 
 	f, err := osOpenFile(p.path, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
+		if p.fill != nil { // what is in the file does not matter
+			return err
+		}
 		if herr := p.headerErrorOfUnwritableFile(); herr != nil {
 			return herr
 		}
@@ -729,6 +737,9 @@ func (p *pager) open() (err error) {
 			return err
 		}
 		if !pending {
+			if p.fill != nil {
+				return ErrDatabaseExists
+			}
 			break
 		}
 		if created {
@@ -740,6 +751,9 @@ func (p *pager) open() (err error) {
 		}
 		if created, err = p.createIfEmpty(f, dbLockBusy); err != nil {
 			return err
+		}
+		if created && p.fill != nil {
+			return nil // the file is all of it, and closed now, with its lock
 		}
 	}
 
@@ -1279,7 +1293,9 @@ var testOpenAfterWALOpenHook func(p *pager)
 // synced), "before-page1-sync", "before-journal-delete" (page 1 is synced),
 // "journal-deleted" (the creation is committed) and "after-page1-sync" (the
 // creation is over; in multi-process mode the exclusive DB-file lock is
-// still held). Nil outside tests.
+// still held). A VACUUM INTO (createFilled) has "filled" (all pages are
+// written, not synced) and "journal-deleted" (the directory is not synced
+// yet). Nil outside tests.
 var testOpenStageHook func(p *pager, stage string)
 
 // BEGIN ENCRYPTION
@@ -1507,6 +1523,9 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	// No handle of this file is attached to it: each holds the shared lock.
 	if err := osRemove(p.path + "-wal-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("btree: delete the wal-index beside an empty database file: %w", err)
+	}
+	if p.fill != nil {
+		return true, p.createFilled()
 	}
 	if err := p.createPage1(); err != nil {
 		return false, err
@@ -1749,6 +1768,60 @@ func (p *pager) createPage1() error {
 	return j.commit(p)
 }
 
+// createFilled is createPage1 for a database that fill writes whole, page 1 with
+// it. Where that one leaves its journal hot after an error, for the next open, this
+// one rolls back itself: the file can be large, and the caller may never come back
+// to it.
+// ~ the commit of VACUUM INTO's output (vacuum.c:382), a database in rollback
+// journal mode: sqlite3PagerCommitPhaseOne (pager.c:6612-6676) and
+// pager_end_transaction
+// DRIFT: every failed VACUUM INTO is rolled back at once; SQLite leaves some, with a hot journal, to the next open. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
+func (p *pager) createFilled() error {
+	j, err := p.openCreationJournal()
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() { // also when fill panics
+		if !committed {
+			j.rollback(p)
+		}
+	}()
+	if err = j.sync(); err != nil {
+		return err
+	}
+	if p.unstableVolume {
+		// The file gets content at once, and with it its inode, so that the
+		// opens on the volume need not wait for all of it (see open).
+		if _, err = p.file.WriteAt([]byte{0}, 0); err != nil {
+			return err
+		}
+		if err = p.rekeyRegistry(); err != nil {
+			return err
+		}
+		p.releaseUnstable()
+	}
+	if err = p.fill(); err != nil {
+		return err
+	}
+	if h := testOpenStageHook; h != nil {
+		h(p, "filled")
+	}
+	if err = fdatasync(p.file); err != nil {
+		return err
+	}
+	// The writes took their time: the journal at the name can be that of another
+	// creation, and the copy would not be where the caller wants it.
+	if err = p.unmovedNow(p.file); err != nil {
+		return err
+	}
+	if err = j.commitFilled(p); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 // initNewDB initializes a brand new in-memory database: page 1 goes to the
 // master store and the WAL is heap-backed. A database in a file is created
 // by createIfEmpty and then opened like an existing one.
@@ -1825,11 +1898,11 @@ func (p *pager) rekeyRegistry() error {
 }
 
 // lockUnstable takes unstableOpenMu again for an open that let go of it and is about
-// to empty its file or to create a database in it: the file loses the inode it is
-// registered by, and another open would not find it until the entry follows
-// (rekeyRegistry). The open has the DB-file lock by now, and the holder of the mutex
-// can be waiting for that one, if it found the file empty before. Each wait under the
-// mutex ends with its busy handler, so neither waits for good.
+// to empty its file or to create a database in it, or whose copy failed (rollback): the
+// file loses the inode it is registered by, and another open would not find it until the
+// entry follows (rekeyRegistry). The open has the DB-file lock by now, and the holder of
+// the mutex can be waiting for that one, if it found the file empty before. Each wait
+// under the mutex ends with its busy handler, so neither waits for good.
 func (p *pager) lockUnstable() {
 	if p.unstableVolume && !p.unstableLocked {
 		unstableOpenMu.Lock()

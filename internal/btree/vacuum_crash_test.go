@@ -67,15 +67,26 @@ func atReset(step string) func(*DB, func()) {
 	}
 }
 
+// afterSpills is after 20 pages of the transaction are in the log. The hook is
+// called for the pages of the temporary file too.
+func afterSpills(db *DB, die func()) {
+	testAfterSpillHook = func() {
+		if db.pager.wal.nFrame.Load()-db.pager.walBaseFrame() >= 20 {
+			die()
+		}
+	}
+}
+
 func atCommitFrame(_ *DB, die func()) {
 	testCommitPublishErrHook = func() error { die(); return nil }
 }
 
 var crashSteps = []crashStep{
-	{"while it builds", "the build", nil, false, 0, 0},
+	// The first pages spilled are those of the temporary file.
+	{"while it builds", "", func(_ *DB, die func()) { testAfterSpillHook = atCall(20, die) }, false, 0, 0},
 	{"while it copies back", "", func(_ *DB, die func()) { testBackupPageFetchedHook = atCall(30, die) }, false, 0, 0},
-	{"after a spill", "", func(_ *DB, die func()) { testAfterSpillHook = atCall(20, die) }, false, 0, 0},
-	{"after a spill, log over", "", func(_ *DB, die func()) { testAfterSpillHook = atCall(20, die) }, true, 0, 0},
+	{"after a spill", "", afterSpills, false, 0, 0},
+	{"after a spill, log over", "", afterSpills, true, 0, 0},
 	{"before the log starts over", "", atRestart("restart"), true, 0, 0},
 	{"before the log's header", "", atRestart("restarted"), true, 0, 0},
 	{"after the log's header", "", atRestart("header-synced"), true, 0, 0},
@@ -102,14 +113,7 @@ var crashSteps = []crashStep{
 // vacuumChild is what the killed process does. at is called after each part.
 func vacuumChild(t *testing.T, db *DB, at func(part string)) {
 	at("")
-	tx := beginWrite(t, db)
-	require.NoError(t, vacuumPolled(tx, func(n int) error {
-		if n == 2 {
-			at("the build")
-		}
-		return nil
-	}))
-	require.NoError(t, tx.Commit())
+	vacuum(t, db)
 	at("the commit")
 	require.NoError(t, db.Checkpoint(CheckpointPassive))
 	at("the checkpoint")
@@ -186,7 +190,7 @@ func TestVacuumCrash_Killed(t *testing.T) {
 
 	for i, step := range crashSteps {
 		// A checkpoint copies nothing with a reader there.
-		reader := step.from == "" || step.from == "the build"
+		reader := step.from == ""
 		for _, attached := range []bool{true, false} {
 			if testing.Short() && attached == (i%2 == 0) {
 				continue
@@ -302,6 +306,40 @@ func (p *vacuumPeer) do(t *testing.T, line string) string {
 	return "done"
 }
 
+// startVacuumPeer runs TestVacuum_PeerProcess as a child process that has the
+// database open and does what it is told.
+func startVacuumPeer(t *testing.T, path string) (tell func(line string) string, end func()) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestVacuum_PeerProcess$", "-test.timeout=60s")
+	cmd.Env = append(os.Environ(), vacuumChildPath+"="+path)
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	cmd.Stderr = os.Stderr
+	require.NoError(t, cmd.Start())
+	lines := bufio.NewScanner(stdout)
+	tell = func(line string) string {
+		t.Helper()
+		_, err := fmt.Fprintln(stdin, line)
+		require.NoError(t, err)
+		var out []string
+		for lines.Scan() {
+			if answer, ok := strings.CutPrefix(lines.Text(), "> "); ok {
+				return answer
+			}
+			out = append(out, lines.Text())
+		}
+		require.FailNow(t, "the peer has ended", "%s: %s", line, strings.Join(out, "\n"))
+		return ""
+	}
+	return tell, func() {
+		t.Helper()
+		require.NoError(t, stdin.Close())
+		require.NoError(t, cmd.Wait())
+	}
+}
+
 // Two processes read, write, vacuum and checkpoint in turn, each with a mapping of
 // the file as large as it was at its largest. Each sees at once what the other has
 // committed, and a reader what it began on; the file is not cut under a reader of
@@ -322,29 +360,7 @@ func TestVacuum_PeerProcess(t *testing.T) {
 	require.NoError(t, db.Checkpoint(CheckpointTruncate))
 	here := &vacuumPeer{db: db}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestVacuum_PeerProcess$", "-test.timeout=60s")
-	cmd.Env = append(os.Environ(), vacuumChildPath+"="+db.Path())
-	stdin, err := cmd.StdinPipe()
-	require.NoError(t, err)
-	stdout, err := cmd.StdoutPipe()
-	require.NoError(t, err)
-	cmd.Stderr = os.Stderr
-	require.NoError(t, cmd.Start())
-	lines := bufio.NewScanner(stdout)
-	there := func(line string) string {
-		t.Helper()
-		_, err := fmt.Fprintln(stdin, line)
-		require.NoError(t, err)
-		var out []string
-		for lines.Scan() {
-			if answer, ok := strings.CutPrefix(lines.Text(), "> "); ok {
-				return answer
-			}
-			out = append(out, lines.Text())
-		}
-		require.FailNow(t, "the peer has ended", "%s: %s", line, strings.Join(out, "\n"))
-		return ""
-	}
+	there, end := startVacuumPeer(t, db.Path())
 	pages := func() int64 { return fileSize(t, db.Path()) / 4096 }
 	for turn, side := range [][2]func(string) string{
 		{func(line string) string { return here.do(t, line) }, there},
@@ -397,9 +413,128 @@ func TestVacuum_PeerProcess(t *testing.T) {
 		a("checkpoint")
 		a("delete 5000")
 	}
-	require.NoError(t, stdin.Close())
-	require.NoError(t, cmd.Wait())
+	end()
 	st, err := stateOfDB(db)
 	require.NoError(t, err)
 	require.NotZero(t, st)
+}
+
+// Another process rewrites the log, grows, shrinks and vacuums the database while
+// this one copies it: the output is the snapshot, and the file is not cut under
+// the copy.
+func TestVacuumInto_PeerWrites(t *testing.T) {
+	tempFilesIn(t)
+	opts := vacuumChildOpts
+	db, want := holedFile(t, opts, 4500)
+	require.NoError(t, db.Checkpoint(CheckpointPassive)) // the next write starts the log over
+	full, cookie := fileSize(t, db.Path()), versionOf(t, db).cookie
+	there, end := startVacuumPeer(t, db.Path())
+	there("read") // it has opened the database
+	path := filepath.Join(t.TempDir(), "out.db")
+	lines := []string{"put 0", "vacuum", "checkpoint", "delete 0", "checkpoint"}
+	n := 0
+	tx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	require.NoError(t, vacuumInto(tx, path, nil, func(int) error {
+		if n < len(lines) {
+			there(lines[n])
+			n++
+			require.GreaterOrEqual(t, fileSize(t, db.Path()), full)
+		}
+		return nil
+	}))
+	require.Equal(t, len(lines), n)
+	require.Equal(t, cookie+1, requireOutput(t, db, path, want).SchemaCookie)
+	require.Greater(t, versionOf(t, db).cookie, cookie)
+	require.NoError(t, tx.Rollback())
+	there("checkpoint")
+	require.Less(t, fileSize(t, db.Path()), full)
+	end()
+}
+
+// intoChild is the environment variable with the path of the database that the
+// child process of TestVacuumInto_Killed copies.
+const intoChild = "ANYSTORE_TEST_INTO_CHILD"
+
+// The process is killed at a point of a VacuumInto. Before the commit nothing at the
+// path is a database, whatever the file has: the next call and the next open take
+// it. After it, the file is the copy. The database that is copied is as it was.
+func TestVacuumInto_Killed(t *testing.T) {
+	opts := vacuumChildOpts
+	opts.CacheSize = 20
+	if path := os.Getenv(intoChild); path != "" {
+		db, err := Open(path, opts)
+		require.NoError(t, err)
+		die := func() {
+			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			select {}
+		}
+		step := os.Getenv(vacuumChildStep)
+		testOpenStageHook = func(p *pager, stage string) {
+			if stage == step {
+				die()
+			}
+		}
+		tx, err := db.BeginRead()
+		require.NoError(t, err)
+		require.NoError(t, vacuumInto(tx, os.Getenv(vacuumChildPath), nil, func(n int) error {
+			if fmt.Sprint("look ", n) == step {
+				die()
+			}
+			return nil
+		}))
+		return
+	}
+	db, want := holedFile(t, opts, 2500)
+	path, state := db.Path(), versionOf(t, db)
+	require.NoError(t, db.Close())
+	for _, step := range []string{"journal-opened", "look 1", "look 2", "look 3", "filled", "journal-deleted"} {
+		for _, next := range []string{"a copy", "an open", "an in-process open"} {
+			t.Run(step+", then "+next, func(t *testing.T) {
+				dir := t.TempDir()
+				out := filepath.Join(dir, "out.db")
+				cmd := exec.Command(os.Args[0], "-test.run=^TestVacuumInto_Killed$", "-test.timeout=60s")
+				cmd.Env = append(os.Environ(), intoChild+"="+path, vacuumChildPath+"="+out, vacuumChildStep+"="+step)
+				output, err := cmd.CombinedOutput()
+				var exit *exec.ExitError
+				require.ErrorAs(t, err, &exit, "step %q was not reached: %s", step, output)
+				require.Equal(t, syscall.SIGKILL, exit.Sys().(syscall.WaitStatus).Signal(), "%s", output)
+				if step == "look 3" || step == "filled" {
+					require.NotZero(t, fileSize(t, out))
+				}
+				committed := step == "journal-deleted"
+				free, err := wouldCreate(out)
+				require.NoError(t, err)
+				require.Equal(t, !committed, free)
+
+				db, err := testOpen(t, path, opts)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = db.Close() })
+				require.Equal(t, state, versionOf(t, db))
+				outOpts := db.BackupDestinationOptions()
+				if next == "a copy" {
+					err = vacuumInto(beginRead(t, db), out, nil, nil)
+					if committed {
+						require.Equal(t, ErrDatabaseExists, err)
+					} else {
+						require.NoError(t, err)
+					}
+					requireOutput(t, db, out, want)
+					return
+				}
+				outOpts.InProcess = next == "an in-process open"
+				opened, err := testOpen(t, out, outOpts)
+				require.NoError(t, err)
+				if committed {
+					requireNow(t, opened, want)
+				} else {
+					requireNow(t, opened, content{})
+				}
+				createNS(t, opened, "new")
+				require.NoError(t, opened.IntegrityCheck())
+				require.NoError(t, opened.Close())
+			})
+		}
+	}
 }

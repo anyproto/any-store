@@ -10,7 +10,8 @@ import (
 )
 
 // The creation journal is the rollback journal of the one transaction that
-// does not go through the WAL: the write of a new database's page 1. SQLite
+// does not go through the WAL: the write of a new database's page 1, or, for a
+// VACUUM INTO, of the whole new database (createFilled). SQLite
 // creates page 1 inside a rollback-journal transaction whatever the journal
 // mode (OP_JournalMode, vdbe.c:8061-8066; newDatabase, btree.c:3715). Its
 // journal header records the size the file had, zero pages (writeJournalHdr,
@@ -34,6 +35,9 @@ import (
 //  3. write page 1;
 //  4. sync the database file;
 //  5. delete the journal: the commit point, as in journal_mode=DELETE.
+//
+// A VACUUM INTO writes all pages in step 3, for as long as it takes, and syncs the
+// directory after step 5, as with synchronous=EXTRA (commitFilled).
 
 // creationJournalSuffix names the journal after the database, as SQLite does
 // (pager.c:4924-4927 `memcpy(pPtr, "-journal", 8)`).
@@ -224,6 +228,9 @@ type creationJournal struct {
 	// dirSync is set by the open, which has the create flag, so the
 	// journal's first sync also syncs its directory.
 	dirSync dirSync
+	// closed and deleted say that f is closed and that the name is removed. A
+	// closed handle is not used again: in a browser that is a panic.
+	closed, deleted bool
 }
 
 // openCreationJournal is step 1 of the creation: the journal is open and
@@ -245,7 +252,11 @@ func (p *pager) openCreationJournal() (*creationJournal, error) {
 		h(p, "journal-opened")
 	}
 	if _, err = f.WriteAt(creationJournalHdr(p.pageSize), 0); err != nil {
-		_ = f.Close()
+		if p.unmovedNow(p.file) == nil { // the database file is still empty
+			j.remove()
+		} else {
+			j.abandon()
+		}
 		return nil, fmt.Errorf("btree: write the creation journal: %w", err)
 	}
 	return j, nil
@@ -265,8 +276,45 @@ func (j *creationJournal) sync() error {
 // abandon closes the journal of a creation that failed before its commit
 // point. The file stays: hot, if its header reached it, and then the next
 // open rolls back whatever the creation put in the database file.
-func (j *creationJournal) abandon() {
-	_ = j.f.Close()
+func (j *creationJournal) abandon() { j.close() }
+
+func (j *creationJournal) close() {
+	if !j.closed {
+		j.closed = true
+		_ = j.f.Close()
+	}
+}
+
+// named reports whether the file at the journal's name is this one; without an inode
+// it is taken for it. It is asked while the journal is open and has content: an empty
+// file can have no inode of its own.
+func (j *creationJournal) named() bool {
+	if j.closed {
+		return false
+	}
+	info, err := j.f.Stat()
+	if err != nil {
+		return false
+	}
+	dev, ino, ok := statIdentity(info)
+	return !ok || dbFileUnmoved(j.name, dev, ino)
+}
+
+// remove closes the journal and deletes it, unless commit has. The caller has asked
+// whether the name is still this journal's.
+func (j *creationJournal) remove() {
+	j.close()
+	if !j.deleted {
+		_ = osRemove(j.name)
+	}
+}
+
+// empty truncates the journal, durably, unless it is closed: under its name, or when
+// that comes back after a power loss, it is not hot any more.
+func (j *creationJournal) empty() {
+	if !j.closed && j.f.Truncate(0) == nil {
+		_ = fdatasync(j.f)
+	}
 }
 
 // disown ends the journal of a creation whose file has lost its name, with page 1
@@ -275,15 +323,38 @@ func (j *creationJournal) abandon() {
 // by now, and the journal is emptied, durably, in case the name comes back after a
 // power loss.
 func (j *creationJournal) disown() {
-	if info, err := j.f.Stat(); err == nil {
-		if dev, ino, ok := statIdentity(info); ok && dbFileUnmoved(j.name, dev, ino) {
-			_ = osRemove(j.name)
-		}
+	if j.named() {
+		_ = osRemove(j.name)
 	}
-	if j.f.Truncate(0) == nil {
-		_ = fdatasync(j.f)
+	j.empty()
+	j.close()
+}
+
+// rollback undoes a creation that failed (createFilled), in the order of
+// playbackCreationJournal: the file is empty, durably, before the journal ends.
+// When that fails the journal stays hot, and the next open does it. If the journal
+// is deleted or emptied by then (commitFilled), the whole copy stays.
+//
+// The journal is emptied before its name goes, because the name can stay, or come back
+// after a power loss, and the next file at the path need not be one that is created
+// here: a database copied to it would be emptied. Whether the names are still those of
+// this creation is asked before anything is truncated (named).
+// ~ pager_playback, from sqlite3PagerRollback (pager.c:6799)
+// DRIFT: the journal is emptied before it is deleted, and left alone if it is another creation's by now. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
+func (j *creationJournal) rollback(p *pager) {
+	lost := errors.Is(p.unmovedNow(p.file), ErrDatabaseMoved) || !j.closed && !j.named()
+	p.lockUnstable()
+	emptied := p.file.Truncate(0) == nil && fdatasync(p.file) == nil
+	_ = p.rekeyRegistry()
+	switch {
+	case lost:
+		j.disown()
+	case emptied:
+		j.empty()
+		j.remove()
+	default:
+		j.abandon()
 	}
-	_ = j.f.Close()
 }
 
 // commit is step 5, the creation's commit point: the journal is closed and
@@ -305,17 +376,46 @@ func (j *creationJournal) disown() {
 // wal.c:1719-1720), so its first sync also syncs this directory (dirSync,
 // os_unix.c:6777, 3936-3954) and makes the delete durable first.
 func (j *creationJournal) commit(p *pager) error {
-	_ = j.f.Close()
+	j.close()
 	if err := osRemove(j.name); err != nil {
 		return fmt.Errorf("btree: commit the creation of the database: delete its journal: %w", err)
 	}
+	j.deleted = true
 	if h := testOpenStageHook; h != nil {
 		h(p, "journal-deleted")
 	}
 	return nil
 }
 
+// commitFilled is commit for a creation that wrote a whole database, on which the
+// caller may rely from now on. No commit to its WAL follows that makes the delete
+// durable, so the directory is synced here: the journal "might resurrect following a
+// power loss" (pager.c:2081-2086) and empty the file. If that sync fails, so does the
+// creation. ~ sqlite3OsDelete with extraSync (pager.c:2109)
+//
+// Where the platform may sync no directory (dirSyncs), the journal is emptied first,
+// durably: the one that comes back is not hot then. ~ journal_mode=TRUNCATE (pager.c:2075-2089)
+// DRIFT: the directory is synced whatever the synchronous setting, or the journal emptied before its delete. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
+func (j *creationJournal) commitFilled(p *pager) error {
+	if !dirSyncs {
+		err := j.f.Truncate(0)
+		if err == nil {
+			err = fdatasync(j.f)
+		}
+		if err != nil {
+			return fmt.Errorf("btree: commit the creation of the database: empty its journal: %w", err)
+		}
+	}
+	if err := j.commit(p); err != nil || !dirSyncs {
+		return err
+	}
+	if err := j.dirSync.removed(p.file); err != nil {
+		return fmt.Errorf("btree: commit the creation of the database: make the delete of its journal durable: %w", err)
+	}
+	return nil
+}
+
 // testSyncDirHook runs after every directory fsync that succeeded
 // (syncdir_unix.go), with the directory's open descriptor, the one that was
-// synced. Nil outside tests.
-var testSyncDirHook func(dir *os.File)
+// synced. What it returns is the result of the fsync. Nil outside tests.
+var testSyncDirHook func(dir *os.File, full bool) error

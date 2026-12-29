@@ -1817,7 +1817,7 @@ func TestWriteFrames_SavepointRollbackResetsIReCksum(t *testing.T) {
 }
 
 // fileSize returns the physical on-disk size of the database file in bytes.
-func fileSize(t *testing.T, path string) int64 {
+func fileSize(t testing.TB, path string) int64 {
 	t.Helper()
 	fi, err := os.Stat(path)
 	require.NoError(t, err)
