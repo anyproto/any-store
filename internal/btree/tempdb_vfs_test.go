@@ -17,11 +17,12 @@ import (
 var errInjectedTemp = errors.New("injected failure of the temporary file")
 
 // tempFaultFile is a temporary file whose reads and writes fail once their
-// count is used up, or return half of what was asked for.
+// count is used up, or return half of what was asked for, or all of it with an error.
 type tempFaultFile struct {
 	File
 	reads, writes int // calls that still work, -1 for all
 	short         bool
+	full          error // of a read that returns all
 	closed        *int
 }
 
@@ -38,6 +39,10 @@ func (f *tempFaultFile) ReadAt(b []byte, off int64) (int, error) {
 	}
 	if f.short {
 		return f.File.ReadAt(b[:len(b)/2], off)
+	}
+	if f.full != nil {
+		n, _ := f.File.ReadAt(b, off)
+		return n, f.full
 	}
 	return 0, errInjectedTemp
 }
@@ -139,6 +144,23 @@ func TestTempDB_ShortRead(t *testing.T) {
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 		require.NotErrorIs(t, err, ErrCorrupt)
 		require.NotErrorIs(t, err, ErrPageIntegrity)
+		requireTempIsGone(t, dir, tx, tmp, closed)
+	}
+}
+
+// A read can return the whole page and an error, which is an error, but for the end of
+// the file.
+func TestTempDB_FullReadWithAnError(t *testing.T) {
+	for _, full := range []error{errInjectedTemp, io.EOF} {
+		dir := tempFilesIn(t)
+		closed := withTempFault(t, tempFaultFile{writes: -1, reads: 5, full: full})
+		_, tmp := openTempOf(t, Options{CacheSize: 20})
+		tx, err := tempRound(t, tmp)
+		if full == io.EOF {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, full)
+		}
 		requireTempIsGone(t, dir, tx, tmp, closed)
 	}
 }
