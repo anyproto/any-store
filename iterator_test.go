@@ -217,9 +217,9 @@ func TestIterator_Doc_PerfCountersPath(t *testing.T) {
 	assert.Equal(t, uint64(2), snap.DocCalls)
 	assert.Equal(t, uint64(1), snap.DocParsedHits)
 	assert.Equal(t, uint64(1), snap.DocFallbacks)
-	// The fallback path must fire both timing branches (iterator.go:84-86
-	// seek timing and 99-101 parse timing). One call can take less than a tick
-	// of the clock: more of them until both have counted.
+	// The fallback path must fire both timing branches, of the seek and of the
+	// parse. One call can take less than a tick of the clock: more of them until
+	// both have counted.
 	for start := time.Now(); snap.DocFallbackSeekNs == 0 || snap.DocFallbackParseNs == 0; snap = pipeperf.Snapshot() {
 		require.Less(t, time.Since(start), 10*time.Second, "a timing branch did not fire: %+v", snap)
 		pi.plan.DocParsed = nil

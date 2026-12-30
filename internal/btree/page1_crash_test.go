@@ -100,7 +100,7 @@ func TestPage1Crash_Matrix(t *testing.T) {
 					} else {
 						skipInLegacyFormatSuite(t)
 					}
-					if point == "between-copies" { // without one a commit writes no header copies
+					if point == "between-copies" { // without a shared wal-index a commit writes no header copies
 						needsSharedIndex(t)
 					}
 					runP1Crash(t, codec, point)

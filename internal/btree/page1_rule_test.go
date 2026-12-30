@@ -317,7 +317,6 @@ func p1CounterOf(t *testing.T, r *p1Recorder, what string) uint32 {
 // connection's (4, 4); a savepoint around a create table that is rolled back
 // (one frame, page 1: 5); two growing inserts (5, 5).
 func TestPage1Rule_FCCLikeSQLite(t *testing.T) {
-	needsSharedIndex(t)
 	skipInLegacyFormatSuite(t)
 	db, path := p1Open(t, Options{})
 	r := newP1Recorder(t, db, path)
@@ -348,8 +347,10 @@ func TestPage1Rule_FCCLikeSQLite(t *testing.T) {
 	got = append(got, p1CounterOf(t, r, "create u"))
 	put(4, p1Big(1))
 	got = append(got, p1CounterOf(t, r, "insert 4"))
+	require.Equal(t, []uint32{2, 2, 2, 2, 2, 2}, got)
 
 	// The other connection: another process.
+	needsSharedIndex(t)
 	out := runP1Peer(t, path, "5,6")
 	for _, f := range strings.Fields(out) {
 		v, err := strconv.ParseUint(f, 10, 32)
@@ -620,8 +621,9 @@ func restartPutNS(t *testing.T, db *DB, name string) {
 
 const p1ChildEnv = "BTREE_TEST_P1_CHILD"
 
-// runP1Child runs TestPage1Rule_Child on path in another process, which the caller's
-// open file has only where hasMmapShm says so, with ops separated by ";":
+// runP1Child runs TestPage1Rule_Child on path in another process, with ops
+// separated by ";", only where hasMmapShm: elsewhere a file the caller has open
+// is refused to another process. The ops are:
 //
 //	get:NS:K   print "GET NS K <first byte> <length>" of key K in NS
 //	put:NS:K   commit one big value (fill 6) at key K in NS
@@ -795,7 +797,8 @@ func TestPage1Rule_SpilledOnlyCommitCarriesPage1(t *testing.T) {
 // TestPage1Rule_BackupDestinationHeader: a backup shrinks a larger,
 // checkpointed destination; its commit writes page 1 with the source's
 // header and the smaller size. The destination stays open without a
-// checkpoint, and another process opens it, reads, writes and checks it.
+// checkpoint, a copy of its files has that header, and another process, where
+// one can, opens it, reads, writes and checks it.
 func TestPage1Rule_BackupDestinationHeader(t *testing.T) {
 	dst, dstPath := p1Open(t, Options{})
 	p1Write(t, dst, func(tx *WriteTx, _ *Namespace) {
@@ -832,6 +835,10 @@ func TestPage1Rule_BackupDestinationHeader(t *testing.T) {
 	require.Equal(t, src.pager.header.FirstFreelistPg, dst.pager.header.FirstFreelistPg)
 	require.Equal(t, src.pager.header.TotalFreelistPgs, dst.pager.header.TotalFreelistPgs)
 
+	// A copy of the files has it as well, read from the log.
+	restartRecoverCopy(t, dstPath, "copy", restartMode{opts: Options{PageSize: 4096}}, func(db *DB) {
+		require.Equal(t, dst.pager.header, headerOf(t, db))
+	})
 	if hasMmapShm {
 		gets := runP1Child(t, dstPath, Options{}, "get:t:3;put:t:200;check;get:t:200")
 		require.Equal(t, []string{"GET t 3 2 3000", "GET t 200 6 3000"}, gets)

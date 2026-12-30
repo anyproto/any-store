@@ -4585,7 +4585,7 @@ cursor contract a maintainer infers from NOTES is incomplete.
 - **Category:** platform-support  -  **Severity:** low
 - **Affected functions:** `db.go` (`internal/btree/db.go:413-415` force InProcess when `!hasMmapShm`),
   `dbfile_lock_other.go` (`internal/btree/dbfile_lock_other.go:1,13` `//go:build !unix && !windows` no-op stubs),
-  `dbfile_lock_windows.go` (`internal/btree/dbfile_lock_windows.go:1,44-65` `//go:build windows` real exclusive `LockFileEx`),
+  `dbfile_lock_windows.go` (`internal/btree/dbfile_lock_windows.go:1,44-64` `//go:build windows` real exclusive `LockFileEx`),
   `dbfile_lock_unix.go` (`internal/btree/dbfile_lock_unix.go:1,34-73` `//go:build unix` real flock),
   with `shm_mmap.go` (`//go:build (linux||darwin)&&(amd64||arm64)`) / `shm_other.go`
   (`//go:build !((linux||darwin)&&(amd64||arm64))`) and the `isLastClient` gate at `pager.go:3274-3285,3315`.
@@ -4597,7 +4597,7 @@ mis-documented: `dbfile_lock_*.go` split on `unix` / `windows` / `!unix && !wind
 (linux/386, linux/riscv64, freebsd, darwin on an unsupported arch) compiles the REAL flock implementation yet still
 gets `hasMmapShm=false` and is forced into single-process mode. Only the wasm/js (`!unix && !windows`) target is a
 pure no-op, where `tryUpgradeDBLockExclusive` returns `(true, nil)` unconditionally (`dbfile_lock_other.go:13`);
-Windows now ships a REAL exclusive `LockFileEx`, of a byte behind the data ([drift-2026-12-30-1](#drift-2026-12-30-1-windows-locks-a-byte-behind-the-data)), in `acquireExclusiveDBLock` (`dbfile_lock_windows.go:44-65`)
+Windows now ships a REAL exclusive `LockFileEx`, of a byte behind the data ([drift-2026-12-30-1](#drift-2026-12-30-1-windows-locks-a-byte-behind-the-data)), in `acquireExclusiveDBLock` (`dbfile_lock_windows.go:44-64`)
 and only its `tryUpgradeDBLockExclusive`/shared/downgrade funcs remain no-op stubs. `pager.close` no longer relies on
 the stub's `(true, nil)`: it short-circuits via `if p.inProcess { isLastClient = true }` (`pager.go:3274-3285`) before
 calling `tryUpgradeDBLockExclusive`, then gates `wal.truncateFile()` and `wal.close(isLastClient)` (`pager.go:3315`) on
