@@ -9,14 +9,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// copyLockLeavingErrs are the errors a holder that removes its lock file
-// gives to the others. The delete opens the file, and no open that does not
-// share the file for deletion, as os.OpenFile's does not, is granted beside
-// that one: ERROR_SHARING_VIOLATION. Once the file is marked for deletion the
-// name is there and can be neither opened nor looked at until the delete has
-// closed the file: ERROR_ACCESS_DENIED, which stands for
-// STATUS_DELETE_PENDING there.
-var copyLockLeavingErrs = []error{
+// copyLeavingErrs are the errors a copy that removes its lock file or its
+// staging files gives to the others (pastLeavingCopy). The delete opens the
+// file, and no open that does not share the file for deletion, as
+// os.OpenFile's does not, is granted beside that one:
+// ERROR_SHARING_VIOLATION. Once the file is marked for deletion the name is
+// there and can be neither opened nor looked at until the delete has closed
+// the file: ERROR_ACCESS_DENIED, which stands for STATUS_DELETE_PENDING
+// there.
+var copyLeavingErrs = []error{
 	windows.ERROR_SHARING_VIOLATION,
 	windows.ERROR_ACCESS_DENIED,
 }
@@ -52,7 +53,7 @@ func lockFileExclusive(f *os.File) error {
 // reason the removal cannot take the file from under a caller that has
 // opened it meanwhile: it fails, and the file stays for that caller, who
 // holds or is about to take the lock. A caller that comes while the removal
-// is at work gets one of copyLockLeavingErrs, and looks again.
+// is at work gets one of copyLeavingErrs, and looks again.
 func releaseCopyLock(f *os.File, path string) {
 	_ = f.Close()
 	_ = os.Remove(path)

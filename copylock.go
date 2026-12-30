@@ -7,20 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"slices"
-	"time"
 )
-
-// copyLockAttempts bounds how often acquireCopyLock looks at the lock file
-// again after it met a holder that was just leaving.
-const copyLockAttempts = 16
-
-// copyLockPause is the pause after the first attempt that ended in one of
-// copyLockLeavingErrs; each one after it is longer by as much, 1.2 s in all.
-// SQLite tries an open again after the same errors, for 1.4 s
-// (winRetryIoerr, os_win.c:2075-2139 at version-3.52.0). A variable for the
-// tests.
-var copyLockPause = 10 * time.Millisecond
 
 // Test seams of acquireCopyLock: testHookCopyLockOpened runs once the lock
 // file is open, before it is locked; copyLockSameFile compares the locked
@@ -68,17 +55,8 @@ var (
 // does, is looked at again.
 //
 // On Windows a holder that removes its lock file meets the others as an
-// error (copyLockLeavingErrs): at their open while the delete has the file
-// open, and at any look at the name until the delete is through. That is over
-// in a moment or, where another program has the file open too, such as a
-// virus scanner, once that one closes it. So the name is looked at again, as
-// after a change, but after a pause. One of these errors,
-// ERROR_ACCESS_DENIED, is also what a read-only file gives, or a directory
-// this process may not write to, and Windows does not say which it is. But a
-// permission is missing at every attempt, while a holder that leaves is gone
-// by the next one. So an attempt that was denied like all before it ends the
-// call with that error, and anything else with ErrBusy. A delete that another
-// program holds up for all that time passes for a missing permission.
+// error, and the attempt is made again after a pause (pastLeavingCopy, which
+// also says how a missing permission is told from that).
 //
 // The check compares identities, which an empty file may not have: macOS
 // reports a wrong inode number for an empty file on an msdos volume (SQLite
@@ -88,40 +66,20 @@ var (
 // the path, both empty, would pass for one. The locked file is therefore
 // given content before the check (withContentStat).
 func acquireCopyLock(path string) (release func(), err error) {
-	denied := 0
-	for n := 1; ; n++ {
-		var again bool
-		if release, again, err = tryCopyLock(path); !again {
-			return release, err
-		}
-		if errors.Is(err, fs.ErrPermission) {
-			denied++
-		}
-		if n < copyLockAttempts {
-			if err != nil {
-				time.Sleep(time.Duration(n) * copyLockPause)
-			}
-			continue
-		}
-		switch {
-		case denied == n:
-			return nil, err
-		case err != nil:
-			return nil, fmt.Errorf("%w: %v", ErrBusy, err)
-		}
-		// Each attempt met a holder that was just leaving.
-		return nil, ErrBusy
-	}
+	err = pastLeavingCopy(func() (err error) {
+		release, err = tryCopyLock(path)
+		return err
+	})
+	return release, err
 }
 
-// tryCopyLock is one attempt of acquireCopyLock. again says that it met what
-// a holder that is just leaving, or another copy that is just coming, leaves
-// at the name: with err, one of copyLockLeavingErrs, or without, a name that
-// changed meanwhile.
-func tryCopyLock(path string) (release func(), again bool, err error) {
+// tryCopyLock is one attempt of acquireCopyLock. It returns errCopyNameChanged
+// if the name changed meanwhile, as another copy that is just coming or
+// leaving changes it.
+func tryCopyLock(path string) (release func(), err error) {
 	fi, err := lstatReserved("lock file", path)
 	if err != nil {
-		return nil, holderLeaving(err), err
+		return nil, err
 	}
 	flag := os.O_RDWR
 	if fi == nil {
@@ -131,43 +89,37 @@ func tryCopyLock(path string) (release func(), again bool, err error) {
 	switch {
 	case fi == nil && errors.Is(err, fs.ErrExist), fi != nil && errors.Is(err, fs.ErrNotExist):
 		// Another copy created or removed the lock file since the Lstat.
-		return nil, true, nil
+		return nil, errCopyNameChanged
 	case err != nil:
-		return nil, holderLeaving(err), err
+		return nil, err
 	case fi != nil && !os.SameFile(fi, opened):
 		// Another copy replaced it since the Lstat. What was opened is a
 		// regular file with no other link (openReserved), so its close
 		// drops no lock of another file.
 		_ = f.Close()
-		return nil, true, nil
+		return nil, errCopyNameChanged
 	}
 	if testHookCopyLockOpened != nil {
 		testHookCopyLockOpened()
 	}
 	if err = lockFileExclusive(f); err != nil {
 		_ = f.Close()
-		return nil, false, err
+		return nil, err
 	}
 	held, err := withContentStat(f)
 	if err != nil {
 		// Not removed: the path may name another holder's file by now.
 		_ = f.Close()
-		return nil, false, err
+		return nil, err
 	}
 	named, nerr := os.Lstat(path)
 	if nerr == nil && copyLockSameFile(held, named) {
-		return func() { releaseCopyLock(f, path) }, false, nil
+		return func() { releaseCopyLock(f, path) }, nil
 	}
 	// The holder before us removed the file between our open and our
 	// lock: this lock excludes nobody.
 	_ = f.Close()
-	return nil, true, nil
-}
-
-// holderLeaving reports whether err is what the removal of the lock file by
-// its holder gives to the others.
-func holderLeaving(err error) bool {
-	return slices.ContainsFunc(copyLockLeavingErrs, func(e error) bool { return errors.Is(err, e) })
+	return nil, errCopyNameChanged
 }
 
 // withContentStat returns the FileInfo of the locked lock file f, after
