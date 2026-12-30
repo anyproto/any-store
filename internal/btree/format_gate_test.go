@@ -1,7 +1,9 @@
 package btree
 
 import (
+	"bytes"
 	"encoding/binary"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -91,8 +93,8 @@ func TestHeaderSerialize_KeepsMagicFamily(t *testing.T) {
 }
 
 // gateFixture makes a database whose last commit is still in the WAL and
-// returns copies of the three files, taken while the database was open.
-func gateFixture(t *testing.T) (db, wal, shm []byte) {
+// returns copies of its files by suffix, taken while the database was open.
+func gateFixture(t *testing.T) map[string][]byte {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "src.db")
 	opts := DefaultOptions()
@@ -100,6 +102,7 @@ func gateFixture(t *testing.T) (db, wal, shm []byte) {
 	opts.InProcess = false // the wal-index is a file only in multi-process mode
 	d, err := testOpen(t, path, opts)
 	require.NoError(t, err)
+	defer func() { require.NoError(t, d.Close()) }()
 	tx, err := d.BeginWrite()
 	require.NoError(t, err)
 	ns, err := tx.CreateNamespace("ns")
@@ -107,20 +110,22 @@ func gateFixture(t *testing.T) (db, wal, shm []byte) {
 	require.NoError(t, tx.Put(ns, []byte("k"), []byte("v")))
 	require.NoError(t, tx.Commit())
 
-	db, err = os.ReadFile(path)
-	require.NoError(t, err)
-	wal, err = os.ReadFile(path + "-wal")
-	require.NoError(t, err)
-	require.NotEmpty(t, wal, "the fixture needs a commit that is only in the WAL")
-	shm, err = os.ReadFile(path + "-wal-shm")
-	require.NoError(t, err)
-	require.NoError(t, d.Close())
-	return db, wal, shm
+	suffixes := []string{"", "-wal"}
+	if hasMmapShm {
+		suffixes = append(suffixes, "-wal-shm")
+	}
+	files := map[string][]byte{}
+	for _, suffix := range suffixes {
+		files[suffix], err = os.ReadFile(path + suffix)
+		require.NoError(t, err)
+	}
+	require.NotEmpty(t, files["-wal"], "the fixture needs a commit that is only in the WAL")
+	return files
 }
 
 func TestOpen_RefusedFormatLeavesFilesUntouched(t *testing.T) {
 	useLegacyFormat(t)
-	dbBytes, walBytes, shmBytes := gateFixture(t)
+	fixture := gateFixture(t)
 
 	for _, tc := range []struct {
 		name string
@@ -169,11 +174,12 @@ func TestOpen_RefusedFormatLeavesFilesUntouched(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
 			path := filepath.Join(t.TempDir(), "t.db")
-			edited := append([]byte(nil), dbBytes...)
-			tc.edit(edited[:dbHeaderSize])
-			require.NoError(t, os.WriteFile(path, edited, 0o644))
-			require.NoError(t, os.WriteFile(path+"-wal", walBytes, 0o644))
-			require.NoError(t, os.WriteFile(path+"-wal-shm", shmBytes, 0o644))
+			files := maps.Clone(fixture)
+			files[""] = bytes.Clone(fixture[""])
+			tc.edit(files[""][:dbHeaderSize])
+			for suffix, content := range files {
+				require.NoError(t, os.WriteFile(path+suffix, content, 0o644))
+			}
 
 			// when
 			_, err := testOpen(t, path, DefaultOptions())
@@ -183,7 +189,7 @@ func TestOpen_RefusedFormatLeavesFilesUntouched(t *testing.T) {
 			if tc.want == ErrNewerFormat {
 				assert.NotErrorIs(t, err, ErrCorrupt)
 			}
-			for suffix, before := range map[string][]byte{"": edited, "-wal": walBytes, "-wal-shm": shmBytes} {
+			for suffix, before := range files {
 				after, rerr := os.ReadFile(path + suffix)
 				require.NoError(t, rerr, "the refusal must not remove %q", suffix)
 				assert.Equal(t, before, after, "the refusal must not change %q", suffix)
@@ -227,7 +233,7 @@ func TestOpen_FirstMagicStillOpensAndIsRewritten(t *testing.T) {
 // read-only descriptor. A database this binary can use fails with the error
 // of the open itself.
 func TestOpen_ReadOnlyFileKeepsItsFormatError(t *testing.T) {
-	if runtime.GOOS == "windows" || runtime.GOOS == "js" {
+	if runtime.GOOS == "js" {
 		t.Skip("needs a file that opens for reading and not for writing")
 	}
 	healthy := referenceEmptyPage1(t, DefaultOptions())

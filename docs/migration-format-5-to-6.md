@@ -80,7 +80,10 @@ every collection, document and index of `db`:
   system drops the lock if the process dies, so a killed copy never blocks
   the next one. A second call for the same destination, from this process or
   another, does not wait: it returns `ErrBusy` at once, and touches no file
-  but the copy's lock files. A destination that names a file a database
+  but the copy's lock files. On Windows a call that meets another one just
+  leaving looks again for up to 1.2 s, at the names it keeps for itself and
+  then at each lock file, and reports a missing permission only after that
+  time. A destination that names a file a database
   keeps beside it (`app.db-wal`, `app.db-wal-shm`, `app.db.lock` or
   `app.db-journal`, in any case) is read as `app.db`'s file once `app.db` exists, so a copy to it
   holds `app.db.copy-lock` too: a copy to `app.db` and a copy to one of

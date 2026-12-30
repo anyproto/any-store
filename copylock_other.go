@@ -35,6 +35,10 @@ func acquireCopyLock(string) (release func(), err error) {
 	return func() { copyLockHeld.Store(false) }, nil
 }
 
+// copyLeavingErrs is empty: one copy at a time runs in the process, and no
+// other process removes its files. A variable for the tests.
+var copyLeavingErrs []error
+
 // stagingOpenAsDatabase reports no database open at path: an open database
 // holds no lock here that another handle could see. The source of a copy
 // is refused by the identities of its files before it gets here

@@ -19,9 +19,10 @@ package btree
 // Recovery: (a) a fresh open, in this process, of a copy of the database file
 // and the WAL taken right after the kill, without the wal-index, so the index
 // is rebuilt from the WAL before any checkpoint; (b) the parent, attached
-// throughout, checkpoints with TRUNCATE and then reopens. Every acknowledged
-// commit must be there with its values. The in-flight transaction is there
-// with all its values when it was synced before the kill (post-publish,
+// throughout, or after the kill where a file has one process at a time,
+// checkpoints with TRUNCATE and then reopens. Every acknowledged commit must
+// be there with its values. The in-flight transaction is there with all its
+// values when it was synced before the kill (post-publish,
 // between-copies), and absent otherwise; a key counts as absent only on
 // ErrKeyNotFound. The structure must be sound, and a growing commit afterwards
 // must not reuse a page.
@@ -99,6 +100,9 @@ func TestPage1Crash_Matrix(t *testing.T) {
 					} else {
 						skipInLegacyFormatSuite(t)
 					}
+					if point == "between-copies" { // without a shared wal-index a commit writes no header copies
+						needsSharedIndex(t)
+					}
 					runP1Crash(t, codec, point)
 				})
 			}
@@ -124,6 +128,9 @@ func runP1Crash(t *testing.T, codec bool, point string) {
 	model := map[int][]byte{}
 	for i := 0; i < 20; i++ {
 		model[i] = bytes.Repeat([]byte{1}, 20)
+	}
+	if !hasMmapShm { // the file has one process at a time
+		require.NoError(t, db.Close())
 	}
 
 	cmd := exec.Command(os.Args[0], "-test.run=^TestPage1Crash_Child$", "-test.timeout=120s")
@@ -224,6 +231,10 @@ func runP1Crash(t *testing.T, codec bool, point string) {
 	require.NoError(t, fresh.Close())
 
 	// (b) The parent, attached throughout: TRUNCATE, then a reopen.
+	if !hasMmapShm {
+		db, err = testOpen(t, path, opts)
+		require.NoError(t, err)
+	}
 	require.NoError(t, db.Checkpoint(CheckpointTruncate))
 	check(t, db, "attached parent")
 	for k := 0; k < 5; k++ {

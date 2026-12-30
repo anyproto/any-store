@@ -3,7 +3,10 @@ package anystore
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 // skipIfInMemory skips a test that the in-memory backend cannot run; reason
@@ -12,6 +15,18 @@ func skipIfInMemory(t testing.TB, reason string) {
 	t.Helper()
 	if os.Getenv("ANYSTORE_TEST_INMEMORY") == "1" {
 		t.Skip(reason)
+	}
+}
+
+// needsOpenFileRemoved skips a test that removes or renames a file under its open handle:
+// Windows refuses both.
+func needsOpenFileRemoved(t testing.TB) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "open"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	if err := os.Remove(f.Name()); err != nil {
+		t.Skipf("an open file cannot be removed: %v", err)
 	}
 }
 

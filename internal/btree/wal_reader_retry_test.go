@@ -28,6 +28,7 @@ import (
 // SQLite never surfaces SQLITE_BUSY to its caller; the WAL_RETRY sentinel is
 // consumed by the do/while loop in walBeginReadTransaction (wal.c:3391-3393).
 func TestTryBeginReadMultiProcessHdr_AllSlotsBusyReturnsRetry(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	db, err := testOpen(t, filepath.Join(dir, "test.db"), Options{PageSize: 4096})
 	require.NoError(t, err)

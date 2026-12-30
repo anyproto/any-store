@@ -372,8 +372,12 @@ func TestVacuum_Compacts(t *testing.T) {
 				require.NoError(t, err)
 				size := m.size()
 				require.Less(t, 2*size, before)
+				temps := fileNames(t, dir)
+				if runtime.GOOS != "windows" { // where the open file of buildOf keeps its name
+					require.Empty(t, temps)
+				}
 				require.NoError(t, tx.Vacuum(context.Background(), rec))
-				require.Empty(t, fileNames(t, dir))
+				require.Equal(t, temps, fileNames(t, dir))
 				require.Equal(t, size, db.pager.dbSize.Load())
 				requireContent(t, &tx.ReadTx, want)
 				require.NoError(t, tx.Commit())
@@ -427,19 +431,6 @@ func TestVacuum_SmallDatabases(t *testing.T) {
 			}
 		}
 	}
-}
-
-// headerOf reads the header of the last commit, as another process does.
-func headerOf(t testing.TB, db *DB) (h dbHeader) {
-	t.Helper()
-	tx, err := db.BeginRead()
-	require.NoError(t, err)
-	defer func() { require.NoError(t, tx.Rollback()) }()
-	pg, err := tx.txGetPage(1)
-	require.NoError(t, err)
-	defer db.pager.releasePage(pg)
-	require.NoError(t, h.deserialize(pg.data[:dbHeaderSize]))
-	return h
 }
 
 // Of the header a vacuum changes the counts of pages, the schema cookie by one

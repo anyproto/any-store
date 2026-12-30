@@ -9,10 +9,6 @@ import (
 	"os"
 )
 
-// copyLockAttempts bounds how often acquireCopyLock opens the lock file
-// again after it locked a file the path no longer names.
-const copyLockAttempts = 16
-
 // Test seams of acquireCopyLock: testHookCopyLockOpened runs once the lock
 // file is open, before it is locked; copyLockSameFile compares the locked
 // file with the one the path names, and is a variable so that a test can
@@ -58,6 +54,10 @@ var (
 // or replaced between the Lstat and the open, as a copy coming or leaving
 // does, is looked at again.
 //
+// On Windows a holder that removes its lock file meets the others as an
+// error, and the attempt is made again after a pause (pastLeavingCopy, which
+// also says how a missing permission is told from that).
+//
 // The check compares identities, which an empty file may not have: macOS
 // reports a wrong inode number for an empty file on an msdos volume (SQLite
 // ticket #3260): its kernel msdosfs numbers a file by its first cluster,
@@ -66,52 +66,60 @@ var (
 // the path, both empty, would pass for one. The locked file is therefore
 // given content before the check (withContentStat).
 func acquireCopyLock(path string) (release func(), err error) {
-	for range copyLockAttempts {
-		fi, err := lstatReserved("lock file", path)
-		if err != nil {
-			return nil, err
-		}
-		flag := os.O_RDWR
-		if fi == nil {
-			flag |= os.O_CREATE | os.O_EXCL
-		}
-		f, opened, err := openReserved("lock file", path, flag, 0o666)
-		switch {
-		case fi == nil && errors.Is(err, fs.ErrExist), fi != nil && errors.Is(err, fs.ErrNotExist):
-			// Another copy created or removed the lock file since the Lstat.
-			continue
-		case err != nil:
-			return nil, err
-		case fi != nil && !os.SameFile(fi, opened):
-			// Another copy replaced it since the Lstat. What was opened is a
-			// regular file with no other link (openReserved), so its close
-			// drops no lock of another file.
-			_ = f.Close()
-			continue
-		}
-		if testHookCopyLockOpened != nil {
-			testHookCopyLockOpened()
-		}
-		if err = lockFileExclusive(f); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		held, err := withContentStat(f)
-		if err != nil {
-			// Not removed: the path may name another holder's file by now.
-			_ = f.Close()
-			return nil, err
-		}
-		named, nerr := os.Lstat(path)
-		if nerr == nil && copyLockSameFile(held, named) {
-			return func() { releaseCopyLock(f, path) }, nil
-		}
-		// The holder before us removed the file between our open and our
-		// lock: this lock excludes nobody.
-		_ = f.Close()
+	err = pastLeavingCopy(func() (err error) {
+		release, err = tryCopyLock(path)
+		return err
+	})
+	return release, err
+}
+
+// tryCopyLock is one attempt of acquireCopyLock. It returns errCopyNameChanged
+// if the name changed meanwhile, as another copy that is just coming or
+// leaving changes it.
+func tryCopyLock(path string) (release func(), err error) {
+	fi, err := lstatReserved("lock file", path)
+	if err != nil {
+		return nil, err
 	}
-	// Each attempt met a holder that was just leaving.
-	return nil, ErrBusy
+	flag := os.O_RDWR
+	if fi == nil {
+		flag |= os.O_CREATE | os.O_EXCL
+	}
+	f, opened, err := openReserved("lock file", path, flag, 0o666)
+	switch {
+	case fi == nil && errors.Is(err, fs.ErrExist), fi != nil && errors.Is(err, fs.ErrNotExist):
+		// Another copy created or removed the lock file since the Lstat.
+		return nil, errCopyNameChanged
+	case err != nil:
+		return nil, err
+	case fi != nil && !os.SameFile(fi, opened):
+		// Another copy replaced it since the Lstat. What was opened is a
+		// regular file with no other link (openReserved), so its close
+		// drops no lock of another file.
+		_ = f.Close()
+		return nil, errCopyNameChanged
+	}
+	if testHookCopyLockOpened != nil {
+		testHookCopyLockOpened()
+	}
+	if err = lockFileExclusive(f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	held, err := withContentStat(f)
+	if err != nil {
+		// Not removed: the path may name another holder's file by now.
+		_ = f.Close()
+		return nil, err
+	}
+	named, nerr := os.Lstat(path)
+	if nerr == nil && copyLockSameFile(held, named) {
+		return func() { releaseCopyLock(f, path) }, nil
+	}
+	// The holder before us removed the file between our open and our
+	// lock: this lock excludes nobody.
+	_ = f.Close()
+	return nil, errCopyNameChanged
 }
 
 // withContentStat returns the FileInfo of the locked lock file f, after
@@ -152,13 +160,14 @@ func withContentStat(f *os.File) (os.FileInfo, error) {
 // internal/btree/pager.go and dbfile_lock_unix.go, dbfile_lock_windows.go):
 // on Unix a flock, shared when the database is shared between processes and
 // exclusive when it is kept in the process; on Windows, where it is always
-// kept in the process, LockFileEx over the whole file. The exclusive lock
-// without waiting that acquireCopyLock takes, tried here on a descriptor of
-// its own, conflicts with either, in this process as in another. It is
-// released at once, by the close; a file whose lock it gets is reported
-// free. A path that names nothing is reported free; no file is created. The
-// file is opened for writing, as the database opens it: flock emulated over
-// NFS takes an exclusive lock only on a descriptor open for writing.
+// kept in the process, LockFileEx on a range behind the data. The exclusive
+// lock without waiting that acquireCopyLock takes, which on Windows covers
+// that range, tried here on a descriptor of its own, conflicts with either,
+// in this process as in another. It is released at once, by the close; a file
+// whose lock it gets is reported free. A path that names nothing is reported
+// free; no file is created. The file is opened for writing, as the database
+// opens it: flock emulated over NFS takes an exclusive lock only on a
+// descriptor open for writing.
 //
 // The file is opened only if it is what a copy leaves at the staging name, a
 // regular file with one link (lstatReserved, openReserved): a symbolic link,

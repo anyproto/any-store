@@ -159,8 +159,8 @@ var (
 
 	// ErrInProcessLocked indicates the database file is held by a DIFFERENT
 	// process. In-process mode uses heap-backed (process-local) WAL-index shared
-	// memory, so it is single-process only; on open it takes an exclusive
-	// whole-file lock and reports this error if another process already holds it.
+	// memory, so it is single-process only; on open it takes an exclusive lock
+	// on the file and reports this error if another process already holds it.
 	ErrInProcessLocked = errors.New("btree: database is open by another process (in-process mode is single-process only)")
 
 	// ErrPageSlabNotInitialized indicates UsePageSlab was set but the global

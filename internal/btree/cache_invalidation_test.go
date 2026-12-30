@@ -70,6 +70,7 @@ func cacheInvWrite(t *testing.T, db *DB, data, schema bool) {
 
 func cacheInvPair(t *testing.T) (db1, db2 *DB) {
 	t.Helper()
+	needsSharedIndex(t)
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	db1, err := testOpen(t, dbPath, Options{PageSize: 4096})
 	require.NoError(t, err)

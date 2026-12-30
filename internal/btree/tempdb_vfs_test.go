@@ -201,11 +201,15 @@ func TestTempDB_NameRemovedAtClose(t *testing.T) {
 			removes := 0
 			SetVFS(VFS{
 				OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
-					f, err := os.OpenFile(name, flag, perm)
-					if err != nil || !strings.HasPrefix(filepath.Base(name), tempFilePrefix) {
-						return f, err
+					if !strings.HasPrefix(filepath.Base(name), tempFilePrefix) {
+						return os.OpenFile(name, flag, perm)
 					}
 					require.Equal(t, os.O_RDWR|os.O_CREATE|os.O_EXCL|tempFileFlags, flag)
+					// without the flags the close takes the name only where closingFile does
+					f, err := os.OpenFile(name, flag&^tempFileFlags, perm)
+					if err != nil {
+						return nil, err
+					}
 					cf := tc.file
 					cf.File, cf.name = f, name
 					return &cf, nil

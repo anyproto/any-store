@@ -5,7 +5,6 @@ package anystore
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -78,9 +77,7 @@ func TestReadFault_IntegrityCheck(t *testing.T) {
 // The new file is removed before the call has created a database in it. The call
 // fails, creates nothing, and succeeds when it is made again.
 func TestOpenAndBackup_FileMoved(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("a file has no identity there")
-	}
+	needsOpenFileRemoved(t)
 	source := newFixture(t)
 	for name, call := range map[string]func(path string) error{
 		"Open": func(path string) error {

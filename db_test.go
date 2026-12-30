@@ -1568,9 +1568,6 @@ func TestOpen_AnyStoreV1File(t *testing.T) {
 	})
 
 	t.Run("v1 file the caller may only read", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("needs a file that opens for reading and not for writing")
-		}
 		path := filepath.Join(dir, "v1-readonly.db")
 		page := make([]byte, 4096)
 		copy(page, "SQLite format 3\x00")
@@ -2678,6 +2675,9 @@ func TestReconcile_ReadTxSparesFreshlyRenamedHandle(t *testing.T) {
 // the next begin, and a begin after that finds nothing new.
 func TestCheckStale_ConsumesOnlySnapshotCounters(t *testing.T) {
 	skipIfInMemory(t, "the change epoch counts other processes' commits; not applicable in-memory")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process commits")
+	}
 	fx := newFixture(t)
 	dbi := fx.DB.(*db)
 
@@ -2736,6 +2736,9 @@ func TestCheckStale_ConsumesOnlySnapshotCounters(t *testing.T) {
 // deltas, however many readers loaded that row before it.
 func TestCheckStale_OwnCommitBeforePassSkipsReload(t *testing.T) {
 	skipIfInMemory(t, "models another process's commit; not applicable in-memory")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process commits")
+	}
 	fx := newFixture(t)
 	dbi := fx.DB.(*db)
 	coll, err := fx.CreateCollection(ctx, "c")
@@ -2934,6 +2937,9 @@ func rawPut(t *testing.T, dbi *db, key, val []byte) {
 // with, or written to.
 func TestCheckStale_SketchesReloadOnUse(t *testing.T) {
 	skipIfInMemory(t, "models another process's commit; not applicable in-memory")
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process commits")
+	}
 	fx := newFixture(t)
 	dbi := fx.DB.(*db)
 	open := func(name string) (Collection, *index) {

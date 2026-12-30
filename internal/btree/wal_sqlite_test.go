@@ -29,6 +29,7 @@ package btree
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -88,14 +89,15 @@ func collectKV(t *testing.T, cur *Cursor) (keys [][]byte, vals [][]byte) {
 	return
 }
 
-// copyFile copies src to dst.
+// copyFile copies src to dst. A src that does not exist, as a log after a clean close,
+// is skipped.
 func copyFile(t *testing.T, src, dst string) {
 	t.Helper()
 	in, err := os.Open(src)
-	if err != nil {
-		// File may not exist (e.g., WAL index after clean close)
+	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
+	require.NoError(t, err)
 	defer in.Close()
 	out, err := os.Create(dst)
 	require.NoError(t, err)

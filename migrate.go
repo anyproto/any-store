@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -117,7 +118,10 @@ type CopyReport struct {
 // (flock on Unix, LockFileEx on Windows), which the system drops if the
 // process dies. A second call for the same dstPath, from this process or
 // another, does not wait: it returns ErrBusy at once, and touches no file
-// but the copy's lock files. A dstPath that names a file a database at p
+// but the copy's lock files. On Windows a call that meets another one just
+// leaving looks again for up to 1.2 s, at the names it keeps for itself and
+// then at each lock file, and reports a missing permission only after that
+// time. A dstPath that names a file a database at p
 // keeps beside it (p+"-wal", p+"-wal-shm", p+".lock" or p+"-journal", in
 // any case) is read as p's file once p exists, so a call for it holds
 // p+".copy-lock" too, taken first: a copy to p and a copy to one of those
@@ -247,7 +251,8 @@ func CopyToLatestFormat(ctx context.Context, src DB, dstPath string, config *Con
 	if err = notReservedName(dstPath); err != nil {
 		return CopyReport{}, err
 	}
-	if err = sourceOutsideReservedNames(s.btreeDB, dstPath); err != nil {
+	// Before the lock another copy to dstPath can be removing its files.
+	if err = pastLeavingCopy(func() error { return sourceOutsideReservedNames(s.btreeDB, dstPath) }); err != nil {
 		return CopyReport{}, err
 	}
 	// ~ vacuum.c:236-242: VACUUM INTO refuses an output file that has content.
@@ -841,6 +846,69 @@ func lockDestination(dstPath string) (unlock func(), err error) {
 	return unlock, nil
 }
 
+// copyAttempts bounds how often an attempt that met a copy just leaving is
+// made (pastLeavingCopy).
+const copyAttempts = 16
+
+// copyPause is the pause after the first attempt that ended in one of
+// copyLeavingErrs; each one after it is longer by as much, 1.2 s in all.
+// SQLite's look at a name is made again after these two errors too, among
+// others, up to 10 times in 1.4 s (winAccess, os_win.c:5701-5706, and
+// winRetryIoerr, 2075-2139, at version-3.52.0).
+const copyPause = 10 * time.Millisecond
+
+// copySleep is a variable for the tests.
+var copySleep = time.Sleep
+
+// errCopyNameChanged is the error of an attempt that found a name changed
+// between two looks at it, as another copy that comes or leaves changes it.
+var errCopyNameChanged = errors.New("another copy changed the name meanwhile")
+
+// pastLeavingCopy makes attempt, which looks at names another copy may be
+// removing at that moment, again as long as it ends in errCopyNameChanged or
+// in what such a removal gives to the others.
+//
+// That is an error on Windows only (copyLeavingErrs): at an open of the name
+// while the delete has the file open, and at any look at it once the file is
+// marked for deletion, until the delete is through. It is through in a moment
+// or, where another program has the file open too, such as a virus scanner,
+// once that one closes it. So the next attempt comes after a pause. One of
+// these errors, ERROR_ACCESS_DENIED, is also what a read-only file gives, or a
+// directory this process may not write to, and Windows does not say which it
+// is. But a permission is missing at every attempt, while a copy that leaves is
+// gone by the next one. So if all attempts were denied, the error is returned
+// as it is: the call cannot do without the name. Anything else is ErrBusy, with
+// the last of these errors in its text. A delete that takes longer than all
+// attempts passes for a missing permission.
+//
+// An attempt must not remove anything but a lock file: a call that ends in
+// ErrBusy has not.
+func pastLeavingCopy(attempt func() error) error {
+	denied := 0
+	for n := 1; ; n++ {
+		err := attempt()
+		changed := errors.Is(err, errCopyNameChanged)
+		if !changed && !slices.ContainsFunc(copyLeavingErrs, func(e error) bool { return errors.Is(err, e) }) {
+			return err
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			denied++
+		}
+		if n == copyAttempts {
+			switch {
+			case denied == n:
+				return err
+			case changed:
+				return ErrBusy
+			}
+			return fmt.Errorf("%v: %w", err, ErrBusy)
+		}
+		if !changed {
+			copySleep(time.Duration(n) * copyPause)
+		}
+	}
+}
+
 // sourceOutsideReservedNames refuses a copy to dstPath from the source src
 // if a file of the source is under one of the names the copy keeps for
 // itself (reservedNames): the copy would remove it as a killed call's
@@ -871,8 +939,9 @@ func lockDestination(dstPath string) (unlock func(), err error) {
 // database file always exists, open, so its identity refuses the copy.
 //
 // A name that exists but cannot be stat'ed fails the call: the copy cannot
-// tell whether it is the source's. An in-memory source has no files. A
-// closed source returns ErrDBIsClosed.
+// tell whether it is the source's. The caller makes the check again where
+// another copy that is leaving can be the reason (pastLeavingCopy). An
+// in-memory source has no files. A closed source returns ErrDBIsClosed.
 func sourceOutsideReservedNames(src *btree.DB, dstPath string) error {
 	open, err := src.OpenFiles()
 	if err != nil {
@@ -882,7 +951,7 @@ func sourceOutsideReservedNames(src *btree.DB, dstPath string) error {
 		return nil
 	}
 	stat := func(p string) (os.FileInfo, error) {
-		fi, err := os.Stat(p)
+		fi, err := osStat(p)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}

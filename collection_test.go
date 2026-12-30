@@ -1739,6 +1739,9 @@ func TestSketch_RebaseWithoutAStoredRow(t *testing.T) {
 // newer epoch: its older rows would replace the newer ones, stamped with the
 // older epoch.
 func TestSketch_ReaderBehindThePublishedEpochLoadsNothing(t *testing.T) {
+	if !mmapShm() {
+		t.Skip("the wal-index is this process's memory: no other process commits")
+	}
 	d, _ := openSketchDB(t)
 	coll, err := d.OpenCollection(ctx, "c")
 	require.NoError(t, err)

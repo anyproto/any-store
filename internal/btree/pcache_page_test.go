@@ -633,6 +633,7 @@ func TestMmapShm_NewPlatformShm(t *testing.T) {
 }
 
 func TestMmapShm_NewPlatformShm_BadPath(t *testing.T) {
+	needsSharedIndex(t)
 	// Path to a non-existent directory should fail
 	_, err := newPlatformShm("/nonexistent/dir/test.shm")
 	assert.Error(t, err)
@@ -740,6 +741,7 @@ func TestMmapShm_LockAllSlots(t *testing.T) {
 }
 
 func TestMmapShm_CloseDeletesFile(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.shm")
 
@@ -2883,6 +2885,7 @@ func TestIntegrityCheck_OverflowChainWrongLength(t *testing.T) {
 // ===== Additional shm_mmap.go coverage =====
 
 func TestMmapShm_DMSLockFailure(t *testing.T) {
+	needsSharedIndex(t)
 	// Test the DMS lock failure path in newPlatformShm (lines 50-53)
 	// This is hard to trigger because we'd need the shared DMS lock to fail.
 	// One approach: open the file read-only so F_RDLCK on it fails.
@@ -3685,6 +3688,7 @@ func TestCursorWithReaderCache(t *testing.T) {
 // shm file is ftruncate'd to exactly 3 bytes before any region is
 // allocated. Matches SQLite's os_unix.c:4902.
 func TestP3_1_FreshShmMarkerTruncatesToThree(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "fresh.shm")
 

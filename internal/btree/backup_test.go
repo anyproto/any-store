@@ -584,9 +584,7 @@ func TestBackup_BumpsDstSchemaCookie(t *testing.T) {
 }
 
 func TestBackup_BumpsDestinationWriteSnapshotCookie(t *testing.T) {
-	if !hasMmapShm {
-		t.Skip("requires a shared WAL index")
-	}
+	needsSharedIndex(t)
 	src, dst := backupPair(t)
 	b, err := dst.BackupInit(src)
 	require.NoError(t, err)
@@ -757,6 +755,7 @@ func TestBackup_RestartsOnExternalProcessWrite(t *testing.T) {
 		multiProcessBackupChild(t, dbPath)
 		return
 	}
+	needsSharedIndex(t)
 	if testing.Short() {
 		t.Skip("spawns subprocess; excluded in -short")
 	}

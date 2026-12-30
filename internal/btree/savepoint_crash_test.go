@@ -2,6 +2,7 @@ package btree
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -762,8 +763,9 @@ func verifyDBIntegrity(t *testing.T, db *DB) {
 func copyFileForTest(t *testing.T, src, dst string) {
 	t.Helper()
 	data, err := os.ReadFile(src)
-	if err != nil {
-		return // source doesn't exist, skip
+	if errors.Is(err, os.ErrNotExist) {
+		return
 	}
+	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(dst, data, 0644))
 }
