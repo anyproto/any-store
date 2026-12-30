@@ -77,10 +77,12 @@ type DB interface {
 	// A write transaction that ctx carries is not checked: the check reads
 	// the committed state, in a read transaction of its own, which does not
 	// wait for a reader slot: with every slot held (one may be the caller's
-	// own) the check returns an error matching ErrBusy at once. One that has
-	// failed (see README, Transactions) is refused with its error, and
-	// nothing is checked. The walk of the btree does not consult ctx: a ctx
-	// that ends while it runs ends the check after it, with ctx's error.
+	// own) the check returns an error matching ErrBusy at once. A write
+	// transaction that failed because a savepoint of it could not be rolled
+	// back or committed (see README, Transactions) is refused with that
+	// error, and nothing is checked. The walk of the btree does not consult
+	// ctx: a ctx that ends while it runs ends the check after it, with ctx's
+	// error.
 	//
 	// The error matches ErrCorrupt when the check found damage: a broken
 	// structure, a page that fails its checksum or authentication, or a
@@ -185,8 +187,8 @@ type DB interface {
 	// iterator opened in the transaction that reads through it, its Commit
 	// fails with ErrDBIsClosed and its Rollback returns nil; the Rollback
 	// of a WriteTx opened inside it returns ErrDBIsClosed. If the
-	// transaction had failed before, its iterators and its Commit can
-	// return that failure instead. A Commit that
+	// transaction had failed before, its later operations, its iterators
+	// and its Commit can return that failure instead. A Commit that
 	// runs while Close does may commit the transaction or fail with
 	// ErrDBIsClosed. On a file-backed DB with Durability.Sentinel enabled,
 	// if the commit enters publication first, Close waits for it to report

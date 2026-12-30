@@ -66,6 +66,7 @@ func TestReadFault_SavepointRollback(t *testing.T) {
 	for _, panics := range []bool{false, true} {
 		for _, end := range []string{"commit", "rollback"} {
 			t.Run(fmt.Sprintf("panics=%v/%s", panics, end), func(t *testing.T) {
+				rng.Seed(2) // the same documents when it runs alone
 				var armed, fired atomic.Bool
 				path := filepath.Join(t.TempDir(), "copy.db")
 				require.NoError(t, os.WriteFile(path, image, 0o600))

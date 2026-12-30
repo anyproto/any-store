@@ -951,9 +951,8 @@ func (w savepointWrapper) Commit() error {
 		return err
 	}
 	savepointPool.Put(w.sp)
-	// The transaction may have failed inside the scope — a write a
-	// query.Modifier made and dropped the error of: the operation running
-	// it ends here, and nothing it wrote will be committed.
+	// The transaction may have failed inside the scope, in a write whose
+	// error the caller dropped: nothing of the scope will be committed.
 	return w.failure()
 }
 

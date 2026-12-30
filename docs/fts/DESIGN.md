@@ -260,10 +260,8 @@ journal for this (`fulltext_pending.go`):
   (`txHandle.fail`), whether it has full-text state or not: every later
   operation and the commit return the error, whatever the transaction
   modified. A rollback that panics after it has claimed the savepoint is one
-  that failed. Only an operation whose modifier's write failed this way can
-  still flush a buffer, into a transaction that cannot commit. SQLite rolls
-  the whole transaction back at once when it cannot close a statement journal
-  (`vdbeaux.c` `sqlite3VdbeHalt`).
+  that failed. SQLite rolls the whole transaction back at once when it cannot
+  close a statement journal (`vdbeaux.c` `sqlite3VdbeHalt`).
 - A flush inside an open transaction that panics — the atomic one before a
   savepoint, a schema change or a read (`db.flushFtsPendingAtomic`) — is undone
   like one that returns an error, and the panic goes on. If the undo fails or

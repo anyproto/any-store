@@ -779,7 +779,9 @@ func (q *collQuery) bulkWrite(ctx context.Context, mutate func(wtx WriteTx, btWt
 		// matched before the failure. A failed commit reports 0 too, though
 		// recovery can still keep it (see ModifyResult).
 		if err != nil {
-			_ = tx.Rollback()
+			if rollbackErr := tx.Rollback(); rollbackErr != nil {
+				err = errors.Join(err, rollbackErr)
+			}
 			result.Modified = 0
 			return
 		}
