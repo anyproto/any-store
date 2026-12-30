@@ -119,8 +119,9 @@ type CopyReport struct {
 // process dies. A second call for the same dstPath, from this process or
 // another, does not wait: it returns ErrBusy at once, and touches no file
 // but the copy's lock files. On Windows a call that meets another one just
-// leaving looks again for up to 1.2 s at each step, and reports a missing
-// permission only after that time. A dstPath that names a file a database at p
+// leaving looks again for up to 1.2 s, at the names it keeps for itself and
+// then at each lock file, and reports a missing permission only after that
+// time. A dstPath that names a file a database at p
 // keeps beside it (p+"-wal", p+"-wal-shm", p+".lock" or p+"-journal", in
 // any case) is read as p's file once p exists, so a call for it holds
 // p+".copy-lock" too, taken first: a copy to p and a copy to one of those
@@ -272,11 +273,8 @@ func CopyToLatestFormat(ctx context.Context, src DB, dstPath string, config *Con
 	if err = destinationFree(dstPath); err != nil {
 		return CopyReport{}, err
 	}
-	var stage string
-	if err = pastLeavingCopy(func() (err error) {
-		stage, err = reserveStaging(dstPath)
-		return err
-	}); err != nil {
+	stage, err := reserveStaging(dstPath)
+	if err != nil {
 		return CopyReport{}, err
 	}
 	var (
@@ -871,18 +869,20 @@ var errCopyNameChanged = errors.New("another copy changed the name meanwhile")
 // in what such a removal gives to the others.
 //
 // That is an error on Windows only (copyLeavingErrs): at an open of the name
-// while the delete has the file open, and at any look at it until the delete
-// is through. It is through in a moment or, where another program has the
-// file open too, such as a virus scanner, once that one closes it. So the
-// next attempt comes after a pause. One of these errors,
-// ERROR_ACCESS_DENIED, is also what a read-only file gives, or a directory
-// this process may not write to, and Windows does not say which it is. But a
-// permission is missing at every attempt, while a copy that leaves is gone by
-// the next one. So if all attempts were denied, the error is returned as it
-// is: the call cannot do without the name. If they ended in different ways,
-// or in another of these errors at the end, it is ErrBusy, with the last error
-// in its text. A delete that takes longer than all attempts passes for a
-// missing permission.
+// while the delete has the file open, and at any look at it once the file is
+// marked for deletion, until the delete is through. It is through in a moment
+// or, where another program has the file open too, such as a virus scanner,
+// once that one closes it. So the next attempt comes after a pause. One of
+// these errors, ERROR_ACCESS_DENIED, is also what a read-only file gives, or a
+// directory this process may not write to, and Windows does not say which it
+// is. But a permission is missing at every attempt, while a copy that leaves is
+// gone by the next one. So if all attempts were denied, the error is returned
+// as it is: the call cannot do without the name. Anything else is ErrBusy, with
+// the last of these errors in its text. A delete that takes longer than all
+// attempts passes for a missing permission.
+//
+// An attempt must not remove anything but a lock file: a call that ends in
+// ErrBusy has not.
 func pastLeavingCopy(attempt func() error) error {
 	denied := 0
 	for n := 1; ; n++ {
@@ -895,8 +895,11 @@ func pastLeavingCopy(attempt func() error) error {
 			denied++
 		}
 		if n == copyAttempts {
-			if denied == n {
+			switch {
+			case denied == n:
 				return err
+			case changed:
+				return ErrBusy
 			}
 			return fmt.Errorf("%v: %w", err, ErrBusy)
 		}
@@ -1008,11 +1011,6 @@ var errReservedNameAlias = errors.New("a copy makes only a regular file with one
 // The source is refused earlier, on every platform
 // (sourceOutsideReservedNames); this covers another database, where the
 // platform has the lock.
-//
-// The copy that held the lock before removed its staging files first, but on
-// Windows a name can outlast its removal while another program has the file
-// open. The caller makes the call again where that can be the reason
-// (pastLeavingCopy); what one attempt removed the next one does not find.
 func reserveStaging(dstPath string) (string, error) {
 	stage := dstPath + copyStagingSuffix
 	switch open, err := stagingOpenAsDatabase(stage); {

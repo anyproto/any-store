@@ -1,7 +1,6 @@
 package anystore
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,8 +15,8 @@ import (
 // the open handle of the delete, which refuses their open, and then the mark
 // for deletion, which denies even a look at the name. Once the holder is
 // through the lock is taken; a file that somebody keeps open for deletion ends
-// the call with ErrBusy. CopyToLatestFormat meets the mark at any of its names
-// before it has the lock, and at a staging file after it, and makes the copy.
+// the call with ErrBusy. CopyToLatestFormat can meet the mark at any of its names
+// before it has the lock, and makes the copy.
 func TestCopyLock_HolderLeaving(t *testing.T) {
 	// deleting opens the file as DeleteFile does and, with marked, marks it.
 	deleting := func(t *testing.T, path string, marked bool) (h windows.Handle) {
@@ -59,35 +58,16 @@ func TestCopyLock_HolderLeaving(t *testing.T) {
 		})
 	}
 
-	for _, tc := range []struct {
-		suffix string
-		locked bool // marked once the call has the lock
-	}{
-		{".copy-lock", false}, {".copy-staging", false}, {".copy-staging-wal", false},
-		{".copy-staging", true}, {".copy-staging-wal", true},
-	} {
-		t.Run(fmt.Sprintf("a copy meets %s, locked %v", tc.suffix, tc.locked), func(t *testing.T) {
+	for _, suffix := range []string{".copy-lock", ".copy-staging", ".copy-staging-wal"} {
+		t.Run("a copy meets "+suffix, func(t *testing.T) {
 			src, _ := openSource(t, nil)
 			dstPath := filepath.Join(t.TempDir(), "copy.db")
 			closed := make(chan error, 1)
-			mark := func() {
-				h := deleting(t, dstPath+tc.suffix, true)
-				_, err := os.Stat(dstPath + tc.suffix)
-				assert.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED)
-				time.AfterFunc(5*copyPause, func() { closed <- windows.CloseHandle(h) })
-			}
-			if tc.locked {
-				prev := lockCopy
-				defer func() { lockCopy = prev }()
-				lockCopy = func(path string) (func(), error) {
-					release, err := prev(path)
-					mark()
-					return release, err
-				}
-			} else {
-				mark()
-			}
-			_, err := CopyToLatestFormat(ctx, src, dstPath, nil)
+			h := deleting(t, dstPath+suffix, true)
+			_, err := os.Stat(dstPath + suffix)
+			assert.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED)
+			time.AfterFunc(5*copyPause, func() { closed <- windows.CloseHandle(h) })
+			_, err = CopyToLatestFormat(ctx, src, dstPath, nil)
 			require.NoError(t, <-closed)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"copy.db"}, dirNames(t, filepath.Dir(dstPath)))
