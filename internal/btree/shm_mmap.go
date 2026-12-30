@@ -175,7 +175,7 @@ func shmRegionsPerMap() int {
 //
 // DRIFT: DMS BUSY retried in-line (100x10ms) instead of surfacing to the caller See docs/btree/NOTES.md#drift-2026-07-10-2-dms-busy-retried-in-open-instead-of-surfacing
 func newPlatformShm(path string) (shm, error) {
-	f, err := osOpenFile(path, os.O_RDWR|os.O_CREATE, 0666)
+	f, err := openBeside(path, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
 		return nil, fmt.Errorf("btree: open shm file: %w", err)
 	}

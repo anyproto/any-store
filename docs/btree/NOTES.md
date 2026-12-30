@@ -5354,7 +5354,7 @@ The key readers bound a key's length by `payloadInFile` too, `pageSize * nPage`,
 <a id="drift-2026-11-23-1-full-pathname-follows-no-symbolic-link"></a>
 ### Drift: The Full Pathname Follows No Symbolic Link And Keeps Its "." And ".." Elements
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `fullpath_unix.go:FullPathname`.
+- **Affected functions:** `fullpath_unix.go:FullPathname`, `openbeside.go:openBeside`.
 
 SQLite resolves a database's name once, `rc = sqlite3OsFullPathname(pVfs, zFilename, nPathname, zPathname);` (`pager.c:4792`), builds the `-journal` and `-wal` names from the result (`pager.c:4915`, `4929`) and opens the database by it, `rc = sqlite3OsOpen(pVfs, pPager->zFilename, pPager->fd, vfsFlags, &fout);` (`pager.c:4948`). `FullPathname` is that resolution, with each platform's `xFullPathname`:
 
@@ -5364,7 +5364,9 @@ SQLite resolves a database's name once, `rc = sqlite3OsFullPathname(pVfs, zFilen
 
 On Unix two things differ. `unixFullPathname` appends the name element by element: it drops a `.` element, backs up one element at a `..` (`os_unix.c:6930-6939`), and after each element it appends it calls `osLstat` and, for a symbolic link, `osReadlink`, and goes on from the link's target (`os_unix.c:6953-6975`). `FullPathname` follows no link, and so it removes no `.` or `..` either: a `..` after a link names the parent of the link's target, which only the OS resolves. The full name is therefore not SQLite's string, and the OS resolves each `.` and `..` it keeps: a database reached through a link has its `-wal` beside the link, where SQLite puts it beside the target. A name too long for the OS is not measured: it fails when the file is opened by it, where `unixFullPathname` returns `SQLITE_CANTOPEN` for a name that does not fit its buffer (`os_unix.c:6940-6942`, `7030`).
 
-Tests: `TestFullPathname_Unix`, `_UnixWorkingDirectoryOfTheCall` (`fullpath_unix_test.go`), `TestFullPathname_Windows` (`fullpath_windows_test.go`), `TestFullPathname_AsGiven` (`fullpath_other_test.go`).
+*Links at the names beside the database.* SQLite opens each file with `O_NOFOLLOW` (`os_unix.c:6669`, `5033`), so a link at the name of the journal, the log or the log's index is `SQLITE_CANTOPEN`. any-store opens these three the same way (`openBeside`): the open or the creation fails, and the link and what it leads to stay as they are. Up to v2.7.0 a link was followed. A creation journal written through one beside another database emptied that database at its next open, and a log written through one was played back into it. The database's own file is opened without the flag, because its name is not resolved before; that of SQLite is. As in SQLite, nothing else is done about links at these names, and hard links are not looked for. Beside an empty database file a link that leads to a file is deleted like a journal or a log found there, and one to nothing at the journal's name is not a journal of a database that has content. Windows has no such flag.
+
+Tests: `TestOpen_LinkBesideTheDatabase` (`openbeside_unix_test.go`), `TestFullPathname_Unix`, `_UnixWorkingDirectoryOfTheCall` (`fullpath_unix_test.go`), `TestFullPathname_Windows` (`fullpath_windows_test.go`), `TestFullPathname_AsGiven` (`fullpath_other_test.go`).
 
 <a id="drift-2026-11-24-3-open-tells-a-wrong-key-from-a-damaged-page-1"></a>
 ### Drift: Open Tells A Wrong Key From A Damaged Page 1

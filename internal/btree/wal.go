@@ -1898,7 +1898,7 @@ func (w *wal) open() (err error) {
 		return nil
 	}
 
-	f, err := osOpenFile(w.path, os.O_RDWR|os.O_CREATE, 0666)
+	f, err := openBeside(w.path, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
 		return err
 	}

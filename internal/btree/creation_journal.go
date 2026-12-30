@@ -101,9 +101,14 @@ func creationJournalHdr(pageSize uint32) []byte {
 // journal that is not hot (pager.c:5198-5205).
 // DRIFT: a short read of a creation journal that holds its header fails the open, where hasHotJournal takes a short read of the first byte for a journal that is not hot. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
 func (p *pager) hasHotCreationJournal() (bool, error) {
-	jf, err := osOpenFile(p.path+creationJournalSuffix, os.O_RDONLY, 0)
+	name := p.path + creationJournalSuffix
+	jf, err := openBeside(name, os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		// A link to nothing is no journal: sqlite3OsAccess follows it (pager.c:5150).
+		if _, serr := osStat(name); errors.Is(serr, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, fmt.Errorf("btree: open the creation journal: %w", err)
@@ -178,7 +183,7 @@ func (p *pager) playbackCreationJournal(f fileHandle) error {
 	var journal fileHandle
 	if p.unstableVolume {
 		var err error
-		journal, err = osOpenFile(p.path+creationJournalSuffix, os.O_RDONLY, 0)
+		journal, err = openBeside(p.path+creationJournalSuffix, os.O_RDONLY, 0)
 		if err == nil {
 			defer journal.Close()
 		}
@@ -255,7 +260,7 @@ func (p *pager) finalizeJournalOfEmptyDatabase(f, journal fileHandle) error {
 // lay under the name, so the open creates the journal.
 func (p *pager) openCreationJournal() (*creationJournal, error) {
 	name := p.path + creationJournalSuffix
-	f, err := osOpenFile(name, os.O_RDWR|os.O_CREATE, 0666)
+	f, err := openBeside(name, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
 		return nil, fmt.Errorf("btree: open the creation journal: %w", err)
 	}

@@ -1677,6 +1677,13 @@
     "sqlite": [],
     "note": "decodes full key/value payload lengths from a leaf cell for size accounting; the length-only slice of btreeParseCellPtr — any-store-specific helper"
   },
+  "openbeside.go:openBeside": {
+    "sqlite": [
+      "os_unix.c:unixOpen",
+      "os_unix.c:unixOpenSharedMemory"
+    ],
+    "note": "O_NOFOLLOW for the creation journal, the log and the log's index; the database file is opened without it (drift-2026-11-23-1)"
+  },
   "osfuncs.go:ResetOpenRegistry": {
     "sqlite": [],
     "note": "any-store VFS build-tag stub"
