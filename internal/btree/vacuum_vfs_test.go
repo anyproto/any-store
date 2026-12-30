@@ -34,6 +34,7 @@ type callFS struct {
 	silent bool  // the caller of the one at failAt need not report it
 	dirs   error // what the full sync of a directory says
 	jrnl   bool  // a creation journal is open
+	noIno  bool  // no file has an inode, as on Windows and in a browser
 
 	traced bool     // phases are recorded
 	phases []string // of buildImage that made the calls: "root", "name" or ""
@@ -122,8 +123,16 @@ func (f *callFile) Truncate(size int64) error {
 
 func (f *callFile) Stat() (os.FileInfo, error) {
 	f.mustBeOpen()
-	return f.File.Stat()
+	info, err := f.File.Stat()
+	if err == nil && f.fs.noIno {
+		info = noInode{info}
+	}
+	return info, err
 }
+
+type noInode struct{ os.FileInfo }
+
+func (noInode) Sys() any { return nil }
 
 func (f *callFile) mustBeOpen() {
 	if f.closed {

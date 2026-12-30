@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -217,37 +218,54 @@ func TestVacuumInto_DirectoryDoesNotOpen(t *testing.T) {
 }
 
 // The call fails, and then one step of its rollback, once. The journal stays beside a
-// part of the copy, and the next call begins again.
+// part of the copy, and the next call begins again. Where files have no inode, no name is
+// looked at: a browser's store would refuse the second handle, and the journal would stay.
 func TestVacuumInto_RollbackFails(t *testing.T) {
 	db, want := holedFile(t, Options{Checksum: true, CacheSize: 20}, 160)
 	tx := beginRead(t, db)
-	for step, calls := range map[string]int{"truncate out.db": 2, "sync out.db": 3, "open out.db-journal": 6, "truncate out.db-journal": 6, "remove out.db-journal": 7} {
-		t.Run(step, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "out.db")
-			fs := &callFS{}
-			fs.install(t)
-			testOpenStageHook = func(_ *pager, stage string) {
-				if stage == "filled" {
-					fs.on = true
-					fs.failAt = 1 + slices.Index([]string{"open out.db", "truncate out.db", "sync out.db", "open out.db-journal", "truncate out.db-journal", "sync out.db-journal", "remove out.db-journal"}, step)
-					panic(errInjectedFault)
+	info, err := os.Stat(t.TempDir())
+	require.NoError(t, err)
+	_, _, inodes := statIdentity(info)
+	for _, noIno := range []bool{false, true} {
+		steps := []string{"open out.db", "truncate out.db", "sync out.db", "open out.db-journal", "truncate out.db-journal", "sync out.db-journal", "remove out.db-journal"}
+		if noIno || !inodes {
+			steps = slices.DeleteFunc(steps, func(s string) bool { return strings.HasPrefix(s, "open ") })
+		}
+		for i, step := range steps {
+			t.Run(fmt.Sprintf("no inodes %v, %s", noIno, step), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "out.db")
+				fs := &callFS{noIno: noIno}
+				fs.install(t)
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage == "filled" {
+						fs.on, fs.failAt = true, i+1
+						panic(errInjectedFault)
+					}
 				}
-			}
-			func() {
-				defer func() { require.Equal(t, errInjectedFault, recover()) }()
-				defer func() { testOpenStageHook = nil }()
-				_ = vacuumInto(tx, path, nil, nil)
-			}()
-			fs.on = false
-			require.Len(t, fs.calls, calls) // with the file not emptied, durably, the journal stays hot
-			require.Equal(t, step, fs.calls[fs.failAt-1])
-			require.Equal(t, step == "truncate out.db", fileSize(t, path) != 0)
-			free, err := wouldCreate(path)
-			require.NoError(t, err)
-			require.True(t, free)
-			require.NoError(t, vacuumInto(tx, path, nil, nil))
-			requireOutput(t, db, path, want)
-		})
+				func() {
+					defer func() { require.Equal(t, errInjectedFault, recover()) }()
+					defer func() { testOpenStageHook = nil }()
+					_ = vacuumInto(tx, path, nil, nil)
+				}()
+				fs.on = false
+				made := slices.Clone(steps)
+				switch step {
+				case "truncate out.db", "sync out.db": // not emptied, durably: the journal stays hot
+					made = made[:i+1]
+				case "open out.db-journal": // whose it is nobody knows
+					made = made[:len(made)-1]
+				case "truncate out.db-journal":
+					made = slices.Delete(made, i+1, i+2)
+				}
+				require.Equal(t, made, fs.calls)
+				require.Equal(t, step == "truncate out.db", fileSize(t, path) != 0)
+				free, err := wouldCreate(path)
+				require.NoError(t, err)
+				require.True(t, free)
+				require.NoError(t, vacuumInto(tx, path, nil, nil))
+				requireOutput(t, db, path, want)
+			})
+		}
 	}
 }
 
@@ -265,6 +283,7 @@ func TestVacuumInto_RollbackWithoutALookAtTheNames(t *testing.T) {
 				if !denied {
 					path = filepath.Join(dir, "known to the VFS", "out.db")
 				} else {
+					t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
 					require.NoError(t, os.Chmod(dir, 0))
 					_, err := os.Stat(path)
 					require.NoError(t, os.Chmod(dir, 0o700))

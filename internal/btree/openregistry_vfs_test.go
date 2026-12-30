@@ -566,6 +566,14 @@ func TestVacuumInto_UnstableVolumeOpenDuringTheRollback(t *testing.T) {
 				var other *DB
 				var openErr error
 				var done chan struct{}
+				defer func() { // before the VFS goes, also when a check ends the test
+					if done != nil {
+						<-done
+					}
+					if other != nil {
+						_ = other.Close()
+					}
+				}()
 				failing := false
 				fakeVolume(t, "a.db", func(s *stallingFile) {
 					s.onClose = func() { time.Sleep(20 * time.Millisecond) }

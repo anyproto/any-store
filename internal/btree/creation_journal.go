@@ -446,12 +446,17 @@ func (j *creationJournal) commitFilled(p *pager) error {
 }
 
 // hasName reports whether the file at name is f, which has content: an empty file can
-// have no inode of its own. Without an inode it is taken for f. An error of the look
-// says neither.
+// have no inode of its own. Without an inode it is taken for f, and the name is not looked
+// at: a VFS looks by opening the file, and a browser's store has one handle for each. An
+// error of the look says neither.
 func hasName(f fileHandle, name string) (bool, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return false, err
+	}
+	dev, ino, ok := statIdentity(info)
+	if !ok {
+		return true, nil
 	}
 	there, err := osStat(name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -460,9 +465,8 @@ func hasName(f fileHandle, name string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	dev, ino, ok := statIdentity(info)
 	d, i, okThere := statIdentity(there)
-	return !ok || !okThere || d == dev && i == ino, nil
+	return !okThere || d == dev && i == ino, nil
 }
 
 // testSyncDirHook runs after every directory fsync that succeeded
