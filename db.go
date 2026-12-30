@@ -80,9 +80,12 @@ type DB interface {
 	// A write transaction that ctx carries is not checked: the check reads
 	// the committed state, in a read transaction of its own, which does not
 	// wait for a reader slot: with every slot held (one may be the caller's
-	// own) the check returns an error matching ErrBusy at once. The walk of
-	// the btree does not consult ctx: a ctx that ends while it runs ends the
-	// check after it, with ctx's error.
+	// own) the check returns an error matching ErrBusy at once. A write
+	// transaction that failed because a savepoint of it could not be rolled
+	// back or committed (see README, Transactions) is refused with that
+	// error, and nothing is checked. The walk of the btree does not consult
+	// ctx: a ctx that ends while it runs ends the check after it, with ctx's
+	// error.
 	//
 	// The error matches ErrCorrupt when the check found damage: a broken
 	// structure, a page that fails its checksum or authentication, or a
@@ -293,7 +296,9 @@ type DB interface {
 	// past its last step, every later one fails with ErrDBIsClosed and so does
 	// an iterator opened in the transaction that reads through it, its Commit
 	// fails with ErrDBIsClosed and its Rollback returns nil; the Rollback
-	// of a WriteTx opened inside it returns ErrDBIsClosed. A Commit that
+	// of a WriteTx opened inside it returns ErrDBIsClosed. If the
+	// transaction had failed before, its later operations, its iterators
+	// and its Commit can return that failure instead. A Commit that
 	// runs while Close does may commit the transaction or fail with
 	// ErrDBIsClosed. On a file-backed DB with Durability.Sentinel enabled,
 	// if the commit enters publication first, Close waits for it to report
@@ -655,11 +660,6 @@ type db struct {
 	// fails with it. Also errFtsPendingLost. Writer state, cleared as a
 	// write transaction begins.
 	ftsFlushErr error
-	// ftsUsed: the open write transaction has buffered full-text postings
-	// at some point (collection.markFtsDirty), whatever db.ftsDirty lists
-	// now — a rollback can empty the list. Writer state, cleared with
-	// ftsFlushErr.
-	ftsUsed bool
 
 	closed atomic.Bool
 
@@ -883,7 +883,6 @@ func (db *db) newWriteTx(ctx context.Context) (WriteTx, error) {
 	db.resetUncommittedSketches(&btWtx.ReadTx)
 	db.resetAllFtsPending()
 	db.ftsFlushErr = nil
-	db.ftsUsed = false
 
 	tx.version.Store(version)
 	wTx := writeTx{&txHandle{commonTx: tx, version: version}}
@@ -1863,14 +1862,14 @@ func backupBusyWait(ctx context.Context, busy int) error {
 }
 
 // carriesOwnWriteTx reports that ctx carries a write transaction of this
-// database that has not ended.
+// database that has not ended: a failed one holds the writer lock too.
 func (db *db) carriesOwnWriteTx(ctx context.Context) bool {
 	v := ctx.Value(ctxKeyTx)
 	if h, ok := v.(heldTx); ok {
 		v = h.ReadTx
 	}
 	w, ok := v.(WriteTx)
-	return ok && db.usable(w) == nil
+	return ok && w.instanceId() == db.instanceId && !w.Done()
 }
 
 func (db *db) WriteTx(ctx context.Context) (tx WriteTx, err error) {
@@ -1931,7 +1930,8 @@ func (db *db) ctxWriteTx(ctx context.Context) (wtx WriteTx, held bool, err error
 }
 
 // usable is the error that rejects a transaction ctx carries: another
-// instance's (a state's db never changes, txPool) or ended.
+// instance's (a state's db never changes, txPool), ended, or failed
+// (txHandle.fail).
 func (db *db) usable(tx ReadTx) error {
 	if tx.instanceId() != db.instanceId {
 		return ErrTxOtherInstance
@@ -1939,7 +1939,7 @@ func (db *db) usable(tx ReadTx) error {
 	if tx.Done() {
 		return ErrTxIsUsed
 	}
-	return nil
+	return tx.failure()
 }
 
 // ctxTxUsable is usable for the transaction ctx carries, a read one too; nil
@@ -2698,24 +2698,9 @@ func (db *db) ftsSavepointRolledBack(sp uint64) {
 	db.ftsDirty = listed
 }
 
-// errSavepointRollbackPanicked dooms the full-text state of a transaction
-// in which the rollback of a savepoint panicked (savepointWrapper.Rollback).
+// errSavepointRollbackPanicked fails a transaction in which the rollback of
+// a savepoint panicked (savepointWrapper.Rollback).
 var errSavepointRollbackPanicked = errors.New("any-store: a savepoint rollback panicked")
-
-// ftsRollbackFailed dooms the transaction's full-text state after the
-// B-tree failed to roll a savepoint back: the B-tree may still hold what
-// the scope wrote — a flush among it — while the buffers are put back as
-// the savepoint found them, and a commit would write them a second time
-// (a df counted twice). Every later flush and the commit fail with the
-// error (db.ftsFlushErr). SQLite rolls the whole transaction back when it
-// cannot close a statement's journal (vdbeaux.c sqlite3VdbeHalt,
-// vdbeCloseStatement); this refuses the commit, for the transactions that
-// have full-text state only.
-func (db *db) ftsRollbackFailed(err error) {
-	if db.ftsUsed && db.ftsFlushErr == nil {
-		db.ftsFlushErr = err
-	}
-}
 
 // getIndexInfos reads all index metadata for a collection from the system
 // namespace. The scan of the key prefix "idx:<coll>:" also meets the records

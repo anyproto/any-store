@@ -955,6 +955,29 @@ func TestDb_Backup(t *testing.T) {
 	assertCollCount(t, coll2, 2)
 }
 
+// Only a write transaction of the database itself that is still open keeps
+// its caller from a backup (TestTx_FailedSavepointRollback has a failed one).
+func TestDb_Backup_TxInContext(t *testing.T) {
+	fx := newFixture(t)
+	coll, err := fx.CreateCollection(ctx, "coll")
+	require.NoError(t, err)
+	require.NoError(t, coll.Insert(ctx, anyenc.MustParseJson(`{"id":1}`)))
+	backup := func(ctx context.Context) error {
+		return fx.Backup(ctx, filepath.Join(t.TempDir(), "backup.db"))
+	}
+
+	tx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	assert.ErrorIs(t, backup(tx.Context()), ErrBusy, "an open transaction")
+	require.NoError(t, tx.Rollback())
+	assert.NoError(t, backup(tx.Context()), "one that has ended")
+
+	other, err := newFixture(t).WriteTx(ctx)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, other.Rollback()) }()
+	assert.NoError(t, backup(other.Context()), "one of another database")
+}
+
 func TestDb_Backup_OnlineDuringWrites(t *testing.T) {
 	skipIfInMemory(t, "concurrent-writer test; file backend only")
 	fx := newFixture(t)

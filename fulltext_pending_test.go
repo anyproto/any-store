@@ -459,20 +459,22 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 			_ = coll.Insert(tx.Context(), ftsDoc(2, "alpha beta"), ftsDoc(3, "alpha"), ftsDoc(1, "dup"))
 		})
 		testHookSavepointRolledBack = nil
-		_, err = coll.FindId(tx.Context(), 2)
-		require.ErrorIs(t, err, ErrDocNotFound, "setup: the B-tree was rolled back")
+		// Asked of the B-tree: the transaction refuses every operation now.
+		n, err := tx.btreeReadTx().Count(coll.cur().ns)
+		require.NoError(t, err)
+		require.Equal(t, 2, n, "setup: the B-tree was rolled back")
 
 		require.ErrorIs(t, tx.Commit(), errSavepointRollbackPanicked)
 		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
-		n, err := coll.Count(ctx)
+		n, err = coll.Count(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, 1, n)
 	})
 
 	// The scope that buffered the transaction's only postings is rolled
-	// back, and the index leaves the list: the transaction had full-text
-	// state all the same, and a failed savepoint rollback after that, with
-	// no full-text write in between, still dooms it.
+	// back, and the index leaves the list. A failed savepoint rollback after
+	// that, of a write without full-text, fails the transaction for its
+	// full-text reads too.
 	t.Run("a failed savepoint rollback after the list emptied fails the commit", func(t *testing.T) {
 		fx, coll := setup(t)
 		plain, err := fx.CreateCollection(ctx, "plain")
@@ -496,6 +498,31 @@ func TestFtsFlush_PartialFailureIsUndone(t *testing.T) {
 		require.ErrorIs(t, err, rollbackErr, "a full-text read")
 		require.ErrorIs(t, tx.Commit(), rollbackErr)
 		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"))
+	})
+
+	// The flush of an update's $text source fails, its undo fails, and so
+	// does the rollback of the update: the commit reports all of it.
+	t.Run("a failed undo and a failed savepoint rollback fail the commit with both errors", func(t *testing.T) {
+		fx, coll := setup(t)
+		tx, err := fx.WriteTx(ctx)
+		require.NoError(t, err)
+		require.NoError(t, coll.Insert(tx.Context(), ftsDoc(2, "alpha beta gamma")))
+
+		injected, stop := failFtsVocab(t, "beta")
+		undoErr, rollbackErr := errors.New("injected undo failure"), errors.New("injected rollback failure")
+		testHookFtsFlushUndo = func() error { return undoErr }
+		testHookRollbackToSavepoint = func() error { return rollbackErr }
+		t.Cleanup(func() { testHookFtsFlushUndo, testHookRollbackToSavepoint = nil, nil })
+		_, err = coll.Find(`{"$text":{"$search":"alpha"}}`).Update(tx.Context(), `{"$set":{"x":1}}`)
+		require.ErrorIs(t, err, injected)
+		stop()
+		testHookFtsFlushUndo, testHookRollbackToSavepoint = nil, nil
+
+		err = tx.Commit()
+		for _, want := range []error{injected, undoErr, rollbackErr} {
+			assert.ErrorIs(t, err, want)
+		}
+		assert.Equal(t, 1, ftsDF(t, ctx, coll, "alpha"), "nothing of the transaction is committed")
 	})
 
 	t.Run("a delete's flush fails, the term stays in the vocabulary", func(t *testing.T) {
