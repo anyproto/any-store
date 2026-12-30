@@ -192,7 +192,7 @@ func replaceWithCopy(ctx context.Context, db DB, path string, config *Config, cr
 		return nil, err
 	}
 	if crash("opened") {
-		return nil, errCrashed
+		return newDB, errCrashed
 	}
 	return newDB, nil
 }
@@ -235,8 +235,6 @@ func TestReplaceWithCopy_CrashAfterEveryStep(t *testing.T) {
 			conf := &Config{DisableAutoCheckpoint: true}
 			src, err := Open(ctx, path, conf)
 			require.NoError(t, err)
-			abandoned := []DB{src}
-			t.Cleanup(func() { runtime.KeepAlive(abandoned) })
 			coll, err := src.CreateCollection(ctx, "docs")
 			require.NoError(t, err)
 			require.NoError(t, coll.CreateIndex(ctx, IndexInfo{Name: "n", Fields: []string{"n"}}))
@@ -259,22 +257,34 @@ func TestReplaceWithCopy_CrashAfterEveryStep(t *testing.T) {
 			require.NoError(t, err)
 			require.NotZero(t, fi.Size(), "the source's commits are in its log")
 
-			replaced, err := replaceWithCopy(ctx, src, path, conf, func(s string) bool { return s == step })
+			// A handle that stays open does not stand in for one of a dead process
+			// where the file is locked by it. The process goes on in a copy of the
+			// folder, as the crash left it.
+			left := t.TempDir()
+			replaced, err := replaceWithCopy(ctx, src, path, conf, func(s string) bool {
+				if s != step {
+					return false
+				}
+				for name, content := range dirFiles(t, dir) {
+					require.NoError(t, os.WriteFile(filepath.Join(left, name), []byte(content), 0o644))
+				}
+				return true
+			})
 			if step == "" {
 				require.NoError(t, err)
 				require.NoError(t, replaced.Close())
 			} else {
 				require.ErrorIs(t, err, errCrashed)
+				_ = src.Close() // closed already after step 4
 				if replaced != nil {
-					abandoned = append(abandoned, replaced)
+					require.NoError(t, replaced.Close())
 				}
+				dir, path = left, filepath.Join(left, "app.db")
 			}
 			for _, name := range dirNames(t, dir) {
 				assert.NotContains(t, name, ".copy-", "the copy's lock and staging files are gone")
 			}
 
-			// The process restarts: nothing it held is open any more.
-			ResetOpenRegistry()
 			reopened, err := Open(ctx, path, conf)
 			require.NoError(t, err)
 			format, err := SchemaFormat(reopened)
@@ -298,7 +308,11 @@ func TestReplaceWithCopy_CrashAfterEveryStep(t *testing.T) {
 			assert.Equal(t, LatestSchemaFormat, format)
 			require.NoError(t, again.IntegrityCheck(ctx))
 			assertSameDatabase(t, want, again)
-			assert.Equal(t, []string{"app.db", "app.db-wal", "app.db-wal-shm"}, dirNames(t, dir))
+			files := []string{"app.db", "app.db-wal"}
+			if mmapShm() {
+				files = append(files, "app.db-wal-shm")
+			}
+			assert.Equal(t, files, dirNames(t, dir))
 		})
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -216,12 +217,15 @@ func TestIterator_Doc_PerfCountersPath(t *testing.T) {
 	assert.Equal(t, uint64(2), snap.DocCalls)
 	assert.Equal(t, uint64(1), snap.DocParsedHits)
 	assert.Equal(t, uint64(1), snap.DocFallbacks)
-	// The fallback path must have fired both timing branches
-	// (iterator.go:84-86 seek timing and 99-101 parse timing).
-	assert.Greater(t, snap.DocFallbackSeekNs, uint64(0),
-		"fallback seek-timing branch (iterator.go:84-86) did not fire")
-	assert.Greater(t, snap.DocFallbackParseNs, uint64(0),
-		"fallback parse-timing branch (iterator.go:99-101) did not fire")
+	// The fallback path must fire both timing branches (iterator.go:84-86
+	// seek timing and 99-101 parse timing). One call can take less than a tick
+	// of the clock: more of them until both have counted.
+	for start := time.Now(); snap.DocFallbackSeekNs == 0 || snap.DocFallbackParseNs == 0; snap = pipeperf.Snapshot() {
+		require.Less(t, time.Since(start), 10*time.Second, "a timing branch did not fire: %+v", snap)
+		pi.plan.DocParsed = nil
+		_, err = it.Doc()
+		require.NoError(t, err)
+	}
 }
 
 // TestIterator_Doc_ErrorPropagates pins iterator.go:67-69 — when pi.err is

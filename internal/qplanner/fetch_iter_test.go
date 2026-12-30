@@ -128,7 +128,11 @@ func TestFetchIter_PerfBranches(t *testing.T) {
 	s := snapshotPerfCounters()
 	assert.Greater(t, s.FetchNextCalls, uint64(0), "FetchNextCalls must be incremented")
 	assert.Equal(t, uint64(1), s.FetchYields, "exactly 1 doc yielded")
-	assert.Greater(t, s.FetchNextNs, uint64(0), "FetchNextNs must accumulate timing")
+	requireTimed(t, &qpPerf.fetchNextNs, func() {
+		source.i = 0
+		_, _, _, err := it.Next()
+		require.NoError(t, err)
+	})
 }
 
 // TestFetchIter_Next_NoPlan_FetchesWithoutParsing covers the branch at

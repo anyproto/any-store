@@ -80,23 +80,26 @@ func TestIndexIter_PerfBranches(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = rtx.Rollback() }()
 
-	it := &IndexIter{
-		Source:  &CursorSource{Tx: rtx, Ns: ns},
-		IdxInfo: &IndexInfo{Name: "idx_perf", FieldNames: []string{"id"}},
-	}
-	defer it.Close()
-	for {
-		_, docId, _, err := it.Next()
-		require.NoError(t, err)
-		if docId == nil {
-			break
+	scan := func() {
+		it := &IndexIter{
+			Source:  &CursorSource{Tx: rtx, Ns: ns},
+			IdxInfo: &IndexInfo{Name: "idx_perf", FieldNames: []string{"id"}},
+		}
+		defer it.Close()
+		for {
+			_, docId, _, err := it.Next()
+			require.NoError(t, err)
+			if docId == nil {
+				break
+			}
 		}
 	}
+	scan()
 
 	s := snapshotPerfCounters()
 	assert.Greater(t, s.IndexNextCalls, uint64(0), "IndexNextCalls must be incremented")
 	assert.Equal(t, uint64(3), s.IndexYields, "exactly 3 docs yielded")
-	assert.Greater(t, s.IndexNextNs, uint64(0), "IndexNextNs must accumulate timing")
+	requireTimed(t, &qpPerf.indexNextNs, scan)
 }
 
 // TestIndexIter_Forward_WithBounds exercises index_iter.go:86-107

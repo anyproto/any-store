@@ -189,7 +189,8 @@ func folderState(t testing.TB, dir string) map[string]string {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	for _, e := range entries {
-		info, err := e.Info()
+		// Of an open file the folder can have an older size and time (Windows).
+		info, err := os.Lstat(filepath.Join(dir, e.Name()))
 		require.NoError(t, err)
 		state[e.Name()] = fmt.Sprint(info.Size())
 		if !strings.HasSuffix(e.Name(), "-wal-shm") {
@@ -646,6 +647,8 @@ func TestVacuumInto_TwoCallers(t *testing.T) {
 			t.Run(stage+map[bool]string{true: ", and the first fails"}[fails], func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "copy.db")
 				reached := false
+				ending, cancel := context.WithCancel(ctx)
+				defer cancel()
 				atOutputStage(t, path, stage, func() {
 					reached = true
 					err := second.VacuumInto(ctx, path)
@@ -656,7 +659,10 @@ func TestVacuumInto_TwoCallers(t *testing.T) {
 					}
 					_, err = Open(ctx, path, nil)
 					require.ErrorIs(t, err, ErrDBAlreadyOpen)
-					if fails {
+					switch {
+					case fails && stage == "journal-opened": // a panic there leaves the journal open
+						cancel()
+					case fails:
 						panic(context.Canceled)
 					}
 				})
@@ -667,11 +673,11 @@ func TestVacuumInto_TwoCallers(t *testing.T) {
 							err = r.(error)
 						}
 					}()
-					err = first.VacuumInto(ctx, path)
+					err = first.VacuumInto(ending, path)
 				}()
 				require.True(t, reached)
 				if fails {
-					require.Equal(t, context.Canceled, err)
+					require.ErrorIs(t, err, context.Canceled)
 					require.NoError(t, second.VacuumInto(ctx, path))
 					requireCopy(t, path, "second")
 				} else {

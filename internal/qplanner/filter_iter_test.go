@@ -131,5 +131,9 @@ func TestFilterIter_PerfBranches(t *testing.T) {
 	s := snapshotPerfCounters()
 	assert.Greater(t, s.FilterNextCalls, uint64(0), "FilterNextCalls must be incremented")
 	assert.Equal(t, uint64(1), s.FilterYields, "only 'a' matches the filter")
-	assert.Greater(t, s.FilterNextNs, uint64(0), "FilterNextNs must accumulate timing")
+	requireTimed(t, &qpPerf.filterNextNs, func() {
+		source.i = 0
+		_, _, _, err := it.Next()
+		require.NoError(t, err)
+	})
 }
