@@ -403,7 +403,8 @@ func (ic *integrityChecker) checkTreePage(pgno uint32, lower, upper []byte, onLe
 		// SQLite bounds the offset by usableSize-4 (btree.c:10954), its minimum
 		// cell size. any-store's leaf cells have no such floor (a one-byte key
 		// with an empty value takes three bytes), so only the page end bounds
-		// the offset here; the cell's own extent is checked below.
+		// the offset here. The parsers check that the cell ends on the page too
+		// (btree.c:10962).
 		// DRIFT: cell offsets up to usableSize-1 are accepted, because leaf cells smaller than four bytes exist. See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
 		if cellOff < contentOffset || cellOff >= ic.usableSize {
 			ic.report("%s cell %d: offset %d out of range %d..%d", context, i, cellOff, contentOffset, ic.usableSize-1)
@@ -421,13 +422,6 @@ func (ic *integrityChecker) checkTreePage(pgno uint32, lower, upper []byte, onLe
 				continue
 			}
 			cellSize = sz
-
-			// Bounds check: cell must not extend past the page
-			if cellOff+cellSize > ic.usableSize {
-				ic.report("%s cell %d: extends off end of page", context, i)
-				doCoverageCheck = false
-				continue
-			}
 
 			// Key ordering check — need full key for overflow cells
 			var fullKey []byte
@@ -512,12 +506,6 @@ func (ic *integrityChecker) checkTreePage(pgno uint32, lower, upper []byte, onLe
 				continue
 			}
 			cellSize = sz
-
-			if cellOff+cellSize > ic.usableSize {
-				ic.report("%s cell %d: extends off end of page", context, i)
-				doCoverageCheck = false
-				continue
-			}
 
 			// For key ordering, we need the full key (may require overflow read).
 			// This is the divider key D_i for this interior cell.
@@ -613,6 +601,8 @@ func (ic *integrityChecker) checkTreePage(pgno uint32, lower, upper []byte, onLe
 // all issues found, which matches ErrCorrupt unless a page could not be
 // read (see IntegrityError). An error of another type is a check that could not
 // start: its read transaction (ErrClosed on a closed handle), or page 1.
+// A leaf without cells below a root passes, as in SQLite, though every read
+// refuses it (docs/btree/NOTES.md, drift-11).
 // It waits for a reader slot as BeginRead does; see IntegrityCheckN.
 func (db *DB) IntegrityCheck() error {
 	return db.IntegrityCheckN(100)

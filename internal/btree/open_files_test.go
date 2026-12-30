@@ -12,6 +12,7 @@ import (
 // the log's index when that is a file. An in-memory database has none; a
 // closed one, in memory or not, returns ErrClosed.
 func TestOpenFiles(t *testing.T) {
+	resetPageBufferPool()
 	dir := t.TempDir()
 	for _, inProcess := range []bool{false, true} {
 		path := filepath.Join(dir, "sub") + string(filepath.Separator) + ".." + string(filepath.Separator) + "x.db"

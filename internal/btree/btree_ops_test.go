@@ -5039,8 +5039,9 @@ func TestCov_PreviousDescentGetPageErrorInLoop(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// A leaf without cells below the root is damage: Previous reports it, where it
+// would otherwise leave the rows of the page out.
 func TestCov_PreviousDescentEmptyLeaf(t *testing.T) {
-	// L2993: empty leaf release after Previous descent
 	p := tempPager(t)
 	emptyLeaf, err := p.allocatePage()
 	require.NoError(t, err)
@@ -5057,10 +5058,8 @@ func TestCov_PreviousDescentEmptyLeaf(t *testing.T) {
 	cur.stack = append(cur.stack, cursorFrame{pgno: intPg.pgno, cellIdx: 1})
 	cur.state = cursorValid
 
-	// Previous: cellIdx goes to 0, reads leftChild=emptyLeaf, finds cellCount=0
-	// releases page and continues loop
 	err = cur.Previous()
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, ErrCorrupt)
 	assert.False(t, cur.Valid())
 }
 

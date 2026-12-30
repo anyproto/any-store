@@ -2158,7 +2158,7 @@ func TestIntegrityCheck_ValidFreeblockChain(t *testing.T) {
 }
 
 func TestIntegrityCheck_InteriorCellExtendsOffPage(t *testing.T) {
-	// Cover integrity.go line 350: interior cell extends off end of page.
+	// An interior cell that ends in the reserved bytes.
 	// Strategy: create DB with interior pages, close, modify file to set
 	// ReservedSpace and place an interior cell near usableSize boundary.
 	dir := t.TempDir()
@@ -2262,7 +2262,7 @@ func TestIntegrityCheck_InteriorCellExtendsOffPage(t *testing.T) {
 
 	err = db2.IntegrityCheckN(0)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "extends off end of page")
+	assert.Contains(t, err.Error(), "cell 0: corrupt cell data")
 }
 
 func TestIntegrityCheck_InteriorCorruptKey(t *testing.T) {
@@ -2481,7 +2481,7 @@ func TestIntegrityCheck_InteriorNoCells(t *testing.T) {
 }
 
 func TestIntegrityCheck_LeafCellExtendsOffPage(t *testing.T) {
-	// Cover integrity.go line 295: leaf cell extends off end of page.
+	// A leaf cell that ends in the reserved bytes.
 	// Strategy: create DB, close, modify file to set ReservedSpace and
 	// build cells that work with reduced usableSize, reopen and check.
 	dir := t.TempDir()
@@ -2583,7 +2583,7 @@ func TestIntegrityCheck_LeafCellExtendsOffPage(t *testing.T) {
 
 	err = db2.IntegrityCheckN(0)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "extends off end of page")
+	assert.Contains(t, err.Error(), "cell 0: corrupt cell data")
 }
 
 func TestIntegrityCheck_DatabaseSizeZero_Header(t *testing.T) {
@@ -2654,7 +2654,7 @@ func TestIntegrityCheck_ContentAreaOffset_InCheckPageCoverage(t *testing.T) {
 }
 
 func TestIntegrityCheck_MasterCellExtendsOffPage_Deterministic(t *testing.T) {
-	// Cover integrity.go line 549: master page cell extends off page.
+	// A cell of the catalog that ends in the reserved bytes.
 	// Strategy: close DB, modify file to set ReservedSpace and place
 	// the master cell near usableSize boundary so it extends past.
 	dir := t.TempDir()
@@ -2709,7 +2709,7 @@ func TestIntegrityCheck_MasterCellExtendsOffPage_Deterministic(t *testing.T) {
 
 	err = db2.IntegrityCheckN(0)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "extends off end of page")
+	assert.Contains(t, err.Error(), "cell 0: corrupt cell data")
 }
 
 func TestIntegrityCheck_TooManyErrors_FreelisLeaves(t *testing.T) {

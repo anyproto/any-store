@@ -241,8 +241,8 @@ func TestFreePage_InvalidPageZero(t *testing.T) {
 	p.walMaxFrame.Store(mf)
 	require.NoError(t, p.beginWrite(WalIndexHdr{}))
 
-	assert.ErrorIs(t, p.freePage(0), ErrInvalidPage)
-	assert.ErrorIs(t, p.freePage(1), ErrInvalidPage)
+	assert.ErrorIs(t, p.freePage(0), ErrCorrupt)
+	assert.ErrorIs(t, p.freePage(1), ErrCorrupt)
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
@@ -431,7 +431,7 @@ func TestAllocateFromFreelist_EmptyFreelist(t *testing.T) {
 	require.NoError(t, p.beginWrite(WalIndexHdr{}))
 
 	_, err = p.allocateFromFreelist(0)
-	assert.ErrorIs(t, err, ErrInvalidPage)
+	assert.ErrorIs(t, err, ErrCorrupt)
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
@@ -1255,15 +1255,10 @@ func TestFreeOverflowChain_CorruptPageNumbers(t *testing.T) {
 	p.walMaxFrame.Store(mf)
 	require.NoError(t, p.beginWrite(WalIndexHdr{}))
 
-	// pgno < 2 should return ErrCorrupt
-	err = p.freeOverflowChain(0)
-	require.NoError(t, err) // pgno=0 terminates immediately
-
-	err = p.freeOverflowChain(1)
-	assert.ErrorIs(t, err, ErrCorrupt) // pgno=1 is < 2
-
-	err = p.freeOverflowChain(999)
-	assert.ErrorIs(t, err, ErrCorrupt) // pgno > dbSize
+	require.NoError(t, p.freeOverflowChain(cellData{})) // a cell without a chain
+	for _, pgno := range []uint32{0, 1, p.dbSize.Load() + 1} {
+		require.ErrorIs(t, p.freeOverflowChain(cellData{overflowPg: pgno, spilled: 1}), ErrCorrupt, "page %d", pgno)
+	}
 
 	require.NoError(t, p.rollback())
 	p.endRead(slot)
@@ -3262,10 +3257,6 @@ func TestWALClose_DoubleClose(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// ============================================================
-// Additional: freeOverflowChain max iteration check (line 1422-1424)
-// ============================================================
-
 func TestFreeOverflowChain_InvalidNextPgno(t *testing.T) {
 	dir := t.TempDir()
 	p := newPager(filepath.Join(dir, "test.db"), 4096, 100, true)
@@ -3284,7 +3275,7 @@ func TestFreeOverflowChain_InvalidNextPgno(t *testing.T) {
 	binary.BigEndian.PutUint32(pg2.data[0:4], 1) // pgno < 2 triggers ErrCorrupt
 	p.releasePage(pg2)
 
-	err = p.freeOverflowChain(pg2.pgno)
+	err = p.freeOverflowChain(cellData{overflowPg: pg2.pgno, spilled: 5000}) // two pages
 	assert.ErrorIs(t, err, ErrCorrupt)
 
 	// Also test pgno > dbSize
@@ -3296,7 +3287,7 @@ func TestFreeOverflowChain_InvalidNextPgno(t *testing.T) {
 	binary.BigEndian.PutUint32(pg3.data[0:4], p.dbSize.Load()+100) // pgno > dbSize
 	p.releasePage(pg3)
 
-	err = p.freeOverflowChain(pg3.pgno)
+	err = p.freeOverflowChain(cellData{overflowPg: pg3.pgno, spilled: 5000})
 	assert.ErrorIs(t, err, ErrCorrupt)
 
 	require.NoError(t, p.rollback())
@@ -4129,73 +4120,6 @@ func TestReadOverflowChain_MaxIterExceeded(t *testing.T) {
 	p.endRead(slot)
 }
 
-// --- pager.go:1422-1424 freeOverflowChain() maxIter exceeded ---
-func TestFreeOverflowChain_MaxIterExceeded(t *testing.T) {
-	// The maxIter protection in freeOverflowChain may not trigger with a simple
-	// circular chain because freePage modifies page data. Test the bounds check
-	// path (pgno > dbSize) instead.
-	dir := t.TempDir()
-	path := filepath.Join(dir, "test.db")
-	p := newPager(path, 4096, 100, true)
-	p.inProcess = true
-	require.NoError(t, p.open())
-	defer p.close()
-
-	mf, slot, err := p.beginRead()
-	require.NoError(t, err)
-	p.walMaxFrame.Store(mf)
-	require.NoError(t, p.beginWrite(WalIndexHdr{}))
-
-	pg2, err := p.allocatePage()
-	require.NoError(t, err)
-	// Point to a page beyond dbSize
-	binary.BigEndian.PutUint32(pg2.data[0:4], p.dbSize.Load()+999)
-	p.releasePage(pg2)
-
-	err = p.freeOverflowChain(pg2.pgno)
-	assert.ErrorIs(t, err, ErrCorrupt)
-
-	require.NoError(t, p.rollback())
-	p.endRead(slot)
-}
-
-// --- pager.go:1427-1429 freeOverflowChain() getPage error ---
-func TestFreeOverflowChain_GetPageError(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "test.db")
-	p := newPager(path, 4096, 100, true)
-	p.inProcess = true
-	require.NoError(t, p.open())
-	defer p.close()
-
-	mf, slot, err := p.beginRead()
-	require.NoError(t, err)
-	p.walMaxFrame.Store(mf)
-	require.NoError(t, p.beginWrite(WalIndexHdr{}))
-
-	// Grow dbSize to make page 5 "valid" for bounds check
-	p.dbSize.Store(5)
-
-	// Close file so getPage fails when reading page 5 from disk
-	p.file.Close()
-	p.file = nil
-
-	// freeOverflowChain(5) - pgno=5 passes bounds check (>=2, <=5)
-	// but getPage(5) should fail since it's not in cache or writerCache
-	// and file is nil (non-InMemory mode)
-	// Actually with file=nil and non-InMemory, getPageAt will try file.ReadAt
-	// which will panic. Let's use InMemory mode instead.
-	// With InMemory and cache miss, it zero-fills - which won't error.
-	// Instead, let's try a different approach: use page 0 which is always invalid
-	err = p.freeOverflowChain(0)
-	// pgno=0 exits the for loop immediately (pgno != 0 is false)
-	assert.NoError(t, err)
-
-	require.NoError(t, p.rollback())
-	p.endRead(slot)
-}
-
-// --- pager.go:1432-1434 freeOverflowChain() freePage error ---
 func TestFreeOverflowChain_FreePageError(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
@@ -4220,7 +4144,7 @@ func TestFreeOverflowChain_FreePageError(t *testing.T) {
 	// This will make freePage fail with ErrCorrupt when trying to read the trunk
 	p.header.FirstFreelistPg = p.dbSize.Load() + 100
 
-	err = p.freeOverflowChain(pgno)
+	err = p.freeOverflowChain(cellData{overflowPg: pgno, spilled: 1})
 	assert.ErrorIs(t, err, ErrCorrupt)
 
 	require.NoError(t, p.rollback())

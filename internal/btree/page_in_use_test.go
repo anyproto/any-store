@@ -14,9 +14,6 @@ import (
 // all entries are there after a rollback. SQLite tests the reference count
 // (btreeGetUnusedPage, btree.c:2457; clearCellOverflow, btree.c:7005).
 func TestAllocate_PageInUse(t *testing.T) {
-	key := func(i int) []byte {
-		return append(binary.BigEndian.AppendUint16(nil, uint16(i)), bytes.Repeat([]byte{'k'}, 300)...)
-	}
 	const n = 160
 	for _, tc := range []struct {
 		damage string // what names the page
@@ -43,6 +40,13 @@ func TestAllocate_PageInUse(t *testing.T) {
 			name += "/append"
 		}
 		t.Run(name, func(t *testing.T) {
+			keyLen := 300 // a divider's chain has one page
+			if tc.damage == "chain's second page" {
+				keyLen = 800
+			}
+			key := func(i int) []byte {
+				return append(binary.BigEndian.AppendUint16(nil, uint16(i)), bytes.Repeat([]byte{'k'}, keyLen)...)
+			}
 			if tc.damage == "free leaves" && (tc.page == "left" || tc.page == "right") {
 				// The new cell has a chain there, which is written while
 				// nobody holds the siblings, in SQLite too.
@@ -160,9 +164,9 @@ func TestAllocate_PageInUse(t *testing.T) {
 	}
 }
 
-// TestFreelist_Damage: a trunk that names itself or page 1, a count of no free
-// pages beside a trunk, and a chain whose page names itself end with
-// ErrCorrupt before a page is allocated or freed.
+// TestFreelist_Damage: a trunk that names itself or page 1, a count of free
+// pages that does not fit the trunk, and a chain whose page names itself end
+// with ErrCorrupt before a page is allocated or freed.
 func TestFreelist_Damage(t *testing.T) {
 	put := func(t *testing.T, p *pager, pgno uint32, off int, v uint32) {
 		pg, err := p.getWritablePage(pgno)
@@ -171,6 +175,9 @@ func TestFreelist_Damage(t *testing.T) {
 		p.releasePage(pg)
 	}
 	alloc := func(p *pager, _ uint32) error { _, err := p.allocatePage(); return err }
+	free := func(p *pager, chain uint32) error {
+		return p.freeOverflowChain(cellData{overflowPg: chain, spilled: 600}) // two pages
+	}
 	for _, tc := range []struct {
 		name   string
 		damage func(t *testing.T, p *pager, trunk, chain uint32)
@@ -180,9 +187,19 @@ func TestFreelist_Damage(t *testing.T) {
 		{"next trunk is page 1", func(t *testing.T, p *pager, trunk, _ uint32) { put(t, p, trunk, 0, 1) }, alloc},
 		{"trunk is page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, alloc},
 		{"count is zero", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 0 }, alloc},
+		{"count without a trunk", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 0 }, alloc},
+		{"count is one beside a next trunk", func(t *testing.T, p *pager, trunk, chain uint32) { put(t, p, trunk, 0, chain) }, alloc},
+		{"count is two, the last trunk is empty", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 2 }, alloc},
+		{"count is the number of leaves", func(t *testing.T, p *pager, trunk, chain uint32) {
+			put(t, p, trunk, 4, 1)
+			put(t, p, trunk, 8, chain)
+		}, alloc},
+		{"free beside a count of zero", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = 0 }, (*pager).freePage},
+		{"free beside a count without a trunk", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 0 }, (*pager).freePage},
 		{"free the trunk", func(_ *testing.T, p *pager, _, chain uint32) { p.header.FirstFreelistPg = chain }, (*pager).freePage},
 		{"free beside a trunk on page 1", func(_ *testing.T, p *pager, _, _ uint32) { p.header.FirstFreelistPg = 1 }, (*pager).freePage},
-		{"chain names itself", func(t *testing.T, p *pager, _, chain uint32) { put(t, p, chain, 0, chain) }, (*pager).freeOverflowChain},
+		{"free beside a count of all pages but the first", func(_ *testing.T, p *pager, _, _ uint32) { p.header.TotalFreelistPgs = p.dbSize.Load() - 1 }, (*pager).freePage},
+		{"chain names itself", func(t *testing.T, p *pager, _, chain uint32) { put(t, p, chain, 0, chain) }, free},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// given
@@ -203,17 +220,55 @@ func TestFreelist_Damage(t *testing.T) {
 			require.Equal(t, trunk, p.header.FirstFreelistPg)
 			tc.damage(t, p, trunk, chain)
 			first, total := p.header.FirstFreelistPg, p.header.TotalFreelistPgs
+			before := bytes.Clone(p.writerCache.hashFind(trunk).data)
 
 			// when
 			err = tc.do(p, chain)
 
 			// then
 			require.ErrorIs(t, err, ErrCorrupt)
+			require.Equal(t, before, p.writerCache.hashFind(trunk).data)
 			require.Equal(t, first, p.header.FirstFreelistPg)
 			require.Equal(t, total, p.header.TotalFreelistPgs)
 			requireNoPins(t, p)
 		})
 	}
+}
+
+// TestFreePage_TrunkInUse: the header names a page of a tree as the trunk, and the
+// drop of that tree has it pinned. On a page of 64 KiB without cells the bytes of a
+// leaf count are zero: the free of the child would be written into it.
+func TestFreePage_TrunkInUse(t *testing.T) {
+	// given
+	db := tempDBWithPageSize(t, 65536)
+	createNamespaces(t, db, "t")
+	ns, err := db.getNamespaceLocked("t")
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	p := db.pager
+	child, err := p.allocatePage()
+	require.NoError(t, err)
+	bt := writerBtree(tx, ns)
+	bt.zeroPage(child, pageTypeLeafIdx)
+	root, err := p.getWritablePage(ns.rootPage)
+	require.NoError(t, err)
+	bt.zeroPage(root, pageTypeIntIdx)
+	root.setChild(0, child.pgno)
+	p.releasePage(child)
+	p.releasePage(root)
+	p.header.FirstFreelistPg, p.header.TotalFreelistPgs = root.pgno, 1
+	before := bytes.Clone(root.data)
+
+	// when
+	err = db.freeTreePages(root.pgno)
+
+	// then
+	require.ErrorIs(t, err, ErrCorrupt)
+	require.True(t, bytes.Equal(before, root.data), "the free is written into the page of the tree")
+	require.EqualValues(t, 1, p.header.TotalFreelistPgs)
+	requireNoPins(t, p)
 }
 
 // TestUpdate_CellOutsideTheContentArea: an update writes a cell in its place

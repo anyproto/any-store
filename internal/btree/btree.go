@@ -80,6 +80,50 @@ func (bt *btree) getPage(pgno uint32) (*page, error) {
 	return bt.pager.getPageReader(pgno, bt.walMaxFrame, bt.cache)
 }
 
+// treePage is getPage for a page of the tree itself, not of an overflow
+// chain: a page that cannot be one is ErrCorrupt (page.validTreePage). The
+// page may have no cells, as a root may.
+// ~ getAndInitPage (btree.c:2375-2410).
+func (bt *btree) treePage(pgno uint32) (*page, error) {
+	// getPage by hand, here and in descendChild: it is not inlined, and the
+	// call shows in a scan, which comes through both at every leaf.
+	var pg *page
+	var err error
+	if bt.writable {
+		pg, err = bt.pager.getPage(pgno)
+	} else {
+		pg, err = bt.pager.getPageReader(pgno, bt.walMaxFrame, bt.cache)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !pg.validTreePage(bt.pager.usableSize()) {
+		bt.pager.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
+}
+
+// walkPage returns the page a walk over a whole tree has reached: a child, or
+// at depth 0 the root, which may be an empty leaf and, on page 1 only, an
+// interior page without cells.
+// ~ moveToRoot (btree.c:5608-5613) and moveToChild, by which
+// sqlite3BtreeCount walks.
+func (bt *btree) walkPage(pgno uint32, depth int) (*page, error) {
+	if depth > 0 {
+		return bt.descendChild(pgno)
+	}
+	pg, err := bt.treePage(pgno)
+	if err != nil {
+		return nil, err
+	}
+	if pg.header.isInterior() && pg.header.cellCount == 0 && pgno != 1 {
+		bt.pager.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
+}
+
 // descendChild fetches a child page reached from an interior cell during
 // cursor descent, after rejecting an out-of-range pgno as corruption.
 // ~ C's getAndInitPage upfront guard `if( pgno>btreePagecount(pBt) ) return
@@ -90,27 +134,32 @@ func (bt *btree) getPage(pgno uint32) (*page, error) {
 // with ErrCorrupt instead of descending into a fabricated zero page. The bound
 // is the snapshot page count: the writer's live p.dbSize (cache==nil) or the
 // reader cache's frozen snapshot bound, exactly as readerDbSizeBound resolves.
+// Page 1 is the root of the catalog and no page's child. SQLite refuses it in an
+// index by its type, the catalog's being intkey (btree.c:5460); here all trees
+// have one type, so the number is refused.
 //
-// It additionally rejects a descended INTERIOR child with cellCount<1, mirroring
-// moveToChild's `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO` guard (btree.c:5459-5464,
-// inlined at btree.c:6235-6240). On a valid any-store tree this is unreachable —
-// balance never leaves a zero-cell non-root interior, and the one legal 0-cell
-// interior is page 1 as root (its last child had less than 100 bytes free when
-// it was balanced, btree.c:8942), which callers route via rightChild before
-// descending — so this is pure corruption-hardening (see the drift-11 invariant
-// test, docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-).
-// Without it, searchInterior on a corrupt n==0 interior would dereference the
-// cleared first cell-pointer slot as a bogus child pgno instead of routing to
-// rightChild; failing fast here yields ErrCorrupt instead of a wild descent.
+// The page itself is checked as in treePage, and a child without cells is
+// ErrCorrupt too, moveToChild's `pPage->nCell<1 -> SQLITE_CORRUPT_PGNO`
+// (btree.c:5459-5464, inlined at 6235-6240). No write leaves one: a balance
+// gives every page at least one cell (packing.pack). Only a root may have no
+// cells, a leaf or, on page 1, an interior page with one child, and a root is
+// not fetched here. validTreePage is called and not treePage: every step of a
+// scan and of a lookup comes through here, and the check has to be inlined.
 func (bt *btree) descendChild(childPgno uint32) (*page, error) {
-	if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
+	if childPgno <= 1 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
 		return nil, ErrCorrupt
 	}
-	pg, err := bt.getPage(childPgno)
+	var pg *page
+	var err error
+	if bt.writable {
+		pg, err = bt.pager.getPage(childPgno)
+	} else {
+		pg, err = bt.pager.getPageReader(childPgno, bt.walMaxFrame, bt.cache)
+	}
 	if err != nil {
 		return nil, err
 	}
-	if pg.header.isInterior() && pg.header.cellCount < 1 {
+	if pg.header.cellCount < 1 || !pg.validTreePage(bt.pager.usableSize()) {
 		bt.pager.releasePage(pg)
 		return nil, ErrCorrupt
 	}
@@ -134,6 +183,7 @@ type cellData struct {
 	value      []byte
 	leftChild  uint32 // only for interior pages
 	overflowPg uint32 // overflow page number (0 = no overflow)
+	spilled    uint32 // bytes of the payload on overflow pages
 }
 
 // parseLeafCell parses a leaf cell at the given offset in page data.
@@ -149,6 +199,10 @@ func parseLeafCell(data []byte, offset int) (cellData, int, error) {
 // IMPORTANT: For overflow cells, c.key and c.value are the LOCAL portions only.
 // c.key may be a prefix (not the full key). Callers needing the full key must
 // check c.overflowPg != 0 and use leafFullKey.
+//
+// data may end with the cell. If it is a page, the cell has to end within the
+// usable bytes.
+// DRIFT: SQLite tests that where it reads a payload. See docs/btree/NOTES.md#drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes
 // DRIFT: leaf cell-size computation omits SQLite's `if nSize<4 nSize=4` clamp See docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
 // DRIFT: a cell whose key and value lengths sum over maxPayloadAlloc (1 GiB) is ErrCorrupt (payloadFits); SQLite's cell parsers cap no payload length. See docs/btree/NOTES.md#old-drift-corruption-fixed-1gb-payload-cap-vs-npage-validation
 func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData, int, error) {
@@ -182,16 +236,12 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 		return c, 0, ErrCorrupt
 	}
 	totalPayload := int(keyLen) + int(valLen)
-	maxLocal := 0
-	if lim.usable > 0 {
-		maxLocal = lim.maxLocal
-	}
 
-	if lim.usable > 0 && totalPayload > maxLocal {
+	if lim.usable > 0 && totalPayload > lim.maxLocal {
 		// Overflow cell: payload is (key||value) contiguous blob,
 		// only nLocal bytes stored on-page.
 		nLocal := localPayloadSize(totalPayload, lim)
-		if pos+nLocal+4 > dataLen {
+		if pos+nLocal+4 > min(dataLen, lim.usable) {
 			return c, 0, ErrCorrupt
 		}
 		// Distribute local bytes between key and value
@@ -204,6 +254,7 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 			pos += localValBytes
 		}
 		c.overflowPg = binary.BigEndian.Uint32(data[pos : pos+4])
+		c.spilled = uint32(totalPayload - nLocal)
 		pos += 4
 		// The payload does not fit the page, so a chain must follow. Page 0
 		// is no page: callers tell an overflowing cell by overflowPg != 0,
@@ -214,16 +265,13 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 			return c, 0, ErrCorrupt
 		}
 	} else {
-		if int(keyLen) < 0 || pos+int(keyLen) > dataLen {
+		end := pos + totalPayload
+		if end > dataLen || lim.usable > 0 && end > lim.usable {
 			return c, 0, ErrCorrupt
 		}
 		c.key = data[pos : pos+int(keyLen)]
-		pos += int(keyLen)
-		if int(valLen) < 0 || pos+int(valLen) > dataLen {
-			return c, 0, ErrCorrupt
-		}
-		c.value = data[pos : pos+int(valLen)]
-		pos += int(valLen)
+		c.value = data[pos+int(keyLen) : end]
+		pos = end
 	}
 
 	return c, pos - offset, nil
@@ -234,12 +282,19 @@ func parseLeafCellWithSize(data []byte, offset int, lim payloadLimits) (cellData
 // When keyLen exceeds maxLocal, only localPayloadSize bytes of key are stored
 // in-page and the rest is on overflow pages (matching SQLite's index btree interior cells).
 // If usableSize is 0, overflow detection is skipped.
+// A key that spills and names page 0 as its chain is left to the caller to
+// refuse, as in SQLite: c.spilled is not 0 then (clearCellOverflow, btree.c:6994).
 // keyLen is validated against maxPayloadAlloc (mirroring parseLeafCellWithSize and
 // C's btreeParseCellPtrIndex u32 nPayload truncation) to reject oversized/negative lengths.
+// The cell has to end within the usable bytes, as in parseLeafCellWithSize.
 func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, int, error) {
 	var c cellData
 	pos := offset
-	dataLen := len(data)
+	dataLen, us := len(data), 0
+	if len(usableSize) > 0 && usableSize[0] > 0 {
+		us = usableSize[0]
+		dataLen = min(dataLen, us)
+	}
 
 	if pos+4 > dataLen {
 		return c, 0, ErrCorrupt
@@ -260,11 +315,6 @@ func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, in
 		return c, 0, ErrCorrupt
 	}
 
-	us := 0
-	if len(usableSize) > 0 {
-		us = usableSize[0]
-	}
-
 	if us > 0 && int(keyLen) > maxLocalPayload(us) {
 		localSize := interiorLocalPayloadSize(int(keyLen), us)
 		if pos+localSize+4 > dataLen {
@@ -273,6 +323,7 @@ func parseInteriorCell(data []byte, offset int, usableSize ...int) (cellData, in
 		c.key = data[pos : pos+localSize]
 		pos += localSize
 		c.overflowPg = binary.BigEndian.Uint32(data[pos : pos+4])
+		c.spilled = uint32(int(keyLen) - localSize)
 		pos += 4
 	} else {
 		if int(keyLen) < 0 || pos+int(keyLen) > dataLen {
@@ -1016,7 +1067,6 @@ func interiorFullKey(data []byte, offset int, usableSize int, p *pager, walMaxFr
 // searchInterior does binary search on an interior page.
 // Returns the child page to descend into and the cell index.
 // Handles overflow keys by reading the full key from overflow pages when needed.
-// DRIFT: descent omits moveToChild's per-child nCell>=1 corruption guard See docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-
 func (bt *btree) searchInterior(pg *page, key []byte) (childPgno uint32, cellIdx int, err error) {
 	n := int(pg.header.cellCount)
 	// 0-cell interior: page 1 only, descend rightChild (see searchInteriorPage).
@@ -1103,9 +1153,9 @@ func (bt *btree) AppendValue(key []byte, buf []byte) ([]byte, error) {
 	// spilled pages. For readers, use getPageReader with private cache.
 	var pg *page
 	if bt.writable {
-		pg, err = bt.getPage(bt.rootPage)
+		pg, err = bt.treePage(bt.rootPage)
 	} else {
-		pg, err = bt.pager.getPageReader(bt.rootPage, maxFrame, bt.cache)
+		pg, err = bt.pager.verifyTreePage(bt.pager.getPageReader(bt.rootPage, maxFrame, bt.cache))
 	}
 	if err != nil {
 		return buf, err
@@ -1206,16 +1256,20 @@ func (bt *btree) AppendValue(key []byte, buf []byte) ([]byte, error) {
 		// (~ getAndInitPage's pgno>btreePagecount guard, btree.c:2386-2389);
 		// see descendChild. Inlined here because this path reads with the
 		// spill-inclusive maxFrame, not bt.walMaxFrame.
-		if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
+		if childPgno <= 1 || childPgno > bt.pager.readerDbSizeBound(bt.cache) {
 			return buf, ErrCorrupt
 		}
 		if bt.writable {
-			pg, err = bt.getPage(childPgno)
+			pg, err = bt.treePage(childPgno)
 		} else {
-			pg, err = bt.pager.getPageReader(childPgno, maxFrame, bt.cache)
+			pg, err = bt.pager.verifyTreePage(bt.pager.getPageReader(childPgno, maxFrame, bt.cache))
 		}
 		if err != nil {
 			return buf, err
+		}
+		if pg.header.cellCount < 1 {
+			bt.pager.releasePage(pg)
+			return buf, ErrCorrupt
 		}
 	}
 }
@@ -1301,7 +1355,7 @@ func (bt *btree) Put(key, value []byte) error {
 // descendPath goes down to the leaf for key and returns it with the path to it,
 // appended to path. All of them are pinned and none is made writable.
 func (bt *btree) descendPath(key []byte, path []pathEntry) (leaf *page, down []pathEntry, err error) {
-	pg, err := bt.getPage(bt.rootPage)
+	pg, err := bt.treePage(bt.rootPage)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1441,6 +1495,15 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	if cerr != nil {
 		return nil, cerr
 	}
+	// A cell outside the content area (btree.c:9622-9627; dropCell, btree.c:7273;
+	// freeSpace, btree.c:2001).
+	contentOff, err := pg.contentAreaOffset(lim.usable)
+	if err != nil {
+		return nil, err
+	}
+	if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
+		return nil, ErrCorrupt
+	}
 
 	// Compute new cell size
 	newCellSize := leafCellSizeWithOverflow(key, value, lim)
@@ -1450,20 +1513,18 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	// btree.c:1743-1745, 1768-1770), as in Delete. This is decided before the old
 	// chain is freed, so that the new chain is written once.
 	waste := oldCellSize - newCellSize
-	newFrag := int(pg.header.fragBytes) + waste
-	if waste == 0 || waste > 0 && newFrag <= 60 {
-		// A cell outside the content area (btree.c:9622-9627).
-		contentOff, err := pg.contentAreaOffset(lim.usable)
-		if err != nil {
+	if waste != 0 { // SQLite overwrites a cell of the same size without it (btree.c:9531-9543)
+		if _, err := pg.nFree(lim.usable); err != nil { // btree.c:9552
 			return nil, err
 		}
-		if cellOff < contentOff || cellOff+oldCellSize > lim.usable {
-			return nil, ErrCorrupt
+	}
+	newFrag := int(pg.header.fragBytes) + waste
+	if waste == 0 || waste > 0 && newFrag <= 60 {
+		if waste > 0 && contentOff+newFrag > lim.usable {
+			return nil, ErrCorrupt // the fragment count is wrong, as in dropFromLeaf
 		}
-		if oldCell.overflowPg != 0 {
-			if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
-				return nil, err
-			}
+		if err := bt.pager.freeOverflowChain(oldCell); err != nil {
+			return nil, err
 		}
 
 		if err := bt.fillInCell(pg.data[cellOff:], key, value, lim); err != nil {
@@ -1482,11 +1543,9 @@ func (bt *btree) updateLeafCell(pg *page, idx int, key, value []byte) (*overflow
 	if err != nil {
 		return nil, err
 	}
-	if oldCell.overflowPg != 0 {
-		// clearCellOverflow's failure fails the update (btree.c:7020-7026).
-		if err := bt.pager.freeOverflowChain(oldCell.overflowPg); err != nil {
-			return nil, err
-		}
+	// clearCellOverflow's failure fails the update (btree.c:7020-7026).
+	if err := bt.pager.freeOverflowChain(oldCell); err != nil {
+		return nil, err
 	}
 	used := pg.cellPointerOffset() + 2*len(cells) + newCellSize - oldCellSize
 	for _, c := range cells {
@@ -1601,6 +1660,9 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 		return ErrKeyNotFound
 	}
 	usable, lim := bt.usablePageSize(), bt.leafLimits()
+	if _, err := pg.nFree(usable); err != nil { // btree.c:9862
+		return err
+	}
 	contentOff, err := pg.contentAreaOffset(usable)
 	if err != nil {
 		return err
@@ -1615,9 +1677,6 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 	if cellOff < contentOff || cellOff+cellSize > usable {
 		return ErrCorrupt
 	}
-	if err := bt.pager.makeWritable(pg); err != nil {
-		return err
-	}
 
 	n := int(pg.header.cellCount)
 	newOff, newFrag := contentOff, int(pg.header.fragBytes)
@@ -1626,9 +1685,18 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 	} else {
 		newFrag += cellSize
 	}
+	rebuild := newFrag > 60
+	// The content area has no room for the cell and as many fragments as the header
+	// counts: its count is wrong, and would be written again.
+	// DRIFT: freeSpace checks the count only where it joins freeblocks. See docs/btree/NOTES.md#old-drift-no-freeblock-chain-fragbytes-rebuild
+	if !rebuild && n > 1 && newOff+newFrag > usable {
+		return ErrCorrupt
+	}
+	if err := bt.pager.makeWritable(pg); err != nil {
+		return err
+	}
 	// The cells are read before the chain is freed: if one is damaged, nothing has
 	// changed yet.
-	rebuild := newFrag > 60
 	var cells []cellRef
 	var buf []byte
 	if rebuild {
@@ -1636,10 +1704,8 @@ func (bt *btree) dropFromLeaf(pg *page, key []byte) error {
 			return err
 		}
 	}
-	if cell.overflowPg != 0 {
-		if err := bt.pager.freeOverflowChain(cell.overflowPg); err != nil {
-			return err
-		}
+	if err := bt.pager.freeOverflowChain(cell); err != nil {
+		return err
 	}
 	if rebuild {
 		return bt.writeCells(pg, buf, slices.Delete(cells, idx, idx+1))
@@ -1681,7 +1747,7 @@ func (bt *btree) countPage(ctx context.Context, pgno uint32, depth int) (int, er
 	if depth > btCursorMaxDepth {
 		return 0, ErrCorrupt
 	}
-	pg, err := bt.getPage(pgno)
+	pg, err := bt.walkPage(pgno, depth)
 	if err != nil {
 		return 0, err
 	}
@@ -1745,8 +1811,8 @@ func (bt *btree) countPage(ctx context.Context, pgno uint32, depth int) (int, er
 // lookup and the descents of Put and Delete. SQLite's seeks, inserts and
 // deletes all go down through a cursor, so that one line bounds them. The
 // walks over a whole tree are not held to it: countPage, walkSize and keyRank
-// stop one level later, freeTreePages at its own bound, as SQLite's
-// clearDatabasePage recurses without a cursor (btree.c:10225).
+// stop one level later, freeTreePages where a page is its own ancestor, as
+// SQLite's clearDatabasePage recurses without a cursor (btree.c:10225).
 const btCursorMaxDepth = 20
 
 // Cursor provides ordered iteration over a B-tree.
@@ -2211,10 +2277,10 @@ func (c *Cursor) restorePosition() error {
 }
 
 // ended returns the error of a cursor that is over, for a call that has
-// nothing to move or read.
+// nothing to move or read. A faulted cursor reports its fault (halt).
 func (c *Cursor) ended() error {
 	if c.state == cursorFault {
-		return c.faultErr
+		return c.halt(c.faultErr)
 	}
 	return nil
 }
@@ -2245,13 +2311,12 @@ func (c *Cursor) First() error {
 	return nil
 }
 
-// DRIFT: descent omits moveToChild's per-child nCell>=1 corruption guard See docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-
 func (c *Cursor) first() error {
 	c.releasePages()
 	c.stack = c.stack[:0]
 	c.state = cursorInvalid
 
-	pg, err := c.bt.getPage(c.bt.rootPage)
+	pg, err := c.bt.treePage(c.bt.rootPage)
 	if err != nil {
 		return err
 	}
@@ -2325,13 +2390,12 @@ func (c *Cursor) Last() error {
 	return nil
 }
 
-// DRIFT: descent omits moveToChild's per-child nCell>=1 corruption guard See docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-
 func (c *Cursor) last() error {
 	c.releasePages()
 	c.stack = c.stack[:0]
 	c.state = cursorInvalid
 
-	pg, err := c.bt.getPage(c.bt.rootPage)
+	pg, err := c.bt.treePage(c.bt.rootPage)
 	if err != nil {
 		return err
 	}
@@ -2387,14 +2451,12 @@ func (c *Cursor) Seek(key []byte) error {
 
 // seek is Seek without the saved position cleared: restorePosition seeks
 // the saved key itself.
-// DRIFT: descent omits moveToChild's per-child nCell>=1 corruption guard See docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-
-// DRIFT: seek descent omits SQLite's per-page intKey/page-type consistency check See docs/btree/NOTES.md#drift-12-b-tree-kind-consistency-check-omitted-on-descent
 func (c *Cursor) seek(key []byte) error {
 	c.releasePages()
 	c.stack = c.stack[:0]
 	c.state = cursorInvalid
 
-	pg, err := c.bt.getPage(c.bt.rootPage)
+	pg, err := c.bt.treePage(c.bt.rootPage)
 	if err != nil {
 		return err
 	}
@@ -2944,7 +3006,7 @@ func (c *Cursor) Next() error {
 		}
 
 		// Interior frame: re-acquire page to read child pointers.
-		pg, err := c.bt.getPage(frame.pgno)
+		pg, err := c.bt.treePage(frame.pgno)
 		if err != nil {
 			return c.fail(err)
 		}
@@ -2969,14 +3031,11 @@ func (c *Cursor) Next() error {
 		c.bt.pager.releasePage(pg)
 
 		// Descend to leftmost leaf of child (mirrors SQLite's moveToLeftmost).
-		childPg, err := c.bt.getPage(childPgno)
+		childPg, err := c.bt.descendChild(childPgno)
 		if err != nil {
 			return c.fail(err)
 		}
 		for childPg.header.isInterior() {
-			if childPg.header.cellCount == 0 {
-				break
-			}
 			if len(c.stack) >= btCursorMaxDepth-1 {
 				c.bt.pager.releasePage(childPg)
 				return c.fail(ErrCorrupt)
@@ -2989,18 +3048,15 @@ func (c *Cursor) Next() error {
 			}
 			nextPgno := binary.BigEndian.Uint32(childPg.data[off : off+4])
 			c.bt.pager.releasePage(childPg)
-			childPg, err = c.bt.getPage(nextPgno)
+			childPg, err = c.bt.descendChild(nextPgno)
 			if err != nil {
 				return c.fail(err)
 			}
 		}
 
-		if childPg.header.cellCount > 0 {
-			c.stack = append(c.stack, cursorFrame{pgno: childPg.pgno, cellIdx: 0, pg: childPg})
-			c.state = cursorValid
-			return nil
-		}
-		c.bt.pager.releasePage(childPg)
+		c.stack = append(c.stack, cursorFrame{pgno: childPg.pgno, cellIdx: 0, pg: childPg})
+		c.state = cursorValid
+		return nil
 	}
 
 	c.state = cursorInvalid
@@ -3067,7 +3123,7 @@ func (c *Cursor) Previous() error {
 		}
 
 		// Interior frame: re-acquire page to read child pointers.
-		pg, err := c.bt.getPage(frame.pgno)
+		pg, err := c.bt.treePage(frame.pgno)
 		if err != nil {
 			return c.fail(err)
 		}
@@ -3101,15 +3157,12 @@ func (c *Cursor) Previous() error {
 		c.bt.pager.releasePage(pg)
 
 		// Descend to the rightmost leaf of this child subtree (mirrors SQLite's moveToRightmost).
-		childPg, err := c.bt.getPage(childPgno)
+		childPg, err := c.bt.descendChild(childPgno)
 		if err != nil {
 			return c.fail(err)
 		}
 		for childPg.header.isInterior() {
 			n := int(childPg.header.cellCount)
-			if n == 0 {
-				break
-			}
 			if len(c.stack) >= btCursorMaxDepth-1 {
 				c.bt.pager.releasePage(childPg)
 				return c.fail(ErrCorrupt)
@@ -3118,20 +3171,17 @@ func (c *Cursor) Previous() error {
 			c.stack = append(c.stack, cursorFrame{pgno: childPg.pgno, cellIdx: n})
 			nextPgno := childPg.header.rightChild
 			c.bt.pager.releasePage(childPg)
-			childPg, err = c.bt.getPage(nextPgno)
+			childPg, err = c.bt.descendChild(nextPgno)
 			if err != nil {
 				return c.fail(err)
 			}
 		}
 
+		// Position at the last cell of this leaf
 		n := int(childPg.header.cellCount)
-		if n > 0 {
-			// Position at the last cell of this leaf
-			c.stack = append(c.stack, cursorFrame{pgno: childPg.pgno, cellIdx: n - 1, pg: childPg})
-			c.state = cursorValid
-			return nil
-		}
-		c.bt.pager.releasePage(childPg)
+		c.stack = append(c.stack, cursorFrame{pgno: childPg.pgno, cellIdx: n - 1, pg: childPg})
+		c.state = cursorValid
+		return nil
 	}
 
 	c.state = cursorInvalid
@@ -3368,7 +3418,7 @@ func (c *Cursor) keyRank(key []byte) (float64, error) {
 	if c.state == cursorFault {
 		return 0, c.faultErr
 	}
-	pg, err := c.bt.getPage(c.bt.rootPage)
+	pg, err := c.bt.treePage(c.bt.rootPage)
 	if err != nil {
 		return 0, err
 	}

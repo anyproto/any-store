@@ -3,6 +3,7 @@ package btree
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -386,7 +387,94 @@ func TestNamespaceDeleteFreesPages(t *testing.T) {
 func TestFreePageInvalidPages(t *testing.T) {
 	p := tempPager(t)
 
-	// Cannot free page 0 or page 1
-	assert.ErrorIs(t, p.freePage(0), ErrInvalidPage)
-	assert.ErrorIs(t, p.freePage(1), ErrInvalidPage)
+	for _, pgno := range []uint32{0, 1, p.dbSize.Load() + 1} {
+		assert.ErrorIs(t, p.freePage(pgno), ErrCorrupt, "page %d", pgno)
+	}
+}
+
+// When a page of the freelist can't be read, the allocation or the free returns
+// the error and the freelist is as it was.
+func TestFreelist_FailedRead(t *testing.T) {
+	inner, err := newCodecFromType(CipherAES256GCM, bytes.Repeat([]byte{7}, KeyLen))
+	require.NoError(t, err)
+	freshPageBufferPool(t)
+	path := filepath.Join(t.TempDir(), "test.db")
+	opts := Options{PageSize: 512, NoCommitSync: true, Codec: inner}
+	db, err := testOpen(t, path, opts)
+	require.NoError(t, err)
+	tx, err := db.BeginWrite()
+	require.NoError(t, err)
+	var pgnos []uint32
+	for range 6 {
+		pg, err := db.pager.allocatePage()
+		require.NoError(t, err)
+		pgnos = append(pgnos, pg.pgno)
+		db.pager.releasePage(pg)
+	}
+	for _, pgno := range pgnos[1:] {
+		require.NoError(t, db.pager.freePage(pgno))
+	}
+	require.NoError(t, tx.Commit())
+	require.NoError(t, db.Close())
+	used, trunk, leaf := pgnos[0], pgnos[1], pgnos[2]
+
+	alloc := func(p *pager) error { _, err := p.allocatePage(); return err }
+	free := func(p *pager) error { return p.freePage(used) }
+	for _, tc := range []struct {
+		name string
+		fail uint32
+		do   func(p *pager) error
+	}{
+		{"allocate, trunk", trunk, alloc},
+		{"allocate, leaf", leaf, alloc},
+		{"free, trunk", trunk, free},
+		{"free, the page becomes the trunk", used, func(p *pager) error {
+			// a full trunk
+			pg, err := p.getWritablePage(trunk)
+			if err != nil {
+				return err
+			}
+			defer p.releasePage(pg)
+			n := binary.BigEndian.Uint32(pg.data[4:])
+			binary.BigEndian.PutUint32(pg.data[4:], uint32(p.freelistFillLeaves()))
+			defer binary.BigEndian.PutUint32(pg.data[4:], n)
+			return p.freePage(used)
+		}},
+	} {
+		for _, savepoint := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, savepoint %v", tc.name, savepoint), func(t *testing.T) {
+				codec := &faultCodec{Codec: inner}
+				opts := opts
+				opts.Codec = codec
+				db, err := testOpen(t, path, opts)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, db.Close()) }()
+				tx, err := db.BeginWrite()
+				require.NoError(t, err)
+				defer func() { require.NoError(t, tx.Rollback()) }()
+				p := db.pager
+				if savepoint {
+					_, err := tx.Savepoint()
+					require.NoError(t, err)
+				}
+				p.setHasContent(leaf) // so that its content is read
+				header := p.header
+				unavailable := errors.New("injected: input/output error")
+				codec.fail = map[uint32]error{tc.fail: unavailable}
+
+				err = tc.do(p)
+
+				require.ErrorIs(t, err, unavailable)
+				require.Equal(t, header, p.header)
+				requireNoPins(t, p)
+				codec.fail = nil
+				requireFreeCount(t, p)
+				for range pgnos[1:] {
+					require.NoError(t, alloc(p))
+				}
+				require.Zero(t, p.header.FirstFreelistPg)
+				require.Zero(t, p.header.TotalFreelistPgs)
+			})
+		}
+	}
 }

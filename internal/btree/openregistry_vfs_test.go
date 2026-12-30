@@ -3,6 +3,8 @@
 package btree
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,9 +18,24 @@ import (
 )
 
 // emptyFileFakeIno reports one fixed, wrong inode for every zero-size file,
-// the way macOS msdos volumes do (SQLite ticket #3260). Tests that use it
+// the way macOS msdos volumes do (SQLite ticket #3260), and another inode than
+// before for one that was emptied and has content again. Tests that use it
 // also call modelUnstableEmptyInode, as the real detection is fstatfs.
 type emptyFileFakeIno struct{ *os.File }
+
+var fakeInoEmptied sync.Map // of a real inode, how many times the file was emptied
+
+func (f emptyFileFakeIno) Truncate(size int64) error {
+	info, err := f.File.Stat()
+	if err != nil {
+		return err
+	}
+	if size == 0 && info.Size() != 0 {
+		n, _ := fakeInoEmptied.LoadOrStore(info.Sys().(*syscall.Stat_t).Ino, new(atomic.Uint64))
+		n.(*atomic.Uint64).Add(1)
+	}
+	return f.File.Truncate(size)
+}
 
 const fakeEmptyIno = 999999999
 
@@ -31,11 +48,15 @@ func (i fakeInoInfo) Sys() any { return i.sys }
 
 func (f emptyFileFakeIno) Stat() (os.FileInfo, error) {
 	info, err := f.File.Stat()
-	if err != nil || info.Size() != 0 {
+	if err != nil {
 		return info, err
 	}
 	st := *info.Sys().(*syscall.Stat_t)
-	st.Ino = fakeEmptyIno
+	if info.Size() == 0 {
+		st.Ino = fakeEmptyIno
+	} else if n, ok := fakeInoEmptied.Load(st.Ino); ok {
+		st.Ino += n.(*atomic.Uint64).Load() << 40
+	}
 	return fakeInoInfo{FileInfo: info, sys: &st}, nil
 }
 
@@ -49,11 +70,12 @@ func modelUnstableEmptyInode(t *testing.T) {
 // that FileInfo; on an unstable volume the first stat of an empty file is
 // unlocked and the second runs under unstableOpenMu) and onFirstWrite
 // before its first WriteAt (a creator, holding the mutex, about to write
-// page 1).
+// page 1). onClose runs before the file is closed.
 type stallingFile struct {
 	emptyFileFakeIno
 	onStat       func(n int32)
 	onFirstWrite func()
+	onClose      func()
 	statN        atomic.Int32
 	writeN       atomic.Int32
 }
@@ -71,6 +93,13 @@ func (s *stallingFile) WriteAt(b []byte, off int64) (int, error) {
 		s.onFirstWrite()
 	}
 	return s.emptyFileFakeIno.WriteAt(b, off)
+}
+
+func (s *stallingFile) Close() error {
+	if s.onClose != nil {
+		s.onClose()
+	}
+	return s.emptyFileFakeIno.Close()
 }
 
 // fakeVolume installs a VFS where every .db file reports the shared
@@ -132,6 +161,190 @@ func TestOpen_RegistryFollowsInodeOfNewFile(t *testing.T) {
 	require.NoError(t, a.Close())
 	_, held := openDBs.Load(keyA)
 	require.False(t, held, "the entry outlived its handle")
+}
+
+// A creation that is rolled back gives the file another inode, and the entry
+// follows it. While that goes on, a second open of the database, by its name or
+// through a symbolic link, waits and is refused, in in-process mode with the same
+// error, and another new database on the volume can be opened.
+func TestOpen_RegistryFollowsInodeOfRolledBackFile(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		for _, stage := range []string{"journal-playback", "journal-opened", "before-page1-sync", "after-page1-sync"} {
+			t.Run(fmt.Sprintf("in-process %v, %s", inProcess, stage), func(t *testing.T) {
+				dir := t.TempDir()
+				path, link := filepath.Join(dir, "a.db"), filepath.Join(dir, "s.db")
+				require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+				require.NoError(t, os.WriteFile(path+creationJournalSuffix, creationJournalHdr(4096), 0o600))
+				require.NoError(t, os.Symlink(path, link))
+				fakeVolume(t, "", nil)
+				opts := Options{InProcess: inProcess}
+				var wg sync.WaitGroup
+				var errs [3]error
+				started := false
+				testOpenStageHook = func(p *pager, s string) {
+					if s != stage || p.path != path || started {
+						return
+					}
+					started = true
+					for i, name := range []string{path, link, filepath.Join(dir, "b.db")} {
+						wg.Go(func() {
+							db, err := Open(name, opts)
+							if errs[i] = err; err == nil {
+								errs[i] = db.Close()
+							}
+						})
+					}
+					time.Sleep(20 * time.Millisecond) // the opens above wait
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+
+				db, err := Open(path, opts)
+				closeIfOpen(t, db)
+				wg.Wait()
+				testOpenStageHook = nil
+
+				require.NoError(t, err)
+				require.ErrorIs(t, errs[0], ErrDatabaseOpen)
+				require.ErrorIs(t, errs[1], ErrDatabaseOpen)
+				require.NoError(t, errs[2])
+				_, err = Open(path, opts)
+				require.ErrorIs(t, err, ErrDatabaseOpen)
+				require.NoError(t, db.Close())
+				openDBs.Range(func(key, p any) bool {
+					require.NotSame(t, db.pager, p, "the entry %v outlived its handle", key)
+					return true
+				})
+			})
+		}
+	}
+}
+
+// changingIno reports another inode with every stat of an empty file.
+type changingIno struct {
+	emptyFileFakeIno
+	stats *atomic.Uint64
+}
+
+func (f changingIno) Stat() (os.FileInfo, error) {
+	info, err := f.emptyFileFakeIno.Stat()
+	if fake, ok := info.(fakeInoInfo); ok && info.Size() == 0 {
+		fake.sys.Ino += f.stats.Add(1)
+	}
+	return info, err
+}
+
+// The inode of an empty file on such a volume does not say whether the file is still
+// the one at the path: a database is created in it.
+func TestOpen_CreatesWhereAnEmptyFilesInodeChanges(t *testing.T) {
+	var stats atomic.Uint64
+	SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		return changingIno{emptyFileFakeIno{f}, &stats}, nil
+	}})
+	t.Cleanup(ResetVFS)
+	modelUnstableEmptyInode(t)
+	db, err := testOpen(t, filepath.Join(t.TempDir(), "a.db"), Options{})
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.Greater(t, stats.Load(), uint64(1))
+}
+
+// On such a volume an open that has an empty file, and finds a database at the path
+// when it has the lock, does not take that database's log and journal for its own.
+func TestOpen_EmptyFileReplacedWhereItsInodeSaysNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	want := map[string]string{"a.db": string(referenceEmptyPage1(t, DefaultOptions())), "a.db-wal": "its log"}
+	replaced := false
+	SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		if name == path && flag&os.O_CREATE != 0 && !replaced {
+			replaced = true
+			require.NoError(t, os.Remove(path))
+			for name, content := range want {
+				require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(path), name), []byte(content), 0o644))
+			}
+		}
+		return emptyFileFakeIno{f}, nil
+	}})
+	t.Cleanup(ResetVFS)
+	modelUnstableEmptyInode(t)
+	_, err := testOpen(t, path, DefaultOptions())
+	require.ErrorIs(t, err, ErrDatabaseMoved)
+	require.True(t, replaced)
+	require.Equal(t, want, filesOf(t, filepath.Dir(path)))
+	db, err := testOpen(t, path, DefaultOptions())
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+}
+
+// The file is renamed, and another database is at the path, when an open is about to
+// open the log and the wal-index by name. They are that one's: the open fails, and with
+// ErrDatabaseMoved where that log does not fit its own file.
+func TestOpen_FileMovedBeforeItsLogOpens(t *testing.T) {
+	forEachLockMode(t, func(t *testing.T, inProcess bool) {
+		for _, pageSize := range []uint32{DefaultPageSize, 2 * DefaultPageSize} {
+			path, other := filepath.Join(t.TempDir(), "a.db"), filepath.Join(t.TempDir(), "other.db")
+			opts := DefaultOptions()
+			opts.InProcess = inProcess
+			otherOpts := opts
+			otherOpts.PageSize = pageSize
+			require.NoError(t, os.WriteFile(path, referenceEmptyPage1(t, opts), 0o644))
+			freshPageBufferPool(t)
+			db, err := testOpen(t, other, otherOpts)
+			require.NoError(t, err)
+			createPutRow(t, db, "other")
+			files := map[string][]byte{} // as a killed process leaves them
+			for _, suffix := range []string{"", "-wal"} {
+				files[suffix], err = os.ReadFile(other + suffix)
+				require.NoError(t, err)
+				require.NotEmpty(t, files[suffix])
+			}
+			require.NoError(t, db.Close())
+
+			freshPageBufferPool(t)
+			moved := false
+			SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+				if name == path+"-wal" && !moved {
+					moved = true
+					require.NoError(t, os.Rename(path, path+".moved"))
+					for suffix, content := range files {
+						require.NoError(t, os.WriteFile(path+suffix, content, 0o644))
+					}
+				}
+				return os.OpenFile(name, flag, perm)
+			}})
+			t.Cleanup(ResetVFS)
+			_, err = testOpen(t, path, opts)
+			require.ErrorIs(t, err, ErrDatabaseMoved)
+			require.NotErrorIs(t, err, ErrCorrupt)
+			require.True(t, moved)
+			freshPageBufferPool(t)
+			db, err = testOpen(t, path, otherOpts)
+			require.NoError(t, err)
+			createRequireRow(t, db, "other")
+			require.NoError(t, db.Close())
+		}
+	})
+}
+
+// Nor does it take something that is not a file for its own.
+func TestOpen_EmptyFileReplacedByADevice(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "a.db")
+	require.NoError(t, os.Symlink(os.DevNull, link))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "empty"), nil, 0o600))
+	info, err := os.Stat(filepath.Join(dir, "empty"))
+	require.NoError(t, err)
+	p := &pager{path: link, unstableVolume: true}
+	require.ErrorIs(t, p.unmovedAtCreate(info), ErrDatabaseMoved)
+	p.path = filepath.Join(dir, "empty")
+	require.NoError(t, p.unmovedAtCreate(info))
 }
 
 // Opens on such a volume serialize on the creator: while it holds the mutex
@@ -245,4 +458,159 @@ func TestOpen_TwoSpellingsSettleBeforeWAL(t *testing.T) {
 	require.NoError(t, err, "the surviving handle's WAL sits next to its spelling")
 	_, err = os.Stat(link + "-wal")
 	require.True(t, os.IsNotExist(err), "the refused spelling opened a WAL")
+}
+
+// The first look of an open finds a database, and lets go of the mutex. By the time it
+// has its lock the file is what a dead creator left. It empties the file, which gets
+// another inode, and an open that comes before it is registered by that one waits.
+func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		for _, at := range []string{"journal-playback", "before-page1-sync", "after-page1-sync"} {
+			t.Run(fmt.Sprintf("in-process %v, %s", inProcess, at), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "a.db")
+				require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+				fakeVolume(t, "", nil)
+				looks, open := 0, osOpenFile
+				osOpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
+					f, err := open(name, flag, perm)
+					if name == path+creationJournalSuffix && flag&os.O_RDWR == 0 {
+						if looks++; looks == 1 {
+							require.ErrorIs(t, err, os.ErrNotExist)
+							require.NoError(t, os.WriteFile(name, creationJournalHdr(4096), 0o600))
+						}
+					}
+					return f, err
+				}
+				var second error
+				var wg sync.WaitGroup
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage != at {
+						return
+					}
+					testOpenStageHook = nil
+					wg.Go(func() { _, second = Open(path, Options{InProcess: inProcess}) })
+					time.Sleep(20 * time.Millisecond)
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+				db, err := Open(path, Options{InProcess: inProcess})
+				wg.Wait()
+				require.NoError(t, err)
+				require.NoError(t, db.Close())
+				require.ErrorIs(t, second, ErrDatabaseOpen)
+			})
+		}
+	}
+}
+
+// An open that fails keeps the mutex until its file is closed and its entry is gone.
+// One that comes while it ends would find the file locked, by this process and not by
+// another one, as its error says in in-process mode.
+func TestOpen_FailedCreationKeepsTheMutexToItsEnd(t *testing.T) {
+	for _, inProcess := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in-process %v", inProcess), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "a.db")
+			opts := Options{InProcess: inProcess}
+			failed := errors.New("injected: input/output error")
+			var second *DB
+			var secondErr error
+			done := make(chan struct{})
+			free := false
+			fakeVolume(t, "a.db", func(s *stallingFile) {
+				s.onClose = func() {
+					if free = unstableOpenMu.TryLock(); free {
+						unstableOpenMu.Unlock()
+					}
+					go func() {
+						defer close(done)
+						second, secondErr = Open(path, opts)
+					}()
+					select {
+					case <-done:
+					case <-time.After(20 * time.Millisecond): // it waits
+					}
+				}
+			}, func(f File) error {
+				if _, first := f.(*stallingFile); first { // page 1 is written, the entry has the path yet
+					return failed
+				}
+				return f.Sync()
+			})
+
+			_, err := Open(path, opts)
+			<-done
+			closeIfOpen(t, second)
+
+			require.ErrorIs(t, err, failed)
+			require.NoError(t, secondErr)
+			require.False(t, free, "the mutex is free, the file is open")
+			createPutRow(t, second, "x")
+		})
+	}
+}
+
+// The open that takes the mutex again has the lock on the file, and the one that has
+// the mutex waits for that lock, because another process had emptied the file when it
+// came. Its busy handler ends that wait, and the first one creates the database.
+func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+	var second error
+	var wg sync.WaitGroup
+	waits := make(chan struct{})
+	var once sync.Once
+	fakeVolume(t, "a.db", func(s *stallingFile) {
+		s.onStat = func(n int32) {
+			switch n {
+			case 2: // the first look, which lets go of the mutex
+				require.NoError(t, os.Truncate(path, 0))
+			case 4: // the look under the exclusive lock
+				wg.Go(func() { _, second = Open(path, Options{}) })
+				<-waits
+			}
+		}
+	})
+	testOpenStageHook = func(_ *pager, stage string) {
+		if stage == "db-lock-busy" {
+			once.Do(func() { close(waits) })
+		}
+	}
+	t.Cleanup(func() { testOpenStageHook = nil })
+	db, err := Open(path, Options{})
+	wg.Wait()
+	require.NoError(t, err)
+	require.ErrorIs(t, second, ErrBusy)
+	createPutRow(t, db, "x")
+	require.NoError(t, db.Close())
+}
+
+// A playback empties the file, and while it syncs that, the file is renamed and another
+// creation begins at the path. Two empty files cannot be told apart on such a volume,
+// but the journals can: that of the other creation stays.
+func TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.db")
+	journal := path + creationJournalSuffix
+	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+	require.NoError(t, os.WriteFile(journal, creationJournalHdr(4096), 0o600))
+	replaced := false
+	fakeVolume(t, "", nil, func(f File) error {
+		if !replaced {
+			replaced = true
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Zero(t, info.Size())
+			require.NoError(t, os.Rename(path, path+".moved"))
+			require.NoError(t, os.WriteFile(path, nil, 0o600))
+			require.NoError(t, os.Remove(journal))
+			require.NoError(t, os.WriteFile(journal, creationJournalHdr(512), 0o600))
+		}
+		return f.Sync()
+	})
+
+	_, err := Open(path, Options{})
+
+	require.ErrorIs(t, err, ErrDatabaseMoved)
+	require.True(t, replaced)
+	require.Equal(t, map[string]string{
+		"a.db": "", "a.db.moved": "", "a.db" + creationJournalSuffix: string(creationJournalHdr(512)),
+	}, filesOf(t, filepath.Dir(path)))
 }

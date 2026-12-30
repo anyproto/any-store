@@ -60,16 +60,19 @@ func TestSavepointCrashRecovery(t *testing.T) {
 
 // TestSavepointCrashPartialCheckpoint simulates a crash during checkpoint
 // by doing savepoint work, starting a checkpoint (writing WAL frames to DB),
-// then truncating the DB file to simulate a partial write.
+// then truncating the DB file to simulate a partial write. What is cut off is
+// still in the log, so every reopen finds a sound database.
 func TestSavepointCrashPartialCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	walPath := path + "-wal"
 
 	rng := rand.New(rand.NewSource(42))
+	truncated := 0
 
 	for cycle := 0; cycle < 30; cycle++ {
 		db := openDBNoCleanup(t, path)
+		require.NoError(t, db.IntegrityCheck())
 
 		nsName := "docs"
 		func() {
@@ -151,30 +154,30 @@ func TestSavepointCrashPartialCheckpoint(t *testing.T) {
 			_ = tx.Commit()
 		}
 
-		// rawClose — WAL has committed frames not yet checkpointed
-		rawClose(db)
-
-		// Simulate partial checkpoint corruption: truncate the DB file
-		// to somewhere between its pre-checkpoint and post-checkpoint size.
-		// This mimics SIGKILL during a checkpoint where some pages were
-		// written to the DB file but not all.
-		if rng.Float64() < 0.3 {
-			dbInfo, err := os.Stat(path)
-			if err == nil && dbInfo.Size() > int64(DefaultPageSize) {
-				// Truncate to a random page boundary within the file
-				numPages := dbInfo.Size() / int64(DefaultPageSize)
-				if numPages > 2 {
-					truncPages := 2 + rng.Int63n(numPages-1)
-					truncSize := truncPages * int64(DefaultPageSize)
-					if truncSize < dbInfo.Size() {
-						_ = os.Truncate(path, truncSize)
-					}
-				}
+		// The end of the file whose pages all have a frame in the log, as those
+		// have that a checkpoint had still to write.
+		dbInfo, err := os.Stat(path)
+		require.NoError(t, err)
+		numPages := dbInfo.Size() / int64(DefaultPageSize)
+		logged := int64(0)
+		for index := db.pager.wal.index; logged < numPages-2; logged++ {
+			frame, err := index.get(uint32(numPages-logged), db.pager.wal.authoritativeMxFrame(), 1)
+			require.NoError(t, err)
+			if frame == 0 {
+				break
 			}
 		}
 
-		// Simulate partial WAL truncation (SIGKILL during WAL write)
-		if rng.Float64() < 0.2 {
+		// rawClose — WAL has committed frames not yet checkpointed
+		rawClose(db)
+
+		if logged > 0 && rng.Float64() < 0.5 {
+			// Simulate SIGKILL during a checkpoint, before some of its pages
+			// were written to the DB file. The log was synced before.
+			truncated++
+			require.NoError(t, os.Truncate(path, (numPages-1-rng.Int63n(logged))*int64(DefaultPageSize)))
+		} else if rng.Float64() < 0.2 {
+			// Simulate partial WAL truncation (SIGKILL during WAL write)
 			walInfo, err := os.Stat(walPath)
 			if err == nil && walInfo.Size() > int64(walHeaderSize) {
 				frameSize := int64(walFrameSize) + int64(DefaultPageSize)
@@ -186,11 +189,13 @@ func TestSavepointCrashPartialCheckpoint(t *testing.T) {
 			}
 		}
 	}
+	require.Greater(t, truncated, 5)
 
 	// Final verification
 	db := openDBNoCleanup(t, path)
 	defer func() { _ = db.Close() }()
 	verifyDBIntegrity(t, db)
+	require.NoError(t, db.IntegrityCheck())
 }
 
 // TestSavepointCrashConcurrentReadersCheckpoint is a high-concurrency variant

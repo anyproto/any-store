@@ -205,6 +205,16 @@ var (
 	// there a second process is not detected.
 	ErrDBOpenInOtherProcess = btree.ErrInProcessLocked
 
+	// ErrDatabaseMoved is returned by Open, and (wrapped) by Backup for its destination, when
+	// the file was removed or renamed while the call opened it or created a database in it, for
+	// example while it waited for another process that was doing so. What is at the path now is
+	// another database, or nothing. The call has not written to that file, but it can have
+	// created an empty -wal there, and created the -wal-shm or built it again. The call can be
+	// made again; it fails each time on a volume where an open file and its name have different
+	// inodes. It is not returned on Windows, js/wasm, wasip1 and plan9, where a file is not
+	// recognised by its identity.
+	ErrDatabaseMoved = btree.ErrDatabaseMoved
+
 	// ErrUnsupportedDB is returned by a package function that takes a DB,
 	// such as SchemaFormat, when that DB is not one this package opened: a
 	// type of the caller's own that implements the interface.
@@ -359,8 +369,9 @@ var (
 	//     file (ErrEncryptionKeyRequired, ErrNotEncrypted);
 	//   - a v1 file (ErrV1Database), or a file, a write-ahead log or its index of a version this
 	//     release does not read (ErrIncompatibleVersion);
-	//   - a file that is open already (ErrDBAlreadyOpen, ErrDBOpenInOtherProcess), a busy lock
-	//     (ErrBusy), a closed database (ErrDBIsClosed);
+	//   - a file that is open already (ErrDBAlreadyOpen, ErrDBOpenInOtherProcess) or was removed
+	//     or renamed during the call (ErrDatabaseMoved), a busy lock (ErrBusy), a closed database
+	//     (ErrDBIsClosed);
 	//   - a write-ahead log index that points past the end of the log (ErrWALShortRead);
 	//   - a cancelled context, an I/O error, a full disk: these are returned as themselves,
 	//     also when they end a commit, the quick check of a dirty Open, or an IntegrityCheck.

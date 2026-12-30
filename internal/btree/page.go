@@ -605,6 +605,34 @@ func (p *page) cellPointerOffset() int {
 	return off
 }
 
+// validTreePage reports whether the page can be one of a tree: its type byte
+// is one of the two this format has and its cells can fit the usable page.
+// ~ btreeInitPage (btree.c:2214-2261), which every page of a tree goes through
+// there. The smallest cells, each with its two bytes in the pointer array, after
+// a header of 8 or 12 bytes (headerSize; the check is on the read path, and the
+// type is looked at once):
+//   - leaf, 5 bytes: two lengths of a byte and a key of one. The empty key
+//     takes 4, and a page has it once: the -1.
+//   - interior, 8 bytes: the child, a length of a byte and a key of one. A
+//     divider had a smaller key to its left when it was made, so it is not empty.
+//
+// DRIFT: the bound is MX_CELL's (btreeInt.h:229) with the smallest cells of this format, because SQLite pads a cell to four bytes and a leaf cell here can take three. See docs/btree/NOTES.md#drift-2026-06-25-34-pageheader-deserialize-omits-btreeinitpage-corruption-validation-inval
+func (p *page) validTreePage(usable int) bool {
+	size := int(p.header.cellCount) // then of the least that many cells take
+	switch p.header.pageType {
+	case pageTypeLeafIdx:
+		size = 8 + 5*size - 1
+	case pageTypeIntIdx:
+		size = 12 + 8*size
+	default:
+		return false
+	}
+	if p.pgno == 1 {
+		size += dbHeaderSize
+	}
+	return size <= usable
+}
+
 // getCellOffset returns the offset of the i-th cell in the page data.
 func (p *page) getCellOffset(i int) uint16 {
 	base := p.cellPointerOffset() + i*2

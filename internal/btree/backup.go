@@ -275,14 +275,13 @@ func (b *Backup) onePage(iSrcPg uint32, srcData []byte, bUpdate bool, snapPageCo
 	// SQLite zeros the first byte of the "extra" space. any-store has no
 	// MemPage.isInit equivalent; the in-cache dstPg.header is stale now
 	// because we rewrote dstPg.data. Re-parse so the cached struct
-	// matches the new bytes.
+	// matches the new bytes, whatever the page is now: a free or an
+	// overflow page would keep the header of the leaf that was there.
 	off := 0
 	if iSrcPg == 1 {
 		off = dbHeaderSize
 	}
-	if dstPg.data[off] != 0 {
-		dstPg.header.deserialize(dstPg.data[off:])
-	}
+	dstPg.header.deserialize(dstPg.data[off:])
 
 	return nil
 }

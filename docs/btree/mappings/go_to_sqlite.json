@@ -485,6 +485,13 @@
     ],
     "note": ""
   },
+  "btree.go:*btree.descendChild": {
+    "sqlite": [
+      "btree.c:getAndInitPage",
+      "btree.c:moveToChild"
+    ],
+    "note": "the number and the page are checked, and the child has a cell"
+  },
   "btree.go:*btree.descendPath": {
     "sqlite": [
       "btree.c:moveToChild",
@@ -551,6 +558,12 @@
     "sqlite": [],
     "note": ""
   },
+  "btree.go:*btree.treePage": {
+    "sqlite": [
+      "btree.c:getAndInitPage"
+    ],
+    "note": "getPage and page.validTreePage; the page may have no cells"
+  },
   "btree.go:*btree.updateLeafCell": {
     "sqlite": [
       "btree.c:btreeOverwriteCell",
@@ -564,6 +577,14 @@
   "btree.go:*btree.usablePageSize": {
     "sqlite": [],
     "note": ""
+  },
+  "btree.go:*btree.walkPage": {
+    "sqlite": [
+      "btree.c:getAndInitPage",
+      "btree.c:moveToChild",
+      "btree.c:moveToRoot"
+    ],
+    "note": "countPage's and walkSize's fetch: moveToRoot's checks on the root, descendChild on a child"
   },
   "btree.go:SetDebugOverflowReadErrors": {
     "sqlite": [],
@@ -821,6 +842,10 @@
     ],
     "note": "the commit point: the journal is closed and deleted with no directory sync; SQLite passes extraSync to its delete"
   },
+  "creation_journal.go:*creationJournal.disown": {
+    "sqlite": [],
+    "note": "ends the journal of a creation whose file has lost its name: the name is deleted if it is still this journal's, and the journal is emptied"
+  },
   "creation_journal.go:*creationJournal.sync": {
     "sqlite": [
       "os_unix.c:unixSync",
@@ -869,13 +894,19 @@
       "pager.c:pager_playback",
       "pager.c:pager_truncate"
     ],
-    "note": "truncates the file to the journal's original size, zero pages, syncs it, and then deletes the journal; no page records exist to play back"
+    "note": "truncates the file to the journal's original size, zero pages, syncs it, and then deletes the journal; no page records exist to play back; where an empty file has no stable inode the journal stays open meanwhile, to be told from another one"
   },
   "creation_journal.go:creationJournalHdr": {
     "sqlite": [
       "pager.c:writeJournalHdr"
     ],
     "note": "SQLite's 28-byte header layout with any-store's magic, original size 0 and the page size"
+  },
+  "creation_journal.go:hasName": {
+    "sqlite": [
+      "os_unix.c:fileHasMoved"
+    ],
+    "note": "whether a journal is still the file at its name, before it is deleted by that name; a file without an inode is not"
   },
   "db.go:*DB.BeginRead": {
     "sqlite": [
@@ -1538,11 +1569,11 @@
   },
   "namespace_size.go:*btree.countOverflowChain": {
     "sqlite": [],
-    "note": "counts pages in an overflow chain by following the 4-byte next pointer, for NamespaceSize; any-store-specific (cf. the overflow walk in checkList)"
+    "note": "counts the pages of a cell's chain, as many as its payload needs, and follows their pointers, for NamespaceSize; any-store-specific (cf. the overflow walk in checkList)"
   },
   "namespace_size.go:*btree.walkSize": {
     "sqlite": [],
-    "note": "recursive page+payload accounting walk for NamespaceSize; structurally like checkTreePage's traversal but sizing, not validating — any-store-specific"
+    "note": "recursive page+payload accounting walk for NamespaceSize; structurally like checkTreePage's traversal but sizing: each page is checked as a descent checks it (walkPage), its cells as they are parsed — any-store-specific"
   },
   "namespace_size.go:NamespaceSize.TotalPages": {
     "sqlite": [],
@@ -1551,6 +1582,13 @@
   "namespace_size.go:leafCellPayloadLen": {
     "sqlite": [],
     "note": "decodes full key/value payload lengths from a leaf cell for size accounting; the length-only slice of btreeParseCellPtr — any-store-specific helper"
+  },
+  "openbeside.go:openBeside": {
+    "sqlite": [
+      "os_unix.c:unixOpen",
+      "os_unix.c:unixOpenSharedMemory"
+    ],
+    "note": "O_NOFOLLOW for the creation journal, the log and the log's index; the database file is opened without it (drift-2026-11-23-1)"
   },
   "osfuncs.go:ResetOpenRegistry": {
     "sqlite": [],
@@ -1667,6 +1705,13 @@
   "page.go:*page.usableSize": {
     "sqlite": [],
     "note": ""
+  },
+  "page.go:*page.validTreePage": {
+    "sqlite": [
+      "btree.c:btreeInitPage",
+      "btree.c:decodeFlags"
+    ],
+    "note": "type byte and cell count; the bound on the count is MX_CELL with the smallest cells of this format"
   },
   "page.go:*pageHeader.deserialize": {
     "sqlite": [
@@ -1990,7 +2035,7 @@
       "pager.c:pagerOpenWalIfPresent",
       "pager.c:sqlite3PagerSharedLock"
     ],
-    "note": "a file whose creation is pending becomes a one-page database under the exclusive DB-file lock: a dead creator's file is rolled back, a WAL beside it is deleted, and page 1 is created in a journaled transaction"
+    "note": "a file whose creation is pending becomes a one-page database under the exclusive DB-file lock: a dead creator's file is rolled back, a WAL and a wal-index beside it are deleted, and page 1 is created in a journaled transaction"
   },
   "pager.go:*pager.createPage1": {
     "sqlite": [
@@ -1999,6 +2044,12 @@
       "pager.c:sqlite3PagerCommitPhaseOne"
     ],
     "note": "page 1 is written after the creation journal and its directory are synced and before the journal's delete commits the creation, as a PGHDR_NEED_SYNC page is"
+  },
+  "pager.go:*pager.databaseIsUnmoved": {
+    "sqlite": [
+      "pager.c:databaseIsUnmoved"
+    ],
+    "note": "asked at close, as in sqlite3PagerClose"
   },
   "pager.go:*pager.dbFileReadErr": {
     "sqlite": [
@@ -2101,6 +2152,13 @@
     ],
     "note": "usableSize/4 - 2; more is corruption"
   },
+  "pager.go:*pager.getFreeLeaf": {
+    "sqlite": [
+      "btree.c:allocateBtreePage",
+      "btree.c:btreeGetUnusedPage"
+    ],
+    "note": "the fetch of a leaf taken from the trunk (btree.c:6725-6733)"
+  },
   "pager.go:*pager.getHasContent": {
     "sqlite": [
       "btree.c:btreeGetHasContent"
@@ -2150,6 +2208,13 @@
   "pager.go:*pager.halt": {
     "sqlite": [],
     "note": "sqlite3VdbeHalt's end of the cursors (closeAllCursors, vdbeaux.c:3335; sqlite3RollbackAll's trip, vdbeaux.c:3378, through sqlite3BtreeTripAllCursors, btree.c:4467-4492) as a call of the write transaction returns in the error state: every writer cursor faulted with pager.errCode, none saved"
+  },
+  "pager.go:*pager.hasFreelist": {
+    "sqlite": [
+      "btree.c:allocateBtreePage",
+      "btree.c:freePage2"
+    ],
+    "note": "n>0 and nFree!=0"
   },
   "pager.go:*pager.hasPinnedCursor": {
     "sqlite": [],
@@ -2203,6 +2268,10 @@
     ],
     "note": "shared DB-file flock, repeated through the busy handler; ErrBusy when it gives up"
   },
+  "pager.go:*pager.lockUnstable": {
+    "sqlite": [],
+    "note": "unstableOpenMu for an open that is about to empty its file, see rekeyRegistry (drift-2026-10-15-1)"
+  },
   "pager.go:*pager.makeWritable": {
     "sqlite": [
       "pager.c:sqlite3PagerWrite"
@@ -2229,6 +2298,12 @@
       "pager.c:sqlite3PagerReadFileheader"
     ],
     "note": "page 1 and the page count are read at one snapshot in readPage1AtOpen; the first read of the header, under the DB-file lock, that comes up short is judged by the file's size: the read's error when the file holds the header, ErrHeaderCorrupt when it is shorter (drift-7)"
+  },
+  "pager.go:*pager.overflowPages": {
+    "sqlite": [
+      "btree.c:clearCellOverflow"
+    ],
+    "note": "nOvfl"
   },
   "pager.go:*pager.page1FrameHeader": {
     "sqlite": [],
@@ -2432,9 +2507,30 @@
     ],
     "note": "automatic checkpoint: PASSIVE only, as sqlite3WalDefaultHook's"
   },
+  "pager.go:*pager.unmovedAtCreate": {
+    "sqlite": [
+      "os_unix.c:fileHasMoved",
+      "pager.c:databaseIsUnmoved"
+    ],
+    "note": "before a creation touches the journal or the WAL, for an empty file too; DRIFT: SQLite asks before it opens a journal to write, and not for a database of zero pages"
+  },
+  "pager.go:*pager.unmovedNow": {
+    "sqlite": [
+      "os_unix.c:fileHasMoved",
+      "pager.c:databaseIsUnmoved"
+    ],
+    "note": "unmovedAtCreate for the file as it is now: after a playback's sync, before a creation's commit, before and after the open of the WAL; DRIFT: SQLite does not ask there"
+  },
   "pager.go:*pager.usableSize": {
     "sqlite": [],
     "note": ""
+  },
+  "pager.go:*pager.verifyTreePage": {
+    "sqlite": [
+      "btree.c:btreeInitPage",
+      "btree.c:decodeFlags"
+    ],
+    "note": "page.validTreePage on a page already fetched, released when it fails"
   },
   "pager.go:*pager.walBase": {
     "sqlite": [

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -239,6 +240,7 @@ type pager struct {
 	registryKey    string
 	registryPath   string
 	unstableLocked bool
+	unstableVolume bool // emptyFileInodeUnstable of the file
 
 	// noCommitSync skips fdatasync on WAL commit (deferred durability)
 	noCommitSync bool
@@ -572,6 +574,9 @@ func (p *pager) open() (err error) {
 	// caller that recovers would otherwise find the file held by this
 	// pager's openDBs entry for the life of the process.
 	opened := false
+	// unstableOpenMu is given back last. Until the file is closed and its entry gone,
+	// another open of it would find it locked, by this process.
+	defer p.releaseUnstable()
 	defer func() {
 		if !opened {
 			if p.dbMmap != nil {
@@ -615,31 +620,37 @@ func (p *pager) open() (err error) {
 	// rekeyRegistry moves it to the inode — after the create/existing decision
 	// below, when the file holds a page 1, before any WAL open. Every
 	// open on such a volume takes unstableOpenMu for its key stat and store,
-	// and a path-keyed handle keeps it until its re-key, so the move from
-	// path to inode is atomic to the others: an opener that stats after the
+	// and one that may empty the file or write its first byte keeps it until
+	// its re-key: a path-keyed handle, and one that sees a dead creator's
+	// journal, whose playback gives the file another inode. So the move of the
+	// entry is atomic to the others: an opener that stats after the
 	// creator wrote page 1 waits for the re-key and is refused by inode.
 	// DRIFT: SQLite writes a byte before its fstat on such volumes ('S' opens its header, os_unix.c:1553-1576, and unixFileSize reads a size of 1 as 0, os_unix.c:4029); any-store's header does not start that way and a 1-byte file would not read as empty, so the empty file is keyed by path under a mutex instead. See docs/btree/NOTES.md#drift-2026-10-15-1-empty-file-registry-key-is-the-path
 	abs, err := filepath.Abs(p.path)
 	if err != nil {
 		return fmt.Errorf("btree: cannot resolve path: %w", err)
 	}
-	unstable := emptyFileInodeUnstable(f)
-	if unstable {
+	p.unstableVolume = emptyFileInodeUnstable(f)
+	if p.unstableVolume {
 		unstableOpenMu.Lock()
 		p.unstableLocked = true
-		defer p.releaseUnstable()
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	key := registryKey(fi, abs, unstable)
+	key := registryKey(fi, abs, p.unstableVolume)
 	if _, loaded := openDBs.LoadOrStore(key, p); loaded {
 		return ErrDatabaseOpen
 	}
 	p.registryKey, p.registryPath = key, abs
-	if key != abs {
-		p.releaseUnstable()
+	if p.unstableVolume && key != abs {
+		// This look is unlocked. If its answer is out of date, the mutex is taken
+		// again before the file is emptied (createIfEmpty), and the entry follows
+		// the file (rekeyRegistry). An error comes again under the lock.
+		if _, pending, err := p.creationPending(f); err == nil && !pending {
+			p.releaseUnstable()
+		}
 	}
 
 	// Initialize the optional mmap reader. No syscalls here — the
@@ -708,6 +719,10 @@ func (p *pager) open() (err error) {
 			break
 		}
 		if created {
+			// The journal can be that of another file, which is at the path now.
+			if err := p.unmovedNow(f); err != nil {
+				return err
+			}
 			return fmt.Errorf("btree: database file is still empty after page 1 was written")
 		}
 		if created, err = p.createIfEmpty(f, dbLockBusy); err != nil {
@@ -716,7 +731,8 @@ func (p *pager) open() (err error) {
 	}
 
 	// A path-keyed handle whose file has content by now (this open or another
-	// process created it) joins it by inode here, before the WAL opens.
+	// process created it) joins it by inode here, before the WAL opens, and one
+	// whose file was emptied and written again by its new inode.
 	if err := p.rekeyRegistry(); err != nil {
 		return err
 	}
@@ -827,6 +843,15 @@ func (p *pager) open() (err error) {
 	p.writerCache.useSlab = p.useSlab
 	p.writerCache.xStress = p.pagerStress
 
+	// The log and the wal-index are found by name. The file can have lost its own
+	// while this open waited for the DB-file lock or created the database, and they
+	// are another database's then. It is asked again when they are open: a file that
+	// has its name then had it when they were opened.
+	// DRIFT: SQLite asks before it opens a journal to write (pager.c:5867-5869), and not before it opens a WAL. See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
+	if err := p.unmovedNow(f); err != nil {
+		return err
+	}
+
 	// Open WAL
 	p.wal = newWal(p.path+"-wal", p.pageSize)
 	p.wal.inProcess = p.inProcess
@@ -843,6 +868,13 @@ func (p *pager) open() (err error) {
 	p.wal.keySalt = p.keySalt
 	// END ENCRYPTION
 	if err := p.wal.open(); err != nil {
+		// The log that does not fit can be the other database's.
+		if merr := p.unmovedNow(f); errors.Is(merr, ErrDatabaseMoved) {
+			return merr
+		}
+		return err
+	}
+	if err := p.unmovedNow(f); err != nil {
 		return err
 	}
 
@@ -1405,14 +1437,15 @@ func (p *pager) downgradeDBLock(f fileHandle) error {
 // A WAL found beside the empty file is deleted before page 1 is written, as
 // pagerOpenWalIfPresent deletes it when the database has no pages
 // (pager.c:3355-3356): recovery would otherwise apply its frames to the new
-// database. The removal, and that of a journal found there, is made durable
-// before page 1 exists by the directory sync that follows the creation
-// journal's first sync (createPage1). The WAL is the log of a database that is gone, or of a
-// database file that was renamed or unlinked under a process still attached
-// to it; that process is not protected, here or in SQLite
-// (docs/btree/NOTES.md, drift-63, known limitations). The wal-index is left
-// to the first attacher's election, which truncates one that no process
-// holds (newPlatformShm).
+// database. So is a wal-index, which SQLite leaves there. The election of the
+// first attacher resets one that no process holds (newPlatformShm). One that is
+// held belongs to a handle of a file that was renamed or unlinked: the new
+// database would take its page count and its frames from it. That handle keeps
+// what it has open and mapped, without the names. The removals, and that of a
+// journal found there, are made durable before page 1 exists by the directory
+// sync that follows the creation journal's first sync (createPage1). Nothing is
+// removed when the file this open has is no longer the one at the path
+// (unmovedAtCreate).
 // DRIFT: a database is created at open, under a flock, in a journaled transaction of any-store's own journal. See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
 func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err error) {
 	// BEGIN ENCRYPTION
@@ -1430,6 +1463,7 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 			return false, err
 		}
 	}
+	p.lockUnstable()
 	// Exclusive, and creationPending held under it: the file is empty, or
 	// it has content and a hot journal, a dead creator's page 1 that may
 	// never have been synced. That one is rolled back to an empty file,
@@ -1438,6 +1472,11 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	// lies under the journal's name is deleted (pager.c:5178-5181).
 	info, err := f.Stat()
 	if err != nil {
+		return false, err
+	}
+	// Asked after the look that found the creation pending: a journal that is
+	// another file's was made after this one had lost the name.
+	if err := p.unmovedAtCreate(info); err != nil {
 		return false, err
 	}
 	if info.Size() != 0 {
@@ -1450,6 +1489,10 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	}
 	if err := osRemove(p.path + "-wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("btree: delete the WAL beside an empty database file: %w", err)
+	}
+	// No handle of this file is attached to it: each holds the shared lock.
+	if err := osRemove(p.path + "-wal-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("btree: delete the wal-index beside an empty database file: %w", err)
 	}
 	if err := p.createPage1(); err != nil {
 		return false, err
@@ -1466,6 +1509,50 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 		}
 	}
 	return true, nil
+}
+
+// unmovedAtCreate returns ErrDatabaseMoved unless the file at the path is
+// still the open one, whose FileInfo is info. The journal and the WAL are found by name:
+// beside a file that has lost it they are another database's, perhaps one that
+// is being created. It is asked again before each use of these names that comes later
+// (unmovedNow). ~ databaseIsUnmoved (pager.c:4142-4159), fileHasMoved
+// (os_unix.c:1623-1632), which take any error of the stat for a move; here only
+// a missing file is one, and another error fails the open too. Without an inode
+// the file counts as unmoved, as where SQLITE_FCNTL_HAS_MOVED is not implemented.
+// On a volume that reports a wrong inode for an empty file it does while an empty
+// file is at the path.
+// DRIFT: SQLite asks this before it opens a journal to write, not before it plays one back or deletes it, and not for a database of zero pages (pager.c:4147, 5867-5869). See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
+func (p *pager) unmovedAtCreate(info os.FileInfo) error {
+	dev, ino, ok := statIdentity(info)
+	if !ok {
+		return nil
+	}
+	named, err := osStat(p.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrDatabaseMoved
+	}
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 && p.unstableVolume {
+		if named.Size() != 0 || !named.Mode().IsRegular() {
+			return ErrDatabaseMoved
+		}
+		return nil
+	}
+	if d, i, ok := statIdentity(named); ok && (d != dev || i != ino) {
+		return ErrDatabaseMoved
+	}
+	return nil
+}
+
+// unmovedNow is unmovedAtCreate for f as it is now.
+func (p *pager) unmovedNow(f fileHandle) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	return p.unmovedAtCreate(info)
 }
 
 // lockDBForCreate is called with the shared DB-file lock held on a file
@@ -1635,6 +1722,16 @@ func (p *pager) createPage1() error {
 	if h := testOpenStageHook; h != nil {
 		h(p, "before-journal-delete")
 	}
+	// Three syncs after createIfEmpty has asked: the journal at the name can be that
+	// of another creation, and nobody would find this database.
+	if err := p.unmovedNow(p.file); err != nil {
+		if errors.Is(err, ErrDatabaseMoved) {
+			j.disown()
+		} else {
+			j.abandon()
+		}
+		return err
+	}
 	return j.commit(p)
 }
 
@@ -1687,12 +1784,14 @@ func (p *pager) initNewDB() error {
 }
 
 // rekeyRegistry moves a path-keyed handle's openDBs entry to the identity
-// its fd reports once the file has content (see open); a no-op for a handle
-// keyed by inode. It runs before the WAL opens, so a refusal here has
+// its fd reports once the file has content (see open). A handle keyed by inode
+// keeps its key, except on a volume where an empty file has none: there the file
+// has another one after a creation in it was rolled back, by this open or by
+// another process. It runs before the WAL opens, so a refusal here has
 // attached nothing. On a refusal the entry under the path stays for the
 // deferred cleanup to remove; the inode entry belongs to the other opener.
 func (p *pager) rekeyRegistry() error {
-	if p.registryKey == "" || p.registryKey != p.registryPath || p.file == nil {
+	if p.registryKey == "" || p.registryKey != p.registryPath && !p.unstableVolume || p.file == nil {
 		return nil
 	}
 	fi, err := p.file.Stat()
@@ -1709,6 +1808,19 @@ func (p *pager) rekeyRegistry() error {
 	openDBs.CompareAndDelete(p.registryKey, p)
 	p.registryKey = key
 	return nil
+}
+
+// lockUnstable takes unstableOpenMu again for an open that let go of it and is about
+// to empty its file or to create a database in it: the file loses the inode it is
+// registered by, and another open would not find it until the entry follows
+// (rekeyRegistry). The open has the DB-file lock by now, and the holder of the mutex
+// can be waiting for that one, if it found the file empty before. Each wait under the
+// mutex ends with its busy handler, so neither waits for good.
+func (p *pager) lockUnstable() {
+	if p.unstableVolume && !p.unstableLocked {
+		unstableOpenMu.Lock()
+		p.unstableLocked = true
+	}
 }
 
 // releaseUnstable lets go of unstableOpenMu if this open holds it.
@@ -2521,6 +2633,19 @@ func setAllocPageFaultHook(fn func() error) {
 	allocPageFaultHook.Store(&fn)
 }
 
+// verifyTreePage is the check of btree.treePage for a page fetched from the
+// pager; a page that fails it is released.
+func (p *pager) verifyTreePage(pg *page, err error) (*page, error) {
+	if err != nil {
+		return nil, err
+	}
+	if !pg.validTreePage(p.usableSize()) {
+		p.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
+}
+
 // pageInUse reports whether the write transaction has the page pinned. A page
 // from the freelist, from after the end of the file or from an overflow chain
 // must not be: then two parts of the database claim it (btreeGetUnusedPage,
@@ -2554,13 +2679,9 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 		return nil, p.writeStateErr()
 	}
 
-	// Check freelist first. Matches SQLite allocateBtreePage
-	// (btree.c:6543 freelist branch): when the freelist is non-empty we
-	// allocate from it and PROPAGATE any error (including ErrCorrupt)
-	// rather than swallowing it and growing the DB. The grow-the-DB
-	// fallback (btree.c:6758-6815 else branch) only runs when the
-	// freelist is empty (n==0, here FirstFreelistPg == 0).
-	if p.header.FirstFreelistPg != 0 {
+	// A free page is taken if there is one, and an error of that is returned.
+	// The file grows only when the freelist is empty (btree.c:6525, 6740).
+	if p.hasFreelist() {
 		return p.allocateFromFreelist(nearby)
 	}
 
@@ -2651,25 +2772,25 @@ func (p *pager) freelistFillLeaves() int {
 }
 
 // freePage adds a page to the freelist.
-// DRIFT: freePage2 trunk decision uses offset 32 not nFree; freed-leaf isInit not cleared See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
+// DRIFT: a count of free pages that can't be and a trunk that is in use are refused; SQLite checks neither. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
+// DRIFT: a page freed as a leaf keeps its parsed header until it is allocated. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: secure_delete page-zeroing on free unsupported and undocumented See docs/btree/NOTES.md#drift-74-secure-delete-page-zeroing-on-free-unsupported
 func (p *pager) freePage(pgno uint32) error {
 	if pagerState(p.state.Load()) != pagerWriter {
 		return p.writeStateErr()
 	}
-	if pgno == 0 || pgno == 1 {
-		return ErrInvalidPage
+	if pgno < 2 || pgno > p.dbSize.Load() { // btree.c:6833
+		return ErrCorrupt
 	}
-	// Bounds check: page number must be within database size (fix 5.1).
-	if pgno > p.dbSize.Load() {
+	// Page 1 and this one are not free yet.
+	if p.header.TotalFreelistPgs >= p.dbSize.Load()-1 {
 		return ErrCorrupt
 	}
 
 	trunkPgno := p.header.FirstFreelistPg
-
-	if trunkPgno != 0 {
-		// Validate trunk page number (fix 5.1). The trunk itself is free already.
-		if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || trunkPgno == pgno {
+	if p.hasFreelist() {
+		// The trunk itself is free already.
+		if p.header.TotalFreelistPgs == 0 || trunkPgno < 2 || trunkPgno > p.dbSize.Load() || trunkPgno == pgno {
 			return ErrCorrupt
 		}
 		// Read the current trunk page. It is made writable only if the page is
@@ -2677,6 +2798,12 @@ func (p *pager) freePage(pgno uint32) error {
 		trunkPg, err := p.getPage(trunkPgno)
 		if err != nil {
 			return err
+		}
+		// A page of a tree that is in use is no trunk. One the running balance has freed
+		// is still pinned too, and can be: its parsed header was cleared below.
+		if trunkPg.pinCount > 1 && trunkPg.header.pageType != 0 {
+			p.releasePage(trunkPg)
+			return ErrCorrupt
 		}
 		leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
 
@@ -2714,41 +2841,14 @@ func (p *pager) freePage(pgno uint32) error {
 		p.releasePage(trunkPg)
 	}
 
-	// No trunk or trunk is full — freed page becomes new trunk.
-	// Must use getWritablePage to ensure savepoint copy is saved for potential
-	// rollback. Falls back to cache.create only when no savepoints are active
-	// (since no rollback can occur).
+	// No trunk or trunk is full — freed page becomes new trunk. If it can't be
+	// read, the free fails, as in freePage2 (btree.c:6935).
 	newTrunkPg, err := p.getWritablePage(pgno)
 	if err != nil {
-		if len(p.savepoints) > 0 {
-			// With active savepoints, we MUST have a savepoint copy for rollback.
-			// If getWritablePage fails, propagate the error rather than silently
-			// creating a page without a savepoint copy (a rollback would then
-			// leave the page with stale content — zero-content overflow-page
-			// corruption).
-			if debugTrace {
-				trace("freePage: getWritablePage(%d) failed with savepoints active: %v", pgno, err)
-			}
-			return err
-		}
-		// The fetch ended the transaction (a failed spill): nothing more
-		// is written in it.
-		if pagerState(p.state.Load()) != pagerWriter {
-			return err
-		}
-		// No savepoints: safe to use cache.create (no rollback possible).
-		if debugTrace {
-			trace("freePage: getWritablePage(%d) failed: %v — using cache.create (no savepoints)", pgno, err)
-		}
-		newTrunkPg, err = p.writerCache.create(pgno, 2)
-		if err != nil {
-			return err
-		}
-		p.writerCache.makeDirty(newTrunkPg)
-	} else {
-		if debugTrace {
-			trace("freePage: pg=%d becomes new trunk (old trunk=%d), savepoint copy saved via getWritablePage", pgno, trunkPgno)
-		}
+		return err
+	}
+	if debugTrace {
+		trace("freePage: pg=%d becomes new trunk (old trunk=%d)", pgno, trunkPgno)
 	}
 	clear(newTrunkPg.data)
 	binary.BigEndian.PutUint32(newTrunkPg.data[0:4], trunkPgno) // next trunk = old trunk
@@ -2761,166 +2861,137 @@ func (p *pager) freePage(pgno uint32) error {
 	return nil
 }
 
+// hasFreelist reports whether the header names free pages. SQLite asks the count
+// alone (btree.c:6525, 6876). A count of 0 beside a trunk page is damage, and
+// counts as a list here so that it is refused.
+// DRIFT: SQLite starts a new list there and loses the pages of the old one. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
+func (p *pager) hasFreelist() bool {
+	return p.header.TotalFreelistPgs != 0 || p.header.FirstFreelistPg != 0
+}
+
 // allocateFromFreelist pops a page from the freelist and returns it.
 // The first leaf is taken, or with nearby > 0 the first of those with minimum
 // |leafPgno - nearby| (btree.c:6678-6702, BTALLOC_ANY).
+//
+// The pages are fetched and checked before the list is changed: if the
+// allocation fails, the list is as it was. SQLite counts down first and leaves
+// the rest to its statement journal.
+//
+// A count of free pages that does not fit the trunk is refused as well. After the
+// allocation it would be 0 beside a trunk, or not 0 without one, and no further
+// page could be allocated or freed.
+// DRIFT: SQLite does not compare the count with the trunk. See docs/btree/NOTES.md#drift-73-freepage2-trunk-decision-and-page-invalidation-drifts
 // DRIFT: only BTALLOC_ANY; EXACT/LE absent (any-store has no auto-vacuum, their sole consumer) See docs/btree/NOTES.md#old-drift-no-btalloc-exact-le-modes
-// DRIFT: a NOCONTENT freelist realloc under a savepoint is journaled; C skips the sub-journal via the savepoint bitvecs See docs/btree/NOTES.md#drift-nocontent-realloc-savepoint-copy
 func (p *pager) allocateFromFreelist(nearby uint32) (*page, error) {
-	trunkPgno := p.header.FirstFreelistPg
-	if trunkPgno == 0 {
-		return nil, ErrInvalidPage
-	}
-	// Aggregate freelist-count corruption guard. C allocateBtreePage rejects the
-	// whole allocation if the recorded freelist page count is >= the DB page count
-	// (btree.c:6538-6542, n>=mxPage). page-1 offset 36 == header.TotalFreelistPgs.
-	// A count of none beside a trunk page would wrap around below.
-	if n := p.header.TotalFreelistPgs; n == 0 || n >= p.dbSize.Load() {
+	trunkPgno, dbSize := p.header.FirstFreelistPg, p.dbSize.Load()
+	total := p.header.TotalFreelistPgs
+	// btree.c:6522. A count of 0 here is one beside a trunk page.
+	if total == 0 || total >= dbSize {
 		return nil, ErrCorrupt
 	}
-	// Validate trunk page number (fix 5.1). Page 1 is not always pinned here.
-	if trunkPgno < 2 || trunkPgno > p.dbSize.Load() || p.pageInUse(trunkPgno) {
+	// Page 1 is not always pinned here.
+	if trunkPgno < 2 || trunkPgno > dbSize || p.pageInUse(trunkPgno) {
 		return nil, ErrCorrupt
 	}
-
-	trunkPg, err := p.getWritablePage(trunkPgno)
+	trunkPg, err := p.getPage(trunkPgno)
 	if err != nil {
 		return nil, err
 	}
-
 	leafCount := int(binary.BigEndian.Uint32(trunkPg.data[4:8]))
-	maxLeaves := p.freelistMaxLeaves()
-
-	// Validate leaf count (fix 5.1): must be in range [0, maxLeaves].
-	if leafCount < 0 || leafCount > maxLeaves {
+	// The trunk itself is counted too.
+	if leafCount < 0 || leafCount > p.freelistMaxLeaves() || uint32(leafCount) >= total {
 		p.releasePage(trunkPg)
 		return nil, ErrCorrupt
 	}
 
-	if leafCount > 0 {
-		pickIdx := 0
-		if nearby > 0 {
-			bestDist := int64(-1)
-			for i := 0; i < leafCount; i++ {
-				lp := binary.BigEndian.Uint32(trunkPg.data[8+i*4:])
-				d := int64(lp) - int64(nearby)
-				if d < 0 {
-					d = -d
-				}
-				if bestDist < 0 || d < bestDist {
-					bestDist = d
-					pickIdx = i
-				}
-			}
-		}
-		leafPgno := binary.BigEndian.Uint32(trunkPg.data[8+pickIdx*4:])
-
-		// Validate leaf page number (fix 5.1). The trunk is pinned, so a leaf
-		// that names it is refused as well.
-		if leafPgno < 2 || leafPgno > p.dbSize.Load() || p.pageInUse(leafPgno) {
+	if leafCount == 0 {
+		// The trunk page itself is taken (btree.c:6591-6605).
+		nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4]) // 0 at the end of the list
+		if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > dbSize || (nextTrunk == 0) != (total == 1) {
 			p.releasePage(trunkPg)
 			return nil, ErrCorrupt
 		}
-
-		// Compact: move the last leaf into the picked slot, then shrink
-		// (btree.c:6721-6724).
-		if pickIdx != leafCount-1 {
-			lastLeaf := binary.BigEndian.Uint32(trunkPg.data[8+(leafCount-1)*4:])
-			binary.BigEndian.PutUint32(trunkPg.data[8+pickIdx*4:], lastLeaf)
+		if err := p.makeWritable(trunkPg); err != nil {
+			p.releasePage(trunkPg)
+			return nil, err
 		}
-		binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount-1))
-		p.releasePage(trunkPg)
-
+		p.header.FirstFreelistPg = nextTrunk
 		p.header.TotalFreelistPgs--
+		clear(trunkPg.data)
+		trunkPg.header = pageHeader{}
+		return trunkPg, nil
+	}
 
-		// Check if this page had meaningful content before being freed
-		// in the current transaction. If so, we must NOT use the NOCONTENT
-		// optimization — the page must go through getWritablePage so its
-		// content is saved in the savepoint journal for potential rollback.
-		// Matches SQLite's btreeGetHasContent() check (btree.c:6725):
-		//   noContent = !btreeGetHasContent(pBt, *pPgno)? PAGER_GET_NOCONTENT : 0;
-		//   rc = btreeGetUnusedPage(pBt, *pPgno, ppPage, noContent);
-		//   if( rc==SQLITE_OK ){
-		//     rc = sqlite3PagerWrite((*ppPage)->pDbPage);
-		//   }
-		if p.getHasContent(leafPgno) {
-			// Page was freed in this transaction — fetch with content so
-			// savepoint journaling captures the pre-free data.
-			if debugTrace {
-				trace("allocateFromFreelist: leaf pg=%d hasContent=true → getWritablePage (savepoint copy)", leafPgno)
+	defer p.releasePage(trunkPg)
+	leaves := trunkPg.data[8 : 8+4*leafCount]
+	pick := 0
+	if nearby > 0 {
+		bestDist := int64(math.MaxInt64)
+		for i := range leafCount {
+			d := int64(binary.BigEndian.Uint32(leaves[4*i:])) - int64(nearby)
+			if d = max(d, -d); d < bestDist {
+				bestDist, pick = d, i
 			}
-			pg, err := p.getWritablePage(leafPgno)
-			if err != nil {
-				return nil, err
-			}
-			clear(pg.data)
-			pg.header = pageHeader{}
-			return pg, nil
 		}
+	}
+	leafPgno := binary.BigEndian.Uint32(leaves[4*pick:])
+	// The trunk is pinned, so a leaf that names it is refused as well.
+	if leafPgno < 2 || leafPgno > dbSize || p.pageInUse(leafPgno) {
+		return nil, ErrCorrupt
+	}
+	if err := p.makeWritable(trunkPg); err != nil {
+		return nil, err
+	}
+	pg, err := p.getFreeLeaf(leafPgno)
+	if err != nil {
+		return nil, err
+	}
+	// The last leaf moves into the picked slot (btree.c:6721-6724).
+	copy(leaves[4*pick:4*pick+4], leaves[4*(leafCount-1):])
+	binary.BigEndian.PutUint32(trunkPg.data[4:8], uint32(leafCount-1))
+	p.header.TotalFreelistPgs--
+	return pg, nil
+}
 
-		// With a savepoint open, C fetches the leaf NOCONTENT too; the fetch
-		// marks the page in every open savepoint's bitvec (getPageNormal,
-		// pager.c:5599-5611), so the sqlite3PagerWrite that follows
-		// (btree.c:6728) does not sub-journal it and ROLLBACK TO leaves the
-		// post-allocation bytes on the freelist leaf. Go copies the zeroed page
-		// into the innermost savepoint instead (see the DRIFT on this func): the
-		// rollback restores it as a dirty page, so the leaf keeps readable bytes
-		// without C's short-read zero-fill.
-		if len(p.savepoints) > 0 {
-			if debugTrace {
-				trace("allocateFromFreelist: leaf pg=%d hasContent=false but savepoints=%d → getPageNoContent + savepoint copy", leafPgno, len(p.savepoints))
-			}
-			// hasContent==false: the leaf's bytes are irrelevant, so fetch it
-			// NOCONTENT (no read), matching SQLite's
-			// `noContent = !btreeGetHasContent(...)` (btree.c:6725), then copy
-			// the zeroed page into the innermost savepoint.
-			pg, err := p.getPageNoContent(leafPgno)
-			if err != nil {
-				return nil, err
-			}
-			sp := &p.savepoints[len(p.savepoints)-1]
-			if _, exists := sp.pages[leafPgno]; !exists {
-				dataCopy := allocPageBuffer(int(p.pageSize), false)
-				copy(dataCopy, pg.data)
-				sp.pages[leafPgno] = dataCopy
-			}
-			clear(pg.data)
-			pg.header = pageHeader{}
-			p.writerCache.makeDirty(pg)
-			return pg, nil
-		}
-
-		// No savepoints: use getPageNoContent since old freelist leaf content
-		// is irrelevant and doesn't need savepoint journaling (fix 5.4).
-		if debugTrace {
-			trace("allocateFromFreelist: leaf pg=%d hasContent=false, no savepoints → getPageNoContent", leafPgno)
-		}
-		pg, err := p.getPageNoContent(leafPgno)
+// getFreeLeaf fetches a leaf of the freelist, zeroed and writable. Its content is
+// read only if the page was freed in this transaction, because a rollback to a
+// savepoint may need it (btreeGetHasContent, btree.c:6725).
+// DRIFT: a NOCONTENT freelist realloc under a savepoint is journaled; C skips the sub-journal via the savepoint bitvecs See docs/btree/NOTES.md#drift-nocontent-realloc-savepoint-copy
+func (p *pager) getFreeLeaf(pgno uint32) (*page, error) {
+	hasContent := p.getHasContent(pgno)
+	if debugTrace {
+		trace("getFreeLeaf: pg=%d hasContent=%v savepoints=%d", pgno, hasContent, len(p.savepoints))
+	}
+	if hasContent {
+		pg, err := p.getWritablePage(pgno)
 		if err != nil {
 			return nil, err
 		}
 		clear(pg.data)
 		pg.header = pageHeader{}
-		p.writerCache.makeDirty(pg)
 		return pg, nil
 	}
-
-	// Trunk has no leaves — use the trunk page itself
-	nextTrunk := binary.BigEndian.Uint32(trunkPg.data[0:4])
-
-	// Validate next trunk page number (fix 5.1): 0 means end of list.
-	if nextTrunk == 1 || nextTrunk == trunkPgno || nextTrunk > p.dbSize.Load() {
-		p.releasePage(trunkPg)
-		return nil, ErrCorrupt
+	pg, err := p.getPageNoContent(pgno)
+	if err != nil {
+		return nil, err
 	}
-
-	p.header.FirstFreelistPg = nextTrunk
-	p.header.TotalFreelistPgs--
-
-	// Reuse the trunk page
-	clear(trunkPg.data)
-	trunkPg.header = pageHeader{}
-	return trunkPg, nil
+	// With a savepoint open, C fetches the leaf NOCONTENT too; the fetch
+	// marks the page in every open savepoint's bitvec (getPageNormal,
+	// pager.c:5599-5611), so the sqlite3PagerWrite that follows
+	// (btree.c:6728) does not sub-journal it and ROLLBACK TO leaves the
+	// post-allocation bytes on the freelist leaf. Go copies the zeroed page
+	// into the innermost savepoint instead: the rollback restores it as a dirty
+	// page, so the leaf keeps readable bytes without C's short-read zero-fill.
+	if n := len(p.savepoints); n > 0 {
+		sp := &p.savepoints[n-1]
+		if _, exists := sp.pages[pgno]; !exists {
+			dataCopy := allocPageBuffer(int(p.pageSize), false)
+			copy(dataCopy, pg.data)
+			sp.pages[pgno] = dataCopy
+		}
+	}
+	p.writerCache.makeDirty(pg)
+	return pg, nil
 }
 
 // acquireTempPage returns a page from the pool or allocates a new one.
@@ -4178,9 +4249,9 @@ func (p *pager) rollbackToSavepoint(id int) error {
 				if pgno == 1 {
 					off = dbHeaderSize
 				}
-				if pg.data[off] != 0 {
-					pg.header.deserialize(pg.data[off:])
-				}
+				// Whatever the page is now: a header that stayed would be that
+				// of the discarded content (pageReinit, btree.c:2478-2495).
+				pg.header.deserialize(pg.data[off:])
 				// Also restore the database header if this is page 1 (fix 9.3),
 				// and dbFileVers from the restored image (pager.c:2481-2484).
 				// The oldest copy is restored last, so it is the one kept.
@@ -4548,49 +4619,48 @@ func (p *pager) readOverflowAt(firstPgno uint32, skip, amt int, dst []byte, walM
 	return nil
 }
 
-// freeOverflowChain frees all pages in an overflow chain.
-// DRIFT: the chain is followed to its end; SQLite frees the number of pages the payload takes (nOvfl). See docs/btree/NOTES.md#drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term
-func (p *pager) freeOverflowChain(firstPgno uint32) error {
-	if debugTrace {
-		trace("freeOverflowChain: start firstPg=%d", firstPgno)
+// freeOverflowChain frees the overflow chain of a cell, if it has one: as many
+// pages as the cell's payload needs. The last page's pointer is not read
+// (clearCellOverflow, btree.c:6964-7030).
+func (p *pager) freeOverflowChain(c cellData) error {
+	if c.spilled == 0 {
+		return nil
 	}
-	pgno := firstPgno
-
-	// Max iteration counter to prevent infinite loops on circular chains (fix 8.2).
-	// Use dbSize as an upper bound — a chain cannot have more pages than the database.
-	maxIter := int(p.dbSize.Load())
-	if maxIter < 10 {
-		maxIter = 10
+	n, pgno := p.overflowPages(c.spilled), c.overflowPg
+	// A chain has fewer pages than the file. SQLite finds out as it frees them, and
+	// has a statement journal to undo it.
+	if n >= p.dbSize.Load() {
+		return ErrCorrupt
 	}
-	iter := 0
-
-	for pgno != 0 {
-		// Bounds checking (fix 8.2): page numbers must be >= 2 and <= dbSize.
+	for ; n > 0; n-- {
 		if pgno < 2 || pgno > p.dbSize.Load() || p.pageInUse(pgno) {
 			return ErrCorrupt
 		}
-
-		// Max iteration counter (fix 8.2).
-		iter++
-		if iter > maxIter {
-			return ErrCorrupt
-		}
-
-		pg, err := p.getPage(pgno)
-		if err != nil {
-			return err
-		}
-		nextPgno := binary.BigEndian.Uint32(pg.data[0:4])
-		p.releasePage(pg)
-		if nextPgno == pgno {
-			return ErrCorrupt
+		next := uint32(0)
+		if n > 1 {
+			pg, err := p.getPage(pgno)
+			if err != nil {
+				return err
+			}
+			next = binary.BigEndian.Uint32(pg.data)
+			p.releasePage(pg)
+			if next == pgno {
+				return ErrCorrupt
+			}
 		}
 		if err := p.freePage(pgno); err != nil {
 			return err
 		}
-		pgno = nextPgno
+		pgno = next
 	}
 	return nil
+}
+
+// overflowPages is the number of overflow pages that hold size bytes (nOvfl,
+// btree.c:6987).
+func (p *pager) overflowPages(size uint32) uint32 {
+	perPage := uint32(overflowPageUsable(p.usableSize()))
+	return (size + perPage - 1) / perPage
 }
 
 // truncateTo shrinks the database to the given page count. Matches

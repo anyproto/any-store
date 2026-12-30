@@ -47,22 +47,25 @@ func (tx *ReadTx) NamespaceSize(ns *Namespace) (NamespaceSize, error) {
 // walkSize recursively accumulates page and payload counts for the subtree
 // rooted at pgno. depth guards against circular page references.
 // DRIFT: no visited-page set. See docs/btree/NOTES.md#drift-2026-06-25-18-walksize-has-no-visited-page-set-so-a-corrupt-dag-cycle-triggers-expon
-// DRIFT: child page numbers are followed without a bounds check. See docs/btree/NOTES.md#drift-2026-06-25-17-walksize-descends-child-right-child-page-numbers-without-the-bounds-gu
 func (bt *btree) walkSize(pgno uint32, depth int, res *NamespaceSize) error {
 	if depth > btCursorMaxDepth {
 		return ErrCorrupt
 	}
-	pg, err := bt.getPage(pgno)
+	pg, err := bt.walkPage(pgno, depth)
 	if err != nil {
 		return err
 	}
 	res.Pages++
 	n := int(pg.header.cellCount)
+	first := pg.cellPointerOffset() + 2*n // where a cell can start, as in freeTreePages
 	usable := bt.usablePageSize()
 
 	if pg.header.isLeaf() {
 		for i := range n {
 			off, oErr := pg.getCellOffsetSafe(i)
+			if oErr == nil && int(off) < first {
+				oErr = ErrCorrupt
+			}
 			if oErr != nil {
 				bt.pager.releasePage(pg)
 				return oErr
@@ -79,14 +82,12 @@ func (bt *btree) walkSize(pgno uint32, depth int, res *NamespaceSize) error {
 			}
 			res.Entries++
 			res.PayloadBytes += keyLen + valLen
-			if c.overflowPg != 0 {
-				ovf, ovErr := bt.countOverflowChain(c.overflowPg)
-				if ovErr != nil {
-					bt.pager.releasePage(pg)
-					return ovErr
-				}
-				res.OverflowPages += ovf
+			ovf, ovErr := bt.countOverflowChain(c)
+			if ovErr != nil {
+				bt.pager.releasePage(pg)
+				return ovErr
 			}
+			res.OverflowPages += ovf
 		}
 		bt.pager.releasePage(pg)
 		return nil
@@ -95,6 +96,9 @@ func (bt *btree) walkSize(pgno uint32, depth int, res *NamespaceSize) error {
 	// Interior page: recurse into each child, then the right-most child.
 	for i := range n {
 		off, oErr := pg.getCellOffsetSafe(i)
+		if oErr == nil && int(off) < first {
+			oErr = ErrCorrupt
+		}
 		if oErr != nil {
 			bt.pager.releasePage(pg)
 			return oErr
@@ -104,14 +108,12 @@ func (bt *btree) walkSize(pgno uint32, depth int, res *NamespaceSize) error {
 			bt.pager.releasePage(pg)
 			return pErr
 		}
-		if c.overflowPg != 0 {
-			ovf, ovErr := bt.countOverflowChain(c.overflowPg)
-			if ovErr != nil {
-				bt.pager.releasePage(pg)
-				return ovErr
-			}
-			res.OverflowPages += ovf
+		ovf, ovErr := bt.countOverflowChain(c)
+		if ovErr != nil {
+			bt.pager.releasePage(pg)
+			return ovErr
 		}
+		res.OverflowPages += ovf
 		if cErr := bt.walkSize(c.leftChild, depth+1, res); cErr != nil {
 			bt.pager.releasePage(pg)
 			return cErr
@@ -146,24 +148,24 @@ func leafCellPayloadLen(data []byte, offset int) (keyLen, valLen int, err error)
 	return int(kl), int(vl), nil
 }
 
-// countOverflowChain counts the pages in an overflow chain starting at
-// firstPgno by following each page's 4-byte next pointer.
-func (bt *btree) countOverflowChain(firstPgno uint32) (int, error) {
-	count := 0
-	pgno := firstPgno
+// countOverflowChain counts the pages of a cell's overflow chain, as many as its
+// payload needs (pager.freeOverflowChain), and follows their pointers.
+func (bt *btree) countOverflowChain(c cellData) (int, error) {
+	n, pgno := bt.pager.overflowPages(c.spilled), c.overflowPg
 	// Snapshot bound, not pager.dbSize: a read-only process never refreshes
 	// pager.dbSize, so chains through pages a peer process allocated after we
 	// opened would be falsely rejected as corrupt. See readerDbSizeBound.
 	dbSize := bt.pager.readerDbSizeBound(bt.cache)
-	for pgno != 0 {
+	// A chain has fewer pages than the file: a longer one goes in a circle.
+	if n > 0 && n >= dbSize {
+		return 0, ErrCorrupt
+	}
+	for left := n; left > 0; left-- {
 		if pgno < 2 || pgno > dbSize {
 			return 0, ErrCorrupt
 		}
-		count++
-		// A chain can never be longer than the database; anything longer
-		// indicates a circular reference.
-		if uint32(count) > dbSize {
-			return 0, ErrCorrupt
+		if left == 1 {
+			break // the last page's pointer is not read
 		}
 		pg, err := bt.getPage(pgno)
 		if err != nil {
@@ -172,5 +174,5 @@ func (bt *btree) countOverflowChain(firstPgno uint32) (int, error) {
 		pgno = binary.BigEndian.Uint32(pg.data[0:4])
 		bt.pager.releasePage(pg)
 	}
-	return count, nil
+	return int(n), nil
 }

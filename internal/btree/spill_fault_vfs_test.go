@@ -915,6 +915,9 @@ func TestSpillFault_LaterCallEndsCursors(t *testing.T) {
 		{"faulted Cursor.Last", func(_ *WriteTx, _ int, c *Cursor) error { return c.Last() }},
 		{"faulted Cursor.Seek", func(_ *WriteTx, _ int, c *Cursor) error { return c.Seek(closeRescueKey(1)) }},
 		{"faulted Cursor.Next", func(_ *WriteTx, _ int, c *Cursor) error { return c.Next() }},
+		{"faulted Cursor.Skip(0)", func(_ *WriteTx, _ int, c *Cursor) error { return c.Skip(0) }},
+		{"faulted Cursor.SkipBackward(0)", func(_ *WriteTx, _ int, c *Cursor) error { return c.SkipBackward(0) }},
+		{"faulted Cursor.RangeFraction", func(_ *WriteTx, _ int, c *Cursor) error { _, err := c.RangeFraction(nil, nil); return err }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

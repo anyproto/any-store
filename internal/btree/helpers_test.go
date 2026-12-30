@@ -320,10 +320,8 @@ func (bt *btree) collectInteriorCells(pg *page) ([]cellData, error) {
 		if err != nil {
 			return nil, err
 		}
-		if c.overflowPg != 0 {
-			if err := bt.pager.freeOverflowChain(c.overflowPg); err != nil {
-				return nil, err
-			}
+		if err := bt.pager.freeOverflowChain(c); err != nil {
+			return nil, err
 		}
 		cells[i] = cellData{leftChild: c.leftChild, key: bytes.Clone(key)}
 	}

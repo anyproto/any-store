@@ -655,3 +655,88 @@ func TestOpen_FirstLookRacingARecoveryDoesNotFail(t *testing.T) {
 	createPutRow(t, db, "opener")
 	require.NoError(t, db.IntegrityCheck())
 }
+
+// changedFile is a journal whose creator writes the header right after the first
+// look at it.
+type changedFile struct {
+	File
+	write func()
+}
+
+func (f *changedFile) Stat() (os.FileInfo, error) {
+	defer f.write()
+	return f.File.Stat()
+}
+
+func (f *changedFile) ReadAt(b []byte, off int64) (int, error) {
+	defer f.write()
+	return f.File.ReadAt(b, off)
+}
+
+// A look without the lock can meet a journal whose header a live creator is about to
+// write: it is not hot, which is no error.
+func TestCreationJournal_HeaderWrittenDuringTheLook(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	journal := path + creationJournalSuffix
+	require.NoError(t, os.WriteFile(journal, nil, 0o644))
+	SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+		f, err := os.OpenFile(name, flag, perm)
+		if err != nil {
+			return nil, err
+		}
+		return &changedFile{f, sync.OnceFunc(func() {
+			require.NoError(t, os.WriteFile(journal, creationJournalHdr(DefaultPageSize), 0o644))
+		})}, nil
+	}})
+	t.Cleanup(ResetVFS)
+	p := &pager{path: path}
+	for _, want := range []bool{false, true} {
+		hot, err := p.hasHotCreationJournal()
+		require.NoError(t, err)
+		require.Equal(t, want, hot)
+	}
+}
+
+// Nor is a journal hot that is cut below its header during such a look.
+func TestCreationJournal_HeaderCutDuringTheLook(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	journal := path + creationJournalSuffix
+	for _, left := range []int64{0, 1, creationJournalHdrSize - 1, creationJournalHdrSize} {
+		require.NoError(t, os.WriteFile(journal, creationJournalHdr(DefaultPageSize), 0o644))
+		SetVFS(VFS{OpenFile: func(name string, flag int, perm os.FileMode) (File, error) {
+			f, err := os.OpenFile(name, flag, perm)
+			if err != nil {
+				return nil, err
+			}
+			return &changedFile{f, sync.OnceFunc(func() { require.NoError(t, os.Truncate(journal, left)) })}, nil
+		}})
+		t.Cleanup(ResetVFS)
+		hot, err := (&pager{path: path}).hasHotCreationJournal()
+		require.NoError(t, err, "%d bytes left", left)
+		require.Equal(t, left == creationJournalHdrSize, hot)
+	}
+}
+
+// The file of a creation is renamed, and the name of its journal comes back after a
+// power loss: the journal is empty, and does nothing to a database at the path.
+func TestCreation_JournalOfAMovedFileSurvivesPowerLossEmpty(t *testing.T) {
+	forEachLockMode(t, func(t *testing.T, inProcess bool) {
+		dir, after := t.TempDir(), t.TempDir()
+		path := filepath.Join(dir, "test.db")
+		fs := newPowerLossFS(t, dir)
+		testOpenStageHook = func(_ *pager, stage string) {
+			if stage == "before-journal-delete" {
+				require.NoError(t, os.Rename(path, path+".moved"))
+			}
+		}
+		defer func() { testOpenStageHook = nil }()
+		_, err := testOpen(t, path, powerLossOpts(inProcess))
+		require.ErrorIs(t, err, ErrDatabaseMoved)
+		require.NoFileExists(t, path+creationJournalSuffix)
+
+		fs.image(t, after)
+		journal, ok := filesOf(t, after)["test.db"+creationJournalSuffix]
+		require.True(t, ok, "setup: the journal came back")
+		require.Empty(t, journal)
+	})
+}

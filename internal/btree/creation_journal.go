@@ -24,8 +24,8 @@ import (
 //
 // Here the journal is <path>-journal, holds its header and nothing else, and
 // lives from createPage1's first step to its last. The steps, all under the
-// exclusive DB-file lock, after createIfEmpty has deleted a journal and a WAL
-// it found beside the empty file:
+// exclusive DB-file lock, after createIfEmpty has deleted a journal, a WAL and
+// a wal-index it found beside the empty file:
 //
 //  1. open the journal, with the create flag, and write its header;
 //  2. sync the journal; this first sync of its descriptor also syncs the
@@ -83,39 +83,47 @@ func creationJournalHdr(pageSize uint32) []byte {
 // original size of zero pages: the only rollback this journal describes is
 // the truncation to nothing, and nothing else is ever rolled back from it.
 //
-// A read of the header that comes up short is judged by the journal's
-// size, and only then: a journal shorter than its header is not hot; one
-// that holds it had the read come up short on its own, and the open fails
-// with the read's error (io.ErrUnexpectedEOF when it gave none). Taken for
-// a journal that is not hot, a dead creator's journal would be left beside
-// the database the handle then commits to, and a later open would play it
-// back and truncate the database to nothing. readJournalHdr reads a header
-// only within the journal's size (pager.c:1597-1599) and returns a failed
-// read's code (pager.c:1608-1611); hasHotJournal takes a short read of the
-// journal's first byte for a zero, a journal that is not hot
-// (pager.c:5198-5205).
+// A journal shorter than its header is not hot. The size is taken before the
+// read, because without the lock a live creator can write the header between
+// the two, and again after a read that ends early, because the journal can be
+// cut meanwhile. When the size holds the header, a read that comes up short did
+// so on its own, and the open fails with the read's error (io.ErrUnexpectedEOF
+// when it gave none). Taken for a journal that is not hot, a dead creator's
+// journal would be left beside the database the handle then commits to, and
+// a later open would play it back and truncate the database to nothing.
+// readJournalHdr reads a header only within the journal's size
+// (pager.c:1597-1599) and returns a failed read's code (pager.c:1608-1611);
+// hasHotJournal takes a short read of the journal's first byte for a zero, a
+// journal that is not hot (pager.c:5198-5205).
 // DRIFT: a short read of a creation journal that holds its header fails the open, where hasHotJournal takes a short read of the first byte for a journal that is not hot. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
 func (p *pager) hasHotCreationJournal() (bool, error) {
-	jf, err := osOpenFile(p.path+creationJournalSuffix, os.O_RDONLY, 0)
+	name := p.path + creationJournalSuffix
+	jf, err := openBeside(name, os.O_RDONLY, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		// A link to nothing is no journal: sqlite3OsAccess follows it (pager.c:5150).
+		if _, serr := osStat(name); errors.Is(serr, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, fmt.Errorf("btree: open the creation journal: %w", err)
 	}
 	defer jf.Close()
-	hdr := make([]byte, creationJournalHdrSize)
-	n, err := jf.ReadAt(hdr, 0)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	info, err := jf.Stat()
+	if err != nil {
 		return false, fmt.Errorf("btree: read the creation journal: %w", err)
 	}
+	if info.Size() < creationJournalHdrSize {
+		return false, nil
+	}
+	hdr := make([]byte, creationJournalHdrSize)
+	n, err := jf.ReadAt(hdr, 0)
 	if n < creationJournalHdrSize {
-		info, serr := jf.Stat()
-		if serr != nil {
-			return false, fmt.Errorf("btree: read the creation journal: %w", serr)
-		}
-		if info.Size() < creationJournalHdrSize {
-			return false, nil
+		if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			if info, serr := jf.Stat(); serr == nil && info.Size() < creationJournalHdrSize {
+				return false, nil
+			}
 		}
 		if err == nil {
 			err = io.ErrUnexpectedEOF
@@ -165,10 +173,27 @@ func (p *pager) playbackCreationJournal(f fileHandle) error {
 	if h := testOpenStageHook; h != nil {
 		h(p, "journal-playback")
 	}
+	// Where an empty file has no stable inode, this one cannot be told from another
+	// empty one after the truncation. The journal can: it has content. It is held open,
+	// because FAT gives the inode of a deleted file to the next one.
+	var journal fileHandle
+	if p.unstableVolume {
+		var err error
+		journal, err = openBeside(p.path+creationJournalSuffix, os.O_RDONLY, 0)
+		if err == nil {
+			defer journal.Close()
+		}
+		if merr := p.unmovedNow(f); merr != nil {
+			return merr
+		}
+		if err != nil {
+			return fmt.Errorf("btree: open the creation journal: %w", err)
+		}
+	}
 	if err := f.Truncate(0); err != nil {
 		return fmt.Errorf("btree: roll back an interrupted database creation: %w", err)
 	}
-	return p.finalizeJournalOfEmptyDatabase(f)
+	return p.finalizeJournalOfEmptyDatabase(f, journal)
 }
 
 // deleteJournalOfEmptyDatabase deletes whatever lies under the journal's
@@ -190,18 +215,27 @@ func (p *pager) deleteJournalOfEmptyDatabase(f fileHandle) error {
 		}
 		return fmt.Errorf("btree: look for a journal beside the empty database file: %w", err)
 	}
-	return p.finalizeJournalOfEmptyDatabase(f)
+	return p.finalizeJournalOfEmptyDatabase(f, nil)
 }
 
 // finalizeJournalOfEmptyDatabase syncs the database file, which is empty,
 // and then deletes the journal beside it. The sync comes first because the
 // journal may be the hot journal of a playback that was killed after its
 // truncation: until a sync covers the truncation, the disk may still hold the
-// dead creator's page 1, and the journal is what marks it.
+// dead creator's page 1, and the journal is what marks it. The sync takes its time,
+// so it is asked again whether the file has its name, before anything is deleted by
+// name. With journal, the open file of the journal played back, it is asked of that one
+// too.
 // DRIFT: an empty database file is synced before a journal found beside it is deleted, where hasHotJournal deletes the journal at once. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
-func (p *pager) finalizeJournalOfEmptyDatabase(f fileHandle) error {
+func (p *pager) finalizeJournalOfEmptyDatabase(f, journal fileHandle) error {
 	if err := fdatasync(f); err != nil {
 		return fmt.Errorf("btree: roll back an interrupted database creation: %w", err)
+	}
+	if err := p.unmovedNow(f); err != nil {
+		return err
+	}
+	if journal != nil && !hasName(journal, p.path+creationJournalSuffix) {
+		return ErrDatabaseMoved
 	}
 	if err := osRemove(p.path + creationJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("btree: delete the journal beside an empty database file: %w", err)
@@ -227,7 +261,7 @@ type creationJournal struct {
 // lay under the name, so the open creates the journal.
 func (p *pager) openCreationJournal() (*creationJournal, error) {
 	name := p.path + creationJournalSuffix
-	f, err := osOpenFile(name, os.O_RDWR|os.O_CREATE, 0666)
+	f, err := openBeside(name, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
 		return nil, fmt.Errorf("btree: open the creation journal: %w", err)
 	}
@@ -261,6 +295,21 @@ func (j *creationJournal) abandon() {
 	_ = j.f.Close()
 }
 
+// disown ends the journal of a creation whose file has lost its name, with page 1
+// synced. The next file at the path can be a finished database, which a hot journal
+// beside it would empty: the name is removed, unless it is another creation's journal
+// by now, and the journal is emptied, durably, in case the name comes back after a
+// power loss.
+func (j *creationJournal) disown() {
+	if hasName(j.f, j.name) {
+		_ = osRemove(j.name)
+	}
+	if j.f.Truncate(0) == nil {
+		_ = fdatasync(j.f)
+	}
+	_ = j.f.Close()
+}
+
 // commit is step 5, the creation's commit point: the journal is closed and
 // deleted, as pager_end_transaction finalizes a journal in
 // journal_mode=DELETE (pager.c:2100-2110). A delete that fails fails the
@@ -288,6 +337,17 @@ func (j *creationJournal) commit(p *pager) error {
 		h(p, "journal-deleted")
 	}
 	return nil
+}
+
+// hasName reports whether the file at name is f. If f has no inode, it is not known to
+// be.
+func hasName(f fileHandle, name string) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	dev, ino, ok := statIdentity(info)
+	return ok && dbFileUnmoved(name, dev, ino)
 }
 
 // testSyncDirHook runs after every directory fsync that succeeded

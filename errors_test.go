@@ -10,13 +10,16 @@ import (
 )
 
 // The refusals of a second open are the btree's own errors under exported
-// names, so whatever path returns them, wrapped or not, matches. The
+// names, so whatever path returns them, wrapped or not, matches, and so is
+// the error for a file that lost its name during the open. The
 // refusal of a second process cannot be produced on a platform with
 // multi-process access; the btree's tests cover it in in-process mode
 // (TestInProcess_CrossProcessLockRejected).
 func TestOpenRefusals_MatchTheBtreeErrors(t *testing.T) {
 	require.ErrorIs(t, fmt.Errorf("open backup destination: %w", btree.ErrDatabaseOpen), ErrDBAlreadyOpen)
 	require.ErrorIs(t, fmt.Errorf("open backup destination: %w", btree.ErrInProcessLocked), ErrDBOpenInOtherProcess)
+	require.ErrorIs(t, fmt.Errorf("open backup destination: %w", btree.ErrDatabaseMoved), ErrDatabaseMoved)
+	require.NotErrorIs(t, ErrDatabaseMoved, ErrCorrupt)
 	require.NotErrorIs(t, ErrDBAlreadyOpen, ErrCorrupt)
 	require.NotErrorIs(t, ErrDBOpenInOtherProcess, ErrCorrupt)
 	require.NotErrorIs(t, ErrDBAlreadyOpen, ErrBusy)

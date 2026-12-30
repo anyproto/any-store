@@ -1751,128 +1751,61 @@ func (db *DB) RenameNamespace(tx *WriteTx, oldName, newName string) error {
 	return nil
 }
 
-// maxTreeDepth bounds freeTreePages recursion. It is a conservative cap far
-// above any real B-tree height for this page size; exceeding it implies a
-// cyclic/self-referencing child pointer and is treated as corruption.
-// clearDatabasePage finds such a page by its reference count
-// (btree.c:10215-10220), because it holds each page while it clears the children.
-// freeTreePagesDepth lets go of the page first, which is simpler and pins one
-// page at a time, so the pins show no cycle. The depth limit ends it instead.
-const maxTreeDepth = 64
-
 // freeTreePages recursively frees all pages in a B-tree, including the root
-// and any overflow page chains attached to leaf cells. Its only caller is
+// and the overflow chains of its cells. Its only caller is
 // DeleteNamespace, which also removes the namespace's master-table entry, so
 // this implements drop-table semantics (root reclaimed) matching SQLite's
 // sqlite3BtreeDropTable (btree.c:10331), not clear-table (root retained).
+//
+// It is clearDatabasePage (btree.c:10196-10249): a page stays pinned until all
+// below it is free, so a page that is its own ancestor is found in use.
 func (db *DB) freeTreePages(pgno uint32) error {
-	return db.freeTreePagesDepth(pgno, 0)
-}
-
-// freeTreePagesDepth is the recursive worker for freeTreePages. The depth
-// parameter bounds recursion against a cyclic child pointer.
-func (db *DB) freeTreePagesDepth(pgno uint32, depth int) error {
-	// Up-front page-count guard, mirroring clearDatabasePage's
-	// `if(pgno>btreePagecount(pBt)) return SQLITE_CORRUPT_PGNO` (btree.c:10210).
-	// Catching an out-of-range child up front matches C and avoids touching a
-	// zero-filled buffer (getPageWriter zero-fills pages within dbSize).
-	if pgno == 0 || pgno > db.pager.dbSize.Load() {
+	p := db.pager
+	// Page 1, the root of the catalog, is neither a child nor a tree to drop. The
+	// number is checked first, because the pager gives a zero page for one past the
+	// end (btree.c:10210).
+	if pgno <= 1 || pgno > p.dbSize.Load() {
 		return ErrCorrupt
 	}
-	// Bound recursion to prevent infinite recursion / stack overflow on a
-	// cyclic child pointer (stand-in for the C refcount guard at
-	// btree.c:10215-10220).
-	if depth > maxTreeDepth {
+	// A page in use is one of those above, or of another tree (btree.c:10215-10220).
+	if p.pageInUse(pgno) {
 		return ErrCorrupt
 	}
-
-	pg, err := db.pager.getPage(pgno)
+	pg, err := p.verifyTreePage(p.getPage(pgno))
 	if err != nil {
 		return err
 	}
+	defer p.releasePage(pg)
 
-	if pg.header.isInterior() {
-		// Collect child page numbers before freeing
-		usableSize := db.pager.usableSize()
-		n := int(pg.header.cellCount)
-		cpOff := pg.cellPointerOffset()
-		children := make([]uint32, 0, n+1)
-		var overflowHeads []uint32
-		for i := range n {
-			// Bounds-check the interior child-pointer read: a corrupt 16-bit
-			// cell offset near page end must yield ErrCorrupt, not a panic in
-			// the writer goroutine (C equivalent: btreeInitPage validation via
-			// getAndInitPage, btree.c:10213).
-			off, oerr := pg.getCellOffsetSafe(i)
-			if oerr != nil {
-				db.pager.releasePage(pg)
-				return oerr
-			}
-			if int(off) < cpOff+(n*2) || int(off)+4 > len(pg.data) {
-				db.pager.releasePage(pg)
-				return ErrCorrupt
-			}
-			childPgno := binary.BigEndian.Uint32(pg.data[off : off+4])
-			children = append(children, childPgno)
-			// Free the overflow chain hanging off this interior divider cell.
-			// clearDatabasePage runs BTREE_CLEAR_CELL on EVERY cell including
-			// interior dividers (btree.c:10222-10230); the macro frees the
-			// cell's overflow chain whenever the payload spills off-page
-			// (btree.c:7038-7044). Collect the chain heads while the page is
-			// held; free them after releasing the page.
-			c, _, perr := parseInteriorCell(pg.data, int(off), usableSize)
-			if perr != nil {
-				db.pager.releasePage(pg)
-				return perr
-			}
-			if c.overflowPg != 0 {
-				overflowHeads = append(overflowHeads, c.overflowPg)
-			}
+	lim := p.leafLimits()
+	n := int(pg.header.cellCount)
+	for i := range n {
+		off := pg.getCellOffset(i) // validTreePage has checked the count
+		if int(off) < pg.cellPointerOffset()+2*n {
+			return ErrCorrupt // the cell starts in the header or in the pointers
 		}
-		children = append(children, pg.header.rightChild)
-		db.pager.releasePage(pg)
-
-		// Free the divider-cell overflow chains collected above.
-		for _, ovfl := range overflowHeads {
-			if err := db.pager.freeOverflowChain(ovfl); err != nil {
-				return err
+		var c cellData
+		var err error
+		if pg.header.isInterior() {
+			if c, _, err = parseInteriorCell(pg.data, int(off), lim.usable); err == nil {
+				err = db.freeTreePages(c.leftChild)
 			}
+		} else {
+			c, _, err = parseLeafCellWithSize(pg.data, int(off), lim)
 		}
-
-		// Recurse into children first (free leaves before interior)
-		for _, child := range children {
-			if err := db.freeTreePagesDepth(child, depth+1); err != nil {
-				return err
-			}
+		if err == nil {
+			err = p.freeOverflowChain(c)
 		}
-	} else {
-		// Leaf page: free any overflow chains
-		lim := db.pager.leafLimits()
-		n := int(pg.header.cellCount)
-		for i := range n {
-			off := pg.getCellOffset(i)
-			cell, _, cerr := parseLeafCellWithSize(pg.data, int(off), lim)
-			if cerr != nil {
-				db.pager.releasePage(pg)
-				return cerr
-			}
-			if cell.overflowPg != 0 {
-				db.pager.releasePage(pg)
-				if err := db.pager.freeOverflowChain(cell.overflowPg); err != nil {
-					return err
-				}
-				// Re-get page since we released it
-				pg, err = db.pager.getPage(pgno)
-				if err != nil {
-					return err
-				}
-			}
+		if err != nil {
+			return err
 		}
-		db.pager.releasePage(pg)
 	}
-
-	// Free this page
-	return db.pager.freePage(pgno)
+	if pg.header.isInterior() {
+		if err := db.freeTreePages(pg.header.rightChild); err != nil {
+			return err
+		}
+	}
+	return p.freePage(pgno)
 }
 
 // GetNamespace returns a Namespace handle for the given name.
@@ -1923,7 +1856,7 @@ func (db *DB) resolveNamespace(name string, bt *btree) (*Namespace, error) {
 	nameKey := []byte(name)
 
 	// Search through the master btree (handles multi-level trees).
-	pg, err := bt.getPage(bt.rootPage)
+	pg, err := bt.treePage(bt.rootPage)
 	if err != nil {
 		return nil, err
 	}
@@ -2039,7 +1972,7 @@ func (db *DB) ListNamespaces() ([]string, error) {
 	defer cursor.Close()
 
 	if err := cursor.First(); err != nil {
-		return nil, nil // empty master table
+		return nil, err
 	}
 
 	var names []string
@@ -2113,16 +2046,28 @@ func (tx *ReadTx) halt(err error) error {
 	return err
 }
 
-// txGetPage fetches a page respecting MVCC snapshot isolation.
+// txGetPage fetches a page of a tree respecting MVCC snapshot isolation; a
+// page that cannot be one is ErrCorrupt (page.validTreePage).
 // For write transactions, pages are fetched from the writer cache or WAL.
 // For read transactions, getPageReader uses a private cache for snapshot isolation.
 func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
+	var pg *page
+	var err error
 	if tx.writable {
 		// Use pager.getPage which uses wal.nFrame (not the frozen
 		// tx.walHdr.mxFrame) so the writer sees its own spilled pages.
-		return tx.pager.getPage(pgno)
+		pg, err = tx.pager.getPage(pgno)
+	} else {
+		pg, err = tx.pager.getPageReader(pgno, tx.walHdr.mxFrame, tx.cache)
 	}
-	return tx.pager.getPageReader(pgno, tx.walHdr.mxFrame, tx.cache)
+	if err != nil {
+		return nil, err
+	}
+	if !pg.validTreePage(tx.pager.usableSize()) { // inlined, as in descendChild
+		tx.pager.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
 }
 
 // txDescendChild fetches a child page reached from an interior cell during a
@@ -2133,16 +2078,25 @@ func (tx *ReadTx) txGetPage(pgno uint32) (*page, error) {
 // wild or freed child pointer fails fast with ErrCorrupt instead of descending
 // into a fabricated zero page. The bound is the snapshot page count: the
 // writer's live p.dbSize (cache==nil) or the reader cache's frozen snapshot
-// bound, exactly as readerDbSizeBound resolves.
+// bound, exactly as readerDbSizeBound resolves. A child without cells is
+// ErrCorrupt as well, as in descendChild, and so is page 1.
 func (tx *ReadTx) txDescendChild(childPgno uint32) (*page, error) {
-	if childPgno == 0 || childPgno > tx.pager.readerDbSizeBound(tx.cache) {
+	if childPgno <= 1 || childPgno > tx.pager.readerDbSizeBound(tx.cache) {
 		if debugTrace {
 			trace("txDescendChild: CORRUPT childPgno=%d bound=%d walMaxFrame=%d hdr.nPage=%d",
 				childPgno, tx.pager.readerDbSizeBound(tx.cache), tx.walHdr.mxFrame, tx.walHdr.nPage)
 		}
 		return nil, ErrCorrupt
 	}
-	return tx.txGetPage(childPgno)
+	pg, err := tx.txGetPage(childPgno)
+	if err != nil {
+		return nil, err
+	}
+	if pg.header.cellCount < 1 {
+		tx.pager.releasePage(pg)
+		return nil, ErrCorrupt
+	}
+	return pg, nil
 }
 
 // AppendValue retrieves a value by key from the given namespace, appending it to buf.
@@ -2417,7 +2371,6 @@ func (tx *ReadTx) AppendSeekKey(ns *Namespace, prefix []byte, buf []byte) ([]byt
 // depth is the number of child pointers the caller followed from the root to
 // reach interiorPgno; the walk below it counts on from there, so the whole
 // chain is held to btCursorMaxDepth.
-// DRIFT: descent omits moveToChild's per-child nCell>=1 corruption guard See docs/btree/NOTES.md#drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-
 func (tx *ReadTx) leftmostKeyAfter(interiorPgno uint32, cellIdx int, buf []byte, depth int) ([]byte, error) {
 	pg, err := tx.txGetPage(interiorPgno)
 	if err != nil {
@@ -2456,10 +2409,6 @@ func (tx *ReadTx) leftmostKeyAfter(interiorPgno uint32, cellIdx int, buf []byte,
 	}
 	for {
 		if pg.header.isLeaf() {
-			if pg.header.cellCount == 0 {
-				tx.pager.releasePage(pg)
-				return buf, ErrKeyNotFound
-			}
 			// The key alone is read and bounded, as in AppendSeekKey.
 			key, kerr := leafFullKey(pg.data, int(pg.getCellOffset(0)), lim, tx.pager, tx.walHdr.mxFrame, cache)
 			if kerr == nil {

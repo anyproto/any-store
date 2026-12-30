@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -237,6 +238,160 @@ func TestCreationJournal_JournalBesideEmptyFileIsDeleted(t *testing.T) {
 					assertValidEmptyDB(t, path, opts)
 				})
 			}
+		}
+	}
+}
+
+// filesOf returns the content of the files in a directory by name.
+func filesOf(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "._") {
+			continue // of macOS, on FAT and exFAT
+		}
+		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		require.NoError(t, err)
+		files[e.Name()] = string(b)
+	}
+	return files
+}
+
+// An open waits for the lock on a file that is removed or renamed meanwhile, and
+// somebody else begins at the path. The journal and the WAL there are not of the file
+// this open has: it does not create a database in it, and leaves everything as it is.
+func TestOpen_FileMovedDuringTheWait(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("an in-process open does not wait")
+	}
+	page1, journal := referenceEmptyPage1(t, DefaultOptions()), creationJournalHdr(DefaultPageSize)
+	for name, tc := range map[string]struct {
+		file []byte            // what the open has the lock for
+		then map[string][]byte // what is at the path when it gets it
+	}{
+		"empty, and nobody's now":            {nil, nil},
+		"empty, and a creator begins":        {nil, map[string][]byte{"": nil, "-journal": journal}},
+		"empty, and there is a database":     {nil, map[string][]byte{"": page1, "-wal": []byte("its log")}},
+		"a database, and a creator is there": {page1, map[string][]byte{"": page1, "-journal": journal, "-wal": []byte("stale")}},
+	} {
+		for _, renamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/renamed=%v", name, renamed), func(t *testing.T) {
+				dir := t.TempDir()
+				path := filepath.Join(dir, "test.db")
+				require.NoError(t, os.WriteFile(path, tc.file, 0o644))
+				holder, err := os.OpenFile(path, os.O_RDWR, 0)
+				require.NoError(t, err)
+				require.NoError(t, acquireExclusiveDBLock(holder))
+				want := map[string]string{}
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage != "db-lock-busy" || holder == nil {
+						return
+					}
+					if renamed {
+						require.NoError(t, os.Rename(path, path+".moved"))
+						want["test.db.moved"] = string(tc.file)
+					} else {
+						require.NoError(t, os.Remove(path))
+					}
+					for suffix, content := range tc.then {
+						require.NoError(t, os.WriteFile(path+suffix, content, 0o644))
+						want["test.db"+suffix] = string(content)
+					}
+					require.NoError(t, holder.Close())
+					holder = nil
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+				_, err = testOpen(t, path, DefaultOptions())
+				require.ErrorIs(t, err, ErrDatabaseMoved)
+				require.Nil(t, holder, "the open has waited")
+				require.Equal(t, want, filesOf(t, dir))
+			})
+		}
+	}
+}
+
+// The file is removed, or another one is renamed over it, at some point of the
+// creation of its database. The open ends with ErrDatabaseMoved, whatever is at the
+// path then keeps its rows and its journal, and no journal of the creation is left
+// that would empty it.
+func TestOpen_FileMovedDuringItsCreation(t *testing.T) {
+	if !hasMmapShm {
+		t.Skip("an open file cannot be removed on every platform")
+	}
+	withRow := func(t *testing.T, path string) *DB {
+		db, err := testOpen(t, path, DefaultOptions())
+		require.NoError(t, err)
+		createPutRow(t, db, "other")
+		return db
+	}
+	requireRow := func(t *testing.T, path string) {
+		db, err := testOpen(t, path, DefaultOptions())
+		require.NoError(t, err)
+		createRequireRow(t, db, "other")
+		require.NoError(t, db.Close())
+	}
+	// Each puts something at the path and returns the check of it.
+	for name, replace := range map[string]func(t *testing.T, path string) func(){
+		"nothing": func(t *testing.T, path string) func() {
+			require.NoError(t, os.Remove(path))
+			return func() { require.Empty(t, filesOf(t, filepath.Dir(path))) }
+		},
+		"a database in use": func(t *testing.T, path string) func() {
+			require.NoError(t, os.Remove(path))
+			db := withRow(t, path)
+			return func() {
+				createRequireRow(t, db, "other")
+				require.NoError(t, db.Close())
+				requireRow(t, path)
+			}
+		},
+		"a database that was renamed": func(t *testing.T, path string) func() {
+			finished := filepath.Join(t.TempDir(), "finished.db")
+			require.NoError(t, withRow(t, finished).Close())
+			require.NoError(t, os.Rename(finished, path))
+			return func() {
+				require.NoFileExists(t, path+creationJournalSuffix)
+				requireRow(t, path)
+			}
+		},
+		"another creation": func(t *testing.T, path string) func() {
+			want := map[string]string{"test.db": "a part of page 1", "test.db-journal": string(creationJournalHdr(DefaultPageSize))}
+			for name, content := range want {
+				name = filepath.Join(filepath.Dir(path), name)
+				require.NoError(t, os.WriteFile(name+".new", []byte(content), 0o644))
+				require.NoError(t, os.Rename(name+".new", name))
+			}
+			return func() { require.Equal(t, want, filesOf(t, filepath.Dir(path))) }
+		},
+	} {
+		for _, at := range []string{
+			"journal-playback", "journal-opened", "before-journal-sync", "before-page1-write",
+			"before-page1-sync", "before-journal-delete", "journal-deleted", "after-page1-sync",
+		} {
+			t.Run(name+"/"+at, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "test.db")
+				if at == "journal-playback" {
+					require.NoError(t, os.WriteFile(path, make([]byte, DefaultPageSize), 0o644))
+					require.NoError(t, os.WriteFile(path+creationJournalSuffix, creationJournalHdr(DefaultPageSize), 0o644))
+				}
+				var check func()
+				testOpenStageHook = func(_ *pager, stage string) {
+					if stage == at {
+						testOpenStageHook = nil
+						if at == "journal-playback" { // who replaces the file removes a dead creator's journal
+							require.NoError(t, os.Remove(path+creationJournalSuffix))
+						}
+						check = replace(t, path)
+					}
+				}
+				t.Cleanup(func() { testOpenStageHook = nil })
+				_, err := testOpen(t, path, DefaultOptions())
+				require.NotNil(t, check, "the open has not come to that point")
+				require.ErrorIs(t, err, ErrDatabaseMoved)
+				check()
+			})
 		}
 	}
 }

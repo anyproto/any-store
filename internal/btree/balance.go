@@ -29,8 +29,8 @@ import (
 //     SQLite takes the dividers out as it goes. There is no statement journal
 //     here, so an error had better come before the first change.
 //  8. A root in use is found by its pin count, not by anotherValidCursor: the
-//     cursors on the tree have just been saved. Page 1 as a child is refused by
-//     its number: no pBt->pPage1 holds a reference to it.
+//     cursors on the tree have just been saved. Page 1 as a sibling is refused
+//     by its number: no pBt->pPage1 holds a reference to it.
 //  9. There is no pointer map, no secure delete and no bulk load.
 //  10. A leaf cell can be smaller than four bytes, which is SQLite's minimum
 //     (btree.c:1341). See
@@ -105,6 +105,10 @@ func (s *balanceScratch) add(cell []byte) cellRef {
 // gather adds the cells of a page, with its overflow cells among them, and
 // returns the space they would take on it. ov is nil for a page without any.
 func (s *balanceScratch) gather(pg *page, ov *overflowCells, lim payloadLimits) (int, error) {
+	// Too many fragment bytes are refused as well (btree.c:8325-8331).
+	if _, err := pg.nFree(lim.usable); err != nil {
+		return 0, err
+	}
 	contentOff, err := pg.contentAreaOffset(lim.usable)
 	if err != nil {
 		return 0, err
@@ -239,8 +243,8 @@ func (bt *btree) balance(pg *page, path []pathEntry, ov *overflowCells) error {
 				return err
 			}
 		}
-		// A page that is its own ancestor (btree.c:9155), or page 1 as a child.
-		if pg.pinCount > 1 || len(path) > 0 && pg.pgno == 1 {
+		// A page that is its own ancestor (btree.c:9155).
+		if pg.pinCount > 1 {
 			return ErrCorrupt
 		}
 		if len(path) == 0 {
@@ -254,6 +258,9 @@ func (bt *btree) balance(pg *page, path []pathEntry, ov *overflowCells) error {
 		}
 		parent, idx := path[len(path)-1].pg, path[len(path)-1].idx
 		err := p.makeWritable(parent)
+		if err == nil {
+			_, err = parent.nFree(usable) // btree.c:9165-9167
+		}
 		if err != nil {
 			return err
 		}
@@ -401,8 +408,8 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 	s := p.takeBalanceScratch()
 	s.arena, s.cells = s.arena[:0], s.cells[:0]
 	pk := packing{n: nOld}
-	var oldDiv [nbSiblings - 1]cellRef  // the dividers in the parent
-	var oldChain [nbSiblings - 1]uint32 // their chains, if they go
+	var oldDiv [nbSiblings - 1]cellRef    // the dividers in the parent
+	var oldChain [nbSiblings - 1]cellData // they themselves, if their chains go
 	leaf := false
 	for i := range nOld {
 		slot := nxDiv + i
@@ -413,7 +420,8 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 		if pgno < 2 || pgno > p.dbSize.Load() {
 			return ErrCorrupt
 		}
-		pg, err := p.getPage(pgno)
+		// A sibling may have no cells, as in getAndInitPage (btree.c:8319).
+		pg, err := p.verifyTreePage(p.getPage(pgno))
 		if err != nil {
 			return err
 		}
@@ -426,9 +434,7 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 		if pg.pinCount != pins || pg.header.pageType != apOld[0].header.pageType {
 			return ErrCorrupt
 		}
-		if leaf = pg.header.isLeaf(); !leaf && !pg.header.isInterior() {
-			return ErrCorrupt
-		}
+		leaf = pg.header.isLeaf()
 		if pk.sz[i], err = s.gather(pg, its, lim); err != nil {
 			return err
 		}
@@ -445,7 +451,11 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 			if err != nil {
 				return err
 			}
-			oldChain[i] = c.overflowPg
+			// Asked before the first change; freeOverflowChain asks again.
+			if c.spilled != 0 && (c.overflowPg < 2 || c.overflowPg > p.dbSize.Load()) {
+				return ErrCorrupt
+			}
+			oldChain[i] = c
 			continue
 		}
 		// Between interior pages the divider is one of the cells. Its child is the
@@ -533,11 +543,9 @@ func (bt *btree) balanceNonroot(parent *page, parentIdx int, isRoot bool, ov, up
 		}
 	}
 
-	for _, first := range oldChain {
-		if first != 0 {
-			if err := p.freeOverflowChain(first); err != nil {
-				return err
-			}
+	for _, c := range oldChain {
+		if err := p.freeOverflowChain(c); err != nil {
+			return err
 		}
 	}
 	// Balance-shallower (btree.c:8942): a root with one child takes over its

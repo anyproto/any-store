@@ -63,6 +63,14 @@ func (s *smallTree) setChild(t *testing.T, pgno uint32, i int, child uint32) {
 	s.db.pager.releasePage(pg)
 }
 
+// image is a copy of a page as the writer has it.
+func (s *smallTree) image(t *testing.T, pgno uint32) []byte {
+	pg, err := s.db.pager.getPage(pgno)
+	require.NoError(t, err)
+	defer s.db.pager.releasePage(pg)
+	return bytes.Clone(pg.data)
+}
+
 // firstKey is the number of the first key on a leaf.
 func (s *smallTree) firstKey(t *testing.T, pgno uint32) int {
 	pg, err := s.db.pager.getPage(pgno)
@@ -92,6 +100,7 @@ func TestBalance_RefusesChildPointer(t *testing.T) {
 					"the leaf itself": leaf, "the other sibling": other, "an interior page": uncle,
 				}[bad])
 				pages := s.db.pager.dbSize.Load()
+				names, above := s.image(t, 1), s.image(t, parent)
 				var err error
 				for i := 0; i < 9 && err == nil; i++ {
 					if op == "insert" {
@@ -102,6 +111,8 @@ func TestBalance_RefusesChildPointer(t *testing.T) {
 				}
 				require.ErrorIs(t, err, ErrCorrupt)
 				require.Equal(t, pages, s.db.pager.dbSize.Load())
+				require.True(t, bytes.Equal(names, s.image(t, 1)), "page 1 has changed")
+				require.True(t, bytes.Equal(above, s.image(t, parent)), "the parent has changed")
 				requireNoPins(t, s.db.pager)
 				require.NoError(t, s.tx.Rollback())
 				require.NoError(t, s.db.IntegrityCheck())
@@ -110,16 +121,15 @@ func TestBalance_RefusesChildPointer(t *testing.T) {
 	}
 }
 
-// TestBalance_ChildIsPage1: the slot of the leaf an insert goes to names page
-// 1, the namespaces' root. Entries that fit go there, as in SQLite; the
-// balance refuses it.
-func TestBalance_ChildIsPage1(t *testing.T) {
+// TestPut_ChildIsPage1: the slot of the leaf an insert goes to names page
+// 1, the namespaces' root. The descent refuses it, and no entry goes there.
+func TestPut_ChildIsPage1(t *testing.T) {
 	for _, last := range []bool{false, true} {
 		t.Run(fmt.Sprintf("last=%v", last), func(t *testing.T) {
 			s := newSmallTree(t)
 			slot, key := 1, 0
 			if last {
-				slot, key = -1, 40000 // after the names: balance_quick
+				slot, key = -1, 40000 // after the names
 			}
 			parent, n := s.child(t, s.ns.rootPage, slot)
 			if last {
@@ -403,6 +413,161 @@ func TestBalance_DividerOverlapsDropped(t *testing.T) {
 	require.NoError(t, err)
 	require.ErrorIs(t, bt.balance(pg, []pathEntry{{root, 1}}, ov), ErrCorrupt)
 	requireNoPins(t, db.pager)
+}
+
+// TestBalance_ParentContentArea: page 1 has no cells and leads to a leaf that did
+// not fit it. When the start of its content is damaged, the balance of the leaf
+// ends before it writes to the leaf (btree.c:9165-9167).
+func TestBalance_ParentContentArea(t *testing.T) {
+	p := tempPagerWithPageSize(t, 512)
+	bt := &btree{pager: p, rootPage: 1, writable: true}
+	for i := range byte(4) {
+		require.NoError(t, bt.Put([]byte{i}, make([]byte, 100)))
+	}
+	root, err := p.getWritablePage(1)
+	require.NoError(t, err)
+	require.True(t, root.header.isInterior())
+	require.Zero(t, root.header.cellCount)
+	root.header.cellContentOff = 513
+	root.header.serialize(root.data[dbHeaderSize:])
+	leaf, err := p.getPage(root.header.rightChild)
+	require.NoError(t, err)
+	before := bytes.Clone(leaf.data)
+	p.releasePage(leaf)
+	p.releasePage(root)
+	require.ErrorIs(t, bt.Put([]byte{4}, make([]byte, 100)), ErrCorrupt)
+	require.True(t, bytes.Equal(before, leaf.data), "the leaf has changed")
+	requireNoPins(t, p)
+}
+
+// TestGather_FragmentBytes: a sibling with more fragment bytes than content is
+// refused (btree.c:8325-8331).
+func TestGather_FragmentBytes(t *testing.T) {
+	bt := initLeafBtree(t, tempPager(t))
+	require.NoError(t, bt.Put([]byte("key"), make([]byte, 60))) // 65 bytes
+	pg, err := bt.pager.getWritablePage(bt.rootPage)
+	require.NoError(t, err)
+	defer bt.pager.releasePage(pg)
+	s := bt.pager.takeBalanceScratch()
+	pg.header.fragBytes = 65
+	_, err = s.gather(pg, nil, bt.leafLimits())
+	require.NoError(t, err)
+	pg.header.fragBytes++
+	_, err = s.gather(pg, nil, bt.leafLimits())
+	require.ErrorIs(t, err, ErrCorrupt)
+}
+
+// TestLeaf_FragmentBytes: a leaf with more fragment bytes than content takes no
+// record and gives none (btree.c:9552, 9862). A value of the same size is written over
+// the old one, as in SQLite.
+func TestLeaf_FragmentBytes(t *testing.T) {
+	bt := initLeafBtree(t, tempPager(t))
+	for i := range byte(3) {
+		require.NoError(t, bt.Put([]byte{i}, make([]byte, 30)))
+	}
+	pg, err := bt.pager.getWritablePage(bt.rootPage)
+	require.NoError(t, err)
+	defer bt.pager.releasePage(pg)
+	pg.header.fragBytes = 255
+	pg.header.serialize(pg.data[pg.hdrOffset():])
+	before := bytes.Clone(pg.data)
+	require.ErrorIs(t, bt.Put([]byte{3}, nil), ErrCorrupt)
+	require.ErrorIs(t, bt.Put([]byte{1}, make([]byte, 29)), ErrCorrupt)
+	require.ErrorIs(t, bt.Put([]byte{1}, make([]byte, 31)), ErrCorrupt)
+	require.ErrorIs(t, bt.Delete([]byte{1}), ErrCorrupt)
+	require.True(t, bytes.Equal(before, pg.data), "the leaf has changed")
+	require.NoError(t, bt.Put([]byte{1}, bytes.Repeat([]byte{1}, 30)))
+}
+
+// TestLeaf_FragmentsBesideTheCell: the content area holds the cell and the
+// fragment bytes. When a damaged count leaves no room for both, a write in place
+// would make a header that no write accepts any more: it is refused before the
+// page changes and before the chain of the cell is free.
+func TestLeaf_FragmentsBesideTheCell(t *testing.T) {
+	const cell = 23 // of a value of 20 bytes
+	for _, tc := range []struct {
+		name  string
+		frag  uint8
+		chain bool // the last record, the first of the content area, has one
+		do    func(bt *btree) error
+	}{
+		{"delete at the content start", cell + 1, false, func(bt *btree) error { return bt.Delete([]byte{1}) }},
+		{"delete with a chain", cell + 1, true, func(bt *btree) error { return bt.Delete([]byte{1}) }},
+		{"delete behind it", cell + 1, false, func(bt *btree) error { return bt.Delete([]byte{0}) }},
+		{"shorter value", 2*cell - 14, false, func(bt *btree) error { return bt.Put([]byte{1}, make([]byte, 5)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// given
+			p := tempPager(t)
+			bt := initLeafBtree(t, p)
+			require.NoError(t, bt.Put([]byte{0}, make([]byte, 20)))
+			last := make([]byte, 20)
+			if tc.chain {
+				last = make([]byte, 5000)
+			}
+			require.NoError(t, bt.Put([]byte{1}, last))
+			pg, err := p.getWritablePage(bt.rootPage)
+			require.NoError(t, err)
+			defer p.releasePage(pg)
+			pg.header.fragBytes = tc.frag
+			pg.header.serialize(pg.data)
+			_, err = pg.nFree(p.usableSize())
+			require.NoError(t, err)
+			before := bytes.Clone(pg.data)
+
+			// when
+			err = tc.do(bt)
+
+			// then
+			require.ErrorIs(t, err, ErrCorrupt)
+			require.True(t, bytes.Equal(before, pg.data), "the leaf has changed")
+			require.Zero(t, p.header.TotalFreelistPgs, "the chain is free")
+
+			// when: one fragment byte less fits
+			pg.header.fragBytes--
+			pg.header.serialize(pg.data)
+			require.NoError(t, tc.do(bt))
+			// then
+			_, err = pg.nFree(p.usableSize())
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestLeaf_CellOutsideContentArea: a cell that begins before the content area
+// takes no other value, whatever its size, and is not deleted (dropCell,
+// btree.c:7273-7281; freeSpace, btree.c:2001). The overflow chain of the old value stays.
+func TestLeaf_CellOutsideContentArea(t *testing.T) {
+	key, old := []byte{4}, bytes.Repeat([]byte{1}, 4600) // 515 bytes on the leaf
+	for name, change := range map[string]func(bt *btree) error{
+		"no room on the leaf": func(bt *btree) error { return bt.Put(key, make([]byte, 1000)) },
+		"longer":              func(bt *btree) error { return bt.Put(key, make([]byte, 600)) },
+		"same size":           func(bt *btree) error { return bt.Put(key, make([]byte, 4600)) },
+		"shorter":             func(bt *btree) error { return bt.Put(key, make([]byte, 500)) },
+		"much shorter":        func(bt *btree) error { return bt.Put(key, make([]byte, 100)) },
+		"delete":              func(bt *btree) error { return bt.Delete(key) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			bt := initLeafBtree(t, tempPager(t))
+			for i := range byte(4) {
+				require.NoError(t, bt.Put([]byte{i}, make([]byte, 800)))
+			}
+			require.NoError(t, bt.Put(key, old))
+			pg, err := bt.pager.getWritablePage(bt.rootPage)
+			require.NoError(t, err)
+			defer bt.pager.releasePage(pg)
+			pg.header.cellContentOff = pg.getCellOffset(3)
+			pg.header.serialize(pg.data[pg.hdrOffset():])
+			before := bytes.Clone(pg.data)
+
+			require.ErrorIs(t, change(bt), ErrCorrupt)
+			require.True(t, bytes.Equal(before, pg.data), "the leaf has changed")
+			require.Zero(t, bt.pager.header.TotalFreelistPgs, "the old chain is free")
+			val, err := bt.Get(key)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(old, val))
+		})
+	}
 }
 
 // TestWriteCells_DoNotFit: cells read from a damaged leaf can be longer than the

@@ -2051,6 +2051,21 @@ An insert that rebuilds its leaf compares the free bytes with those the header g
 `defragmentPage` does (`btree.c:1721`). An update and a delete that rebuild theirs add up the cells
 and do not compare: a wrong fragment count on a damaged leaf is put right there and not reported.
 
+Of `btreeComputeFreeSpace` (`btree.c:2091-2167`) this leaves the check of the content start and of the
+fragment bytes behind it, `page.nFree`. It is made where SQLite calls the function: for a leaf that a record is
+added to or taken from, or whose record gets another size (`btree.c:9552`, `9862`), and for the parent and the siblings of a balance (`btree.c:9165-9167`, `8325-8331`). For the
+page copied into the root (`btree.c:8175`) the content start is enough, because the balance has just written that
+page. The first-freeblock field, which no release writes, is not looked at. A fragment count that is too high but
+fits the page passes, as it does there.
+
+A cell that is dropped or made shorter in place leaves its bytes to the gap or to the fragments. With a wrong count
+the content start and the fragments behind it can then add up to more than the usable size, and `page.nFree` refuses
+such a header from then on. So the new header is computed and tested before the page or the overflow chain is changed,
+and that write is `ErrCorrupt`. `freeSpace` (`btree.c:1918-2014`) compares the count only with the fragments it joins to
+a freeblock (`btree.c:1987`). With no freeblock beside the cell it writes the header, and the next
+`btreeComputeFreeSpace` finds the damage. A leaf that is written again or loses its last cell gets a new count.
+Test: `TestLeaf_FragmentsBesideTheCell`.
+
 ### Freelist
 
 <a id="old-drift-freelist-trunk-fill-bound-corruption-ceiling"></a>
@@ -2357,10 +2372,10 @@ Go readers (`getPageWriter` `pager.go:995-999`, `readTempPage` `pager.go:1098-11
 the subsequent header parse is gated on `pg.data[off] != 0` (`pager.go:1065/1173/1294`),
 so the page is returned with an empty `pageHeader{}` (`pageType=0`) and no
 validation. C's `getAndInitPage` instead returns `SQLITE_CORRUPT_BKPT` for any
-`pgno > btreePagecount(pBt)` before fetching (`btree.c:2386-2389`). The consequence is
-an un-validated zero page entering the descent/read path in place of a corruption
-error; severity is low because it is the same root failure surfaced by drift-3 and is
-bounded by the per-snapshot `dbSize` check.
+`pgno > btreePagecount(pBt)` before fetching (`btree.c:2386-2389`). A zero page does not get
+into a tree: a descent checks a child's number against the snapshot's page count first
+(`descendChild`), and every page of a tree is refused by its type (`treePage`,
+`pager.verifyTreePage`), which 0 is not. The drift is where the check is, not what is refused.
 
 <a id="drift-6-wal-frame-read-failure-falls-through-to-disk-read"></a>
 ### Drift: WAL Frame Read Failure Falls Through To Disk Read
@@ -2461,7 +2476,7 @@ Tests: `TestReadDBPage_PageCutShortIsCorrupt` (`pager_test.go`), `TestReadDBPage
 <a id="drift-nocontent-realloc-savepoint-copy"></a>
 ### Drift: NOCONTENT Freelist Reallocation Under A Savepoint Is Journaled
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.allocateFromFreelist` (the `hasContent==false`, savepoint-open branch).
+- **Affected functions:** `pager.go:*pager.getFreeLeaf` (the `hasContent==false`, savepoint-open branch).
 
 C fetches the leaf NOCONTENT and the fetch marks the page in every open savepoint's bitvec
 (`getPageNormal`, `pager.c:5599-5611`), so the `sqlite3PagerWrite` that follows
@@ -2507,7 +2522,7 @@ already-in-use page is accepted silently instead of being rejected as `ErrCorrup
 
 <a id="drift-11-movetochild-child-page-ncell-greater-than-equal-one-descent-"></a>
 ### Drift: moveToChild Child Page nCell Greater Than Equal One Descent Guard Missing
-- **Category:** changed-logic  -  **Severity:** medium
+- **Category:** changed-logic  -  **Severity:** medium  -  **Status:** RESOLVED 2026-12-29: every descent, of a cursor, a point lookup, the namespace lookup, `Put`, `Delete`, `Count` and `NamespaceSize`, refuses a child without cells, a leaf too, with `ErrCorrupt` (`descendChild`, `txDescendChild`, `AppendValue`). As in SQLite only a root may have none, a leaf or on page 1 an interior page (`btree.c:5608-5613`), and a sibling gathered by a balance (`btree.c:8319`) and a page of a dropped tree (`btree.c:10213`) are not asked for one. `IntegrityCheck` does not ask either, as `checkTreePage` does not (`btree.c:10840`): it passes a leaf without cells below a root whose header is otherwise sound, which every read of it refuses. An interior one it reports by the pages that are lost with it. `TestCursor_DamagedTree` and `TestWrite_DamagedTree` pin the rule, `TestTreePage_SoundPagesPass` that no write leaves such a page. What follows describes the code before that.
 - **Affected functions:** `btree.go:*Cursor.First` (`internal/btree/btree.go:3482-3518`), `btree.go:*Cursor.Last` (`btree.go:3524-3559`), `btree.go:*Cursor.Seek` (`btree.go:3564-3591`), `btree.go:*btree.descendChild` (`internal/btree/btree.go:123-136`), `db.go:*ReadTx.txDescendChild` (`db.go:1413-1422`), `db.go:*ReadTx.leftmostKeyAfter` (`db.go:1668-1704`).
 
 C validates every child page entered during descent: `moveToChild` (and its inlined
@@ -2531,7 +2546,7 @@ separately by drift-12.)
 
 <a id="drift-12-b-tree-kind-consistency-check-omitted-on-descent"></a>
 ### Drift: B Tree Kind Consistency Check Omitted On Descent
-- **Category:** changed-logic  -  **Severity:** low
+- **Category:** changed-logic  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-29: a page of the intkey types 5 and 13, which this format never writes, is `ErrCorrupt` wherever a page of a tree is fetched (`page.validTreePage`). Page 1 passes that check, because the catalog is a tree of the same type as all others, while SQLite's catalog is an intkey tree that an index does not descend into. So a child pointer that names page 1 is refused by its number: by the descents, by a balance for its siblings and by the walk of a dropped tree. What is left is SQLite's too: a pointer that names a sound page of another tree, or of another place in the same one, is followed. What follows describes the code before that.
 - **Affected functions:** `btree.go:*Cursor.Seek` (`btree.go:3564 (Cursor.Seek); btree.go:3574 (for pg.header.isInterior()); btree.go:123-136 (descendChild); page.go:308-310 (isInterior accepts both interior types)`).
 
 SQLite validates the b-tree KIND (intKey / page-type) of every page touched during a
@@ -2625,7 +2640,27 @@ tracked as fragment bytes, not as freeblocks. Such cells are real: a one-byte ke
 empty value is a three-byte cell, placed at `usableSize-3` on an empty leaf. The integrity
 check used to keep SQLite's `usableSize-4` bound on cell offsets (`btree.c:10954`) and
 reported that cell as out of range; it now bounds the offset by the page end and relies on
-the per-cell extent check (2026-11-11, `TestIntegrityCheck_ThreeByteCell`).
+the check of the cell's end in the parsers (2026-11-11, `TestIntegrityCheck_ThreeByteCell`).
+
+<a id="drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes"></a>
+### Drift: The Cell Parsers Refuse A Cell That Ends In The Reserved Bytes
+- **Category:** error-handling  -  **Severity:** low
+- **Affected functions:** `btree.go:parseLeafCellWithSize`, `btree.go:parseInteriorCell`.
+
+In a file with checksums or encryption a page ends in reserved bytes, and no cell reaches them. SQLite's cell parsers
+check no end. `accessPayload` tests the local payload against the usable size (`btree.c:5150`), but not the overflow
+page number behind it, and `clearCellOverflow`, by which a drop frees a chain, tests the cell against the end of the
+page, reserved bytes included (`aDataEnd`, `btree.c:2238`, `6979`). `PRAGMA cell_size_check` and the integrity check
+test the whole cell against the usable size (`btree.c:2198`, `10962`).
+
+Here the parsers hold a cell to the usable size, its overflow page number included. So a read of a value, a drop and
+`NamespaceSize` return `ErrCorrupt` where a damaged cell would take bytes of the checksum for a value or for a page
+number. Up to v2.7.0 the parsers tested the end of the page. The integrity check reports such a cell as `corrupt cell
+data`, as it does in a file without reserved bytes. A search compares a key up to the end of the page, as SQLite does
+with one that has no chain (`btree.c:6131-6146`). `parseLeafCellWithSize` asks once, when it knows where the cell ends,
+because every row of a scan goes through it.
+
+Test: `TestCell_InReservedBytes`.
 
 <a id="drift-28-searchleafpage-missing-overflow-cell-compare-guard"></a>
 ### Drift: searchLeafPage Missing Overflow Cell Compare Guard
@@ -3025,7 +3060,7 @@ transaction and its locks, and must instead abort and re-begin.
 ### Drift: New DB Page 1 Written Directly To File Bypassing WAL
 - **Category:** changed-logic  -  **Severity:** low  -  **Status:** NARROWED 2026-11-21: creation runs under the exclusive DB-file lock and inside a rollback journal committed by its delete, a WAL beside a database of zero pages is deleted, and the codec is settled on the header read under the lock. What remains is listed below.
 - **Affected functions:** `pager.go:*pager.open`, `pager.go:*pager.createIfEmpty`,
-  `pager.go:*pager.lockDBForCreate`, `pager.go:*pager.lockDBShared`,
+  `pager.go:*pager.unmovedAtCreate`, `pager.go:*pager.unmovedNow`, `pager.go:*pager.lockDBForCreate`, `pager.go:*pager.lockDBShared`,
   `pager.go:*pager.downgradeDBLock`, `pager.go:*pager.createPage1`, `pager.go:*pager.newPage1`,
   `creation_journal.go` (all of it), `syncdir_unix.go` (all of it), `wal.go:*wal.syncFile`,
   `db.go:Open` (the `settleCodec` closure and the first look at the header).
@@ -3058,8 +3093,8 @@ pending (`creationPending`): the file is empty, or it has content and a hot crea
 beside it. If so it calls `createIfEmpty`, which takes the exclusive lock (`lockDBForCreate`,
 multi-process mode), asks again under it, rolls a dead creator's file back to zero bytes
 (`playbackCreationJournal`) or deletes a journal it finds beside an empty file
-(`deleteJournalOfEmptyDatabase`, `pager.c:5178-5181`), deletes `<path>-wal`, creates page 1 in a
-journaled transaction
+(`deleteJournalOfEmptyDatabase`, `pager.c:5178-5181`), deletes `<path>-wal` and
+`<path>-wal-shm`, creates page 1 in a journaled transaction
 (`createPage1`, below), and goes back to the shared lock. The open then continues exactly as for
 an existing database: header read from the file, WAL open, page 1 and page count at one snapshot
 (`readPage1AtOpen`). An open that finds a database in the file under the exclusive lock, or sees
@@ -3174,8 +3209,12 @@ if this open is the one that writes page 1.
    `ErrInProcessLocked`.
 5. *The WAL is deleted under the exclusive lock*, where SQLite deletes it under SHARED and
    relies on an empty database not being in WAL mode (`pager.c:3330-3337`). The wal-index file
-   is not deleted, as in SQLite: the first attacher's election truncates a stale one
-   (`newPlatformShm`).
+   is deleted with it, where SQLite deletes the log only (`pager.c:3350-3356`). The first
+   attacher's election truncates a wal-index that no process holds (`newPlatformShm`), but one
+   beside an empty file can be held: the database was renamed or removed under a handle that is
+   attached. The new database would join that index and take its page count and its frames from
+   it. In the process of the old handle it is worse, because the election does not see the
+   process's own locks and truncates the index under the handle's mapping.
 6. *In-process mode* holds the exclusive DB-file lock for the handle's whole life (Windows,
    linux/386 and any other target without mmap shm), so the same sequence runs with no lock
    change. On wasm the lock functions are no-ops: nothing serializes two runtimes that share one
@@ -3183,21 +3222,66 @@ if this open is the one that writes page 1.
    and one of them can delete the other's WAL or roll its creation back. One runtime per database
    is the caller's to ensure there
    ([drift-2026-06-25-07](#drift-2026-06-25-07-acquireexclusivedblock-is-a-no-op-on-plan9-wasip1-removing-the-cross-p)).
+7. *The file must still have its name when the creation begins* (`unmovedAtCreate`,
+   `ErrDatabaseMoved`). SQLite asks this before it opens a journal to write
+   (`databaseIsUnmoved`, `pager.c:5867-5869`), not for a database of zero pages (`pager.c:4147`),
+   and not before it plays a hot journal back or deletes a journal beside an empty file. Here it
+   is asked in each of these cases. An open can have a file that is removed or renamed while it
+   waits for the lock; the journal it then finds by name is that of a creation that is running,
+   in another file. It would empty its own file, which has a new name perhaps, delete that
+   journal and the WAL, and return a database that has no name. SQLite can meet the same;
+   here every open of a new path creates the database, not the first write.
+   It is asked again where time has passed and a file is used by name next (`unmovedNow`): after
+   the sync of a playback, before the journal, the WAL and the wal-index are deleted; before the
+   delete of the journal that commits a creation, three syncs after the first question; and before
+   the WAL is opened, for a database that was there too, and once more when the WAL and the
+   wal-index are open. A file that has its name then had it when they were opened. SQLite opens
+   the WAL by name whatever has become of the file (`pagerOpenWal`, `pager.c:7581`). Without these
+   questions an open returned a handle of a file that has no name, attached to the WAL and the
+   wal-index of the database that is at the path, and its checkpoint moved that one's commits into
+   its own file. A creator that finds its file moved before the commit deletes its journal
+   only if the file at that name is still the one it has open, and empties it, durably
+   (`creationJournal.disown`): a finished database that is renamed to the path later must not meet a
+   hot journal. Between a question and the use of the name some microseconds stay.
+   The open of the WAL has a question on both sides, and the second one is asked when it fails too:
+   no handle is returned on the WAL of another database, nor that one's error (a WAL of another page
+   size is `ErrCorrupt`). What the open did at the path in between is done: it creates a missing
+   `-wal`, and as the first attacher it empties the wal-index and builds it again. The election sees
+   the lock of a handle in another process. It does not see one in its own process, and such a handle
+   of the other database, opened within these microseconds, no longer finds its committed rows
+   (`newPlatformShm`). SQLite can do the same (howtocorrupt 2.4).
+   A volume where the inode by descriptor and the one by name differ for a file with content could
+   not be used; SQLite writes to no database in rollback mode there either.
+   SQLite takes any error of the stat for a move (`os_unix.c:1628-1630`), here only a missing file
+   is one, and another error is the open's: it fails either way.
+   A file without an inode counts as unmoved, as where `SQLITE_FCNTL_HAS_MOVED` is not
+   implemented (`pager.c:4150-4154`). On a volume that reports a wrong inode for an empty file
+   ([drift-2026-10-15-1](#drift-2026-10-15-1-empty-file-registry-key-is-the-path)) it does while
+   an empty file is at the path.
 
 **Known limitations.**
 
 - *A database file renamed or unlinked while a process is attached to it.* The `-wal` and
   `-wal-shm` names are derived from the path, here and in SQLite (`os_unix.c:4976`, `5005`). A
-  second process that creates a database at the old path deletes the `-wal` name, which was the
-  attached process's log, and attaches to the attached process's live `-wal-shm`. In SQLite this
-  corrupts too ("unlinking or renaming a database file while in use", howtocorrupt §2.4; SQLite
-  only logs `file unlinked while open`, `os_unix.c:1657`). An attach
+  database that is created at the old path has its own (point 5 above), and the attached process
+  goes on with the files it has open. Another database that is put at the old path attaches to
+  that process's live `-wal` and `-wal-shm`, and an open of the renamed file finds neither. In
+  SQLite this corrupts too ("unlinking or renaming a database file while in use", howtocorrupt
+  §2.4; SQLite only logs `file unlinked while open`, `os_unix.c:1657`). An attach
   that finds the index's header valid leaves it as it is, here as in SQLite (`walIndexReadHdr`
   recovers only `if( badHdr )`, `wal.c:2694-2723`); until 2026-12-06 every attach rebuilt or
   initialized the index
   ([drift-2026-07-10-3](#drift-2026-07-10-3-region-create-false-never-maps-existing-content)).
-- *A database path replaced while an open waits for the lock.* The pending test is made on the
-  descriptor and the WAL is deleted by name, as `pagerOpenWalIfPresent` does (`pager.c:3352-3356`).
+- *A database path replaced while an open waits for the lock.* Point 7 above does not see it where
+  the file has no inode to compare. Where an empty file's inode says nothing and the file at the path
+  is empty too, it sees it when the creation has written page 1: the open fails, but the journal of
+  another creation at the path is deleted by then
+  ([drift-2026-10-15-1](#drift-2026-10-15-1-empty-file-registry-key-is-the-path)).
+- *A finished database put at the path of a creation that runs or was killed.* The creation's
+  journal is beside it, hot, and the next open empties the database. The journal does not say which
+  file it belongs to. SQLite does the same: `pager_playback` truncates the file to the size in the
+  journal, zero pages (`pager.c:2895-2897`). Whoever puts a database at a path removes a `-journal`
+  there first.
 - *Two spellings of one database file through a symbolic link* give two `-wal` names, two
   wal-indexes and two creation journals: every name beside the database is built from the path
   as the caller spelled it. SQLite resolves symbolic links before it builds them
@@ -3219,17 +3303,19 @@ WAL beside a removed or truncated main file, whole database or its tail in the W
 passphrase, both wal-index modes), `TestCreationJournal_CreatorKilled` (a creator killed with
 SIGKILL at each step of its creation, plain and passphrase),
 `TestCreationJournal_WaitingOpenerRollsBack` (the creator is killed once the opener has been
-refused the lock); `TestInitNewDB_Page1_CrashRecoverable`,
+refused the lock), `TestOpen_CreatesBesideTheWALIndexOfAMovedDatabase` (the old handle in another
+process or in this one); `TestInitNewDB_Page1_CrashRecoverable`,
 `TestInitNewDB_Page1_CrossProcessSerialization` (`pager_test.go`); the single-process tests of
-the journal in `creation_journal_test.go`; and, under the `vfs` tag, in
-`creation_journal_vfs_test.go`, on a VFS that keeps a file's content as of its last sync and a
+the journal, `TestOpen_FileMovedDuringTheWait` and `TestOpen_FileMovedDuringItsCreation`, in
+`creation_journal_test.go`; and, under the `vfs` tag, `TestOpen_FileMovedBeforeItsLogOpens`
+(`openregistry_vfs_test.go`) and, in `creation_journal_vfs_test.go`, on a VFS that keeps a file's content as of its last sync and a
 name as of its directory's last sync: `TestCreation_CommitOverADeadCreatorsPage1SurvivesPowerLoss`
 (a synced commit made after a creator died before its page-1 sync),
 `TestCreation_FirstCommitToANewWALSurvivesPowerLoss`,
 `TestCreation_CommitToAWALAnotherHandleCreatedSurvivesPowerLoss` (a WAL whose creator never
 synced it), `TestCreation_CommitAfterTheCreationsLastJournalStepSurvivesPowerLoss` (the delete
 not yet durable when a peer commits), `TestCreation_PowerLossBeforeAnyCommitCreatesTheDatabaseAgain`,
-`TestCreation_PowerLossAfterAKilledPlayback`,
+`TestCreation_PowerLossAfterAKilledPlayback`, `TestCreation_JournalOfAMovedFileSurvivesPowerLossEmpty`,
 `TestCreationJournal_JournalFoundIsDeletedAfterTheDatabaseFilesSync`,
 `TestCreationJournal_OrderOfTheSyncs` (the writes and syncs as the file system sees them: one
 directory sync at the first sync of each journal and WAL descriptor, and none after) and
@@ -3302,10 +3388,12 @@ point. It differs from `pager.c` in these points.
    `F_FULLFSYNC` on Darwin, where SQLite's default is a plain `fsync`.
 5. *A short read of the header is judged by the journal's size.* `hasHotJournal` reads the
    journal's first byte and takes a short read for a zero byte, a journal that is not hot
-   (`pager.c:5198-5205`). `hasHotCreationJournal` reads the whole header, and when the read comes
-   up short it looks at the journal's size, and only then: a journal shorter than its header is
-   not hot, and one that holds it fails the open with the read's error (`io.ErrUnexpectedEOF`
-   when it gave none). A dead creator's journal taken for one that is not hot would stay beside
+   (`pager.c:5198-5205`). `hasHotCreationJournal` takes the journal's size and then reads the
+   whole header: a journal shorter than its header is not hot, and a short read of one that
+   holds it fails the open with the read's error (`io.ErrUnexpectedEOF` when it gave none). The
+   size comes first because the look without the lock can meet a live creator between its open of
+   the journal and its write of the header. It is taken again after a short read, because the
+   journal can be cut to nothing between the two as well; then it is not hot. A dead creator's journal taken for one that is not hot would stay beside
    the database the handle commits to, and the next open would play it back and truncate the
    database to nothing. `readJournalHdr` reads a header only within the journal's size
    (`pager.c:1597-1599`) and returns a failed read's code (`pager.c:1608-1611`).
@@ -3313,7 +3401,8 @@ point. It differs from `pager.c` in these points.
 Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_HotJournalRollsBackWhateverIsInTheFile`, `_JournalThatIsNotHotIsLeftAlone`,
 `_JournalBesideEmptyFileIsDeleted`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
-(`pager_short_read_vfs_test.go`), and the process-kill and power-loss tests listed under
+(`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`, `_HeaderCutDuringTheLook`
+(`creation_journal_vfs_test.go`), and the process-kill and power-loss tests listed under
 drift-63.
 
 <a id="drift-68-pageslab-and-configpagecache-idempotent-versus-reconfigurabl"></a>
@@ -3375,44 +3464,61 @@ pressure signal that would otherwise prompt it to shed pages.
 
 <a id="drift-72-freeoverflowchain-omits-refcount-and-fixed-count-versus-term"></a>
 ### Drift: freeOverflowChain Omits Refcount And Fixed Count Versus Terminator Walk
-- **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.freeOverflowChain` (`pager.go:3046-3086`),
-  `pager.go:*pager.freeOverflowChain` (`pager.go:3062-3084`).
+- **Category:** changed-logic  -  **Severity:** none  -  **Status:** RESOLVED 2026-12-29.
+- **Affected functions:** `pager.go:*pager.freeOverflowChain`.
 
-C's `clearCellOverflow` computes the exact expected overflow-page count from parsed payload
-metadata -- `nOvfl = (nPayload - nLocal + ovflPageSize - 1)/ovflPageSize` (`btree.c:6987`) --
-and frees exactly that many via a `while(nOvfl--)` loop, skipping `getOverflowPage` on the final
-iteration (guarded by `if( nOvfl )`, `btree.c:7000-7002`) so it never reads the next-pointer of the last
-page; additionally, for each page already in the cache it checks
-`sqlite3PagerPageRefcount(pOvfl->pDbPage)!=1` and returns `SQLITE_CORRUPT_BKPT` instead of freeing
-a page with more than one outstanding reference (`btree.c:7005-7018`), detecting a mis-typed or
-shared "overflow" page still in use. Go's `freeOverflowChain` makes that check too, since 2026-12-26
-(`pager.pageInUse`, test `TestAllocate_PageInUse`). What differs is the count: it walks next-pointers to a zero
-terminator, so it reads the last page's next-pointer, and frees a chain that is longer or shorter than the payload
-needs, where SQLite leaves the rest or returns `SQLITE_CORRUPT`. Bounds (`pgno >= 2 && pgno <= dbSize`) and a limit of as many steps as the file has pages
-catch out-of-range and circular chains.
+`freeOverflowChain` is `clearCellOverflow` (`btree.c:6964-7030`): it frees as many pages as the payload of the cell
+needs, `nOvfl = (nPayload - nLocal + ovflPageSize - 1)/ovflPageSize` (`btree.c:6987`), and does not read the pointer
+of the last one. A page outside `2..dbSize` or in use is `ErrCorrupt` (`btree.c:6994-6999`, `7005-7018`), so a cell
+that needs a chain and names page 0 is too. `NamespaceSize` counts the pages by the same rule. Up to v2.7.0 the chain
+was followed to a pointer of 0, so a damaged last pointer had pages freed that the tree still used, and a cell that
+named page 0 had its chain left on no list.
+
+All releases write a chain with exactly that many pages (`writeOverflowChainMulti` allocates a page when there are
+bytes left for it), so no chain of a sound file is longer.
+
+Two tests come before the first change, because there is no statement journal to undo it: a payload that needs as many
+pages as the file has is refused at once, and a balance looks at the first page number of the chains it is going to
+free before it writes a page. A page that names itself as the next one is refused too, where SQLite frees it twice.
 
 <a id="drift-73-freepage2-trunk-decision-and-page-invalidation-drifts"></a>
 ### Drift: freePage2 Trunk Decision And Page Invalidation Drifts
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.freePage` (`internal/btree/pager.go:1527-1617`),
-  decision at `internal/btree/pager.go:1548-1550`, leaf path at `internal/btree/pager.go:1569-1589`.
+- **Affected functions:** `pager.go:*pager.freePage`, `pager.go:*pager.allocateFromFreelist`,
+  `pager.go:*pager.hasFreelist`.
 
-C's `freePage2` decides whether to append a freed page as a leaf of the existing first trunk or to
-start a new trunk by testing the page-1 free-page COUNT -- `if( nFree!=0 )` where
-`nFree = get4byte(&pPage1->aData[36])` (the total-freelist-pages counter at offset 36,
-`btree.c:6846,6876`). Go's `freePage` instead branches on the FIRST-TRUNK POINTER at offset 32 (the
-field C reads as `iTrunk = get4byte(&pPage1->aData[32])` at `btree.c:6879`),
-`trunkPgno := p.header.FirstFreelistPg` with `if trunkPgno != 0` (`pager.go:1548-1550`); the two
-predicates only coincide in a header that is consistent between offsets 32 and 36. Additionally, C
-always reaches `freepage_out:` and sets `pPage->isInit = 0` on the freed page for both the leaf and
-new-trunk cases (`btree.c:6947-6949`), invalidating any cached parse of that page. Go's new-trunk
-path does clear the freed page's header (`clear(newTrunkPg.data)`/`newTrunkPg.header = pageHeader{}`,
-`pager.go:1619-1622`), so the missing-invalidation gap applies only to Go's leaf
-path (`pager.go:1569-1589`), which never fetches or touches the freed page object -- it only updates the
-trunk's leaf array and records `setHasContent` by page number. The consequence is that
-on an inconsistent header Go can pick the wrong free-list shape, and a stale cached header parse for
-a freed leaf page can survive where SQLite would have discarded it.
+SQLite asks the count of free pages on page 1 whether there is a freelist (`btree.c:6525`, `6876`) and takes the
+number of the first trunk page after that; page 0 as the trunk is `SQLITE_CORRUPT` from the pager. any-store does the
+same since 2026-12-29; up to v2.7.0 it asked the trunk's number alone and started a new list beside a count that was
+not 0.
+
+What differs is a count of 0 beside a trunk page. SQLite does not look at the trunk then: an allocation grows the
+file, a free starts a new list, and the pages of the old one are lost. any-store returns `ErrCorrupt` for both. No
+release writes such a header: the count and the trunk change together, and v2.5.0 to v2.7.0 refuse it at the
+allocation after the one that would take the count below 0.
+
+An allocation compares the count with the trunk it reads, and SQLite does not (`btree.c:6522-6606`). `ErrCorrupt` is a
+count that is not above the number of leaves, because the trunk is counted too, and at a trunk without leaves a count of
+1 beside a next trunk or a higher one at the end of the list. SQLite takes the page, counts down and is left with one of
+the headers above. Here every allocation and every free after that one would be refused, so it is refused itself, while
+the file is as it was. Any other wrong count is found when the list or the count comes to its end. In the files that
+v2.5.0 to v2.7.0 write the count is the number of trunks and leaves.
+
+A free checks two things more than `freePage2` (`btree.c:6821-6954`). The count of free pages is at most the size of the
+file without page 1 and the page to be freed: with a higher one the next allocation would find as many free pages as the
+file has, and SQLite refuses that one (`btree.c:6522`). The trunk is not a page of a tree that is in use: the page would
+be entered into it. Only a page of 64 KiB without cells has zeros where a trunk counts its leaves, and is not refused by
+the count. That the trunk is pinned does not say enough. A balance keeps the pages it frees pinned to its end, as SQLite
+does, and the first of them can be the trunk for the next ones; it has no parsed header then.
+
+An allocation fetches and checks the pages before it changes the trunk page or the header, and SQLite counts down
+first (`btree.c:6555-6557`), because its statement journal undoes the statement. Here a write that fails without a
+savepoint would leave a page on no list.
+
+SQLite sets `isInit = 0` on each freed page (`btree.c:6947-6949`). any-store does so for a page that becomes a trunk. A
+page freed as a leaf keeps its parsed header until it is allocated, which clears it; nothing reads it in between but a
+tree that is damaged and still names it. Tests: `TestFreelist_Damage`, `TestFreelist_FailedRead`,
+`TestFreePage_TrunkInUse`.
 
 <a id="drift-74-secure-delete-page-zeroing-on-free-unsupported"></a>
 ### Drift: secure_delete Page Zeroing On Free Unsupported
@@ -4137,7 +4243,7 @@ The wait is the documented contract of `DB.Close` (its godoc here and in the roo
 <a id="drift-2026-11-21-13-the-error-state-of-a-failed-spill"></a>
 ### Drift: The Error State Of A Failed Spill Is Cleaned Up By The Rollback, And Only The Writer Sees It
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pcache.go:*pcache.create`, `pager.go:*pager.pagerStress`, `pager.go:*pager.getPageWriter`, `pager.go:*pager.writeStateErr`, `pager.go:*pager.halt`, `pager.go:*pager.commit`, `pager.go:*pager.rollbackLocked`, `pager.go:*pager.savepoint`, `pager.go:*pager.beginReadHdrBusy`, `btree.go:*Cursor.fault`, `btree.go:*Cursor.halt`, `btree.go:*Cursor.fail`, `btree.go:*Cursor.restorePosition`, `db.go:*ReadTx.halt`, `db.go:*WriteTx.Savepoint`, `db.go:*WriteTx.ReleaseSavepoint`, `db.go:*DB.Close`.
+- **Affected functions:** `pcache.go:*pcache.create`, `pager.go:*pager.pagerStress`, `pager.go:*pager.getPageWriter`, `pager.go:*pager.writeStateErr`, `pager.go:*pager.halt`, `pager.go:*pager.commit`, `pager.go:*pager.rollbackLocked`, `pager.go:*pager.savepoint`, `pager.go:*pager.beginReadHdrBusy`, `btree.go:*Cursor.fault`, `btree.go:*Cursor.halt`, `btree.go:*Cursor.fail`, `btree.go:*Cursor.restorePosition`, `btree.go:*Cursor.ended`, `db.go:*ReadTx.halt`, `db.go:*WriteTx.Savepoint`, `db.go:*WriteTx.ReleaseSavepoint`, `db.go:*DB.Close`.
 
 SQLite: `sqlite3PcacheFetchStress` returns an error of the stress callback other than `SQLITE_BUSY` without creating the page (`pcache.c:483-485`; a busy one is dropped and the hard fetch retried, line 488), and `getPageNormal` gives the fetch up (`goto pager_acquire_err`, `pager.c:5555-5556`), so the b-tree operation that asked for the page fails with the error. `pagerStress` ends in `pager_error` (`pager.c:4680`), which for `SQLITE_FULL` and `SQLITE_IOERR` stores `errCode`, sets `PAGER_ERROR` and installs `getPageError` (`pager.c:1947-1960`): nothing is discarded while pages are referenced. From then on every page fetch returns `errCode` (`getPageError`, `pager.c:5710-5722`), as do the release and the rollback of a savepoint (`sqlite3PagerSavepoint`, `pager.c:7008`; opening one, `sqlite3PagerOpenSavepoint`, does not test it, `pager.c:6965-6974`), and `sqlite3PagerRollback` returns it without rolling anything back (`pager.c:6777`). The cleanup is `pager_unlock`'s, reached through `pagerUnlockIfUnused` when the last page reference is dropped (`pager.c:5471-5476`): it ends the WAL write transaction, discards the whole cache (`pager_reset`), clears `errCode`, puts the normal getter back and returns to `PAGER_OPEN` (`pager.c:1853-1864`, `1904-1920`). The VDBE halts such a statement: `sqlite3VdbeHalt` closes the statement's cursors (`closeAllCursors`, `vdbeaux.c:3335`) and rolls the transaction back with the trip code `SQLITE_ABORT_ROLLBACK` (`vdbeaux.c:3358-3384` for an I/O error, `3459-3472` when the statement rollback a full disk asks for fails). `sqlite3RollbackAll` passes `!schemaChange` as `writeOnly` (`main.c:1505`). `sqlite3BtreeTripAllCursors` then faults the write cursors and saves the read cursors of the connection's other statements, and faults every cursor, the read cursors included, when the transaction changed the schema (`writeOnly` 0) or when a save fails (`btree.c:4475-4488`); every cursor's pages are released. `sqlite3BtreeNext` itself tests no error state (`btree.c:6369-6383`): a cursor meets `errCode` only through a fetch. The error state can outlive the statement: while another statement of the connection still reads, `btreeEndTransaction` downgrades the transaction to `TRANS_READ` instead of ending it (`btree.c:4344-4349`), page 1 stays referenced, and `PAGER_ERROR` lasts until the last page reference drops; a saved read cursor's restore meets `getPageError` meanwhile.
 
@@ -4621,9 +4727,13 @@ In-process mode is not part of this: its index is heap memory that only this pro
 <a id="drift-2026-10-15-1-empty-file-registry-key-is-the-path"></a>
 ### Drift: On Volumes With Unstable Empty-File Inodes, An Empty File's openDBs Key Is Its Path Until It Has Content
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `pager.go:*pager.open` (registration and the create/existing decision), `pager.go:*pager.rekeyRegistry`, `pager.go:*pager.createIfEmpty`, `db.go:registryKey`, `db.go:unstableOpenMu`, `inode_unstable_darwin.go`.
+- **Affected functions:** `pager.go:*pager.open` (registration and the create/existing decision), `pager.go:*pager.rekeyRegistry`, `pager.go:*pager.lockUnstable`, `pager.go:*pager.createIfEmpty`, `db.go:registryKey`, `db.go:unstableOpenMu`, `inode_unstable_darwin.go`.
 
-SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and a path-keyed handle keeps it until its re-key, so the move from path to inode is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_JoinerDuringCreatorFdatasyncWaits`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`.
+SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. An open that fails lets go of it last, when its file is closed and its entry is gone. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). It has the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`, `TestOpen_FailedCreationKeepsTheMutexToItsEnd`.
+
+*What an empty file's inode says there.* Measured 2026-12-29 on macOS 27.2 with FAT32 and exFAT disk images: each empty file has a number of its own near 2^64, the same by descriptor and by name. It did not change while 4000 other files were made. The file gets another one with its first byte (its first cluster), a third when it is emptied, and an empty file gets a new one when it is renamed. So an empty file that another empty file has replaced could be told from it on this system. `unmovedAtCreate` still does not compare the two. The number is no property of the file, nothing says that it stays, and older systems reported a wrong one (ticket #3260). A difference taken for a move would refuse every creation on such a volume (`TestOpen_CreatesWhereAnEmptyFilesInodeChanges`). A move that is not seen costs less: the creation asks again when page 1 is written and the inode is a real one, and the open fails with `ErrDatabaseMoved`. By then it has deleted the journal of a creation that runs at the path in another process. That one's open fails, and only if its process is killed while it writes page 1 a part of a page stays without a journal. The case "empty, and a creator begins" of `TestOpen_FileMovedDuringTheWait` fails on such a volume for that reason.
+
+A playback knows more: its file has content and an inode when it begins, and only the truncation takes them. So it holds the journal it plays back open, and after the sync of the file it deletes the journal at the path only if it is still that one (`TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing`). The journal has to stay open for that: on a FAT32 image a new journal got the inode of the one deleted just before in 20 of 20 tries, and in none while the old one was open (exFAT: in none either way). What is left is the open that finds its file empty.
 
 <a id="drift-2026-06-25-01-transient-busy-locked-equivalent-errors-are-made-sticky-in-b-rc-so-a-b"></a>
 ### Drift: Transient BUSY/LOCKED-Equivalent Errors Are Made Sticky In b.rc So A Backup Cannot Be Retried Or Resumed
@@ -4634,7 +4744,7 @@ SQLite distinguishes transient contention from real failure: `isFatalError` (`ba
 
 <a id="drift-2026-06-25-04-point-lookup-mutation-descent-loops-omit-sqlite-s-btcursor-max-depth-b"></a>
 ### Drift: Point-Lookup And Mutation Descent Loops Omit SQLite's BTCURSOR_MAX_DEPTH Bound
-- **Category:** error-handling  -  **Severity:** medium  -  **Status:** RESOLVED 2026-11-19: cursor navigation, the point lookups, the namespace lookup and the descents of `Put` and `Delete` apply `moveToChild`'s rule (`btree.c:5448`, inlined at `btree.c:6227`): with the number of child pointers followed from the root standing for `pCur->iPage`, a further step returns `ErrCorrupt` once that number reaches `btCursorMaxDepth-1`. A chain of 20 pages, root and leaf included, is read; a 21st level is corruption, as in SQLite. `btree.descendPath`, which `Put` and `Delete` use, tests the length of the path it builds, which is the cursor's `apPage`/`aiIdx` stack; `btree.AppendValue`, `ReadTx.AppendValue`, `ReadTx.Has`, `ReadTx.AppendSeekKey` and `DB.resolveNamespace` (the master-tree lookup) carry a counter. `ReadTx.leftmostKeyAfter`, the walk into the next subtree that `AppendSeekKey` makes when the leaf it reached holds nothing at or after the key, continues the count from the level of the page it restarts at, as a cursor that pops back to that ancestor and descends again would. The entry below named only the `btree.go` loops; the four `db.go` descents were as unbounded, and they are the ones a `ReadTx` lookup runs. The path growth it mentions was real for `Put`, `Delete` and `pathToChild`: a test process with two `Put`s on a cyclic tree reached about 3 GB in ten seconds. The walks over a whole tree are not held to that rule, and SQLite's are not all cursor walks either (`clearDatabasePage` recurses directly, `btree.c:10225`). Not changed: `countPage` and `walkSize` stop one level later than SQLite (`depth > btCursorMaxDepth`, counted from 0 at the root) and `keyRank` at `depth >= btCursorMaxDepth`, so each reads a chain one page longer than a cursor would before it reports corruption; `freeTreePages` has its own bound of 64 (`maxTreeDepth`), standing in for `clearDatabasePage`'s reference-count check. Tests: `TestDescentDepthBound_Cycle`, `TestDescentDepthBound_SeekKeyNextSubtree`, `TestDescentDepthBound_MasterTreeCycle`, `TestDescentDepthBound_AcceptsMaxDepth`, and `TestErrCorrupt_TreeWithACycleOfInteriorPages` at the collection level. Two known limitations, both as in SQLite. A write is not held to the bound: `balanceDeeper` deepens the tree with no look at its height, as `balance` calls `balance_deeper` on an over-full root (`btree.c:9134-9151`, `9034-9079`). An insert whose split reaches the root of a tree of 20 levels returns nil, and from then on a descent that has to go below level 20 returns `ErrCorrupt`, where SQLite's `moveToChild` refuses the step (`btree.c:5448-5450`): "If a tree that appears to be taller than this is encountered, it is assumed that the database is corrupt" (`btreeInt.h:494-495`). SQLite sizes the bound for "a maximum database size of 2^31 pages a minimum fanout of 2 for a root-node and 3 for all other internal nodes" (`btreeInt.h:490-492`). And the deepening moves every branch one level down, not only the one written: on a damaged tree whose branches differ in depth, a root split reached through a short branch pushes a branch of 20 levels elsewhere to 21, and the keys on it read as `ErrCorrupt` from then on; `balance_deeper` copies the whole root whatever the depth of its branches. Test: `TestDescentDepthBound_RootSplitAtMaxDepth`. What follows describes the code before that.
+- **Category:** error-handling  -  **Severity:** medium  -  **Status:** RESOLVED 2026-11-19: cursor navigation, the point lookups, the namespace lookup and the descents of `Put` and `Delete` apply `moveToChild`'s rule (`btree.c:5448`, inlined at `btree.c:6227`): with the number of child pointers followed from the root standing for `pCur->iPage`, a further step returns `ErrCorrupt` once that number reaches `btCursorMaxDepth-1`. A chain of 20 pages, root and leaf included, is read; a 21st level is corruption, as in SQLite. `btree.descendPath`, which `Put` and `Delete` use, tests the length of the path it builds, which is the cursor's `apPage`/`aiIdx` stack; `btree.AppendValue`, `ReadTx.AppendValue`, `ReadTx.Has`, `ReadTx.AppendSeekKey` and `DB.resolveNamespace` (the master-tree lookup) carry a counter. `ReadTx.leftmostKeyAfter`, the walk into the next subtree that `AppendSeekKey` makes when the leaf it reached holds nothing at or after the key, continues the count from the level of the page it restarts at, as a cursor that pops back to that ancestor and descends again would. The entry below named only the `btree.go` loops; the four `db.go` descents were as unbounded, and they are the ones a `ReadTx` lookup runs. The path growth it mentions was real for `Put`, `Delete` and `pathToChild`: a test process with two `Put`s on a cyclic tree reached about 3 GB in ten seconds. The walks over a whole tree are not held to that rule, and SQLite's are not all cursor walks either (`clearDatabasePage` recurses directly, `btree.c:10225`). Not changed: `countPage` and `walkSize` stop one level later than SQLite (`depth > btCursorMaxDepth`, counted from 0 at the root) and `keyRank` at `depth >= btCursorMaxDepth`, so each reads a chain one page longer than a cursor would before it reports corruption; `freeTreePages` has no bound of its own, like `clearDatabasePage`: it holds the pages above, and one of them met again is in use (until 2026-12-29 it stopped after 64 levels). Tests: `TestDescentDepthBound_Cycle`, `TestDescentDepthBound_SeekKeyNextSubtree`, `TestDescentDepthBound_MasterTreeCycle`, `TestDescentDepthBound_AcceptsMaxDepth`, and `TestErrCorrupt_TreeWithACycleOfInteriorPages` at the collection level. Two known limitations, both as in SQLite. A write is not held to the bound: `balanceDeeper` deepens the tree with no look at its height, as `balance` calls `balance_deeper` on an over-full root (`btree.c:9134-9151`, `9034-9079`). An insert whose split reaches the root of a tree of 20 levels returns nil, and from then on a descent that has to go below level 20 returns `ErrCorrupt`, where SQLite's `moveToChild` refuses the step (`btree.c:5448-5450`): "If a tree that appears to be taller than this is encountered, it is assumed that the database is corrupt" (`btreeInt.h:494-495`). SQLite sizes the bound for "a maximum database size of 2^31 pages a minimum fanout of 2 for a root-node and 3 for all other internal nodes" (`btreeInt.h:490-492`). And the deepening moves every branch one level down, not only the one written: on a damaged tree whose branches differ in depth, a root split reached through a short branch pushes a branch of 20 levels elsewhere to 21, and the keys on it read as `ErrCorrupt` from then on; `balance_deeper` copies the whole root whatever the depth of its branches. Test: `TestDescentDepthBound_RootSplitAtMaxDepth`. What follows describes the code before that.
 - **Affected functions:** `btree.go:AppendValue` (`internal/btree/btree.go:1076`), `btree.go:Put` (`internal/btree/btree.go:1217`), `btree.go:Delete` (`internal/btree/btree.go:2576`), `btree.go:*btree.pathToChild`, `btree.go:descendChild` (`internal/btree/btree.go:123`).
 
 Go's point-lookup and mutation paths walk the tree with unbounded `for` loops that carry no depth counter. `AppendValue` (the engine behind `Get`/`Has`) spins `for {` until it hits a leaf (`internal/btree/btree.go:1076`), while `Put`, `Delete` and `pathToChild` (the re-descent of a three-way parent split) loop on interior pages without a counter. Each iteration descends via `descendChild` (`internal/btree/btree.go:123`), which validates only that the child pgno is in range (`childPgno != 0 && childPgno <= readerDbSizeBound`) and that a descended interior page has `cellCount >= 1`; neither check tracks how many levels have been traversed. SQLite instead caps cursor descent at `BTCURSOR_MAX_DEPTH` (20, `btreeInt.h:497`): `moveToChild` returns `SQLITE_CORRUPT_BKPT` once `pCur->iPage >= BTCURSOR_MAX_DEPTH-1` (`btree.c:5448`), and the inlined descent in `sqlite3BtreeIndexMoveto` applies the identical guard (`btree.c:6227`), so any chain deeper than 20 levels — including a cyclic interior loop — is rejected as corruption rather than followed indefinitely.
@@ -4705,7 +4815,7 @@ Because `nSrcPage` is re-derived from a new snapshot on each call rather than fr
 
 <a id="drift-2026-06-25-03-balancenonroot-omits-sqlite-s-per-gathered-sibling-refcount-guard-so-a"></a>
 ### Drift: balanceNonroot Omits SQLite's Per-Gathered-Sibling Refcount Guard So A Corrupt Parent With Duplicate Aliased Child Pointers Aliases Siblings Instead Of Being Rejected
-- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: `balanceNonroot` returns `ErrCorrupt` for a sibling that is pinned more often than it should be, for every sibling and before the parent is changed; SQLite tests those it uses again (`btree.c:8656-8662`). Tests: `TestBalance_RefusesChildPointer`, `TestBalance_ChildIsPage1` (`balance_damage_test.go`). What follows describes the code before that.
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-26: `balanceNonroot` returns `ErrCorrupt` for a sibling that is pinned more often than it should be, for every sibling and before the parent is changed; SQLite tests those it uses again (`btree.c:8656-8662`). Tests: `TestBalance_RefusesChildPointer` (`balance_damage_test.go`). What follows describes the code before that.
 - **Affected functions:** `balance.go:*btree.balanceNonroot` (`internal/btree/balance.go:194`).
 
 On the non-root general-balance path, Go's `balanceNonroot` gathers the `nOld` child siblings by walking the parent's divider slots and pinning each one via `getWritablePage` (`internal/btree/balance.go:261-288`), where each pin increments the page's `pinCount` (`internal/btree/pcache.go:240-249`). The only structural validation before redistribution is that all gathered siblings share the same leaf/interior type (`internal/btree/balance.go:291-299`); there is no check that each gathered page is referenced exactly once. In SQLite's matching reuse loop, after taking an old sibling as a new sibling and calling `sqlite3PagerWrite`, the page's pager refcount is asserted to be exactly `1 + (i==(iParentIdx-nxDiv))` and otherwise returns `SQLITE_CORRUPT_BKPT` (`btree.c:8658-8662`, in the reuse block at `btree.c:8650-8663`). That guard rejects a corrupt parent whose two child slots point at the same page (or a self-ancestor cycle that re-pins a page already held), because such a page would be pinned more than once. Go then reuses/rebuilds the gathered pages in place, moving `apOld[g]` into `apNew[g]` (`internal/btree/balance.go:577-598`), so an aliased page is pooled twice, rebuilt under two `apNew` slots (last write wins, dropping cells), and released/freed multiple times. The consequence is that a detectable on-disk corruption — a parent with duplicate/aliased child pointers — is turned into in-memory `pinCount` underflow, dropped cells, and a potential double-free of a page buffer instead of a clean `ErrCorrupt`.
@@ -4798,7 +4908,7 @@ In Go's `dbMmap.remap`, when the `syscall.Mmap` call fails the error is treated 
 <a id="drift-2026-06-25-17-walksize-descends-child-right-child-page-numbers-without-the-bounds-gu"></a>
 ### Drift: walkSize Descends Child/Right-Child Page Numbers Without The Bounds Guard Used By descendChild And SQLite getAndInitPage
 
-- **Category:** error-handling  -  **Severity:** low
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-29: `walkSize` and `countPage` fetch the root and every child through `walkPage`, which applies `moveToRoot`'s and `moveToChild`'s checks, the page number's included. What follows describes the code before that.
 - **Affected functions:** `namespace_size.go:*btree.walkSize` (`internal/btree/namespace_size.go:43`).
 
 `walkSize` (the recursive worker behind `ReadTx.NamespaceSize`) fetches every page it visits with a bare `bt.getPage(pgno)` (`internal/btree/namespace_size.go:47`) and, on an interior page, recurses straight into each cell's `c.leftChild` (`internal/btree/namespace_size.go:107`) and then the page-header `rightChild` (`internal/btree/namespace_size.go:114`). Apart from the `depth > btCursorMaxDepth` cycle guard, it applies no validation to those page numbers before descending. The cursor descent path deliberately routes the identical interior->child step through `descendChild`, which first rejects an out-of-range pointer -- `if childPgno == 0 || childPgno > bt.pager.readerDbSizeBound(bt.cache) { return nil, ErrCorrupt }` (`internal/btree/btree.go:124`) -- precisely because the pager getters zero-fill above-bound pages (drift-4) instead of erroring. SQLite likewise refuses to follow an invalid page number: `getAndInitPage` guards every child fetch with `if( pgno>btreePagecount(pBt) ){ return SQLITE_CORRUPT_BKPT; }` (btree.c:2386), and the size-walking analogue `checkTreePage` runs each page number through `checkRef`, which fails `if( iPage>pCheck->nCkPage || iPage==0 )` with "invalid page number" (btree.c:10657-10658) before getting the page (btree.c:10879).
@@ -4911,7 +5021,7 @@ The function-coverage map `docs/btree/mappings/sqlite_skip.json` places `sqlite3
 
 <a id="drift-2026-06-25-34-pageheader-deserialize-omits-btreeinitpage-corruption-validation-inval"></a>
 ### Drift: pageHeader.deserialize omits btreeInitPage corruption validation (invalid page-type byte and nCell over MX_CELL upper bound)
-- **Category:** error-handling  -  **Severity:** low
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-29 with a bound of its own on the cell count: `page.validTreePage` checks the type byte and the cell count of every page fetched as one of a tree. The checks are made at the fetch and not in `deserialize`, which also decodes overflow and freelist pages, whose bytes are no page header. SQLite's bound is `MX_CELL`, `(pageSize-8)/6` (`btreeInt.h:229`): the smallest cell, four bytes because SQLite pads a cell to that (`btree.c:1341`, `1380`, `1478`, `1551`), and two for its pointer. A cell here is not padded ([drift-26](#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp)), so the bound is the same formula with this format's smallest cells. On a leaf that is three bytes, two lengths of one byte and a key of one, hence five with the pointer: `cellPointerOffset + 5*nCell <= usableSize + 1`, where the one is for the empty key, which takes a byte less and is on a page at most once. On an interior page it is six bytes, the child's number, a length of one byte and a key of one, hence eight: `cellPointerOffset + 8*nCell <= usableSize`; no release writes an empty divider: it is the last key on the left and a zero byte, or, in the releases up to v2.7.0, the first key on the right, which has a smaller one to its left. `MX_CELL` itself would refuse sound pages: a 512-byte leaf holds up to 101 cells, where `MX_CELL` is 84. The interior bound is stricter than `MX_CELL`, which counts by the smallest cell of any page type. The consequence is SQLite's as well: a damaged count between the number of cells the page really has and the bound is not found at the fetch. A read that reaches such a cell is bounds-checked and may report the damage, but `Count`, which only adds the counts up, returns a wrong number, as `sqlite3BtreeCount` does (`btree.c:10489-10552`). Regression tests: `damaged_tree_test.go` (`TestTreePage_FullestPagesPass` and `TestTreePage_FullestInteriorPagesPass` fill a leaf and an interior page, on page 1 and elsewhere, to exactly the bound; `TestValidTreePage`; `TestTreePage_SoundPagesPass`). What follows describes the code before that.
 - **Affected functions:** `page.go:*pageHeader.deserialize` (`internal/btree/page.go:325-334`).
 
 `pageHeader.deserialize` reads the type byte and cell count with no validation (`page.go:325-334`): an out-of-set `pageType` (e.g. 7, 1, 3) makes both `isInterior()` and `isLeaf()` return false (`page.go:303-310`), `headerSize()` returns 8 (`page.go:295-299`), and the page is parsed as a leaf-index page on garbage geometry; an impossible `cellCount` is likewise accepted. SQLite's `btreeInitPage`/`decodeFlags` reject both at the page boundary — an unknown flag byte -> `SQLITE_CORRUPT_PAGE` (`btree.c:2052-2057`, `btree.c:2076-2081`) and `nCell > MX_CELL` -> `SQLITE_CORRUPT_PAGE` (`btree.c:2228-2232`, `btree.c:2242-2246`). The consequence is that header corruption is masked at read time and surfaces only lazily/indirectly via downstream bounds checks (`getCellOffsetSafe`'s `base+2 > len(data)`, `contentAreaOffset`'s `top < gap`) when those paths run — or not at all — instead of being caught as `ErrCorrupt` on every page init.
@@ -5049,7 +5159,7 @@ The key readers bound a key's length by `payloadInFile` too, `pageSize * nPage`,
 <a id="drift-2026-11-23-1-full-pathname-follows-no-symbolic-link"></a>
 ### Drift: The Full Pathname Follows No Symbolic Link And Keeps Its "." And ".." Elements
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `fullpath_unix.go:FullPathname`.
+- **Affected functions:** `fullpath_unix.go:FullPathname`, `openbeside.go:openBeside`.
 
 SQLite resolves a database's name once, `rc = sqlite3OsFullPathname(pVfs, zFilename, nPathname, zPathname);` (`pager.c:4792`), builds the `-journal` and `-wal` names from the result (`pager.c:4915`, `4929`) and opens the database by it, `rc = sqlite3OsOpen(pVfs, pPager->zFilename, pPager->fd, vfsFlags, &fout);` (`pager.c:4948`). `FullPathname` is that resolution, with each platform's `xFullPathname`:
 
@@ -5059,7 +5169,11 @@ SQLite resolves a database's name once, `rc = sqlite3OsFullPathname(pVfs, zFilen
 
 On Unix two things differ. `unixFullPathname` appends the name element by element: it drops a `.` element, backs up one element at a `..` (`os_unix.c:6930-6939`), and after each element it appends it calls `osLstat` and, for a symbolic link, `osReadlink`, and goes on from the link's target (`os_unix.c:6953-6975`). `FullPathname` follows no link, and so it removes no `.` or `..` either: a `..` after a link names the parent of the link's target, which only the OS resolves. The full name is therefore not SQLite's string, and the OS resolves each `.` and `..` it keeps: a database reached through a link has its `-wal` beside the link, where SQLite puts it beside the target. A name too long for the OS is not measured: it fails when the file is opened by it, where `unixFullPathname` returns `SQLITE_CANTOPEN` for a name that does not fit its buffer (`os_unix.c:6940-6942`, `7030`).
 
-Tests: `TestFullPathname_Unix`, `_UnixWorkingDirectoryOfTheCall` (`fullpath_unix_test.go`), `TestFullPathname_Windows` (`fullpath_windows_test.go`), `TestFullPathname_AsGiven` (`fullpath_other_test.go`).
+*Links at the names beside the database.* SQLite opens each file with `O_NOFOLLOW` (`os_unix.c:6669`, `5033`), so a link at the name of the journal, the log or the log's index is `SQLITE_CANTOPEN`. any-store opens these three the same way (`openBeside`): the open or the creation fails, and the link and what it leads to stay as they are. Up to v2.7.0 a link was followed. A creation journal written through one beside another database emptied that database at its next open, and a log written through one was played back into it. The database's own file is opened without the flag, because its name is not resolved before; that of SQLite is. As in SQLite, nothing else is done about links at these names, and hard links are not looked for. Beside an empty database file a link that leads to a file is deleted like a journal or a log found there, and one to nothing at the journal's name is not a journal of a database that has content. On Windows and in WebAssembly the flag is not used, and a link is followed.
+
+One layout that opened up to v2.7.0 is refused by this: a database that is opened through a link, with links to its log and to the log's index beside that link. SQLite resolves the link of the database first and opens the log beside the target. any-store builds the names from the path as given, meets the links there and returns the error of the system (`ELOOP`). Open such a database by the path of the file itself.
+
+Tests: `TestOpen_LinkBesideTheDatabase` (`openbeside_unix_test.go`), `TestFullPathname_Unix`, `_UnixWorkingDirectoryOfTheCall` (`fullpath_unix_test.go`), `TestFullPathname_Windows` (`fullpath_windows_test.go`), `TestFullPathname_AsGiven` (`fullpath_other_test.go`).
 
 <a id="drift-2026-11-24-3-open-tells-a-wrong-key-from-a-damaged-page-1"></a>
 ### Drift: Open Tells A Wrong Key From A Damaged Page 1

@@ -564,7 +564,7 @@ func TestIO_FreeOverflowChain_BoundsError(t *testing.T) {
 	ns, err := tx.CreateNamespace("t1")
 	require.NoError(t, err)
 
-	bigVal := make([]byte, 8000)
+	bigVal := make([]byte, 12000) // two overflow pages
 	key := []byte("k1")
 	require.NoError(t, tx.Put(ns, key, bigVal))
 	require.NoError(t, tx.Commit())
@@ -583,33 +583,17 @@ func TestIO_FreeOverflowChain_BoundsError(t *testing.T) {
 		return
 	}
 
-	usableSize := bt.usablePageSize()
-	var overflowPg uint32
-	n := int(pg.header.cellCount)
-	for i := 0; i < n; i++ {
-		off := pg.getCellOffset(i)
-		cell, _, cerr := parseLeafCellWithSize(pg.data, int(off), indexLimits(usableSize))
-		if cerr == nil && cell.overflowPg != 0 {
-			overflowPg = cell.overflowPg
-			break
-		}
-	}
+	cell, _, err := parseLeafCellWithSize(pg.data, int(pg.getCellOffset(0)), bt.leafLimits())
+	require.NoError(t, err)
+	require.NotZero(t, cell.overflowPg)
 	bt.pager.releasePage(pg)
 
-	if overflowPg != 0 {
-		// Corrupt the overflow page's next pointer to page 1 (invalid for overflow)
-		ovfPg, ovfErr := db.pager.getWritablePage(overflowPg)
-		if ovfErr == nil {
-			binary.BigEndian.PutUint32(ovfPg.data[0:4], 1) // page 1 is invalid (< 2)
-			db.pager.releasePage(ovfPg)
-
-			// freeOverflowChain should hit the bounds check
-			err = db.pager.freeOverflowChain(overflowPg)
-			if err != nil {
-				t.Logf("freeOverflowChain error (expected): %v", err)
-			}
-		}
-	}
+	// Corrupt the overflow page's next pointer to page 1 (invalid for overflow)
+	ovfPg, err := db.pager.getWritablePage(cell.overflowPg)
+	require.NoError(t, err)
+	binary.BigEndian.PutUint32(ovfPg.data[0:4], 1) // page 1 is invalid (< 2)
+	db.pager.releasePage(ovfPg)
+	require.ErrorIs(t, db.pager.freeOverflowChain(cell), ErrCorrupt)
 
 	require.NoError(t, tx.Rollback())
 	db.Close()
@@ -1300,13 +1284,13 @@ func TestIO_FreePage_InvalidPageNumbers(t *testing.T) {
 	tx, err := db.BeginWrite()
 	require.NoError(t, err)
 
-	// freePage(0) should return ErrInvalidPage
+	// freePage(0) should return ErrCorrupt
 	err = db.pager.freePage(0)
-	require.ErrorIs(t, err, ErrInvalidPage)
+	require.ErrorIs(t, err, ErrCorrupt)
 
-	// freePage(1) should return ErrInvalidPage
+	// freePage(1) should return ErrCorrupt
 	err = db.pager.freePage(1)
-	require.ErrorIs(t, err, ErrInvalidPage)
+	require.ErrorIs(t, err, ErrCorrupt)
 
 	// freePage with page beyond dbSize should return ErrCorrupt
 	err = db.pager.freePage(db.pager.dbSize.Load() + 100)
@@ -1338,9 +1322,7 @@ func TestIO_ReadOverflowChain_InvalidStartPage(t *testing.T) {
 
 	// Try page 0
 	err = db.pager.readOverflowChainAt(0, buf, tx.walMaxFrame)
-	// page 0 causes pgno != 0 && off < len(buf) to never enter the loop
-	// so no error is returned, but the buf is not filled
-	// This is expected behavior - the chain just has no pages
+	require.ErrorIs(t, err, ErrCorrupt)
 
 	require.NoError(t, tx.Rollback())
 }
@@ -1354,7 +1336,7 @@ func TestIO_FreeOverflowChain_InvalidStartPage(t *testing.T) {
 	require.NoError(t, err)
 
 	// freeOverflowChain with page 1 should fail the bounds check
-	err = db.pager.freeOverflowChain(1)
+	err = db.pager.freeOverflowChain(cellData{overflowPg: 1, spilled: 1})
 	require.ErrorIs(t, err, ErrCorrupt)
 
 	require.NoError(t, tx.Rollback())
