@@ -8,6 +8,10 @@ import (
 	"syscall"
 )
 
+// copyLockLeavingErrs is empty: a file that is being removed gives no error of
+// its own here, its name is there or it is not. A variable for the tests.
+var copyLockLeavingErrs []error
+
 // lockFileExclusive takes an exclusive flock on f without waiting. flock
 // locks belong to the open file description, so two calls in one process,
 // each with its own descriptor, exclude each other as two processes do.

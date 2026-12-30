@@ -9,9 +9,25 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// lockFileExclusive takes an exclusive lock on the whole range of f without
-// waiting. LockFileEx locks belong to the handle, so two calls in one
-// process exclude each other as two processes do.
+// copyLockLeavingErrs are the errors a holder that removes its lock file
+// gives to the others. The delete opens the file, and no open that does not
+// share the file for deletion, as os.OpenFile's does not, is granted beside
+// that one: ERROR_SHARING_VIOLATION. Once the file is marked for deletion the
+// name is there and can be neither opened nor looked at until the delete has
+// closed the file: ERROR_ACCESS_DENIED, which stands for
+// STATUS_DELETE_PENDING there.
+var copyLockLeavingErrs = []error{
+	windows.ERROR_SHARING_VIOLATION,
+	windows.ERROR_ACCESS_DENIED,
+}
+
+// lockFileExclusive takes an exclusive lock on f without waiting.
+// LockFileEx locks belong to the handle, so two calls in one process exclude
+// each other as two processes do. The lock covers bytes 0 to 2^64-2, all that
+// one call can, and so the range an open database locks, in every version
+// (internal/btree/dbfile_lock_windows.go). Such a lock also keeps other
+// handles from reading the file: nobody reads a lock file, and a staging file
+// is let go at once.
 func lockFileExclusive(f *os.File) error {
 	err := windows.LockFileEx(
 		windows.Handle(f.Fd()),
@@ -35,7 +51,8 @@ func lockFileExclusive(f *os.File) error {
 // FILE_SHARE_DELETE has open, and os.OpenFile opens without it. For the same
 // reason the removal cannot take the file from under a caller that has
 // opened it meanwhile: it fails, and the file stays for that caller, who
-// holds or is about to take the lock.
+// holds or is about to take the lock. A caller that comes while the removal
+// is at work gets one of copyLockLeavingErrs, and looks again.
 func releaseCopyLock(f *os.File, path string) {
 	_ = f.Close()
 	_ = os.Remove(path)

@@ -7,6 +7,7 @@ package anystore
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -205,6 +206,81 @@ func TestCopyLock_NameChangesUnderTheOpen(t *testing.T) {
 			}
 			release()
 			assert.Empty(t, dirNames(t, dir))
+		})
+	}
+}
+
+// An attempt that is denied the access is made again where a holder that
+// leaves can be the reason, which is on Windows. Denied at every attempt, as a
+// read-only lock file denies it for good, the call returns that error and not
+// ErrBusy; denied for a while, it takes the lock; denied at some attempts
+// and not at others, it is ErrBusy, which only a holder can make of it. On
+// Unix nothing but a missing permission denies the access, and the first
+// attempt is the last.
+func TestCopyLock_Denied(t *testing.T) {
+	readOnly := func(t *testing.T, path string) {
+		require.NoError(t, os.WriteFile(path, []byte("left"), 0o400))
+	}
+	for _, tc := range []struct {
+		name  string
+		retry bool // as on Windows
+		looks int
+		look  func(t *testing.T, n int, path string)
+		want  error // nil for the lock
+	}{
+		{"for good", true, copyLockAttempts, nil, fs.ErrPermission},
+		{"for good, no retry", false, 1, nil, fs.ErrPermission},
+		{"for a while", true, 3, func(t *testing.T, n int, path string) {
+			if n == 3 {
+				require.NoError(t, os.Chmod(path, 0o600))
+			}
+		}, nil},
+		{"now and then", true, copyLockAttempts, func(t *testing.T, n int, path string) {
+			switch n {
+			case 1:
+				require.NoError(t, os.Remove(path))
+			case 2:
+				readOnly(t, path)
+			}
+		}, ErrBusy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "copy.db.copy-lock")
+			readOnly(t, path)
+			if f, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
+				_ = f.Close()
+				t.Skip("a read-only file opens for writing here, as for root")
+			}
+			prevErrs, prevPause := copyLockLeavingErrs, copyLockPause
+			copyLockLeavingErrs, copyLockPause = nil, time.Microsecond
+			if tc.retry {
+				copyLockLeavingErrs = []error{fs.ErrPermission}
+			}
+			looks := 0
+			testHookReservedLstat = func(p string) {
+				if looks++; tc.look != nil {
+					tc.look(t, looks, p)
+				}
+			}
+			defer func() {
+				copyLockLeavingErrs, copyLockPause = prevErrs, prevPause
+				testHookReservedLstat = nil
+			}()
+
+			release, err := acquireCopyLock(path)
+			assert.Equal(t, tc.looks, looks)
+			if tc.want == nil {
+				require.NoError(t, err)
+				release()
+				assert.Empty(t, dirNames(t, dir))
+				return
+			}
+			require.ErrorIs(t, err, tc.want)
+			if tc.want != ErrBusy {
+				assert.NotErrorIs(t, err, ErrBusy)
+			}
+			assert.Equal(t, []string{"copy.db.copy-lock"}, dirNames(t, dir), "the file is not removed")
 		})
 	}
 }
