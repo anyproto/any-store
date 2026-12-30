@@ -61,6 +61,19 @@ func needsOpenFileRemoved(t testing.TB) {
 	}
 }
 
+// headerOf reads the header of the last commit, as another process does.
+func headerOf(t testing.TB, db *DB) (h dbHeader) {
+	t.Helper()
+	tx, err := db.BeginRead()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, tx.Rollback()) }()
+	pg, err := tx.txGetPage(1)
+	require.NoError(t, err)
+	defer db.pager.releasePage(pg)
+	require.NoError(t, h.deserialize(pg.data[:dbHeaderSize]))
+	return h
+}
+
 // putN inserts rows 1..n with 4-byte big-endian keys and zero-filled values of valSize.
 func putN(t *testing.T, db *DB, nsName string, n int, valSize int) {
 	t.Helper()

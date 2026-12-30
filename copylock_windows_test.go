@@ -1,6 +1,7 @@
 package anystore
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,7 +16,8 @@ import (
 // the open handle of the delete, which refuses their open, and then the mark
 // for deletion, which denies even a look at the name. Once the holder is
 // through the lock is taken; a file that somebody keeps open for deletion ends
-// the call with ErrBusy.
+// the call with ErrBusy. CopyToLatestFormat meets the mark at any of its names
+// before it has the lock, and at a staging file after it, and makes the copy.
 func TestCopyLock_HolderLeaving(t *testing.T) {
 	// deleting opens the file as DeleteFile does and, with marked, marks it.
 	deleting := func(t *testing.T, path string, marked bool) (h windows.Handle) {
@@ -44,12 +46,11 @@ func TestCopyLock_HolderLeaving(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "copy.db.copy-lock")
 			h := deleting(t, path, tc.marked)
-			_, again, err := tryCopyLock(path)
+			_, err := tryCopyLock(path)
 			assert.ErrorIs(t, err, tc.err)
-			assert.True(t, again)
 
 			closed := make(chan error, 1)
-			time.AfterFunc(5*copyLockPause, func() { closed <- windows.CloseHandle(h) })
+			time.AfterFunc(5*copyPause, func() { closed <- windows.CloseHandle(h) })
 			release, err := acquireCopyLock(path)
 			require.NoError(t, <-closed)
 			require.NoError(t, err)
@@ -58,10 +59,45 @@ func TestCopyLock_HolderLeaving(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		suffix string
+		locked bool // marked once the call has the lock
+	}{
+		{".copy-lock", false}, {".copy-staging", false}, {".copy-staging-wal", false},
+		{".copy-staging", true}, {".copy-staging-wal", true},
+	} {
+		t.Run(fmt.Sprintf("a copy meets %s, locked %v", tc.suffix, tc.locked), func(t *testing.T) {
+			src, _ := openSource(t, nil)
+			dstPath := filepath.Join(t.TempDir(), "copy.db")
+			closed := make(chan error, 1)
+			mark := func() {
+				h := deleting(t, dstPath+tc.suffix, true)
+				_, err := os.Stat(dstPath + tc.suffix)
+				assert.ErrorIs(t, err, windows.ERROR_ACCESS_DENIED)
+				time.AfterFunc(5*copyPause, func() { closed <- windows.CloseHandle(h) })
+			}
+			if tc.locked {
+				prev := lockCopy
+				defer func() { lockCopy = prev }()
+				lockCopy = func(path string) (func(), error) {
+					release, err := prev(path)
+					mark()
+					return release, err
+				}
+			} else {
+				mark()
+			}
+			_, err := CopyToLatestFormat(ctx, src, dstPath, nil)
+			require.NoError(t, <-closed)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"copy.db"}, dirNames(t, filepath.Dir(dstPath)))
+		})
+	}
+
 	t.Run("kept open for deletion", func(t *testing.T) {
-		prev := copyLockPause
-		copyLockPause = time.Microsecond
-		defer func() { copyLockPause = prev }()
+		prev := copySleep
+		copySleep = func(time.Duration) {}
+		defer func() { copySleep = prev }()
 		path := filepath.Join(t.TempDir(), "copy.db.copy-lock")
 		h := deleting(t, path, false)
 		defer func() { _ = windows.CloseHandle(h) }()

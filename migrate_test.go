@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -1345,6 +1346,99 @@ func TestCopyToLatestFormat_StaleStagingNotRemovable(t *testing.T) {
 	require.ErrorIs(t, err, errRemove)
 	assert.Contains(t, err.Error(), dstPath+".copy-staging-wal")
 	assert.Equal(t, []string{"copy.db.copy-staging-wal"}, dirNames(t, dstDir))
+}
+
+// Another copy is removing its files as the call looks at them: the lock file before the
+// call has the lock, or a staging file when it has it. On Windows such a look fails, and is
+// made again after a pause. Once the name is free the copy is made. Denied at every
+// attempt, as without a permission, the call returns that error and not ErrBusy; an error
+// that changes meanwhile is ErrBusy. Where a removal gives no such errors, as on Unix, the
+// first one ends the call.
+func TestCopyToLatestFormat_FilesOfALeavingCopy(t *testing.T) {
+	filesOnJS(t)
+	src, _ := openSource(t, nil)
+	coll, err := src.CreateCollection(ctx, "docs")
+	require.NoError(t, err)
+	insertJSON(t, coll, `{"id":1}`)
+	errShared := errors.New("open in another process")
+	denied := func(int) error { return fs.ErrPermission }
+	for _, step := range []struct{ name, suffix string }{
+		{"the check of the source", ".copy-lock"},
+		{"the staging files", ".copy-staging-wal"},
+	} {
+		for _, tc := range []struct {
+			name     string
+			leaving  []error
+			look     func(n int) error
+			attempts int
+			want     error // nil for the copy
+		}{
+			{"for a while", []error{fs.ErrPermission, errShared}, func(n int) error {
+				return []error{errShared, fs.ErrPermission, nil}[min(n, 3)-1]
+			}, 3, nil},
+			{"for good", []error{fs.ErrPermission, errShared}, denied, copyAttempts, fs.ErrPermission},
+			{"changing", []error{fs.ErrPermission, errShared}, func(n int) error {
+				return []error{fs.ErrPermission, errShared}[n/copyAttempts]
+			}, copyAttempts, ErrBusy},
+			{"for good, not of a copy", nil, denied, 1, fs.ErrPermission},
+		} {
+			t.Run(step.name+", "+tc.name, func(t *testing.T) {
+				dstDir := t.TempDir()
+				dstPath := filepath.Join(dstDir, "copy.db")
+				// look fails at the name, until it lets one through.
+				n, free := 0, false
+				look := func(op, name string) error {
+					if name != dstPath+step.suffix || free {
+						return nil
+					}
+					n++
+					if err := tc.look(n); err != nil {
+						return &os.PathError{Op: op, Path: name, Err: err}
+					}
+					free = true
+					return nil
+				}
+				prevErrs, prevSleep, prevStat, prevRemove := copyLeavingErrs, copySleep, osStat, osRemove
+				defer func() { copyLeavingErrs, copySleep, osStat, osRemove = prevErrs, prevSleep, prevStat, prevRemove }()
+				copyLeavingErrs = tc.leaving
+				var pauses []time.Duration
+				copySleep = func(d time.Duration) { pauses = append(pauses, d) }
+				if step.suffix == ".copy-lock" {
+					osStat = func(name string) (os.FileInfo, error) {
+						if err := look("stat", name); err != nil {
+							return nil, err
+						}
+						return prevStat(name)
+					}
+				} else {
+					osRemove = func(name string) error {
+						if err := look("remove", name); err != nil {
+							return err
+						}
+						return prevRemove(name)
+					}
+				}
+
+				report, err := CopyToLatestFormat(ctx, src, dstPath, nil)
+				assert.Equal(t, tc.attempts, n)
+				require.Len(t, pauses, tc.attempts-1)
+				for i, d := range pauses {
+					assert.Equal(t, time.Duration(i+1)*copyPause, d)
+				}
+				if tc.want == nil {
+					require.NoError(t, err)
+					assert.Equal(t, 1, report.Documents)
+					assert.Equal(t, []string{"copy.db"}, dirNames(t, dstDir))
+					return
+				}
+				require.ErrorIs(t, err, tc.want)
+				assert.Equal(t, tc.want == ErrBusy, errors.Is(err, ErrBusy))
+				assert.ErrorContains(t, err, dstPath+step.suffix)
+				assert.Zero(t, report)
+				assertNoCopy(t, dstPath)
+			})
+		}
+	}
 }
 
 // A closed source, in memory or on disk, fails the call with ErrDBIsClosed

@@ -228,14 +228,14 @@ func TestCopyLock_Denied(t *testing.T) {
 		look  func(t *testing.T, n int, path string)
 		want  error // nil for the lock
 	}{
-		{"for good", true, copyLockAttempts, nil, fs.ErrPermission},
+		{"for good", true, copyAttempts, nil, fs.ErrPermission},
 		{"for good, no retry", false, 1, nil, fs.ErrPermission},
 		{"for a while", true, 3, func(t *testing.T, n int, path string) {
 			if n == 3 {
 				require.NoError(t, os.Chmod(path, 0o600))
 			}
 		}, nil},
-		{"now and then", true, copyLockAttempts, func(t *testing.T, n int, path string) {
+		{"now and then", true, copyAttempts, func(t *testing.T, n int, path string) {
 			switch n {
 			case 1:
 				require.NoError(t, os.Remove(path))
@@ -252,10 +252,10 @@ func TestCopyLock_Denied(t *testing.T) {
 				_ = f.Close()
 				t.Skip("a read-only file opens for writing here, as for root")
 			}
-			prevErrs, prevPause := copyLockLeavingErrs, copyLockPause
-			copyLockLeavingErrs, copyLockPause = nil, time.Microsecond
+			prevErrs, prevSleep := copyLeavingErrs, copySleep
+			copyLeavingErrs, copySleep = nil, func(time.Duration) {}
 			if tc.retry {
-				copyLockLeavingErrs = []error{fs.ErrPermission}
+				copyLeavingErrs = []error{fs.ErrPermission}
 			}
 			looks := 0
 			testHookReservedLstat = func(p string) {
@@ -264,7 +264,7 @@ func TestCopyLock_Denied(t *testing.T) {
 				}
 			}
 			defer func() {
-				copyLockLeavingErrs, copyLockPause = prevErrs, prevPause
+				copyLeavingErrs, copySleep = prevErrs, prevSleep
 				testHookReservedLstat = nil
 			}()
 

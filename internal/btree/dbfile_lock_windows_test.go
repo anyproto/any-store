@@ -19,26 +19,34 @@ func TestDBFileLock_BehindTheData(t *testing.T) {
 	db, err := testOpen(t, path, DefaultOptions())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	other, err := os.OpenFile(path, os.O_RDWR, 0)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = other.Close() })
-	oldLock := func() error {
-		return windows.LockFileEx(windows.Handle(other.Fd()),
+	handle := func() *os.File {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	newLock := func(f *os.File) error { return acquireExclusiveDBLock(f) }
+	oldLock := func(f *os.File) error {
+		return windows.LockFileEx(windows.Handle(f.Fd()),
 			windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
 			0, math.MaxUint32, math.MaxUint32, new(windows.Overlapped))
 	}
 
+	other := handle()
 	data, err := io.ReadAll(other)
 	require.NoError(t, err)
 	require.Equal(t, referenceEmptyPage1(t, DefaultOptions()), data)
-	require.ErrorIs(t, acquireExclusiveDBLock(other), ErrBusy)
-	require.Error(t, oldLock())
+	require.ErrorIs(t, newLock(other), ErrBusy)
+	require.Error(t, oldLock(other))
 
 	require.NoError(t, db.Close())
-	require.NoError(t, oldLock())
-	_, err = testOpen(t, path, DefaultOptions())
-	require.ErrorIs(t, err, ErrInProcessLocked)
-	require.NoError(t, other.Close())
+	for _, lock := range []func(*os.File) error{newLock, oldLock} {
+		holder := handle()
+		require.NoError(t, lock(holder))
+		_, err = testOpen(t, path, DefaultOptions())
+		require.ErrorIs(t, err, ErrInProcessLocked)
+		require.NoError(t, holder.Close())
+	}
 
 	db, err = testOpen(t, path, DefaultOptions())
 	require.NoError(t, err)
