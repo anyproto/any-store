@@ -798,3 +798,11 @@ func TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing(t *testing.T) 
 		"a.db": "", "a.db.moved": "", "a.db" + creationJournalSuffix: string(creationJournalHdr(512)),
 	}, filesOf(t, filepath.Dir(path)))
 }
+
+func forEachLockMode(t *testing.T, f func(t *testing.T, inProcess bool)) {
+	for _, inProcess := range []bool{false, true} {
+		t.Run(map[bool]string{false: "multiprocess", true: "inprocess"}[inProcess], func(t *testing.T) {
+			f(t, inProcess)
+		})
+	}
+}

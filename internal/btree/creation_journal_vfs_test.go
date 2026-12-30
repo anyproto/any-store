@@ -317,14 +317,6 @@ func powerLossOpts(inProcess bool) Options {
 	return opts
 }
 
-func forEachLockMode(t *testing.T, f func(t *testing.T, inProcess bool)) {
-	for _, inProcess := range []bool{false, true} {
-		t.Run(map[bool]string{false: "multiprocess", true: "inprocess"}[inProcess], func(t *testing.T) {
-			f(t, inProcess)
-		})
-	}
-}
-
 // reopenAfterPowerLoss takes the image of dir while live is open, closes
 // live, and opens the database of the image.
 func reopenAfterPowerLoss(t *testing.T, fs *powerLossFS, dir string, opts Options, live *DB) *DB {
