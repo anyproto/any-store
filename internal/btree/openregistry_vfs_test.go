@@ -473,7 +473,7 @@ func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
 				looks, open := 0, osOpenFile
 				osOpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
 					f, err := open(name, flag, perm)
-					if name == path+creationJournalSuffix && flag == os.O_RDONLY {
+					if name == path+creationJournalSuffix && flag&os.O_RDWR == 0 {
 						if looks++; looks == 1 {
 							require.ErrorIs(t, err, os.ErrNotExist)
 							require.NoError(t, os.WriteFile(name, creationJournalHdr(4096), 0o600))
