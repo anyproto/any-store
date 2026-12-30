@@ -2821,7 +2821,9 @@ func TestWALVersionMismatchRefusesOpenWithoutTruncate(t *testing.T) {
 	rawClose(db) // crash-style close: committed frames stay in the WAL
 
 	// Force recovery to read the WAL file header rather than adopt the shm.
-	require.NoError(t, os.Remove(path+"-wal-shm"))
+	if hasMmapShm {
+		require.NoError(t, os.Remove(path+"-wal-shm"))
+	}
 
 	// Stamp a newer version into the otherwise-valid header (serialize
 	// recomputes the header checksum, so it stays checksum-valid).

@@ -1408,6 +1408,12 @@
     ],
     "note": "drops the flock after a refused upgrade to exclusive (lockDBForCreate)"
   },
+  "dbfile_lock_windows.go:acquireExclusiveDBLock": {
+    "sqlite": [
+      "os_win.c:winLock"
+    ],
+    "note": "DRIFT: one byte behind the data in place of the 512 bytes at 1 GiB (drift-2026-12-30-1)"
+  },
   "dbfile_lock_windows.go:unlockDBFile": {
     "sqlite": [],
     "note": "no-op: the multi-process lock protocol never runs on Windows"

@@ -3185,6 +3185,7 @@ func TestCov2_Open_HasMmapShm(t *testing.T) {
 
 // --- db.go L140-143: beginRead error in Open ---
 func TestCov2_Open_BeginReadError(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	db, err := testOpen(t, path, DefaultOptions())

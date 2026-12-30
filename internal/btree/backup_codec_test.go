@@ -394,9 +394,7 @@ func TestBackup_WALPage1WithAnotherSaltUnderAReader(t *testing.T) {
 		saltReaderChild(t, path)
 		return
 	}
-	if !hasMmapShm {
-		t.Skip("a second process cannot open the database where it runs in-process only")
-	}
+	needsSharedIndex(t)
 	if testing.Short() {
 		t.Skip("spawns a subprocess; excluded in -short")
 	}

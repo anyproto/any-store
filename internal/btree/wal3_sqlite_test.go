@@ -37,7 +37,6 @@ package btree
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,21 +54,6 @@ func aString(counter int, n int) []byte {
 		i += copy(buf[i:], pattern)
 	}
 	return buf
-}
-
-// wal3CopyFile copies src to dst. If src doesn't exist, does nothing.
-func wal3CopyFile(t *testing.T, src, dst string) {
-	t.Helper()
-	in, err := os.Open(src)
-	if err != nil {
-		return // file may not exist
-	}
-	defer in.Close()
-	out, err := os.Create(dst)
-	require.NoError(t, err)
-	defer out.Close()
-	_, err = io.Copy(out, in)
-	require.NoError(t, err)
 }
 
 // Port of wal3-1.0 (lines 38-69 in wal3.test)
@@ -199,10 +183,10 @@ func TestSqlite_WAL3_1(t *testing.T) {
 			copyDir := filepath.Join(dir, fmt.Sprintf("copy_%d", i))
 			require.NoError(t, os.MkdirAll(copyDir, 0755))
 			copyDBPath := filepath.Join(copyDir, "test.db")
-			wal3CopyFile(t, dbPath, copyDBPath)
-			wal3CopyFile(t, walPath, copyDBPath+"-wal")
+			copyFile(t, dbPath, copyDBPath)
+			copyFile(t, walPath, copyDBPath+"-wal")
 			// Also copy WAL index if present
-			wal3CopyFile(t, dbPath+"-wal-index", copyDBPath+"-wal-index")
+			copyFile(t, dbPath+"-wal-index", copyDBPath+"-wal-index")
 
 			db3, err := testOpen(t, copyDBPath, Options{
 				PageSize:              1024,

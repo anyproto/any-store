@@ -10,9 +10,7 @@ import (
 )
 
 func TestOpen_SchemaCookieAtPinnedSnapshot(t *testing.T) {
-	if !hasMmapShm {
-		t.Skip("requires a shared WAL index")
-	}
+	needsSharedIndex(t)
 	path := filepath.Join(t.TempDir(), "db")
 	opts := DefaultOptions()
 	db, err := testOpen(t, path, opts)

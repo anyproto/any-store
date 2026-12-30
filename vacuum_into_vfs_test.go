@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +26,7 @@ import (
 // third call's, at whatever stage it is: the first one ends, and has removed nothing.
 // The third copy is there afterwards, and so is the renamed one.
 func TestVacuumInto_RemovedUnderTheOpen(t *testing.T) {
+	needsOpenFileRemoved(t)
 	sources := make([]*fixture, 3)
 	for i, name := range []string{"first", "second", "third"} {
 		sources[i] = newFixture(t)
@@ -117,7 +119,8 @@ func TestVacuumInto_BusyOpen(t *testing.T) {
 }
 
 // The copy is synced whatever Config.CommitSync says: the journal before the first
-// page is written, and all pages before the commit, the removal of the journal.
+// page is written, and all pages before the commit, the removal of the journal, or its
+// truncation where the platform syncs no directory.
 func TestVacuumInto_Syncs(t *testing.T) {
 	for _, conf := range []Config{{CommitSync: true}, {}, {InMemory: true}} {
 		fx := newFixture(t, &conf)
@@ -152,9 +155,12 @@ func TestVacuumInto_Syncs(t *testing.T) {
 		ResetVFS()
 		require.NoError(t, err)
 		i := slices.Index(calls, "write-journal")
-		require.Equal(t, []string{
-			"write-journal", "sync-journal", "write", "sync", "remove-journal",
-		}, calls[i:], "%v", calls)
+		want := []string{"write-journal", "sync-journal", "write", "sync"}
+		switch runtime.GOOS {
+		case "windows", "js", "wasip1": // the removal cannot be synced (dirSyncs of internal/btree)
+			want = append(want, "truncate-journal", "sync-journal")
+		}
+		require.Equal(t, append(want, "remove-journal"), calls[i:], "%v", calls)
 	}
 }
 

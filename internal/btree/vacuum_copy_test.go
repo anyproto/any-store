@@ -372,8 +372,9 @@ func TestVacuum_Compacts(t *testing.T) {
 				require.NoError(t, err)
 				size := m.size()
 				require.Less(t, 2*size, before)
+				temps := fileNames(t, dir) // of buildOf, where an open file keeps its name
 				require.NoError(t, tx.Vacuum(context.Background(), rec))
-				require.Empty(t, fileNames(t, dir))
+				require.Equal(t, temps, fileNames(t, dir))
 				require.Equal(t, size, db.pager.dbSize.Load())
 				requireContent(t, &tx.ReadTx, want)
 				require.NoError(t, tx.Commit())

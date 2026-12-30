@@ -2,7 +2,9 @@ package qplanner
 
 import (
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -25,6 +27,14 @@ type errIter struct{ err error }
 func (e *errIter) Next() ([]byte, []byte, bool, error) { return nil, nil, false, e.err }
 func (e *errIter) Close()                        {}
 func (e *errIter) String() string                { return "err" }
+
+// requireTimed runs f until ns has counted: one run can take less than a tick of the clock.
+func requireTimed(t testing.TB, ns *atomic.Uint64, f func()) {
+	t.Helper()
+	for start := time.Now(); ns.Load() == 0; f() {
+		require.Less(t, time.Since(start), 10*time.Second, "the time is not counted")
+	}
+}
 
 // openIsolatedBtree creates a minimal btree DB that the test can explicitly
 // close to force cursor errors. Similar to coverageBtree but without the

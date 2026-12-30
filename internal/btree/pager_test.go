@@ -4152,6 +4152,7 @@ func TestFreeOverflowChain_FreePageError(t *testing.T) {
 
 // --- wal.go:497-499 newWalIndex() newPlatformShm error ---
 func TestNewWalIndex_ShmError(t *testing.T) {
+	needsSharedIndex(t)
 	// Use an invalid path for shm that will cause newPlatformShm to fail
 	_, err := newWalIndex("/nonexistent/dir/test-shm", false)
 	assert.Error(t, err)
@@ -4195,6 +4196,7 @@ func TestWalIndex_ReadHeader_ValidRoundtrip(t *testing.T) {
 
 // --- wal.go:962-964 wal.open() newWalIndex error in file mode ---
 func TestWALOpen_WalIndexError(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.wal")
 	w := newWal(path, 4096)
@@ -5479,9 +5481,10 @@ func TestCheckpointWithMode_InMemory_DiskWriteError(t *testing.T) {
 	require.NoError(t, err)
 	p.endRead(slot)
 
-	// Use a read-only file as dbFile so WriteAt fails
+	// Use a file opened to read as dbFile so WriteAt fails
 	roPath := filepath.Join(dir, "readonly.db")
-	roFile, err := os.OpenFile(roPath, os.O_RDONLY|os.O_CREATE, 0444)
+	require.NoError(t, os.WriteFile(roPath, nil, 0o444))
+	roFile, err := os.Open(roPath)
 	require.NoError(t, err)
 	defer roFile.Close()
 
@@ -8222,7 +8225,8 @@ const childCreateEnvVar = "TEST_INITNEWDB_PAGE1_CREATE_PATH"
 //
 // Several OS processes race to Open the same brand-new path with
 // InProcess:false. One of them writes page 1 under the exclusive DB-file lock;
-// the others find the file non-empty and open it. The final on-disk image
+// the others find the file non-empty and open it, after it is closed again where
+// a file has one process at a time. The final on-disk image
 // equals the single-creator reference image, and the DB opens as a valid empty
 // DB.
 func TestInitNewDB_Page1_CrossProcessSerialization(t *testing.T) {
@@ -8233,6 +8237,11 @@ func TestInitNewDB_Page1_CrossProcessSerialization(t *testing.T) {
 		// Race the other children to create page 1, then close immediately.
 		freshPageBufferPool(t)
 		db, err := Open(path, opts)
+		// Without a wal-index in shared memory the file has one process at a time.
+		for !hasMmapShm && errors.Is(err, ErrInProcessLocked) {
+			time.Sleep(time.Millisecond)
+			db, err = Open(path, opts)
+		}
 		require.NoError(t, err)
 		require.NoError(t, db.Close())
 		return
@@ -8352,6 +8361,7 @@ func TestRefreshHeaderFromPage1_DoubleIOFailure(t *testing.T) {
 // that edge must cause beginWrite to return the error and leave the pager in a
 // non-writer state.
 func TestBeginWriteHeaderRefreshError_DoubleIOFailure(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
@@ -8424,6 +8434,7 @@ func TestBeginWriteHeaderRefreshError_DoubleIOFailure(t *testing.T) {
 // the peer's pages. SQLite reads page 1 from the WAL frame or from the DB
 // file, never one in place of the other (readDbPage, pager.c:3031-3046).
 func TestBeginWritePage1Refresh_WALReadFailureNoStaleFallback(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
@@ -8513,6 +8524,7 @@ func TestBeginWritePage1Refresh_WALReadFailureNoStaleFallback(t *testing.T) {
 // gives way to the pager's count, and a trusted size above it is corruption.
 // A non-zero change-counter mismatch is rejected (any-store's stricter rule).
 func TestBeginWritePage1Refresh_PageCountRule(t *testing.T) {
+	needsSharedIndex(t)
 	// setup returns a second handle whose next write begin must re-read
 	// page 1, and a patch function for the header bytes of the peer's
 	// newest page-1 WAL frame.
@@ -8653,6 +8665,7 @@ func TestRefreshHeaderFromPage1_DBFileReadErrorPropagates(t *testing.T) {
 // pager.c:3036), so the short read fails the begin; a read of the 100-byte
 // database header alone would have succeeded.
 func TestBeginWritePage1Refresh_TruncatedFrameTailFails(t *testing.T) {
+	needsSharedIndex(t)
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 	db1, err := testOpen(t, dbPath, Options{PageSize: 4096})
@@ -9041,6 +9054,7 @@ func unmovedCreateNS(t *testing.T, db *DB, nsName string) {
 // / fileHasMoved (os_unix.c:1623-1632) distinguish: in place (unmoved), renamed
 // away (moved), and relinked with a different file at the path (moved).
 func TestUnmoved_DatabaseIsUnmoved_Direct(t *testing.T) {
+	needsOpenFileRemoved(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	opts := DefaultOptions()
@@ -9087,6 +9101,7 @@ func TestUnmoved_DatabaseIsUnmoved_Direct(t *testing.T) {
 // real database and discarding them from the WAL. The assertion below (WAL not
 // truncated) fails in that case.
 func TestUnmoved_CloseSkipsCheckpointWhenMoved(t *testing.T) {
+	needsOpenFileRemoved(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.db")
 	walPath := path + "-wal"

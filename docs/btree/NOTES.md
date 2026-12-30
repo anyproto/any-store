@@ -2353,7 +2353,7 @@ source handle's options with the page geometry of the source file as it is
   therefore unreachable.
 - Always the same reserved space and kind of page codec: `ErrBackupCodecMismatch`
   at init ([drift-2026-11-19-2](#drift-2026-11-19-2-a-backup-destination-has-the-geometry-of-the-source-file)).
-- No `PENDING_BYTE_PAGE` handling -- any-store has no 1GB lock byte.
+- No `PENDING_BYTE_PAGE` handling -- any-store has no 1GB lock byte. On Windows its lock lies [behind the data](#drift-2026-12-30-1-windows-locks-a-byte-behind-the-data).
 - No attached-db name resolution (`findDatabase`, backup.c:82) -- one b-tree per DB.
 - No `nBackup` counter on source. In SQLite it keeps the source from being
   closed and detached (`main.c:1246`, `attach.c:314`). A vacuum does not look at
@@ -4585,7 +4585,7 @@ cursor contract a maintainer infers from NOTES is incomplete.
 - **Category:** platform-support  -  **Severity:** low
 - **Affected functions:** `db.go` (`internal/btree/db.go:413-415` force InProcess when `!hasMmapShm`),
   `dbfile_lock_other.go` (`internal/btree/dbfile_lock_other.go:1,13` `//go:build !unix && !windows` no-op stubs),
-  `dbfile_lock_windows.go` (`internal/btree/dbfile_lock_windows.go:1,29-51` `//go:build windows` real exclusive `LockFileEx`),
+  `dbfile_lock_windows.go` (`internal/btree/dbfile_lock_windows.go:1,44-65` `//go:build windows` real exclusive `LockFileEx`),
   `dbfile_lock_unix.go` (`internal/btree/dbfile_lock_unix.go:1,34-73` `//go:build unix` real flock),
   with `shm_mmap.go` (`//go:build (linux||darwin)&&(amd64||arm64)`) / `shm_other.go`
   (`//go:build !((linux||darwin)&&(amd64||arm64))`) and the `isLastClient` gate at `pager.go:3274-3285,3315`.
@@ -4597,7 +4597,7 @@ mis-documented: `dbfile_lock_*.go` split on `unix` / `windows` / `!unix && !wind
 (linux/386, linux/riscv64, freebsd, darwin on an unsupported arch) compiles the REAL flock implementation yet still
 gets `hasMmapShm=false` and is forced into single-process mode. Only the wasm/js (`!unix && !windows`) target is a
 pure no-op, where `tryUpgradeDBLockExclusive` returns `(true, nil)` unconditionally (`dbfile_lock_other.go:13`);
-Windows now ships a REAL whole-file exclusive `LockFileEx` in `acquireExclusiveDBLock` (`dbfile_lock_windows.go:29-51`)
+Windows now ships a REAL exclusive `LockFileEx`, of a byte behind the data ([drift-2026-12-30-1](#drift-2026-12-30-1-windows-locks-a-byte-behind-the-data)), in `acquireExclusiveDBLock` (`dbfile_lock_windows.go:44-65`)
 and only its `tryUpgradeDBLockExclusive`/shared/downgrade funcs remain no-op stubs. `pager.close` no longer relies on
 the stub's `(true, nil)`: it short-circuits via `if p.inProcess { isLastClient = true }` (`pager.go:3274-3285`) before
 calling `tryUpgradeDBLockExclusive`, then gates `wal.truncateFile()` and `wal.close(isLastClient)` (`pager.go:3315`) on
@@ -4989,9 +4989,25 @@ When an in-place update grows a value so the replacement cell no longer fits, Go
 <a id="drift-2026-06-25-07-acquireexclusivedblock-is-a-no-op-on-plan9-wasip1-removing-the-cross-p"></a>
 ### Drift: acquireExclusiveDBLock Is A No-Op On plan9/wasip1, Removing The Cross-Process Double-Open Guard That Unix And Windows Enforce
 - **Category:** missing-feature  -  **Severity:** low
-- **Affected functions:** `dbfile_lock_other.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_other.go:15`), `dbfile_lock_unix.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_unix.go:46`), `dbfile_lock_windows.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_windows.go:29`), `pager.go:*pager.open` (`internal/btree/pager.go:566`).
+- **Affected functions:** `dbfile_lock_other.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_other.go:15`), `dbfile_lock_unix.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_unix.go:46`), `dbfile_lock_windows.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_windows.go:44`), `pager.go:*pager.open` (`internal/btree/pager.go:566`).
 
-For file-backed databases that run in forced in-process mode (heap-backed WAL-index SHM, which is process-local), `pager.open` defends against a second OS process opening the same DB by taking a non-blocking whole-file EXCLUSIVE lock via `acquireExclusiveDBLock` (`internal/btree/pager.go:566`); a same-process double-open is refused earlier, by the `openDBs` registration at DB-fd open (`ErrDatabaseOpen`), so `ErrBusy` here means a different-process holder, or on Windows another spelling of the file (returning `ErrInProcessLocked`). On unix this is a real `flock(LOCK_EX|LOCK_NB)` (`internal/btree/dbfile_lock_unix.go:46`) and on Windows a real `LockFileEx` exclusive lock (`internal/btree/dbfile_lock_windows.go:29`), mirroring the OS-level whole-file lock that SQLite's VFS layers apply in `unixLock` (`os_unix.c:1866`) and `winLock` (`os_win.c:3321`). On the catch-all `!unix && !windows` targets (plan9, wasip1/wasm/js), `acquireExclusiveDBLock` is a bare `return nil` stub (`internal/btree/dbfile_lock_other.go:15`), and the file comment asserts these platforms "have no second-process notion" (`internal/btree/dbfile_lock_other.go:8`). The consequence is that on plan9 and wasip1/wasm — where two OS processes (or two WASI instances over a shared preopened directory) genuinely can open the same file-backed DB — the exclusive-lock guard silently succeeds for both, the `openDBs` registry only catches same-process reopens, and each side runs its own process-local heap SHM and WAL-index state so concurrent writes can corrupt the database, exactly the outcome unix/windows prevent via `ErrInProcessLocked`.
+For file-backed databases that run in forced in-process mode (heap-backed WAL-index SHM, which is process-local), `pager.open` defends against a second OS process opening the same DB by taking a non-blocking EXCLUSIVE lock on the file via `acquireExclusiveDBLock` (`internal/btree/pager.go:566`); a same-process double-open is refused earlier, by the `openDBs` registration at DB-fd open (`ErrDatabaseOpen`), so `ErrBusy` here means a different-process holder, or on Windows another spelling of the file (returning `ErrInProcessLocked`). On unix this is a real `flock(LOCK_EX|LOCK_NB)` (`internal/btree/dbfile_lock_unix.go:46`) and on Windows a real `LockFileEx` exclusive lock, of a byte behind the data (`internal/btree/dbfile_lock_windows.go:44`, [drift-2026-12-30-1](#drift-2026-12-30-1-windows-locks-a-byte-behind-the-data)), in place of the byte ranges that SQLite's VFS layers lock in `unixLock` (`os_unix.c:1866`) and `winLock` (`os_win.c:3321`). On the catch-all `!unix && !windows` targets (plan9, wasip1/wasm/js), `acquireExclusiveDBLock` is a bare `return nil` stub (`internal/btree/dbfile_lock_other.go:15`), and the file comment asserts these platforms "have no second-process notion" (`internal/btree/dbfile_lock_other.go:8`). The consequence is that on plan9 and wasip1/wasm — where two OS processes (or two WASI instances over a shared preopened directory) genuinely can open the same file-backed DB — the exclusive-lock guard silently succeeds for both, the `openDBs` registry only catches same-process reopens, and each side runs its own process-local heap SHM and WAL-index state so concurrent writes can corrupt the database, exactly the outcome unix/windows prevent via `ErrInProcessLocked`.
+
+<a id="drift-2026-12-30-1-windows-locks-a-byte-behind-the-data"></a>
+### Drift: Windows Locks A Byte Behind The Data
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `dbfile_lock_windows.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_windows.go:44`).
+
+A lock of `LockFileEx` is mandatory: no other handle, not even one of the same process, can read or write the bytes in it. SQLite therefore locks 512 bytes that never hold data, from 1 GiB on, and the pager leaves out the page they are in (`os.h:143-166`, `PENDING_BYTE_PAGE`, `btree.c:6764`, `6782`; `winLock`, `os_win.c:3321`). any-store has no such page: page 1 GiB / page size + 1 holds data like any other, and to leave it out now would be a change of the file format. So `acquireExclusiveDBLock` locks one byte that no database reaches: byte 2^48, which is 2^32 pages of 64 KiB, while a page number is a `uint32`. The byte need not exist in the file, and the offset is below 2^63.
+
+Up to v2.7.0 the lock covered bytes 0 to 2^64-2, and nobody could read the file of an open database: no backup program, and no code of this process that opened the file again. That range has byte 2^48 in it, so such a version and a later one still refuse each other's files.
+
+- **Reads.** Another program can read the file of an open database at any moment, as with SQLite and as on Unix. A second process of any-store reads the header before it asks for the lock (`readInitialHeader`). It gets `ErrInProcessLocked` as before, whatever it has read.
+- **Writes.** The lock no longer keeps other programs from writing to the file either. SQLite's does not, except to its 512 bytes, and `flock` on Unix is advisory. any-store itself writes to a database file only after it has the lock.
+
+The lock file of a copy to the latest format (`copylock_windows.go` in the root package) is still locked from 0 to 2^64-2: it holds nothing to read, and the look at a leftover staging file has to meet the lock of every version.
+
+Tests: `TestDBFileLock_BehindTheData` (dbfile_lock_windows_test.go).
 
 <a id="drift-2026-06-25-08-tryupgradedblockexclusive-can-silently-lose-the-caller-s-shared-lock-w"></a>
 ### Drift: tryUpgradeDBLockExclusive Can Silently Lose The Caller's Shared Lock When The Flock Conversion Fails

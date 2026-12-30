@@ -316,6 +316,9 @@ func TestPage1Prop_Lockstep(t *testing.T) {
 	}{{"multi-process", false}, {"multi-process", true}, {"in-process", false}, {"in-memory", false}} {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprintf("%s/codec=%v/seed=%d", v.mode, v.codec, seed), func(t *testing.T) {
+				if v.mode == "multi-process" {
+					needsSharedIndex(t)
+				}
 				opts := p1PropOpts(v.mode, v.codec)
 				path := filepath.Join(t.TempDir(), "p1.db")
 				db, err := testOpen(t, path, opts)
@@ -474,6 +477,9 @@ func TestPage1Prop_MutationIsCaught(t *testing.T) {
 	skipInLegacyFormatSuite(t)
 	for _, variant := range []string{"in-process/codec=false/seed=1", "multi-process/codec=false/seed=1"} {
 		t.Run(strings.ReplaceAll(variant, "/", "_"), func(t *testing.T) {
+			if strings.HasPrefix(variant, "multi-process") {
+				needsSharedIndex(t)
+			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestPage1Prop_Lockstep$/^"+strings.ReplaceAll(variant, "/", "$/^")+"$", "-test.timeout=300s")
 			cmd.Env = append(os.Environ(), p1PropMutateEnv+"=1")
 			out, err := cmd.CombinedOutput()

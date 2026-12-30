@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -463,7 +464,10 @@ func TestCreateFilled(t *testing.T) {
 						require.Zero(t, fileSize(t, path))
 						f, err := os.OpenFile(path, os.O_RDWR, 0)
 						require.NoError(t, err)
-						require.ErrorIs(t, acquireSharedDBLock(f), ErrBusy)
+						if runtime.GOOS != "windows" { // where it takes no lock
+							require.ErrorIs(t, acquireSharedDBLock(f), ErrBusy)
+						}
+						require.ErrorIs(t, acquireExclusiveDBLock(f), ErrBusy)
 						require.NoError(t, f.Close())
 						_, err = Open(path, opts)
 						require.ErrorIs(t, err, ErrDatabaseOpen)
