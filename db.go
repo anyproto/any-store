@@ -209,8 +209,9 @@ type DB interface {
 	// copy or a database whose creation did not end. A link is refused whatever
 	// it leads to. path+"-wal", path+"-wal-shm" and path+"-journal" belong to the
 	// file at path: without a database there, what is under these names is
-	// discarded, another database too. So let nothing else create files under the
-	// name of path while the call runs.
+	// discarded, another database too. Only a symbolic link to nothing at
+	// path+"-journal" makes the call fail, until it is removed. So let nothing
+	// else create files under the name of path while the call runs.
 	//
 	// Refused with ErrDestinationExists is also a path that is the name of a
 	// file another database keeps beside its own: "a-wal", "a-wal-shm",

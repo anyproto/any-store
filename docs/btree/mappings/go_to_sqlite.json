@@ -3238,7 +3238,7 @@
     "sqlite": [
       "btree.c:sqlite3BtreeCursor"
     ],
-    "note": "DRIFT: at the end of an empty tree, without BTREE_BULKLOAD (drift-2026-12-29-1): page 1 for the names, whose rows SQLite appends to sqlite_schema (build.c:1376-1380)"
+    "note": "DRIFT: at the end of an empty tree, without BTREE_BULKLOAD (drift-2026-12-29-1-the-copy-is-made-without-bulk-mode): page 1 for the names, whose rows SQLite appends to sqlite_schema (build.c:1376-1380)"
   },
   "vacuum_build.go:*image.page": {
     "sqlite": [
