@@ -2778,7 +2778,6 @@ func TestTx_FailedSavepointRollback(t *testing.T) {
 				assert.ErrorIs(t, coll.Insert(tx.Context(), anyenc.MustParseJson(`{"id":3}`)), rollbackErr)
 				_, err = coll.FindId(tx.Context(), 1)
 				assert.ErrorIs(t, err, ErrDBIsClosed)
-				assert.ErrorIs(t, tx.Commit(), rollbackErr)
 			}
 			for name, it := range its {
 				_, err = it.Doc()
@@ -2786,6 +2785,11 @@ func TestTx_FailedSavepointRollback(t *testing.T) {
 				assert.False(t, it.Next(), name)
 				assert.ErrorIs(t, it.Err(), rollbackErr, name)
 				assert.NoError(t, it.Close(), name)
+			}
+			if end == "Close" {
+				// After the iterators: they met a transaction its owner had
+				// not ended yet.
+				assert.ErrorIs(t, tx.Commit(), rollbackErr)
 			}
 		})
 	}
