@@ -256,6 +256,10 @@ type pager struct {
 	unstableLocked bool
 	unstableVolume bool // emptyFileInodeUnstable of the file
 
+	// secondFiles are descriptors of the file that its handle closes with its
+	// own (closeSecond). openDBsMu guards them.
+	secondFiles []fileHandle
+
 	// fill, if not nil, makes open a VACUUM INTO: it creates the database or
 	// fails, fill writes all of its pages into file, and open returns with the
 	// file closed again (createFilled). No WAL is opened.
@@ -605,14 +609,8 @@ func (p *pager) open() (err error) {
 				_ = p.wal.close(false)
 				p.wal = nil
 			}
-			if p.file != nil {
-				_ = p.file.Close()
-				p.file = nil
-			}
-			if p.registryKey != "" {
-				openDBs.CompareAndDelete(p.registryKey, p)
-				p.registryKey = ""
-			}
+			_ = p.closeFile()
+			p.leaveOpenDBs()
 		}
 	}()
 
@@ -626,7 +624,8 @@ func (p *pager) open() (err error) {
 	// election against the live handle, truncate its wal-index and, on
 	// closing its shm fd, release every record lock this process holds on it.
 	// The refusal leaves p.registryKey empty: the entry belongs to the live
-	// handle, and the deferred cleanup must not remove it. An open still in
+	// handle, and the deferred cleanup must not remove it, nor drop that
+	// handle's DB-file lock (closeFile). An open still in
 	// progress holds its entry too, so a concurrent same-process open is
 	// refused rather than raced. The value is this pager: a delete removes
 	// only the owner's entry (see rekeyRegistry and close).
@@ -658,7 +657,7 @@ func (p *pager) open() (err error) {
 		return err
 	}
 	key := registryKey(fi, abs, p.unstableVolume)
-	if _, loaded := openDBs.LoadOrStore(key, p); loaded {
+	if !enterOpenDBs(key, p) {
 		return ErrDatabaseOpen
 	}
 	p.registryKey, p.registryPath = key, abs
@@ -676,8 +675,8 @@ func (p *pager) open() (err error) {
 	// matching SQLite's lazy initialization in unixFetch (os_unix.c:5727).
 	p.dbMmap = newDBMmap(f, p.mmapSize)
 
-	// Acquire a DB-file flock, held for the lifetime of this pager and released
-	// when p.file is closed.
+	// Acquire a DB-file lock (dbLock), held for the lifetime of this pager and
+	// released when p.file is closed (closeFile).
 	//
 	// Multi-process mmap mode takes a SHARED lock: concurrent processes are
 	// allowed and coordinated through the mmap'd -shm; any closer upgrading to
@@ -699,19 +698,26 @@ func (p *pager) open() (err error) {
 	// serves this wait and the creation's waits for the exclusive lock
 	// (lockDBForCreate). The open's other waits have budgets of their own
 	// (docs/btree/NOTES.md, drift-63, item 4). The in-process lock is not
-	// waited for: its holder keeps it for the handle's life.
+	// waited for, because its holder keeps it for the handle's life, except
+	// when the lock is the process's: the holder can be a process that was
+	// killed and that the system has not finished with, where the app is
+	// already started again.
 	dbLockBusy := &beginBusy{xBusy: DefaultBusyTimeout(BusyTimeout)}
 	if !p.inProcess {
 		if err := p.lockDBShared(f, dbLockBusy); err != nil {
 			return err
 		}
 	} else {
-		if lockErr := acquireExclusiveDBLock(f); lockErr != nil {
+		lockErr := dbLock.exclusive(f)
+		for dbLock.perProcess() && errors.Is(lockErr, ErrBusy) && dbLockBusy.retry() {
+			lockErr = dbLock.exclusive(f)
+		}
+		if lockErr != nil {
 			if errors.Is(lockErr, ErrBusy) {
 				// A same-process second open was refused at registration
 				// above: a busy exclusive lock is held by another process
 				// (or, on Windows, by another spelling of this file).
-				return ErrInProcessLocked
+				return fmt.Errorf("%w%s", ErrInProcessLocked, lockHolder(f))
 			}
 			return fmt.Errorf("btree: acquire DB-file exclusive lock: %w", lockErr)
 		}
@@ -1383,7 +1389,7 @@ func SetCreateLegacyFormatForTest(on bool) {
 // gives up the error matches ErrBusy, SQLite's SQLITE_BUSY.
 func (p *pager) lockDBShared(f fileHandle, busy *beginBusy) error {
 	for {
-		lockErr := acquireSharedDBLock(f)
+		lockErr := dbLock.shared(f)
 		if lockErr == nil {
 			return nil
 		}
@@ -1394,7 +1400,7 @@ func (p *pager) lockDBShared(f fileHandle, busy *beginBusy) error {
 			h(p, "db-lock-busy")
 		}
 		if !busy.retry() {
-			return fmt.Errorf("%w: DB-file lock still busy after retries (a peer inside its close or its creation, or holding the file in in-process mode)", ErrBusy)
+			return fmt.Errorf("%w: DB-file lock still busy after retries (a peer inside its close or its creation, or holding the file in in-process mode%s)", ErrBusy, lockHolder(f))
 		}
 	}
 }
@@ -1418,8 +1424,12 @@ func (p *pager) headerErrorOfUnwritableFile() error {
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
-	if err := acquireSharedDBLock(f); err != nil {
+	p.file = f
+	defer func() {
+		_ = p.closeFile()
+		p.leaveOpenDBs()
+	}()
+	if p.enterProbe() != nil || dbLock.shared(f) != nil {
 		return nil
 	}
 	if _, pending, err := p.creationPending(f); err != nil || pending {
@@ -1435,7 +1445,7 @@ func (p *pager) headerErrorOfUnwritableFile() error {
 
 // downgradeDBLock turns the exclusive DB-file lock this handle holds into
 // the shared one. Nothing can be in its way, but a flock conversion may let
-// go of the lock for a moment (see dbfile_lock_unix.go), in which another
+// go of the lock for a moment (flock(2)), in which another
 // process can take it; the request then waits with a budget of its own.
 // SQLite's downgrade asks no busy handler; with flock it only records the
 // new level (os_unix.c:2747-2750).
@@ -1473,7 +1483,7 @@ func (p *pager) downgradeDBLock(f fileHandle) error {
 // sync that follows the creation journal's first sync (createPage1). Nothing is
 // removed when the file this open has is no longer the one at the path
 // (unmovedAtCreate).
-// DRIFT: a database is created at open, under a flock, in a journaled transaction of any-store's own journal. See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
+// DRIFT: a database is created at open, under the DB-file lock, in a journaled transaction of any-store's own journal. See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
 func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err error) {
 	// BEGIN ENCRYPTION
 	// The codec of a new file, before the exclusive lock is asked for: a key
@@ -1604,7 +1614,7 @@ func (p *pager) unmovedNow(f fileHandle) error {
 // DRIFT: a flock has no RESERVED step, so a creator refused the exclusive lock drops its shared one and asks again, holding nothing, while the busy handler allows on the open's count; the same loop serves a hot-journal playback, for which SQLite asks for EXCLUSIVE once (pager.c:5308). See docs/btree/NOTES.md#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal
 func (p *pager) lockDBForCreate(f fileHandle, busy *beginBusy) (bool, error) {
 	for {
-		ok, err := tryUpgradeDBLockExclusive(f)
+		ok, err := upgradeDBLock(f)
 		if err != nil {
 			return false, fmt.Errorf("btree: acquire DB-file exclusive lock: %w", err)
 		}
@@ -1619,8 +1629,8 @@ func (p *pager) lockDBForCreate(f fileHandle, busy *beginBusy) (bool, error) {
 			return false, p.downgradeDBLock(f)
 		}
 		// Refused. Whether the shared lock survived the refusal depends on
-		// the kernel's flock; drop it either way.
-		if err := unlockDBFile(f); err != nil {
+		// the kind of lock, and for a flock on the kernel; drop it either way.
+		if err := dbLock.unlock(f); err != nil {
 			return false, fmt.Errorf("btree: release DB-file lock: %w", err)
 		}
 		if !busy.retry() {
@@ -1886,7 +1896,7 @@ func (p *pager) rekeyRegistry() error {
 	if key == p.registryKey {
 		return nil
 	}
-	if _, loaded := openDBs.LoadOrStore(key, p); loaded {
+	if !enterOpenDBs(key, p) {
 		return ErrDatabaseOpen
 	}
 	openDBs.CompareAndDelete(p.registryKey, p)
@@ -4980,11 +4990,11 @@ func (p *pager) close() error {
 			// attached.
 			//
 			// In-process mode has held the file exclusively since open
-			// (acquireExclusiveDBLock).
+			// (dbLock.exclusive).
 			if p.inProcess {
 				isLastClient = true
 			} else if p.file != nil {
-				ok, err := tryUpgradeDBLockExclusive(p.file)
+				ok, err := upgradeDBLock(p.file)
 				if err != nil {
 					if debugTrace {
 						trace("close: DB-file exclusive upgrade error: %v", err)
@@ -5066,7 +5076,7 @@ func (p *pager) close() error {
 					return nil
 				})
 				// Still under the exclusive lock on the database file, which
-				// goes only with p.file.Close below.
+				// goes only with p.closeFile below.
 				if p.closeCheckpointed && p.onCloseCheckpointed != nil {
 					p.onCloseCheckpointed()
 				}
@@ -5105,20 +5115,14 @@ func (p *pager) close() error {
 	}
 
 	if p.file != nil {
-		err = p.file.Close()
-		p.file = nil
+		err = p.closeFile()
 	}
 	// The openDBs entry goes once the fd is closed: a same-process reopen
-	// racing this close is refused until the handle is fully gone. Only this
-	// pager's own entry goes: after ResetOpenRegistry a newer handle may hold
-	// the same key.
+	// racing this close is refused until the handle is fully gone.
 	if f := testBeforeRegistryDeleteHook; f != nil {
 		f(p)
 	}
-	if p.registryKey != "" {
-		openDBs.CompareAndDelete(p.registryKey, p)
-		p.registryKey = ""
-	}
+	p.leaveOpenDBs()
 	if !p.inMemory && !p.closeCheckpointed && walCloseErr != nil {
 		// DRIFT: report retained WAL close errors. See docs/btree/NOTES.md#drift-2026-12-03-1-retained-wal-close-errors
 		return errors.Join(walCloseErr, err)

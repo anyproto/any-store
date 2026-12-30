@@ -9,32 +9,32 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// On Windows, mmap-backed WAL-index SHM is unavailable, so any-store forces
-// InProcess=true for file-backed databases (db.go via hasMmapShm=false). The
-// multi-process SHARED-lock protocol is therefore never exercised on Windows:
-// acquireSharedDBLock / tryUpgradeDBLockExclusive / downgradeDBLockToShared /
-// unlockDBFile are no-op stubs that must compile but never run.
+// platformDBLock returns the lock of Windows. mmap-backed WAL-index SHM is
+// unavailable there, so any-store forces InProcess=true for file-backed databases
+// (db.go via hasMmapShm=false), and only the exclusive lock is used.
+func platformDBLock() dbFileLock { return handleLock{} }
+
+// handleLock is a LockFileEx lock over the whole file. It belongs to the handle,
+// and closing the handle releases it.
 //
-// acquireExclusiveDBLock IS used: in-process mode is single-process only (heap
-// SHM is process-local), so on open it takes a non-blocking, whole-file
-// EXCLUSIVE lock via LockFileEx. A second process opening the same database is
-// rejected (mapped to ErrBusy -> ErrInProcessLocked by the caller) instead of
-// silently corrupting through a separate heap SHM. The lock is released when the
-// file handle is closed (CloseHandle releases all of a handle's locks).
+// In-process mode is single-process only (heap SHM is process-local), so on open
+// it takes a non-blocking EXCLUSIVE lock. A second process opening the same
+// database is rejected (mapped to ErrBusy -> ErrInProcessLocked by the caller)
+// instead of silently corrupting through a separate heap SHM.
+type handleLock struct{}
 
-func acquireSharedDBLock(_ fileHandle) error               { return nil }
-func tryUpgradeDBLockExclusive(_ fileHandle) (bool, error) { return true, nil }
-func downgradeDBLockToShared(_ fileHandle) error           { return nil }
-func unlockDBFile(_ fileHandle) error                      { return nil }
+func (handleLock) shared(fileHandle) error { return nil }
+func (handleLock) unlock(fileHandle) error { return nil }
+func (handleLock) holder(fileHandle) int   { return 0 }
+func (handleLock) perProcess() bool        { return false }
 
-func acquireExclusiveDBLock(fd fileHandle) error {
-	if fd == nil {
+func (handleLock) exclusive(f fileHandle) error {
+	if f == nil {
 		return fmt.Errorf("btree: dbfile lock: nil fd")
 	}
-	h := windows.Handle(fd.Fd())
 	// Lock the entire 64-bit file range, non-blocking + exclusive.
 	err := windows.LockFileEx(
-		h,
+		windows.Handle(f.Fd()),
 		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
 		0,
 		0xFFFFFFFF, // bytesLow

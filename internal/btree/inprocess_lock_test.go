@@ -3,9 +3,7 @@
 package btree
 
 import (
-	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -21,9 +19,7 @@ func inProcessOpts() Options {
 // file-backed in-process DB uses heap-backed (process-local) SHM and is NOT
 // multi-process safe, so a second process opening the same file must be rejected
 // with ErrInProcessLocked — not silently allowed to corrupt via a separate heap
-// SHM. We simulate "another process" with an independent fd holding an exclusive
-// flock (flock treats separate file descriptions as separate holders, even in
-// the same process). Pre-fix, in-process mode skipped DB-file locking entirely,
+// SHM. Pre-fix, in-process mode skipped DB-file locking entirely,
 // so this Open SUCCEEDED (the bug); with the fix it returns ErrInProcessLocked.
 func TestInProcess_CrossProcessLockRejected(t *testing.T) {
 	dir := t.TempDir()
@@ -34,11 +30,8 @@ func TestInProcess_CrossProcessLockRejected(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	// "Another process" grabs the exclusive lock on the file.
-	peer, err := os.OpenFile(path, os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer peer.Close()
-	require.NoError(t, syscall.Flock(int(peer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB),
+	// Another process grabs the exclusive lock on the file.
+	require.NoError(t, startLockPeer(t, path).exclusive(),
 		"peer should acquire exclusive lock on the closed DB")
 
 	// Opening in-process now must fail with the clear cross-process error.
@@ -81,7 +74,7 @@ func TestInProcess_LockReleasedOnClose(t *testing.T) {
 }
 
 // TestInProcess_PeerCanOpenAfterClose: once the in-process holder closes, a peer
-// (another fd) can take the exclusive lock — proving the lock is not leaked.
+// can take the exclusive lock — proving the lock is not leaked.
 func TestInProcess_PeerCanOpenAfterClose(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "ip.db")
@@ -90,10 +83,7 @@ func TestInProcess_PeerCanOpenAfterClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
 
-	peer, err := os.OpenFile(path, os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer peer.Close()
-	require.NoError(t, syscall.Flock(int(peer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB),
+	require.NoError(t, startLockPeer(t, path).exclusive(),
 		"peer must acquire the lock after the in-process holder closed")
 }
 
@@ -121,10 +111,7 @@ func TestInProcess_RejectedWhilePeerHoldsShared(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Peer holds SHARED, as a multi-process mmap-mode opener would.
-	peer, err := os.OpenFile(path, os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer peer.Close()
-	require.NoError(t, syscall.Flock(int(peer.Fd()), syscall.LOCK_SH|syscall.LOCK_NB))
+	require.NoError(t, startLockPeer(t, path).shared())
 
 	_, err = testOpen(t, path, inProcessOpts())
 	require.ErrorIs(t, err, ErrInProcessLocked,
@@ -145,10 +132,7 @@ func TestInProcess_MmapRejectedWhilePeerHoldsExclusive(t *testing.T) {
 	require.NoError(t, db.Close())
 
 	// Peer holds EXCLUSIVE, as an in-process opener would.
-	peer, err := os.OpenFile(path, os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer peer.Close()
-	require.NoError(t, syscall.Flock(int(peer.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
+	require.NoError(t, startLockPeer(t, path).exclusive())
 
 	got, err := testOpen(t, path, DefaultOptions()) // InProcess=false (mmap mode)
 	require.Error(t, err, "mmap open must be rejected while an in-process peer holds the exclusive lock")
@@ -172,12 +156,9 @@ func TestBackupDestinationOptions_InMemorySourceTakesTheFilesLocking(t *testing.
 	db, err := testOpen(t, path, DefaultOptions())
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
-	// "Another process" has the file open, as a process attached to it
-	// holds it: shared.
-	peer, err := os.OpenFile(path, os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer peer.Close()
-	require.NoError(t, syscall.Flock(int(peer.Fd()), syscall.LOCK_SH|syscall.LOCK_NB))
+	// Another process has the file open, as a process attached to it holds
+	// it: shared.
+	require.NoError(t, startLockPeer(t, path).shared())
 
 	dst, err := testOpen(t, path, opts)
 	if !hasMmapShm {

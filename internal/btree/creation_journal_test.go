@@ -290,9 +290,8 @@ func TestOpen_FileMovedDuringTheWait(t *testing.T) {
 				dir := t.TempDir()
 				path := filepath.Join(dir, "test.db")
 				require.NoError(t, os.WriteFile(path, tc.file, 0o644))
-				holder, err := os.OpenFile(path, os.O_RDWR, 0)
-				require.NoError(t, err)
-				require.NoError(t, acquireExclusiveDBLock(holder))
+				holder := startLockPeer(t, path)
+				require.NoError(t, holder.exclusive())
 				want := map[string]string{}
 				testOpenStageHook = func(_ *pager, stage string) {
 					if stage != "db-lock-busy" || holder == nil {
@@ -308,10 +307,11 @@ func TestOpen_FileMovedDuringTheWait(t *testing.T) {
 						require.NoError(t, os.WriteFile(path+suffix, content, 0o644))
 						want["test.db"+suffix] = string(content)
 					}
-					require.NoError(t, holder.Close())
+					holder.stop()
 					holder = nil
 				}
 				t.Cleanup(func() { testOpenStageHook = nil })
+				var err error
 				opts := DefaultOptions()
 				if tc.fills {
 					err = openFill(path, opts, func(*pager) error { return errFill })
@@ -461,10 +461,7 @@ func TestCreateFilled(t *testing.T) {
 						require.NoError(t, err)
 						require.True(t, hot)
 						require.Zero(t, fileSize(t, path))
-						f, err := os.OpenFile(path, os.O_RDWR, 0)
-						require.NoError(t, err)
-						require.ErrorIs(t, acquireSharedDBLock(f), ErrBusy)
-						require.NoError(t, f.Close())
+						require.ErrorIs(t, startLockPeer(t, path).shared(), ErrBusy)
 						_, err = Open(path, opts)
 						require.ErrorIs(t, err, ErrDatabaseOpen)
 						_, err = p.file.WriteAt(want, 0)

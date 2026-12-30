@@ -5,97 +5,120 @@ package btree
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"syscall"
 )
 
-// DB-file lock protocol
-// =====================
+// platformDBLock is the one place that chooses the kind of DB-file lock: a record
+// lock on Android, a flock everywhere else.
 //
-// SQLite's WAL-mode close protocol (wal.c:2487-2551 sqlite3WalClose) acquires
-// an EXCLUSIVE fcntl lock on the database file before unlinking the shm.
-// New openers take SHARED on the DB file first, which blocks against the
-// closer's EXCLUSIVE — serializing "last-client-unlink" vs. "new-opener-
-// attach" at the DB-file lock level.
+// On some Android devices a flock outlives the close of the file, or the process,
+// and the next open finds the database busy with nobody left to release it. A flock
+// belongs to the open file description (flock(2)) and goes with the last reference
+// to it. A record lock belongs to the process (fcntl_locking(2)) and goes with the
+// process, killed or not, whoever still refers to the open file. SQLite takes record
+// locks on every Unix (os_unix.c). Qt's QLockFile makes the same exception as here,
+// because "Some versions of Android have known issues where flock does not function
+// correctly" (qlockfile_unix.cpp, commit 3b8e8bd081c3). A plausible cause, read in
+// published kernel sources and not confirmed on a device: while an app starts, the
+// kernel takes references of its own to the files it reads (cgroup_workingset.c,
+// workingset_pagecache_record).
 //
-// any-store used to handle this via SHM dead-man-switch (DMS) alone, which
-// left a narrow orphan-inode window (see docs/btree/NOTES.md §SHM open/close protocol
-// drift). This file adopts SQLite's approach — adapted to use BSD flock
-// (whole-file, per-file-description) instead of byte-range fcntl. flock
-// semantics dodge POSIX fcntl's "close any fd releases all locks on inode"
-// gotcha when two goroutines in the same process open the same DB path.
+// The other systems keep the flock. A process of an earlier release can have the
+// database open there, and would not see a record lock (dbLock). On Android the
+// processes that open an app's databases are the app's own, of one release.
 //
-// Simplified state machine (vs. SQLite's 5-state NO/SHARED/RESERVED/PENDING/
-// EXCLUSIVE): WAL mode only needs NO / SHARED / EXCLUSIVE. RESERVED and
-// PENDING exist in SQLite to support rollback-journal mode and don't apply
-// here.
-
-// acquireSharedDBLock takes a non-blocking shared flock on fd. Returns
-// ErrBusy if another process holds exclusive on the same file.
-func acquireSharedDBLock(fd fileHandle) error {
-	return flockNB(fd, syscall.LOCK_SH)
+// To end the exception for Android, return flockLock{} for it too. Links and the
+// price of a record lock are in
+// docs/btree/NOTES.md#drift-2026-12-30-1-the-db-file-lock-is-a-flock-and-on-android-a-record-lock
+func platformDBLock() dbFileLock {
+	if runtime.GOOS == "android" {
+		return recordLock{}
+	}
+	return flockLock{}
 }
 
-// acquireExclusiveDBLock takes a non-blocking EXCLUSIVE flock on fd, held for
-// the pager's lifetime (released when the fd is closed). Returns ErrBusy if any
-// other open file description — in this process or another — already holds a
-// lock on the file. Used by in-process mode (heap-backed SHM is process-local,
-// so the DB is single-handle): a second opener is rejected instead of silently
-// corrupting via a separate heap SHM. flock (per-description) is used rather
-// than fcntl so a failed second open in the same process, when it closes its
-// fd, does not release the first handle's lock.
-func acquireExclusiveDBLock(fd fileHandle) error {
-	return flockNB(fd, syscall.LOCK_EX)
-}
-
-// tryUpgradeDBLockExclusive attempts to upgrade the caller's shared flock
-// to exclusive. Returns (true, nil) if the upgrade succeeded (caller is
-// the only holder, safe to unlink shm / truncate WAL). Returns (false, nil)
-// if another holder prevents the upgrade. Returns (false, err) on OS
-// errors other than EWOULDBLOCK.
-func tryUpgradeDBLockExclusive(fd fileHandle) (bool, error) {
-	err := flockNB(fd, syscall.LOCK_EX)
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, ErrBusy):
-		return false, nil
-	default:
-		return false, err
+// UseRecordLockForTest makes the databases of this process take record locks, as
+// on Android, or flocks. Tests only: no database may be open.
+func UseRecordLockForTest(on bool) {
+	if on {
+		dbLock = recordLock{}
+	} else {
+		dbLock = flockLock{}
 	}
 }
 
-// downgradeDBLockToShared converts an exclusive lock back to shared.
-func downgradeDBLockToShared(fd fileHandle) error {
-	return flockNB(fd, syscall.LOCK_SH)
-}
+var errNoLockFile = errors.New("btree: dbfile lock: nil fd")
 
-// unlockDBFile releases whatever flock fd holds, if any.
-func unlockDBFile(fd fileHandle) error {
-	if fd == nil {
-		return fmt.Errorf("btree: dbfile lock: nil fd")
+// flockLock is a BSD flock. It belongs to the open file description: two
+// descriptors opened apart exclude each other in one process too.
+type flockLock struct{}
+
+func (flockLock) shared(f fileHandle) error    { return flockNB(f, syscall.LOCK_SH) }
+func (flockLock) exclusive(f fileHandle) error { return flockNB(f, syscall.LOCK_EX) }
+func (flockLock) unlock(f fileHandle) error    { return flockNB(f, syscall.LOCK_UN) }
+func (flockLock) holder(fileHandle) int        { return 0 }
+func (flockLock) perProcess() bool             { return false }
+
+// flockNB maps EWOULDBLOCK to ErrBusy so callers share the same BUSY handling they
+// use for shm fcntl locks, and asks again after EINTR.
+// ~ robust_flock (os_unix.c:2615-2619)
+func flockNB(f fileHandle, how int) error {
+	if f == nil {
+		return errNoLockFile
 	}
 	for {
-		err := syscall.Flock(int(fd.Fd()), syscall.LOCK_UN)
-		if err == nil {
+		err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
+		switch {
+		case err == nil:
 			return nil
-		}
-		if !errors.Is(err, syscall.EINTR) {
-			return fmt.Errorf("btree: flock(unlock): %w", err)
+		case errors.Is(err, syscall.EINTR):
+			continue
+		case errors.Is(err, syscall.EWOULDBLOCK):
+			return ErrBusy
+		default:
+			return fmt.Errorf("btree: flock(%d): %w", how, err)
 		}
 	}
 }
 
-// flockNB is a thin wrapper that maps EWOULDBLOCK/EAGAIN to ErrBusy so
-// callers share the same BUSY handling they use for shm fcntl locks.
-func flockNB(fd fileHandle, how int) error {
-	if fd == nil {
-		return fmt.Errorf("btree: dbfile lock: nil fd")
+// recordLock is a POSIX record lock over the whole file. It belongs to the process
+// and the file. A conversion is atomic, and a refused one keeps the lock held before.
+type recordLock struct{}
+
+func (recordLock) shared(f fileHandle) error    { return setRecordLock(f, syscall.F_RDLCK) }
+func (recordLock) exclusive(f fileHandle) error { return setRecordLock(f, syscall.F_WRLCK) }
+func (recordLock) unlock(f fileHandle) error    { return setRecordLock(f, syscall.F_UNLCK) }
+func (recordLock) perProcess() bool             { return true }
+
+func (recordLock) holder(f fileHandle) int {
+	if f == nil {
+		return 0
 	}
-	if err := syscall.Flock(int(fd.Fd()), how|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+	l := syscall.Flock_t{Type: syscall.F_WRLCK}
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &l); err != nil || l.Type == syscall.F_UNLCK {
+		return 0
+	}
+	return int(l.Pid)
+}
+
+// setRecordLock sets this process's lock on f to typ. The zero start and length
+// are the whole file, however long it gets.
+func setRecordLock(f fileHandle, typ int16) error {
+	if f == nil {
+		return errNoLockFile
+	}
+	for {
+		err := syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &syscall.Flock_t{Type: typ})
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, syscall.EINTR):
+			continue
+		case errors.Is(err, syscall.EACCES), errors.Is(err, syscall.EAGAIN):
 			return ErrBusy
+		default:
+			return fmt.Errorf("btree: fcntl(F_SETLK, %d): %w", typ, err)
 		}
-		return fmt.Errorf("btree: flock(%d): %w", how, err)
 	}
-	return nil
 }

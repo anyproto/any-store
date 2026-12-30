@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+
+	"github.com/anyproto/any-store/v2/internal/btree"
 )
 
 // copyLockAttempts bounds how often acquireCopyLock opens the lock file
@@ -30,10 +32,12 @@ var (
 // which it creates if needed. The lock belongs to the open file, so the
 // system drops it when the process dies, however it dies: a killed copy
 // leaves no lock behind, only, at most, an unlocked file. The primitives are
-// those of the database file lock (internal/btree/dbfile_lock_unix.go,
-// dbfile_lock_windows.go): flock(LOCK_EX|LOCK_NB) on Unix, LockFileEx with
+// flock(LOCK_EX|LOCK_NB) on Unix, LockFileEx with
 // LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY on Windows. A lock
 // another holder has, in this process or another, returns ErrBusy at once.
+// It is a flock on Android too, where the database file lock is a record lock
+// (internal/btree/dbfile_lock_unix.go): a record lock would not exclude two
+// copies of one process.
 //
 // release removes the lock file and drops the lock, so that a finished copy
 // leaves nothing beside its destination. Removing a lock file is safe only
@@ -149,16 +153,15 @@ func withContentStat(f *os.File) (os.FileInfo, error) {
 // stagingOpenAsDatabase reports whether a database has the file at path
 // open. An open database holds a lock of the operating system on its file
 // from before it reads the file until it closes it (the database file lock,
-// internal/btree/pager.go and dbfile_lock_unix.go, dbfile_lock_windows.go):
-// on Unix a flock, shared when the database is shared between processes and
-// exclusive when it is kept in the process; on Windows, where it is always
-// kept in the process, LockFileEx over the whole file. The exclusive lock
-// without waiting that acquireCopyLock takes, tried here on a descriptor of
-// its own, conflicts with either, in this process as in another. It is
-// released at once, by the close; a file whose lock it gets is reported
-// free. A path that names nothing is reported free; no file is created. The
-// file is opened for writing, as the database opens it: flock emulated over
-// NFS takes an exclusive lock only on a descriptor open for writing.
+// internal/btree/dbfile_lock.go): shared when the database is shared between
+// processes and exclusive when it is kept in the process. The exclusive lock
+// without waiting, tried here on a descriptor of its own, conflicts with
+// either (btree.OpenAsDatabase, which also knows the databases of this
+// process, whose lock it need not meet). It is released at once; a file whose
+// lock it gets is reported free. A path that names nothing is reported free;
+// no file is created. The file is opened for writing, as the database opens
+// it: a record lock, and flock emulated over NFS, is exclusive only on a
+// descriptor open for writing.
 //
 // The file is opened only if it is what a copy leaves at the staging name, a
 // regular file with one link (lstatReserved, openReserved): a symbolic link,
@@ -179,17 +182,11 @@ func stagingOpenAsDatabase(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = f.Close() }()
 	if !os.SameFile(fi, opened) {
+		_ = f.Close()
 		return false, fmt.Errorf("the staging file %s was replaced while the copy looked at it: %w", path, errReservedNameAlias)
 	}
-	if err = lockFileExclusive(f); err != nil {
-		if errors.Is(err, ErrBusy) {
-			return true, nil
-		}
-		return false, err
-	}
-	return false, nil
+	return btree.OpenAsDatabase(f)
 }
 
 // lstatReserved and openReserved open a file under one of the names a copy
@@ -201,10 +198,11 @@ func stagingOpenAsDatabase(path string) (bool, error) {
 // neither opened, written nor removed. The reason is the POSIX record lock:
 // closing a descriptor drops every record lock the process holds on the
 // file, whichever descriptor took it (os_unix.c:1246-1254 at
-// version-3.52.0), and a database's -wal-shm carries its record locks. The
-// copy's close of a descriptor it opened through another name of the
-// -wal-shm of a database open in this process would drop that database's
-// locks, and a peer process would then be granted what the database holds.
+// version-3.52.0), and a database's -wal-shm carries its record locks, as on
+// Android its database file does. The copy's close of a descriptor it opened
+// through another name of one of these files of a database open in this process
+// would drop that database's locks, and a peer process would then be granted
+// what the database holds.
 // And a lock file that is empty gets a byte (withContentStat), which would
 // go to the file the other name is of.
 //

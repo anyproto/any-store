@@ -449,7 +449,7 @@ intentional.
 1. **Last-client-unlink serialization — now aligned with SQLite.** Previously
    we used a 50× inode-verify retry loop in `newPlatformShm` as a local
    substitute for SQLite's DB-file-lock invariant. We now adopt the SQLite
-   approach: `pager.open` takes a shared `flock` on the DB file (held for
+   approach: `pager.open` takes a shared lock on the DB file (held for
    the pager's lifetime); `pager.close` upgrades to exclusive to prove "last
    client" and passes that result to `shm.close(isLastClient)`. Any new
    opener blocks on shared DB-file acquisition while a closer holds
@@ -481,18 +481,20 @@ intentional.
    `TestCloseNotLastClient_LeavesWAL`,
    `TestCloseLastClient_KeepsCommitBeforeLock` (`-tags vfs`, two processes).
 
-   See `internal/btree/dbfile_lock_unix.go` for the flock wrappers. The
+   See `internal/btree/dbfile_lock.go` for the lock and
+   `dbfile_lock_unix.go` for its two kinds. The
    inode-verify retry loop in `newPlatformShm` is gone — a single-shot
    `osOpenFile` + `F_RDLCK(DMS)` now suffices.
 
    **Simplification vs. SQLite:** SQLite uses byte-range fcntl locks with a
    5-state protocol (NO/SHARED/RESERVED/PENDING/EXCLUSIVE) because it must
    also support rollback-journal mode. We only support WAL mode, so we use
-   the 3-state subset we actually need (none / shared / exclusive) and BSD
-   whole-file `flock` instead of fcntl byte-range locks — `flock` is
-   per-file-description, dodging POSIX fcntl's "close any fd releases all
-   inode locks" gotcha when multiple goroutines open the same DB path in a
-   single process.
+   the 3-state subset we actually need (none / shared / exclusive) and one
+   lock over the whole file: a BSD `flock`, which belongs to the open file
+   description, so that no close of another descriptor releases it, and on
+   Android an fcntl record lock, which belongs to the process, because there
+   a `flock` can outlive the close and the process
+   ([drift-2026-12-30-1](#drift-2026-12-30-1-the-db-file-lock-is-a-flock-and-on-android-a-record-lock)).
 
 2. **`robust_ftruncate(hShm, 3)` marker — fully aligned 2026-07-10.**
    `newPlatformShm` runs the complete `unixLockSharedMemory` first-attacher
@@ -3250,7 +3252,8 @@ if this open is the one that writes page 1.
    EXCLUSIVE once and returns busy (`pager.c:5308`). The exclusive lock becomes shared
    again before the WAL is opened, so a kernel that lets go of a flock inside a conversion (see
    the two flock entries below) leaves this handle unlocked only while it is attached to
-   nothing.
+   nothing. The conversion of a record lock (Android) is atomic, and a refused one keeps the
+   shared lock; the creator drops it itself all the same, to let the others go on.
 4. *The waits for the DB-file lock.* SQLite waits for its SHARED lock in `pager_wait_on_lock`
    (`pager.c:3946-3962`, from `sqlite3PagerSharedLock`, `pager.c:5272`): `pagerLockDb` is
    repeated while it returns `SQLITE_BUSY` and the busy handler agrees, and the result is
@@ -3275,7 +3278,9 @@ if this open is the one that writes page 1.
    fails with `ErrBusy` if the lock is still held when the busy handler gives up.
 
    The in-process open itself asks for its exclusive lock once and does not wait: where the
-   lock is real (Unix, Windows) it is refused at once with `ErrInProcessLocked`. On wasm the
+   lock is real (Unix, Windows) it is refused at once with `ErrInProcessLocked`. With a record
+   lock (Android) it does wait, on the open's count, before it gives that error: the holder can
+   be a process of the app that was killed and has not ended yet. On wasm the
    lock functions are no-ops, so the btree lock keeps no second runtime out
    ([drift-2026-06-25-07](#drift-2026-06-25-07-acquireexclusivedblock-is-a-no-op-on-plan9-wasip1-removing-the-cross-p)).
    A storage backend can refuse one on its own: the wasm module's OPFS backend opens every file
@@ -4584,9 +4589,9 @@ cursor contract a maintainer infers from NOTES is incomplete.
 ### Drift: Open Forces InProcess On Non Mmap SHM Platforms And Build Tag Scope Drift
 - **Category:** platform-support  -  **Severity:** low
 - **Affected functions:** `db.go` (`internal/btree/db.go:413-415` force InProcess when `!hasMmapShm`),
-  `dbfile_lock_other.go` (`internal/btree/dbfile_lock_other.go:1,13` `//go:build !unix && !windows` no-op stubs),
-  `dbfile_lock_windows.go` (`internal/btree/dbfile_lock_windows.go:1,29-51` `//go:build windows` real exclusive `LockFileEx`),
-  `dbfile_lock_unix.go` (`internal/btree/dbfile_lock_unix.go:1,34-73` `//go:build unix` real flock),
+  `dbfile_lock_other.go` (`//go:build !unix && !windows`, `noLock`),
+  `dbfile_lock_windows.go` (`//go:build windows`, `handleLock`, a real exclusive `LockFileEx`),
+  `dbfile_lock_unix.go` (`//go:build unix`, `flockLock` and `recordLock`),
   with `shm_mmap.go` (`//go:build (linux||darwin)&&(amd64||arm64)`) / `shm_other.go`
   (`//go:build !((linux||darwin)&&(amd64||arm64))`) and the `isLastClient` gate at `pager.go:3274-3285,3315`.
 
@@ -4594,13 +4599,13 @@ cursor contract a maintainer infers from NOTES is incomplete.
 heap-SHM mode on any platform lacking mmap SHM (e.g. Windows) with no error. The build-tag matrix diverges and is
 mis-documented: `dbfile_lock_*.go` split on `unix` / `windows` / `!unix && !windows`, while `shm_*.go` split on
 `(linux||darwin)&&(amd64||arm64)` vs its negation — so a unix platform that is NOT linux/darwin-on-amd64/arm64
-(linux/386, linux/riscv64, freebsd, darwin on an unsupported arch) compiles the REAL flock implementation yet still
+(linux/386, linux/riscv64, freebsd, darwin on an unsupported arch) compiles the REAL Unix lock yet still
 gets `hasMmapShm=false` and is forced into single-process mode. Only the wasm/js (`!unix && !windows`) target is a
-pure no-op, where `tryUpgradeDBLockExclusive` returns `(true, nil)` unconditionally (`dbfile_lock_other.go:13`);
-Windows now ships a REAL whole-file exclusive `LockFileEx` in `acquireExclusiveDBLock` (`dbfile_lock_windows.go:29-51`)
-and only its `tryUpgradeDBLockExclusive`/shared/downgrade funcs remain no-op stubs. `pager.close` no longer relies on
-the stub's `(true, nil)`: it short-circuits via `if p.inProcess { isLastClient = true }` (`pager.go:3274-3285`) before
-calling `tryUpgradeDBLockExclusive`, then gates `wal.truncateFile()` and `wal.close(isLastClient)` (`pager.go:3315`) on
+pure no-op, where `noLock.exclusive` always succeeds (`dbfile_lock_other.go`);
+Windows now ships a REAL whole-file exclusive `LockFileEx` in `handleLock.exclusive` (`dbfile_lock_windows.go`)
+and only its `shared` and `unlock` remain no-op stubs. `pager.close` no longer relies on
+the stub's success: it short-circuits via `if p.inProcess { isLastClient = true }` (`pager.go:3274-3285`) before
+calling `upgradeDBLock`, then gates `wal.truncateFile()` and `wal.close(isLastClient)` (`pager.go:3315`) on
 `isLastClient`, so forced-InProcess closers reach the last-client path via the in-process short-circuit, not the lock
 stub. NOTES.md still never documents the no-op lock stubs at all. The consequence is undocumented platform behavior
 that could mislead a maintainer auditing the multi-process lock protocol on non-mainstream platforms.
@@ -4987,38 +4992,36 @@ On the non-root general-balance path, Go's `balanceNonroot` gathers the `nOld` c
 When an in-place update grows a value so the replacement cell no longer fits, Go's `updateLeafCell` does not route through the sibling-gathering balancer the insert path uses. After collecting the leaf's cells and confirming they overflow one page (`internal/btree/btree.go:1536`), it performs an inline 2-way median split: `leafSplitPoint(cells, pageUsable)` (`internal/btree/btree.go:1542`) picks a single split index targeting ~2/3 left-fill (`internal/btree/btree.go:312-345`), the page is rebuilt into the original plus one freshly allocated `rightPg`, and the separator is pushed up via `insertIntoParentWithPath` / `insertIntoParent` (`internal/btree/btree.go:1566-1568`). This always manufactures a new page even when an immediate sibling has free room. SQLite's `sqlite3BtreeInsert` treats the grow-an-existing-entry case identically to any other overflow: it `dropCell`s the old cell (`btree.c:9632`), re-inserts the new one, and when the page overflows calls `balance(pCur)` (`btree.c:9665`), whose `balance_nonroot` redistributes cells across up to three siblings (the path any-store itself reproduces in `balanceNonroot`, `internal/btree/balance.go:194`) and only adds a page when the gathered siblings genuinely cannot absorb the cells. The consequence is that value-growing updates produce a different, less-balanced tree shape than both SQLite and any-store's own insert path -- they unconditionally allocate a new page, raising page count and lowering fill factor -- a correctness-preserving but structural/performance divergence.
 
 <a id="drift-2026-06-25-07-acquireexclusivedblock-is-a-no-op-on-plan9-wasip1-removing-the-cross-p"></a>
-### Drift: acquireExclusiveDBLock Is A No-Op On plan9/wasip1, Removing The Cross-Process Double-Open Guard That Unix And Windows Enforce
+### Drift: The Exclusive DB-File Lock Is A No-Op On plan9/wasip1, Removing The Cross-Process Double-Open Guard That Unix And Windows Enforce
 - **Category:** missing-feature  -  **Severity:** low
-- **Affected functions:** `dbfile_lock_other.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_other.go:15`), `dbfile_lock_unix.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_unix.go:46`), `dbfile_lock_windows.go:acquireExclusiveDBLock` (`internal/btree/dbfile_lock_windows.go:29`), `pager.go:*pager.open` (`internal/btree/pager.go:566`).
+- **Affected functions:** `dbfile_lock_other.go:noLock.exclusive`, `dbfile_lock_unix.go:flockLock.exclusive`, `dbfile_lock_unix.go:recordLock.exclusive`, `dbfile_lock_windows.go:handleLock.exclusive`, `pager.go:*pager.open`.
 
-For file-backed databases that run in forced in-process mode (heap-backed WAL-index SHM, which is process-local), `pager.open` defends against a second OS process opening the same DB by taking a non-blocking whole-file EXCLUSIVE lock via `acquireExclusiveDBLock` (`internal/btree/pager.go:566`); a same-process double-open is refused earlier, by the `openDBs` registration at DB-fd open (`ErrDatabaseOpen`), so `ErrBusy` here means a different-process holder, or on Windows another spelling of the file (returning `ErrInProcessLocked`). On unix this is a real `flock(LOCK_EX|LOCK_NB)` (`internal/btree/dbfile_lock_unix.go:46`) and on Windows a real `LockFileEx` exclusive lock (`internal/btree/dbfile_lock_windows.go:29`), mirroring the OS-level whole-file lock that SQLite's VFS layers apply in `unixLock` (`os_unix.c:1866`) and `winLock` (`os_win.c:3321`). On the catch-all `!unix && !windows` targets (plan9, wasip1/wasm/js), `acquireExclusiveDBLock` is a bare `return nil` stub (`internal/btree/dbfile_lock_other.go:15`), and the file comment asserts these platforms "have no second-process notion" (`internal/btree/dbfile_lock_other.go:8`). The consequence is that on plan9 and wasip1/wasm — where two OS processes (or two WASI instances over a shared preopened directory) genuinely can open the same file-backed DB — the exclusive-lock guard silently succeeds for both, the `openDBs` registry only catches same-process reopens, and each side runs its own process-local heap SHM and WAL-index state so concurrent writes can corrupt the database, exactly the outcome unix/windows prevent via `ErrInProcessLocked`.
+For file-backed databases that run in forced in-process mode (heap-backed WAL-index SHM, which is process-local), `pager.open` defends against a second OS process opening the same DB by taking a non-blocking whole-file EXCLUSIVE lock via `dbLock.exclusive`; a same-process double-open is refused earlier, by the `openDBs` registration at DB-fd open (`ErrDatabaseOpen`), so `ErrBusy` here means a different-process holder, or on Windows another spelling of the file (returning `ErrInProcessLocked`). On unix this is a real `flock(LOCK_EX|LOCK_NB)`, or on Android `fcntl(F_SETLK, F_WRLCK)`, and on Windows a real `LockFileEx` exclusive lock, mirroring the OS-level whole-file lock that SQLite's VFS layers apply in `unixLock` (`os_unix.c:1866`) and `winLock` (`os_win.c:3321`). On the catch-all `!unix && !windows` targets (plan9, wasip1/wasm/js), `noLock.exclusive` is a bare `return nil` stub, and the file comment asserts these platforms "have no second-process notion". The consequence is that on plan9 and wasip1/wasm — where two OS processes (or two WASI instances over a shared preopened directory) genuinely can open the same file-backed DB — the exclusive-lock guard silently succeeds for both, the `openDBs` registry only catches same-process reopens, and each side runs its own process-local heap SHM and WAL-index state so concurrent writes can corrupt the database, exactly the outcome unix/windows prevent via `ErrInProcessLocked`.
 
 <a id="drift-2026-06-25-08-tryupgradedblockexclusive-can-silently-lose-the-caller-s-shared-lock-w"></a>
-### Drift: tryUpgradeDBLockExclusive Can Silently Lose The Caller's Shared Lock When The Flock Conversion Fails
+### Drift: upgradeDBLock Can Silently Lose The Caller's Shared Lock When The Flock Conversion Fails
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `dbfile_lock_unix.go:tryUpgradeDBLockExclusive` (`internal/btree/dbfile_lock_unix.go:55-65`), `dbfile_lock_unix.go:flockNB` (`internal/btree/dbfile_lock_unix.go:74-85`), `pager.go:*pager.close` (`internal/btree/pager.go:3277-3284`).
+- **Affected functions:** `dbfile_lock.go:upgradeDBLock`, `dbfile_lock_unix.go:flockNB`, `pager.go:*pager.close`.
 
-To prove "last client" at close, the Go pager upgrades its lifetime DB-file lock from shared to exclusive by issuing a single `syscall.Flock(fd, LOCK_EX|LOCK_NB)` through `flockNB` (`internal/btree/dbfile_lock_unix.go:78`), with `tryUpgradeDBLockExclusive` mapping `ErrBusy` to `(false, nil)` (`internal/btree/dbfile_lock_unix.go:60-61`). Per BSD `flock(2)` semantics a shared→exclusive conversion on one open file description is not atomic: the kernel first drops the existing `LOCK_SH` and only then tries to install `LOCK_EX`, so when the exclusive grant cannot be satisfied immediately the `LOCK_NB` attempt fails *after* the shared lock has already been released. The caller therefore observes `(false, nil)` and treats itself as a non-last client (`internal/btree/pager.go:3277-3284`), unaware that its DB-file SHARED lock is now gone. SQLite's flock VFS sidesteps this entirely: in `flockLock` every lock at or above `SHARED_LOCK` is physically an exclusive `flock` (`os_unix.c:2682-2685`), so once any lock is held an upgrade just bumps the in-memory level and returns `SQLITE_OK` without re-issuing `robust_flock` (`os_unix.c:2696-2701`), and `flockCheckReservedLock` documents that the connection's lock is already exclusive (`os_unix.c:2643-2656`); the held lock is never momentarily dropped, and SQLite's real DB-file close protocol additionally uses atomic fcntl byte-range conversions that do not release the prior lock on failure. The consequence is that a non-last client whose upgrade fails returns `isLastClient=false` but has silently dropped its lifetime DB-file shared lock, opening a window (until its fd closes) in which a peer process's concurrent `tryUpgradeDBLockExclusive` sees no contention, wrongly declares itself last client, and truncates the WAL / unlinks the shm while this client is still attached — re-opening the early-truncation / orphan-inode race the DB-file lock protocol exists to prevent. Since 2026-11-19 the upgrade is the first step of `pager.close` (§SHM open/close protocol drift, item 1): a closer whose upgrade fails runs no checkpoint and no truncate, and only closes its descriptors after it, so the unlocked window is no longer than it was; the conversion itself is unchanged.
+This is about the flock, the lock of every Unix but Android. The conversion of a record lock is atomic, and a refused one keeps the shared lock ([drift-2026-12-30-1](#drift-2026-12-30-1-the-db-file-lock-is-a-flock-and-on-android-a-record-lock)).
 
-The second caller, `pager.lockDBForCreate` (the creation of a new database, [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)), does not depend on which way the kernel behaves: after a refused upgrade it releases the lock itself (`unlockDBFile`), and it is attached to no WAL or wal-index while it holds nothing.
+To prove "last client" at close, the Go pager upgrades its lifetime DB-file lock from shared to exclusive by issuing a single `syscall.Flock(fd, LOCK_EX|LOCK_NB)` through `flockNB`, with `upgradeDBLock` mapping `ErrBusy` to `(false, nil)`. Per BSD `flock(2)` semantics a shared→exclusive conversion on one open file description is not atomic: the kernel first drops the existing `LOCK_SH` and only then tries to install `LOCK_EX`, so when the exclusive grant cannot be satisfied immediately the `LOCK_NB` attempt fails *after* the shared lock has already been released. The caller therefore observes `(false, nil)` and treats itself as a non-last client, unaware that its DB-file SHARED lock is now gone. SQLite's flock VFS sidesteps this entirely: in `flockLock` every lock at or above `SHARED_LOCK` is physically an exclusive `flock` (`os_unix.c:2682-2685`), so once any lock is held an upgrade just bumps the in-memory level and returns `SQLITE_OK` without re-issuing `robust_flock` (`os_unix.c:2696-2701`), and `flockCheckReservedLock` documents that the connection's lock is already exclusive (`os_unix.c:2643-2656`); the held lock is never momentarily dropped, and SQLite's real DB-file close protocol additionally uses atomic fcntl byte-range conversions that do not release the prior lock on failure. The consequence is that a non-last client whose upgrade fails returns `isLastClient=false` but has silently dropped its lifetime DB-file shared lock, opening a window (until its fd closes) in which a peer process's concurrent `upgradeDBLock` sees no contention, wrongly declares itself last client, and truncates the WAL / unlinks the shm while this client is still attached — re-opening the early-truncation / orphan-inode race the DB-file lock protocol exists to prevent. Since 2026-11-19 the upgrade is the first step of `pager.close` (§SHM open/close protocol drift, item 1): a closer whose upgrade fails runs no checkpoint and no truncate, and only closes its descriptors after it, so the unlocked window is no longer than it was; the conversion itself is unchanged.
+
+The second caller, `pager.lockDBForCreate` (the creation of a new database, [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)), does not depend on which way the kernel behaves: after a refused upgrade it releases the lock itself (`dbLock.unlock`), and it is attached to no WAL or wal-index while it holds nothing.
 
 <a id="drift-2026-06-25-09-downgradedblocktoshared-can-leave-the-db-file-fully-unlocked-or-spurio"></a>
-### Drift: downgradeDBLockToShared Can Leave The DB File Fully Unlocked Or Spuriously Return ErrBusy
+### Drift: A Downgrade Of The DB-File Flock Can Leave The File Unlocked Or Return ErrBusy
 - **Category:** changed-logic  -  **Severity:** low
-- **Affected functions:** `dbfile_lock_unix.go:downgradeDBLockToShared` (`internal/btree/dbfile_lock_unix.go:67-70`), `dbfile_lock_unix.go:flockNB` (`internal/btree/dbfile_lock_unix.go:74-85`).
+- **Affected functions:** `dbfile_lock_unix.go:flockLock.shared`, `dbfile_lock_unix.go:flockNB`, `pager.go:*pager.downgradeDBLock`.
 
-To convert an exclusive DB-file lock back to shared, the Go code calls `downgradeDBLockToShared`, which simply issues `flockNB(fd, syscall.LOCK_SH)` (`internal/btree/dbfile_lock_unix.go:67-70`); that wrapper performs a real `syscall.Flock(fd, LOCK_SH|LOCK_NB)` and maps `EWOULDBLOCK`/`EAGAIN` to `ErrBusy` (`internal/btree/dbfile_lock_unix.go:74-85`). On BSD `flock` a lock-mode conversion is not atomic — the kernel first drops the existing exclusive lock and then tries to acquire the shared one — so with `LOCK_NB` set the re-acquire can fail if another process grabs a lock in the window, leaving the file with no lock at all while the call returns `ErrBusy`. SQLite's `flockUnlock` deliberately avoids any syscall for an exclusive→shared down-conversion: it observes that an exclusive lock already subsumes shared access and merely updates the in-memory state, `pFile->eFileLock = SHARED_LOCK; return SQLITE_OK;` (`os_unix.c:2747-2751`), reserving an actual `robust_flock(LOCK_UN)` only for the full `NO_LOCK` release path (`os_unix.c:2734-2763`), so its downgrade can never fail and never relinquishes the kernel lock.
+To convert an exclusive DB-file lock back to shared, the Go code asks for the shared one (`dbLock.shared`), which for a flock is a real `syscall.Flock(fd, LOCK_SH|LOCK_NB)` that maps `EWOULDBLOCK` to `ErrBusy`. On BSD `flock` a lock-mode conversion is not atomic — the kernel first drops the existing exclusive lock and then tries to acquire the shared one — so with `LOCK_NB` set the re-acquire can fail if another process grabs a lock in the window, leaving the file with no lock at all while the call returns `ErrBusy`. SQLite's `flockUnlock` deliberately avoids any syscall for an exclusive→shared down-conversion: it observes that an exclusive lock already subsumes shared access and merely updates the in-memory state, `pFile->eFileLock = SHARED_LOCK; return SQLITE_OK;` (`os_unix.c:2747-2751`), reserving an actual `robust_flock(LOCK_UN)` only for the full `NO_LOCK` release path (`os_unix.c:2734-2763`), so its downgrade can never fail and never relinquishes the kernel lock.
 
-The consequence is that a caller invoking downgrade after a successful exclusive upgrade may end up with the DB file silently unlocked (losing the mutual exclusion that serializes last-client-unlink against new openers) while receiving an unexpected `ErrBusy` from an operation that semantically cannot be busy; this is currently latent because no caller invokes `downgradeDBLockToShared` today, but the hazard is inherited by any future use of this cross-platform lock API (also stubbed in `dbfile_lock_windows.go`). The two exclusive→shared conversions in the open path do not use it: after a new database's page 1 is written (`createIfEmpty`), and when an open gets the exclusive lock and finds that another process has created the database (`lockDBForCreate`), both [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal). They go through `pager.downgradeDBLock`, which repeats the shared request through the busy handler while it is refused, and they run before the WAL is opened, so a lock dropped inside the conversion leaves the handle unlocked only while it is attached to nothing.
+The two exclusive→shared conversions are in the open path: after a new database's page 1 is written (`createIfEmpty`), and when an open gets the exclusive lock and finds that another process has created the database (`lockDBForCreate`), both [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal). They go through `pager.downgradeDBLock`, which repeats the shared request through the busy handler while it is refused, and they run before the WAL is opened, so a lock dropped inside the conversion leaves the handle unlocked only while it is attached to nothing. The downgrade of a record lock (Android) is atomic and is not refused.
 
 <a id="drift-2026-06-25-10-flocknb-does-not-retry-on-eintr-no-robust-flock-equivalent"></a>
 ### Drift: flockNB Does Not Retry On EINTR (No robust_flock Equivalent)
-- **Category:** error-handling  -  **Severity:** low
-- **Affected functions:** `dbfile_lock_unix.go:flockNB` (`internal/btree/dbfile_lock_unix.go:74-85`).
-
-The Go DB-file lock wrapper `flockNB` issues a single `syscall.Flock` call (`internal/btree/dbfile_lock_unix.go:78`) and only special-cases `EWOULDBLOCK`/`EAGAIN`, which it maps to `ErrBusy`; every other errno — including `EINTR` — is wrapped and returned as a hard error (`internal/btree/dbfile_lock_unix.go:79-82`). All callers (`acquireSharedDBLock` `internal/btree/dbfile_lock_unix.go:35`, `acquireExclusiveDBLock` `internal/btree/dbfile_lock_unix.go:47`, `tryUpgradeDBLockExclusive` `internal/btree/dbfile_lock_unix.go:56`, `downgradeDBLockToShared` `internal/btree/dbfile_lock_unix.go:69`) route through this single non-retrying call. SQLite, by contrast, never calls `flock()` directly: it wraps it in `robust_flock`, which loops `do{ rc = flock(fd,op); }while( rc<0 && errno==EINTR )` (`os_unix.c:2615-2618`), and both `flockLock` (`os_unix.c:2705`) and `flockUnlock` (`os_unix.c:2754`) acquire and release the whole-file lock exclusively through that retry helper.
-
-The consequence is that a signal delivered to the calling goroutine's OS thread mid-syscall can surface a spurious hard error from a lock that would otherwise have succeeded — turning, for example, an `acquireSharedDBLock` open or a `tryUpgradeDBLockExclusive` upgrade into a failure path instead of completing; the probability is low because every call sets `LOCK_NB` (the flock returns immediately, leaving only a narrow EINTR window), but the defensive EINTR retry SQLite relies on is absent.
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-30: `flockNB` repeats the call after `EINTR`, as `robust_flock` does (`os_unix.c:2615-2619`). So does `setRecordLock`.
+- **Affected functions:** `dbfile_lock_unix.go:flockNB`.
 
 <a id="drift-2026-06-25-11-checktreepage-anchors-child-depth-comparison-on-the-first-child-and-ne"></a>
 ### Drift: checkTreePage Anchors Child-Depth Comparison On The First Child And Never Adopts A Divergent Depth
@@ -5751,3 +5754,33 @@ So a truncation by a peer between the moment `remap` asks for the size and the c
 What is left is a page that was cut off and written again while a peer's mapping covered it. POSIX does not say what such a mapping shows. Linux and macOS, the only systems on which `MmapSize` has an effect (with Android and iOS, which have their kernels), show the page of the file.
 
 Tests: `TestDBMmap_Truncated`, `TestDBMmap_RemapBesideTruncate`, `TestDBMmap_BackupShrinks` (mmap_db_test.go), `TestReadPageUncached_PageBeyondDbSize`, `TestGetPage_BeyondDbSizeZeroesStaleDiskBytes` (pager_test.go, a page above the snapshot's count), `TestVacuum_Mmap` (vacuum_mmap_test.go), `TestVacuum_MmapSyncFails` (vacuum_power_vfs_test.go), `TestVacuum_PeerProcess` (vacuum_crash_test.go).
+
+<a id="drift-2026-12-30-1-the-db-file-lock-is-a-flock-and-on-android-a-record-lock"></a>
+### Drift: The DB-File Lock Is A Flock, And On Android A Record Lock
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `dbfile_lock_unix.go:platformDBLock`, `dbfile_lock_unix.go:flockLock`, `dbfile_lock_unix.go:recordLock`, `dbfile_lock.go:closeSecond`, `dbfile_lock.go:*pager.closeFile`, `dbfile_lock.go:*pager.leaveOpenDBs`, `dbfile_lock.go:*pager.enterProbe`, `dbfile_lock.go:OpenAsDatabase`.
+
+SQLite's unix VFS takes fcntl record locks on byte ranges of the database file, on every system. any-store takes one lock over the whole file: a flock, or on Android a record lock. The pager uses it through `dbLock`, and `platformDBLock` alone chooses the kind.
+
+| | flock | record lock |
+|---|---|---|
+| belongs to | the open file description (flock(2)) | the process and the file (fcntl_locking(2)) |
+| released by | `LOCK_UN`, or the close of the last descriptor of the description, in any process, and the end of any reference the kernel has to it | `F_UNLCK`, the close of any descriptor of the file in the process, or the end of the process |
+| two opens of one process | exclude each other | do not |
+| conversion | can lose the lock ([the entry](#drift-2026-06-25-08-tryupgradedblockexclusive-can-silently-lose-the-caller-s-shared-lock-w)) | atomic, and a refused one keeps the lock held before |
+| the holder | not told | its process ID (`F_GETLK`), which the busy errors of an open name |
+
+**Why Android is an exception.** On some Android devices a flock outlives the close of the file, or the process, and the next open finds the database busy with nobody left to release it. An unlock before the close, which both kinds have now (`closeFile`, as `unixClose` calls `unixUnlock` first, `os_unix.c:2348`), is not enough: Android ends the process of an app at any time, and such a process closes nothing. A record lock goes with the process, whoever still refers to the open file.
+
+- Qt's `QLockFile` makes the same exception, since [3b8e8bd081c3](https://github.com/qt/qtbase/commit/3b8e8bd081c3d58d9e0e7ef4129b4f27ea0e250f): flock everywhere, and `fcntl(F_SETLK)` on Android, because "Some versions of Android have known issues where flock does not function correctly" ([qlockfile_unix.cpp](https://github.com/qt/qtbase/blob/a97963038da8868c652e58e644164367c357405e/src/corelib/io/qlockfile_unix.cpp#L111-L117)).
+- A plausible cause is in published kernel sources of Huawei devices. While the launch of an app is recorded, a buffered read takes a reference to the open file ([workingset_pagecache_record](https://github.com/hz128/huawei_NOH_AN00_kernel/blob/48b104b9093b9819f24693b65b57d0b399b5c6a3/kernel/cgroup_workingset/cgroup_workingset.c#L1001)), and a collector drops it later ([cgroup_workingset_collect.c](https://github.com/hz128/huawei_NOH_AN00_kernel/blob/48b104b9093b9819f24693b65b57d0b399b5c6a3/kernel/cgroup_workingset/cgroup_workingset_collect.c#L464)). This is read in the source and not confirmed on a device.
+
+**Why the others keep the flock.** On Linux a flock and a record lock do not see each other. A process of an earlier release of the library that has the database open would not see the record lock of a new one, and each would take itself for the last client. All processes of a database must have the same kind, which is why it is not an option. On Android the processes that open the database of an app are the app's, of one release.
+
+**What a record lock costs.** The close of any descriptor of the file drops it, also of one that was opened only to read the header. SQLite keeps such a descriptor open until the locks are gone (`setPendingFd`, `os_unix.c:2356-2364`, `2101-2109`), and so does this package: a descriptor that is not a handle's own is closed by `closeSecond`, which leaves it to the handle this process has of the file, if there is one, and the handle closes it with its own (`leaveOpenDBs`, `closePendingFds`, `os_unix.c:1471-1483`). `openDBsMu` makes the look at `openDBs` and the close one step, as a handle has its entry there before it takes its lock. An open of a file that this process has open is refused before the file is opened, so that repeated opens do not pile descriptors up. A look at a file under its lock (`headerErrorOfUnwritableFile`, `OpenAsDatabase`) enters `openDBs` too, or it would change the lock of a handle, and drop it.
+
+What the package cannot see is a file opened by the program: on Android, a program that opens and closes the file of a database it has open, to copy it for example, drops the lock, as with SQLite. A second process is then not kept out. `DB.Backup` and `DB.VacuumInto` are the safe ways to a copy.
+
+The lock of a copy (`copylock.go`) stays a flock on Android: it has to exclude two copies of one process, which a record lock does not, and its file is never read.
+
+Tests: `dbfile_lock_test.go` runs with both kinds on any Unix, `TestDBFileOpensAreKnown` fails for a new place that opens files, and `TestRecordLock_KeptByEveryCall` (package anystore) looks from another process after each call that works with files. `make test-record-lock` runs the suites with the record lock.

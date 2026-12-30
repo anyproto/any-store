@@ -59,7 +59,7 @@ const hasMmapShm = true
 // the shm fd closes, including on process death); the first attacher briefly
 // holds it EXCLUSIVE during the open-time election that resets a stale shm
 // (see newPlatformShm). Last-client detection at close does NOT use the DMS —
-// it moved to the DB-file flock upgrade (pager.close); the DMS's remaining
+// it moved to the DB-file lock upgrade (pager.close); the DMS's remaining
 // job is the first-attacher election.
 //
 // Byte 128 overlaps the nBackfillAttempted field of the mmap'd wal-index
@@ -157,8 +157,8 @@ func shmRegionsPerMap() int {
 // that has it attached: closing ANY fd for the inode drops all of the
 // process's record locks on it (the shm slot locks and the DMS byte).
 //
-// The pager.open caller holds a SHARED flock on the DB file before we are
-// invoked. That flock is what serializes "last-client-unlink" vs. "new-
+// The pager.open caller holds a SHARED lock on the DB file before we are
+// invoked. That lock is what serializes "last-client-unlink" vs. "new-
 // opener-attach": any closer that could unlink our shm file must hold DB-file
 // EXCLUSIVE, which means our pager's SHARED acquisition must have completed
 // before that closer ever unlinked — so by the time we are here, the shm
@@ -526,13 +526,13 @@ func (s *mmapShm) close(isLastClient bool) error {
 
 	// Unlink the shm file iff the caller (pager.close) tells us we are the
 	// last client. The decision is made at the DB-file lock level — pager.close
-	// upgraded its shared flock to exclusive, which guarantees no peer can be
+	// upgraded its shared lock to exclusive, which guarantees no peer can be
 	// mid-open against this DB.
 	//
 	// CRITICAL ordering: unlink BEFORE closing the fd. A new opener that got
 	// as far as osOpenFile before our unlink will still reach its
-	// acquireSharedDBLock call and BUSY-retry there, never touching a stale
-	// inode. (We also still hold the DB-file exclusive flock until pager.close's
+	// dbLock.shared call and BUSY-retry there, never touching a stale
+	// inode. (We also still hold the DB-file exclusive lock until pager.close's
 	// Close() returns, providing the outer serialization.)
 	if isLastClient && s.file != nil {
 		_ = osRemove(s.path)

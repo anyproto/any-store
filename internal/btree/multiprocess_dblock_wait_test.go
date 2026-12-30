@@ -78,7 +78,8 @@ func TestOpenWaitsForCreatorHoldingDBLock(t *testing.T) {
 // TestOpenAgainstInProcessHolder: another process holds the file in
 // in-process mode, which keeps the exclusive DB-file lock for the handle's
 // life. An open in in-process mode is refused at once with
-// ErrInProcessLocked: that is a refusal, not a wait. An open in
+// ErrInProcessLocked: that is a refusal, not a wait, except with a record lock,
+// where the holder can be a killed process that has not ended yet. An open in
 // multi-process mode cannot tell this holder from a peer inside its close;
 // it waits out the busy handler and fails with an error that matches
 // ErrBusy.
@@ -106,7 +107,7 @@ func TestOpenAgainstInProcessHolder(t *testing.T) {
 	c := startCreateChild(t, "inprocess-holder", path, "", "")
 	c.expect("READY")
 
-	t.Run("in-process open is refused at once", func(t *testing.T) {
+	t.Run("in-process open is refused", func(t *testing.T) {
 		opts := createOpts("")
 		opts.InProcess = true
 		start := time.Now()
@@ -116,7 +117,9 @@ func TestOpenAgainstInProcessHolder(t *testing.T) {
 			_ = db.Close()
 		}
 		require.ErrorIs(t, err, ErrInProcessLocked)
-		require.Less(t, elapsed, time.Second, "a refusal, not a wait")
+		if !dbLock.perProcess() {
+			require.Less(t, elapsed, time.Second, "a refusal, not a wait")
+		}
 		t.Logf("refused after %v", elapsed.Round(time.Microsecond))
 	})
 

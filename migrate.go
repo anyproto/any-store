@@ -139,7 +139,7 @@ type CopyReport struct {
 // name, and its -wal, -wal-shm, .lock and -journal) are removed first: no
 // other copy can be using them while the lock is held. A database open at the
 // staging name is no killed call's: an open database holds a lock of the
-// operating system on its file (a flock on Unix, LockFileEx on Windows), and
+// operating system on its file (internal/btree/dbfile_lock.go), and
 // the call tries that lock, exclusively and without waiting, before it
 // removes anything; if it is held the call returns ErrBusy and removes
 // nothing under the staging name. To try it the call opens the staging file,

@@ -31,7 +31,7 @@ func statThroughOpen(name string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer closeSecond(f)
 	return f.Stat()
 }
 
