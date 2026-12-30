@@ -163,7 +163,7 @@ The call fails with:
 | `ErrTxInContext` | `ctx` carries a read or write transaction. The copy reads in a transaction of its own, as SQLite refuses `VACUUM` inside one. |
 | `ErrDestinationExists` | The destination or one of its sidecars exists, or appeared while the copy ran. No file was created, written or removed but the copy's own lock and staging files, apart from the read bookkeeping in the source's `-wal-shm`, which the copy's read of the source changes as any reader's does: a file that was there before the call refuses it before it creates anything, and one that appeared while it ran refuses it after it made its lock files or its copy, which it removed again, with any a killed copy had left under those names. The source's files are never renamed, removed or otherwise written. |
 | `ErrBusy` | Another call is copying to the same destination right now, or to a name one of the two would keep beside the other (`app.db` and `app.db-wal`, either way round; on js/wasm and wasip1, to any destination in the process), or a database is open at the destination's staging name, `<destination>.copy-staging`. No file was created, written or removed but the copy's lock files (`<destination>.copy-lock`, and `app.db.copy-lock` for a destination `app.db-wal`): a lock the call took before it failed was released and its file removed, which may be one a killed copy left there. Try again once that call has returned, or that database is closed. |
-| `ErrCopyPublished` | The copy is complete, verified and published at the destination, and a step after that failed: the sync of the destination's directory, or the removal of a file left under the staging name. It wraps that failure, and the report is filled. Use the copy; to make its name durable, sync its directory. |
+| `ErrCopyPublished` | The copy is complete, verified and published at the destination, and a step after that failed: the sync of the destination's directory, or the removal of a file left under the staging name. It wraps that failure, and the report is filled. Use the copy; to make its name durable, sync its directory (with `File.Sync`, see [below](#replacing-the-database-with-the-copy)). |
 | any other | The copy failed: a collection, index or document could not be copied (the error names it, see [What can differ](#what-can-differ)), the copy did not match the source, or an I/O operation failed. Cancelling `ctx` stops the copy with the context's error. |
 
 The call creates the destination only by publishing a complete, verified,
@@ -226,12 +226,12 @@ with the old file. Do it in this order:
 A crash at any step leaves either the old file, complete and with the log it
 had, or the copy, never the copy beside the old file's log.
 
-Syncing the directory follows SQLite's file-system layers: on Unix (Linux,
-macOS, Android, iOS) the directory is fsynced, as SQLite's Unix layer does
-after it deletes a file; on Windows there is no directory sync, as in
-SQLite's Windows layer, and the name changes rely on NTFS's metadata
-journal. `CopyToLatestFormat` syncs the destination's directory by the same
-rule when it publishes.
+Sync the directory with Go's `File.Sync`, as the example does. On Linux and
+Android that is an fsync. On macOS and iOS it is `F_FULLFSYNC`: a plain fsync
+is not enough there, a power loss up to about half a minute later can undo a
+rename. On Windows there is no directory sync, as in SQLite's Windows layer,
+and the name changes rely on NTFS's metadata journal. `CopyToLatestFormat`
+syncs the destination's directory by the same rule when it publishes.
 
 The example implements the protocol for one process. It assumes `db` is the
 only handle on `path` and that nothing writes through it until it returns
@@ -305,7 +305,7 @@ func replaceWithCopy(ctx context.Context, db anystore.DB, path string, config *a
 	return anystore.Open(ctx, path, config)
 }
 
-// syncDir makes the names in dir durable: the directory is fsynced on Unix,
+// syncDir makes the names in dir durable: the directory is synced on Unix,
 // and not on Windows, where NTFS journals the names.
 func syncDir(dir string) error {
 	if runtime.GOOS == "windows" {

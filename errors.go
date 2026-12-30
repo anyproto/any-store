@@ -242,7 +242,8 @@ var (
 	// power loss, or the removal of a file left under the staging name. The
 	// CopyReport returned with it is filled. The destination is the copy and
 	// can be used; do not remove it or run the copy again because of this
-	// error. To make its name durable, sync its directory.
+	// error. To make its name durable, sync its directory with os.File.Sync;
+	// a plain fsync is not enough on macOS and iOS.
 	ErrCopyPublished = errors.New("any-store: the copy is published, but a step after its publication failed")
 
 	// ErrCopyVerifyFailed is returned (wrapped) by CopyToLatestFormat when the copy it built

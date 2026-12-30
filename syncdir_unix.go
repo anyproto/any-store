@@ -5,30 +5,23 @@ package anystore
 import (
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
-// syncDir makes the creation or removal of the file at path durable: it
-// fsyncs the directory that holds path, as SQLite's unix VFS does after it
+// syncDir makes the creation, removal or rename of the file at path durable: it
+// syncs the directory that holds path, as SQLite's unix VFS does after it
 // deletes a file with dirSync set (unixDelete, os_unix.c:6853-6866 at
-// version-3.52.0). As there, a directory that does not open is no error
-// (openDirectory's SQLITE_CANTOPEN becomes SQLITE_OK) while a failed fsync
-// is, and the sync is a plain fsync, F_FULLFSYNC not even on Darwin
-// (full_fsync(fd, 0, 0), os_unix.c:3778).
+// version-3.52.0). Unlike there a directory that does not open is an error: the
+// caller has to know that the name may not survive a power loss.
+//
+// On Darwin it is F_FULLFSYNC, by os.File.Sync, where SQLite has a plain fsync
+// (os_unix.c:6858). That makes no name durable on APFS and HFS+: a power loss undoes
+// a rename until the file system writes it out by itself, which took up to 30 s where
+// it was measured (macOS 27).
 func syncDir(path string) error {
 	dir, err := os.Open(filepath.Dir(path))
 	if err != nil {
-		return nil
+		return err
 	}
 	defer dir.Close()
-	for {
-		err = syscall.Fsync(int(dir.Fd()))
-		if err != syscall.EINTR {
-			break
-		}
-	}
-	if err != nil {
-		return &os.PathError{Op: "fsync", Path: dir.Name(), Err: err}
-	}
-	return nil
+	return dir.Sync()
 }
