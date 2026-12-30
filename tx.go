@@ -1,7 +1,9 @@
 package anystore
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"runtime"
 	"slices"
 	"sync"
@@ -48,6 +50,9 @@ type WriteTx interface {
 	// Unexported: savepoint-internal.
 	savepointOpened(sp *savepointTx)
 	savepointEnded(sp *savepointTx) *savepointTx
+
+	// fail ends the use of the transaction with err; see txHandle.fail.
+	fail(err error)
 }
 
 // ReadTx represents a read-only transaction.
@@ -98,6 +103,10 @@ type ReadTx interface {
 	// Whether an open iterator of the transaction reads the collection
 	// whose data tree is root; see commonTx.iterOpenOn.
 	iterOpenOn(root uint32) bool
+
+	// The error the transaction failed with, nil while it has not; see
+	// txHandle.fail.
+	failure() error
 }
 
 // commonTx is a transaction's pooled state (db.txPool): what the handles of
@@ -177,7 +186,8 @@ type commonTx struct {
 	// iters is the open iterators that hold cursors on the transaction —
 	// pinned pages of its btree tx. The transaction's end trips them
 	// (tripIters) before the btree tx ends: the pages are released with the
-	// transaction, and an iterator closed later touches none of them. SQLite
+	// transaction, and an iterator closed later touches none of them. So
+	// does its failure (txHandle.fail). SQLite
 	// trips the cursors of a transaction it rolls back
 	// (sqlite3BtreeTripAllCursors); a commit with cursors open it refuses,
 	// or turns into a read transaction the cursors go on in. A savepoint's
@@ -240,7 +250,9 @@ func (tx *commonTx) iterClosed(pi *planIterator) {
 }
 
 // tripIters releases the pages the open iterators hold, as the transaction
-// ends: inside the call that ends it, before its btree tx ends.
+// ends or fails: inside the call that ends it, before its btree tx ends, or
+// the one it failed in. The iterators of a failed transaction report its
+// error (planIterator.trippedErr).
 func (tx *commonTx) tripIters() {
 	for _, pi := range tx.iters {
 		pi.trip(ErrTxIsUsed)
@@ -373,7 +385,8 @@ var (
 var testHookRollbackToSavepoint func() error
 
 // testHookSavepointRolledBack, when set, runs after the btree rollback of
-// a savepoint, before the state in memory is put back. Tests only.
+// a savepoint, before the btree releases it and the state in memory is put
+// back. Tests only.
 var testHookSavepointRolledBack func()
 
 // release returns the pooled state, with nothing pinned. A log still there
@@ -438,6 +451,32 @@ type txHandle struct {
 	calls     atomic.Int32
 	callbacks atomic.Int32
 	ctx       context.Context
+	// failed is the error the transaction failed with (fail), nil while it
+	// has not. Atomic: usable reads it before the call begins too.
+	failed atomic.Pointer[error]
+}
+
+// fail records that the btree could not close a savepoint — roll it back, or
+// release it: what its scope wrote may still be in the transaction, in part.
+// Every later operation, the open iterators, the commit of a savepoint and
+// the transaction's own return err (usable, commit): only a rollback is left
+// to do. SQLite rolls the whole transaction back at once when it cannot
+// close a statement's journal (vdbeaux.c sqlite3VdbeHalt,
+// vdbeCloseStatement). It is left to the caller here: the savepoint can be
+// one of a write inside a query.Modifier, whose operation still holds the
+// btree transaction. The error is the handle's, not the pooled state's, and
+// ends with it. Inside a call on the transaction.
+func (h *txHandle) fail(err error) {
+	if h.failed.CompareAndSwap(nil, &err) {
+		h.commonTx.tripIters()
+	}
+}
+
+func (h *txHandle) failure() error {
+	if err := h.failed.Load(); err != nil {
+		return *err
+	}
+	return nil
 }
 
 func (h *txHandle) Context() context.Context {
@@ -588,14 +627,16 @@ func (w writeTx) commit() error {
 		// BEFORE its btree rollback releases the global write lock (see
 		// unwind).
 		//
-		// A doomed full-text state fails the commit whatever the
-		// transaction modified: the write whose rollback the btree failed
-		// may be its only one, which leaves it unmodified, with that
-		// write's documents still in the btree and their postings nowhere.
-		// SQLite rolls the transaction back when it cannot close a
-		// statement's journal, without asking what else it changed
-		// (vdbeaux.c sqlite3VdbeHalt).
-		if err := w.db.ftsFlushErr; err != nil {
+		// A failed transaction (txHandle.fail) and a doomed full-text state
+		// (db.ftsFlushErr) fail the commit whatever the transaction
+		// modified: the write whose rollback the btree failed may be its
+		// only one, which leaves it unmodified, with that write's documents
+		// still in the btree.
+		failed, ftsErr := w.failure(), w.db.ftsFlushErr
+		if failed != nil && ftsErr != nil {
+			failed = errors.Join(failed, ftsErr)
+		}
+		if err := cmp.Or(failed, ftsErr); err != nil {
 			_ = w.unwind()
 			return err
 		}
@@ -907,10 +948,13 @@ func (w savepointWrapper) Commit() error {
 	w.sp.releaseImages(w.savepointEnded(w.sp))
 	w.dbRef().ftsSavepointReleased(w.sp.mark)
 	if err := w.btreeWriteTx().ReleaseSavepoint(w.sp.savepointId); err != nil {
+		w.fail(err)
 		return err
 	}
 	savepointPool.Put(w.sp)
-	return nil
+	// The transaction may have failed inside the scope, in a write whose
+	// error the caller dropped: nothing of the scope will be committed.
+	return w.failure()
 }
 
 func (w savepointWrapper) Rollback() error {
@@ -934,12 +978,11 @@ func (w savepointWrapper) Rollback() error {
 	// reaches it: a panic before the fts pending buffers are put back —
 	// the btree's, a storage layer's — leaves the btree and the buffers in
 	// no known relation to each other, and is a failed rollback
-	// (ftsRollbackFailed). SQLite rolls the transaction back when closing
-	// a statement's journal fails (vdbeaux.c sqlite3VdbeHalt).
+	// (txHandle.fail).
 	restored := false
 	defer func() {
 		if !restored {
-			db.ftsRollbackFailed(errSavepointRollbackPanicked)
+			w.fail(errSavepointRollbackPanicked)
 		}
 	}()
 	// The iterators opened or moved inside the scope stand on pages the
@@ -955,10 +998,10 @@ func (w savepointWrapper) Rollback() error {
 	if err == nil {
 		err = btWtx.RollbackToSavepoint(w.sp.savepointId)
 	}
-	if err != nil {
-		db.ftsRollbackFailed(err)
-	}
 	if err == nil {
+		if testHookSavepointRolledBack != nil {
+			testHookSavepointRolledBack()
+		}
 		// The savepoint is gone with its rollback (savepointEnded above):
 		// the btree level it rolled back to is released with it. Left on
 		// the pager's stack, the level would hold a copy of every page
@@ -967,8 +1010,8 @@ func (w savepointWrapper) Rollback() error {
 		// then release (vdbeCloseStatement).
 		err = btWtx.ReleaseSavepoint(w.sp.savepointId)
 	}
-	if testHookSavepointRolledBack != nil {
-		testHookSavepointRolledBack()
+	if err != nil {
+		w.fail(err)
 	}
 	// The btree state the scope's writes were derived from has just been
 	// reverted: put the sketches the scope wrote back, discard the scope's
@@ -978,10 +1021,8 @@ func (w savepointWrapper) Rollback() error {
 	// the savepoint opened over). All three run even when the rollback or
 	// the release fails: RollbackToSavepoint's error returns happen before
 	// any mutation, and matching the in-memory schema state to the last
-	// committed disk state is the conservative choice. A transaction that
-	// has buffered full-text postings is doomed by the failed rollback
-	// (ftsRollbackFailed); any other stays committable, with what the
-	// scope wrote still in the btree.
+	// committed disk state is the conservative choice: the transaction has
+	// failed, and its rollback is all that is left of it.
 	// RollbackToSavepoint keeps the write lock in all cases, so the
 	// discard runs inside the critical section.
 	w.sp.restoreImages()

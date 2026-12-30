@@ -432,7 +432,6 @@ func (c *collection) markFtsDirty() {
 	if !c.ftsDirty {
 		c.ftsDirty = true
 		c.db.ftsDirty = append(c.db.ftsDirty, c)
-		c.db.ftsUsed = true
 	}
 }
 
@@ -850,7 +849,13 @@ func (c *collection) runModifier(wtx WriteTx, mod query.Modifier, a *anyenc.Aren
 	defer wtx.callbackEnd()
 	c.modifiers.Add(1)
 	defer c.modifiers.Add(-1)
-	return mod.Modify(a, v)
+	newVal, modified, err := mod.Modify(a, v)
+	if err == nil {
+		// A write the modifier made can have failed the transaction, and the
+		// modifier dropped its error: the operation ends here.
+		err = wtx.failure()
+	}
+	return newVal, modified, err
 }
 
 // writable is the error that refuses a write to, or a schema change of,

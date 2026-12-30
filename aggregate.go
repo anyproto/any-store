@@ -563,13 +563,17 @@ type aggIterator struct {
 
 // endedErr is why the rows' transaction can give no more: the inner
 // iterator was tripped — the transaction ended, or a savepoint it moved
-// inside was rolled back — or the transaction ended without a trip, or
-// DB.Close rolled it back under its owner. Nil while the rows keep coming.
+// inside was rolled back, or it failed — or the transaction ended or failed
+// without a trip, or DB.Close rolled it back under its owner. Nil while the
+// rows keep coming. The failure comes first, as in planIterator.trippedErr.
 // A blocking stage holds its rows in memory and ends all the same: what its
 // lookups and its stored rows came from is gone.
 func (it *aggIterator) endedErr() error {
 	if it.shared == nil {
 		return nil
+	}
+	if err := it.shared.failure(); err != nil {
+		return err
 	}
 	if pi, ok := it.inner.(*planIterator); ok {
 		if err := pi.trippedErr(); err != nil {
