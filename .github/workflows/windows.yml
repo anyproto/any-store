@@ -1,0 +1,48 @@
+name: Windows tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ci/windows-tests]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: btree, packages: ./internal/btree}
+          - {name: btree-vfs, packages: ./internal/btree, flags: -tags vfs}
+          - {name: root, packages: .}
+          - {name: root-vfs, packages: ., flags: -tags vfs}
+          - {name: test, packages: ./test}
+          - {name: rest, packages: ./anyenc/... ./query/... ./syncpool ./vector ./internal/aggregate ./internal/bitmap ./internal/buildpool ./internal/durability/... ./internal/fts ./internal/parser ./internal/pipeperf ./internal/qplanner ./internal/simd ./internal/vecf ./internal/vindex ./internal/vivf}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout 110m ${{ matrix.flags }} -json ${{ matrix.packages }} > result.json || failed=1
+          grep -E '"Action":"fail"' result.json | grep -o '"Package".*' | head -200 || true
+          exit ${failed:-0}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: result-${{ matrix.name }}
+          path: result.json
