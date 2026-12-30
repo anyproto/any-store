@@ -18,7 +18,8 @@ import (
 //  2. A divider taken out of a parent leaves no hole: the cells before it move
 //     up at once (dropInteriorCell). The reason is the same.
 //  3. The divider between two leaves is the last key on the left plus a zero
-//     byte, with an overflow chain of its own when it is long (dividerFor).
+//     byte, with an overflow chain of its own when it is long (dividerFor). The
+//     copy of a vacuum has long ones cut (cutDivider).
 //  4. Entries are on leaves only, as in SQLite's tables, so what SQLite does for
 //     the entries of an interior page of an index has no counterpart.
 //  5. The cells a page has no room for are held by balance, not by the page:
@@ -31,7 +32,9 @@ import (
 //  8. A root in use is found by its pin count, not by anotherValidCursor: the
 //     cursors on the tree have just been saved. Page 1 as a sibling is refused
 //     by its number: no pBt->pPage1 holds a reference to it.
-//  9. There is no pointer map, no secure delete and no bulk load.
+//  9. There is no pointer map and no secure delete, and no bulk load, also not in
+//     the copy of a vacuum. See
+//     docs/btree/NOTES.md#drift-2026-12-29-1-the-copy-is-made-without-bulk-mode
 //  10. A leaf cell can be smaller than four bytes, which is SQLite's minimum
 //     (btree.c:1341). See
 //     docs/btree/NOTES.md#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp
@@ -579,12 +582,7 @@ var zeroByte = []byte{0}
 // on the right. The divider has no child yet and is valid until the next call.
 // DRIFT: the divider is a copy of a key plus a zero byte, with a chain of its own; SQLite's is the last rowid on the left. See docs/btree/NOTES.md#old-drift-balance-quick-first-key-divider
 func (bt *btree) dividerFor(left, right []byte) ([]byte, error) {
-	key, err := bt.leafCellKey(left)
-	tail := zeroByte
-	if err == nil && !payloadFits(uint64(len(key))+1, 0) {
-		key, err = bt.leafCellKey(right)
-		tail = nil
-	}
+	key, tail, err := bt.dividerKey(left, right)
 	if err != nil {
 		return nil, err
 	}
@@ -602,6 +600,76 @@ func (bt *btree) dividerFor(left, right []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf[:writeInteriorCellOverflow(buf, 0, n, key[:local], first)], nil
+}
+
+// dividerKey returns the key of dividerFor, in two parts.
+func (bt *btree) dividerKey(left, right []byte) (key, tail []byte, err error) {
+	if bt.cutDividers {
+		_, n, err := leafLocalKey(left, 0, bt.leafLimits())
+		if err != nil {
+			return nil, nil, err
+		}
+		if n >= maxLocalPayload(bt.usablePageSize()) { // with the zero byte it needs a chain
+			key, err = bt.cutDivider(left, right)
+			return key, nil, err
+		}
+	}
+	if key, err = bt.leafCellKey(left); err == nil && !payloadFits(uint64(len(key))+1, 0) {
+		key, err = bt.leafCellKey(right)
+		return key, nil, err
+	}
+	return key, zeroByte, err
+}
+
+// cutDivider returns the divider in the copy of a vacuum between two leaves whose last
+// key on the left is long: the first key on the right without the pages at the end of its
+// overflow chain that the divider can do without, being greater than the key on the
+// left. Its cell holds as much in its page as one with the whole key would. So the
+// interior pages have as many children as with whole keys, and the planner's estimate
+// of a range, which takes these for equally large (Cursor.keyRank), is no worse.
+//
+// In one case the cell holds more: the divider needs more bytes than the page would
+// hold of the whole key, but not so many that it needs a chain itself. The estimate
+// can be wrong then; a chain would cost a page for every leaf.
+//
+// The chains of the two keys are read only where their cells do not hold what is
+// needed.
+// DRIFT: a long divider in the copy of a vacuum is the start of a key; SQLite's is an integer or an entry of the index. See docs/btree/NOTES.md#drift-2026-12-25-7-the-copy-cuts-long-dividers
+func (bt *btree) cutDivider(left, right []byte) ([]byte, error) {
+	lim, usable := bt.leafLimits(), bt.usablePageSize()
+	key, keyLen, err := leafLocalKey(right, 0, lim)
+	if err != nil {
+		return nil, err
+	}
+	least := interiorLocalPayloadSize(keyLen, usable)
+	if least == keyLen {
+		return bt.leafCellKey(right)
+	}
+	last, lastLen, err := leafLocalKey(left, 0, lim)
+	if err != nil {
+		return nil, err
+	}
+	n := commonPrefix(last, key)
+	if n == len(last) && n < lastLen || n == len(key) && n < keyLen {
+		if last, err = bt.leafCellKey(left); err != nil {
+			return nil, err
+		}
+		if key, err = bt.leafCellKey(right); err != nil {
+			return nil, err
+		}
+		n = commonPrefix(last, key)
+	}
+	size := max(n+1, least)
+	if size > maxLocalPayload(usable) {
+		perPage := overflowPageUsable(usable)
+		size = min(keyLen, least+(size-least+perPage-1)/perPage*perPage)
+	}
+	if size > len(key) {
+		if key, err = bt.leafCellKey(right); err != nil {
+			return nil, err
+		}
+	}
+	return key[:size], nil
 }
 
 // leafCellKey returns the whole key of a leaf cell.
@@ -695,4 +763,15 @@ func (bt *btree) writeCells(pg *page, src []byte, cells []cellRef) error {
 	pg.header.cellContentOff = uint16(contentOff)
 	pg.header.serialize(pg.data[pg.hdrOffset():])
 	return nil
+}
+
+// commonPrefix returns how many bytes a and b begin with alike.
+func commonPrefix(a, b []byte) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
 }

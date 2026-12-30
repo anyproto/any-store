@@ -59,7 +59,7 @@
   {
     "group": "auto_vacuum_ptrmap",
     "category": "feature-not-ported",
-    "reason": "any-store does not implement auto-vacuum or incremental-vacuum; there is no ptrmap page, no page relocation, and no vacuum driver.",
+    "reason": "any-store does not implement auto-vacuum or incremental-vacuum; there is no ptrmap page and no page relocation.",
     "funcs": [
       {
         "file": "btree.c",
@@ -175,10 +175,6 @@
       {
         "file": "btree.c",
         "func": "sqlite3BtreeTableMoveto"
-      },
-      {
-        "file": "btree.c",
-        "func": "sqlite3BtreeTransferRow"
       }
     ]
   },
@@ -584,10 +580,6 @@
       },
       {
         "file": "btree.c",
-        "func": "btreePagecount"
-      },
-      {
-        "file": "btree.c",
         "func": "btreeParseCellAdjustSizeForOverflow"
       },
       {
@@ -633,11 +625,6 @@
         "file": "pager.c",
         "func": "getPageError",
         "reason": "stub getter installed after a fatal pager error; any-store has no getter switch: getPageWriter tests pager.errCode before every fetch and returns it, and the write operations test the state."
-      },
-      {
-        "file": "pager.c",
-        "func": "pagerOpentemp",
-        "reason": "opens a unique unnamed temp file via VFS; any-store handles temp/in-memory storage via masterStore without temp-file creation."
       },
       {
         "file": "pager.c",
@@ -753,10 +740,6 @@
     "category": "legacy",
     "reason": "schema-cookie / version-counter / header-size surface used by SQLite's VDBE; any-store stores schema metadata at the anystore layer instead of in btree meta slots.",
     "funcs": [
-      {
-        "file": "btree.c",
-        "func": "sqlite3BtreeGetMeta"
-      },
       {
         "file": "btree.c",
         "func": "sqlite3BtreeNewDb",
@@ -1214,7 +1197,7 @@
       {
         "file": "pager.c",
         "func": "sqlite3PagerDontWrite",
-        "reason": "PGHDR_DONT_WRITE has no effect in WAL mode: only the rollback-journal writer (pager_write_pagelist) reads it, and clearing WRITEABLE just routes the next sqlite3PagerWrite through sqlite3PcacheMakeDirty, which drops it; frames are written at spill and commit."
+        "reason": "PGHDR_DONT_WRITE has no effect in WAL mode: only the rollback-journal writer (pager_write_pagelist) reads it, and clearing WRITEABLE just routes the next sqlite3PagerWrite through sqlite3PcacheMakeDirty, which drops it; frames are written at spill and commit. For a temporary file, whose pages pager_write_pagelist does write, the function does nothing (pager.c:6285)."
       },
       {
         "file": "pager.c",
@@ -1264,10 +1247,6 @@
       {
         "file": "pager.c",
         "func": "pager_write_changecounter"
-      },
-      {
-        "file": "pager.c",
-        "func": "pager_write_pagelist"
       },
       {
         "file": "pager.c",
@@ -2035,7 +2014,7 @@
   {
     "group": "backup_connection_helpers",
     "category": "feature-not-ported",
-    "reason": "backup.c helpers tied to SQLite's multi-database connection model and live-update machinery that any-store's backup (backup.go) does not need. any-store backs up a single source btree to a single destination over already-decrypted in-memory pages: no aDb[] name resolution, no per-pager list of in-flight Backup objects to notify on source writes, no page-size renegotiation (matching size enforced at BackupInit), and no btree-level whole-file copy primitive. Public API + step/restart/update + backupOnePage are ported on the backup.go rows; these are the remaining internals.",
+    "reason": "backup.c helpers tied to SQLite's multi-database connection model and live-update machinery that any-store's backup (backup.go) does not need. any-store backs up a single source btree to a single destination over already-decrypted in-memory pages: no aDb[] name resolution, no per-pager list of in-flight Backup objects to notify on source writes, and no page-size renegotiation (matching size enforced at BackupInit). Public API + step/restart/update + backupOnePage are ported on the backup.go rows, sqlite3BtreeCopyFile on that of copyFrom in vacuum.go; these are the remaining internals.",
     "funcs": [
       {
         "file": "backup.c",
@@ -2064,11 +2043,25 @@
         "file": "backup.c",
         "func": "sqlite3BackupUpdate",
         "reason": "connection-wide dispatcher invoked when a source page changes mid-backup, walking every Backup on the source; any-store has the per-object backupUpdate (cited by backup.go Backup.update) but no multi-object dispatch."
+      }
+    ]
+  },
+  {
+    "group": "vacuum_sql",
+    "category": "feature-not-ported",
+    "reason": "the SQL side of VACUUM: the code generator of the statement and the helpers that run SQL text. any-store has no SQL surface; buildImage (vacuum_build.go) does directly what the statements of sqlite3RunVacuum do.",
+    "funcs": [
+      {
+        "file": "vacuum.c",
+        "func": "execSql"
       },
       {
-        "file": "backup.c",
-        "func": "sqlite3BtreeCopyFile",
-        "reason": "btree-level whole-file copy used by VACUUM INTO; any-store has no VACUUM and no CopyFile primitive (see sqlcipher_codec.json backup.c:801-803)."
+        "file": "vacuum.c",
+        "func": "execSqlF"
+      },
+      {
+        "file": "vacuum.c",
+        "func": "sqlite3Vacuum"
       }
     ]
   }

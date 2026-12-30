@@ -12,6 +12,7 @@ var (
 	}
 	defaultRemove = os.Remove
 	defaultStat   = os.Stat
+	defaultLstat  = os.Lstat
 
 	osOpenFile = defaultOpenFile
 	osRemove   = defaultRemove
@@ -19,6 +20,8 @@ var (
 	// osStat looks at a file's metadata by name: os.Stat, or
 	// statThroughOpen on js/wasm and once a VFS replaces OpenFile.
 	osStat = defaultStat
+	// osLstat is osStat that does not follow a link; a VFS has none.
+	osLstat = defaultLstat
 )
 
 // statThroughOpen is osStat under a VFS, which has no stat of its own: the
@@ -36,7 +39,7 @@ func statThroughOpen(name string) (os.FileInfo, error) {
 func SetVFS(vfs VFS) {
 	if vfs.OpenFile != nil {
 		osOpenFile = vfs.OpenFile
-		osStat = statThroughOpen
+		osStat, osLstat = statThroughOpen, statThroughOpen
 	}
 	if vfs.Remove != nil {
 		osRemove = vfs.Remove
@@ -51,7 +54,7 @@ func ResetVFS() {
 	osOpenFile = defaultOpenFile
 	osRemove = defaultRemove
 	fdatasync = defaultFdatasync
-	osStat = defaultStat
+	osStat, osLstat = defaultStat, defaultLstat
 }
 
 // ResetOpenRegistry clears the process-global registry of open databases.

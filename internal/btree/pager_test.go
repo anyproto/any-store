@@ -803,6 +803,7 @@ func TestGetPage_BeyondDbSizeZeroesStaleDiskBytes(t *testing.T) {
 	// out of bounds. beginRead establishes the read snapshot.
 	mf, slot, err := p.beginRead()
 	require.NoError(t, err)
+	defer p.endRead(slot)
 	cache := newPcache(int(p.pageSize), 50, true)
 	pgR, err := p.getPageReader(stalePgno, mf, cache)
 	require.NoError(t, err)
@@ -813,8 +814,6 @@ func TestGetPage_BeyondDbSizeZeroesStaleDiskBytes(t *testing.T) {
 	require.NoError(t, err)
 	allZero(t, pgT)
 	p.releasePage(pgT)
-
-	p.endRead(slot)
 }
 
 // ============================================================
@@ -9066,6 +9065,8 @@ func TestUnmoved_DatabaseIsUnmoved_Direct(t *testing.T) {
 	// differs from the one captured at open -> still moved.
 	require.NoError(t, os.WriteFile(path, []byte("unrelated"), 0o600))
 	assert.False(t, p.databaseIsUnmoved(), "relinked (different inode) DB file must report moved")
+	// Any other error of the stat counts for the same, here ENOTDIR.
+	assert.False(t, dbFileUnmoved(filepath.Join(moved, "test.db"), p.openDev, p.openIno))
 
 	// Restore the original file so cleanup Close() runs the happy path.
 	require.NoError(t, os.Remove(path))

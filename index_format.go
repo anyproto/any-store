@@ -128,11 +128,7 @@ func (db *db) readFormatSettled(tx *btree.ReadTx) (format int, cookie uint32, ok
 // writeFormatSettled records that the catalog at the given schema cookie
 // holds no range index left to rebuild (an outdated one is quarantined).
 func (db *db) writeFormatSettled(tx *btree.WriteTx, cookie uint32) error {
-	var a anyenc.Arena
-	obj := a.NewObject()
-	obj.Set("v", a.NewNumberInt(indexFormatVersion))
-	obj.Set("sc", a.NewNumberInt(int(cookie)))
-	return tx.Put(db.systemNS, formatSettledKey, obj.MarshalTo(nil))
+	return tx.Put(db.systemNS, formatSettledKey, formatSettled(cookie))
 }
 
 // advanceFormatSettled runs in every schema-changing commit of this build
@@ -141,11 +137,32 @@ func (db *db) writeFormatSettled(tx *btree.WriteTx, cookie uint32) error {
 // exactly one. The record is rewritten only while it still carries this
 // tx's begin cookie (see formatSettledKey).
 func (db *db) advanceFormatSettled(tx *btree.WriteTx) error {
-	format, cookie, ok, err := db.readFormatSettled(&tx.ReadTx)
-	if err != nil || !ok || format != indexFormatVersion || cookie != tx.SnapshotSchemaCookie() {
+	if settled, err := db.settledAtBegin(&tx.ReadTx); err != nil || !settled {
 		return err
 	}
-	return db.writeFormatSettled(tx, cookie+1)
+	return db.writeFormatSettled(tx, tx.SnapshotSchemaCookie()+1)
+}
+
+// settledAtBegin reports that the settled record speaks for the catalog tx
+// began with.
+func (db *db) settledAtBegin(tx *btree.ReadTx) (bool, error) {
+	format, cookie, ok, err := db.readFormatSettled(tx)
+	return ok && format == indexFormatVersion && cookie == tx.SnapshotSchemaCookie(), err
+}
+
+// settledRecord is the settled record as a vacuum of the database tx sees
+// carries it, for the cookie after tx's: advanceFormatSettled's rule. nil when
+// the one there does not speak for that catalog: it is copied as it is, and the
+// next Open walks the catalog as it would have.
+func (db *db) settledRecord(tx *btree.ReadTx) (*btree.VacuumRecord, error) {
+	if settled, err := db.settledAtBegin(tx); err != nil || !settled {
+		return nil, err
+	}
+	return &btree.VacuumRecord{
+		Namespace: systemNamespace,
+		Key:       formatSettledKey,
+		Value:     formatSettled(tx.SnapshotSchemaCookie() + 1),
+	}, nil
 }
 
 // editIndexRecord rewrites an index's catalog record through edit, keeping
@@ -181,6 +198,15 @@ func (db *db) quarantineIndex(tx *btree.WriteTx, collName, indexName string) err
 	return db.editIndexRecord(tx, collName, indexName, func(v *anyenc.Value, a *anyenc.Arena) {
 		v.Set("vq", a.NewNumberInt(indexFormatVersion))
 	})
+}
+
+// formatSettled is the value of the settled record for a schema cookie.
+func formatSettled(cookie uint32) []byte {
+	var a anyenc.Arena
+	obj := a.NewObject()
+	obj.Set("v", a.NewNumberInt(indexFormatVersion))
+	obj.Set("sc", a.NewNumberInt(int(cookie)))
+	return obj.MarshalTo(nil)
 }
 
 // dropFormatSettled removes the settled record from a database this process

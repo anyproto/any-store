@@ -17,6 +17,9 @@ var osRemove = os.Remove
 // the file itself.
 var osStat = os.Stat
 
+// osLstat is osStat that does not follow a link.
+var osLstat = os.Lstat
+
 // SetVFS replaces OS-level operations. Panics unless built with -tags vfs
 // or GOOS=js GOARCH=wasm.
 func SetVFS(_ VFS) {

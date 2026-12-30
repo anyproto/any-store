@@ -3,6 +3,7 @@
 package btree
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -460,6 +462,149 @@ func TestOpen_TwoSpellingsSettleBeforeWAL(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "the refused spelling opened a WAL")
 }
 
+// On such a volume every open waits for one that creates. A VACUUM INTO writes for as
+// long as its database is large, and lets them go on as soon as its file has an
+// inode: another database is opened meanwhile, and its own path is refused. So it is
+// where a killed one has left a part of its copy.
+func TestVacuumInto_UnstableVolume(t *testing.T) {
+	db, want := holedFile(t, Options{Checksum: true, CacheSize: 20}, 160)
+	tx := beginRead(t, db)
+	dir := t.TempDir()
+	path, link := filepath.Join(dir, "a.db"), filepath.Join(dir, "s.db")
+	require.NoError(t, os.Symlink(path, link))
+	fakeVolume(t, "", nil)
+	defer func() { testOpenStageHook = nil }()
+	for i, fails := range []bool{true, false, true, false} {
+		if i >= 2 {
+			require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
+			require.NoError(t, os.WriteFile(path+creationJournalSuffix, creationJournalHdr(4096), 0o600))
+		}
+		reached := false
+		ending, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		meanwhile := func() {
+			reached = true
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				other, err := Open(filepath.Join(dir, "b.db"), Options{})
+				if err == nil {
+					err = other.Close()
+				}
+				assert.NoError(t, err)
+				for _, p := range []string{path, link} {
+					_, err := Open(p, Options{})
+					assert.ErrorIs(t, err, ErrDatabaseOpen, p)
+				}
+			}()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				assert.Fail(t, "the opens wait")
+			}
+			if fails {
+				cancel()
+			}
+		}
+		err := vacuumInto(tx, path, nil, func(n int) error {
+			if n == 1 {
+				meanwhile()
+			}
+			return ending.Err()
+		})
+		require.True(t, reached)
+		if fails {
+			require.ErrorIs(t, err, context.Canceled)
+			require.Zero(t, fileSize(t, path))
+			continue
+		}
+		require.NoError(t, err)
+		require.NoFileExists(t, path+creationJournalSuffix)
+		out, err := Open(path, db.BackupDestinationOptions())
+		require.NoError(t, err)
+		requireNow(t, out, want)
+		require.NoError(t, out.Close())
+	}
+}
+
+// The file of a copy is renamed at its end, and another creation has begun at the path:
+// its file is still empty, and has no inode of its own. The copy that fails empties its
+// file, which has none then either, and leaves the journal of the other one.
+func TestVacuumInto_UnstableVolumeNextJournal(t *testing.T) {
+	db, _ := holedFile(t, Options{InMemory: true}, 10)
+	for _, at := range []string{"filled", "journal-deleted"} {
+		t.Run(at, func(t *testing.T) {
+			path, moved := filepath.Join(t.TempDir(), "a.db"), filepath.Join(t.TempDir(), "moved.db")
+			fakeVolume(t, "", nil)
+			testOpenStageHook = func(_ *pager, stage string) {
+				if stage == at {
+					require.NoError(t, os.Rename(path, moved))
+					require.NoError(t, os.WriteFile(path, nil, 0o600))
+					require.NoError(t, os.WriteFile(path+creationJournalSuffix+".new", creationJournalHdr(4096), 0o600))
+					require.NoError(t, os.Rename(path+creationJournalSuffix+".new", path+creationJournalSuffix))
+				}
+			}
+			testSyncDirHook = failedFullSync
+			defer func() { testOpenStageHook, testSyncDirHook = nil, nil }()
+			require.Error(t, vacuumInto(beginRead(t, db), path, nil, nil))
+			require.Zero(t, fileSize(t, moved))
+			require.Equal(t, map[string]string{"a.db": "", "a.db-journal": string(creationJournalHdr(4096))}, filesOf(t, filepath.Dir(path)))
+		})
+	}
+}
+
+// A copy that fails empties its file, which loses its inode with that. An open of the
+// path meanwhile waits until the file is closed and its entry is gone, and makes a
+// database there, also if the file of the copy has been renamed.
+func TestVacuumInto_UnstableVolumeOpenDuringTheRollback(t *testing.T) {
+	db, _ := holedFile(t, Options{InMemory: true}, 10)
+	for _, inProcess := range []bool{false, true} {
+		for _, renamed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("in-process %v, renamed %v", inProcess, renamed), func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "a.db")
+				opts := Options{InProcess: inProcess}
+				var other *DB
+				var openErr error
+				var done chan struct{}
+				defer func() { // before the VFS goes, also when a check ends the test
+					if done != nil {
+						<-done
+					}
+					if other != nil {
+						_ = other.Close()
+					}
+				}()
+				failing := false
+				fakeVolume(t, "a.db", func(s *stallingFile) {
+					s.onClose = func() { time.Sleep(20 * time.Millisecond) }
+				}, func(f File) error {
+					if info, err := f.Stat(); failing && done == nil && err == nil && info.Size() == 0 {
+						done = make(chan struct{})
+						go func() {
+							defer close(done)
+							other, openErr = Open(path, opts)
+						}()
+						time.Sleep(20 * time.Millisecond)
+					}
+					return nil
+				})
+				err := vacuumInto(beginRead(t, db), path, nil, func(int) error {
+					failing = true
+					if renamed {
+						require.NoError(t, os.Rename(path, path+".moved"))
+					}
+					return errInjectedFault
+				})
+				require.ErrorIs(t, err, errInjectedFault)
+				require.NotNil(t, done)
+				<-done
+				require.NoError(t, openErr)
+				require.NoError(t, other.Close())
+			})
+		}
+	}
+}
+
 // The first look of an open finds a database, and lets go of the mutex. By the time it
 // has its lock the file is what a dead creator left. It empties the file, which gets
 // another inode, and an open that comes before it is registered by that one waits.
@@ -483,6 +628,7 @@ func TestOpen_JournalFoundAfterTheFirstLook(t *testing.T) {
 				}
 				var second error
 				var wg sync.WaitGroup
+				defer wg.Wait()
 				testOpenStageHook = func(_ *pager, stage string) {
 					if stage != at {
 						return
@@ -556,6 +702,7 @@ func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
 	var second error
 	var wg sync.WaitGroup
+	defer wg.Wait()
 	waits := make(chan struct{})
 	var once sync.Once
 	fakeVolume(t, "a.db", func(s *stallingFile) {
@@ -581,6 +728,43 @@ func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
 	require.ErrorIs(t, second, ErrBusy)
 	createPutRow(t, db, "x")
 	require.NoError(t, db.Close())
+}
+
+// The journal a playback has open is looked for where the VFS keeps it, and an error of
+// that look does not say that the file was renamed.
+func TestOpen_PlaybackLooksForItsJournalThroughTheVFS(t *testing.T) {
+	for _, fails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the look fails %v", fails), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "known to the VFS", "a.db")
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "a.db"), make([]byte, 40960), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "a.db"+creationJournalSuffix), creationJournalHdr(4096), 0o600))
+			fakeVolume(t, "", nil)
+			open, looks := osOpenFile, 0
+			osOpenFile = func(name string, flag int, perm os.FileMode) (File, error) {
+				if name == path+creationJournalSuffix && calledFrom(".hasName") {
+					if looks++; fails {
+						return nil, errInjectedFault
+					}
+				}
+				return open(filepath.Join(dir, filepath.Base(name)), flag, perm)
+			}
+			remove := osRemove
+			osRemove = func(name string) error { return remove(filepath.Join(dir, filepath.Base(name))) }
+
+			db, err := Open(path, Options{InProcess: true})
+			closeIfOpen(t, db)
+
+			require.Equal(t, 1, looks)
+			if fails {
+				require.ErrorIs(t, err, errInjectedFault)
+				require.NotErrorIs(t, err, ErrDatabaseMoved)
+				return
+			}
+			require.NoError(t, err)
+			createPutRow(t, db, "x")
+		})
+	}
 }
 
 // A playback empties the file, and while it syncs that, the file is renamed and another
@@ -613,4 +797,12 @@ func TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing(t *testing.T) 
 	require.Equal(t, map[string]string{
 		"a.db": "", "a.db.moved": "", "a.db" + creationJournalSuffix: string(creationJournalHdr(512)),
 	}, filesOf(t, filepath.Dir(path)))
+}
+
+func forEachLockMode(t *testing.T, f func(t *testing.T, inProcess bool)) {
+	for _, inProcess := range []bool{false, true} {
+		t.Run(map[bool]string{false: "multiprocess", true: "inprocess"}[inProcess], func(t *testing.T) {
+			f(t, inProcess)
+		})
+	}
 }

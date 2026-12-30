@@ -151,9 +151,12 @@ type Config struct {
 	// Default (false) is the safe choice: corrupt pages cause reads to
 	// fail, callers see the error, app halts or recovers. Enable only
 	// for forensic dumps where you'd rather read garbage than not be
-	// able to read at all. A page whose bytes no longer look like a page of
-	// a tree still ends a read with ErrCorrupt: an ascending and a descending
-	// scan each return the documents before it.
+	// able to read at all, and on a copy of the files: a write to a damaged
+	// page, and Open can make one, gives the page a valid checksum, and the
+	// damage may never be found. Documents can be missing without an error.
+	// A page whose bytes no longer look like a page of a tree still ends a
+	// read with ErrCorrupt: an ascending and a descending scan each return
+	// the documents before it.
 	//
 	// Honored only in checksum mode. AEAD-encrypted databases ignore
 	// this flag (disabling AEAD verification would return unauthenticated
@@ -168,18 +171,22 @@ type Config struct {
 	//
 	// SAFETY WARNINGS — read before enabling:
 	//
-	//   - SIGBUS on unreachable storage: if the DB file becomes
-	//     truncated, unlinked, or the storage device is removed while
-	//     a mapping is live (USB unplug, iCloud eviction of a
-	//     "dataless" file, NFS server timeout, external process
-	//     truncate), accessing the mapped bytes generates SIGBUS. Go's
-	//     runtime translates SIGBUS to an uncatchable "unexpected
-	//     fault address" crash — the whole process dies. The pread
-	//     path (MmapSize=0) returns a normal error for all of these
-	//     scenarios. Only enable on paths you control: local disk,
-	//     stable filesystem, single-device. Do NOT enable for DBs
-	//     stored in iCloud Drive, OneDrive, Dropbox, or any network
-	//     mount.
+	//   - SIGBUS on unreachable storage: if bytes of the DB file go
+	//     away while they are mapped (USB unplug, iCloud eviction of a
+	//     "dataless" file, NFS server timeout, a truncation by anything
+	//     but this library), or the disk fails to read them (a bad
+	//     sector), a read of them generates SIGBUS, and the whole
+	//     process dies. The pread path (MmapSize=0) returns a
+	//     normal error for all of these scenarios. Only enable on
+	//     paths you control: local disk, stable filesystem,
+	//     single-device. Do NOT enable for DBs stored in iCloud Drive,
+	//     OneDrive, Dropbox, or any network mount.
+	//
+	//     A file that was cut short before it is mapped is safe: a read
+	//     of what it lacks returns an error that matches ErrCorrupt, as
+	//     without MmapSize. So is the truncation by a checkpoint of
+	//     this library, after a Vacuum for one, in this process or in
+	//     another one that uses the database.
 	//
 	//   - Mobile / iOS: mmap'd bytes count against the per-process
 	//     memory limit and can trip iOS's "jetsam" reaper on older

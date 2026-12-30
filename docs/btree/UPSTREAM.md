@@ -5,11 +5,12 @@ Bump this file when re-syncing against a newer upstream.
 
 ## SQLite
 
-- **Version:** 3.53.0
+- **Version:** 3.52.0
 - **Source:** https://sqlite.org/src/
 - **Tracks:** core pager, WAL format, B-tree balance/split, integrity-check,
-  SHM index, busy/recovery semantics, and the cksumvfs algorithm shape (we
-  diverge on hash algorithm — see `specs/integrity.md`).
+  SHM index, busy/recovery semantics, `vacuum.c` with the xfer copy of a tree
+  (`insert.c`, `vdbe.c`) and the pager of a temporary file, and the cksumvfs
+  algorithm shape (we diverge on hash algorithm — see `specs/integrity.md`).
 
 Most ported sites in this package cite SQLite source filenames inline
 (e.g. `wal.c:3022-3056`, `pager.c:5507`). Ported test files cite their origin
@@ -30,7 +31,7 @@ those references and re-validate behavior.
   HMAC-SHA256) key derivation, and the page-1 plaintext-prefix rule used
   in `encryptPageWithCodec` / `decryptPageWithCodec`.
 - **Note:** SQLCipher's own SQLite baseline (3.51.3) is older than the
-  SQLite reference we pin above (3.53.0). The two upstreams are pinned
+  SQLite reference we pin above (3.52.0). The two upstreams are pinned
   separately because we don't ship SQLCipher's C code — we re-implement
   its codec shape in Go, and we track core SQLite changes ourselves.
 

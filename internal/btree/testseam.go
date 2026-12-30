@@ -155,6 +155,17 @@ func SetTestBeginWriteRetryHook(f func(err error)) { testBeginWriteRetryHook = f
 // the transaction back. Nil removes it.
 func SetTestWriterGateDrainedHook(f func()) { testWriterGateDrainedHook = f }
 
+// SetTestOpenStageHook installs the hook that runs at the points of every open of a
+// file in this process that testOpenStageHook names, with the file's path: that of
+// a VACUUM INTO's output too. Nil removes it.
+func SetTestOpenStageHook(f func(path, stage string)) {
+	if f == nil {
+		testOpenStageHook = nil
+		return
+	}
+	testOpenStageHook = func(p *pager, stage string) { f(p.path, stage) }
+}
+
 // SetTestCloseWaitingReadersHook installs the hook that runs in every Close
 // of this process before it waits for the read transactions to end. Nil
 // removes it.

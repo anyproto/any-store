@@ -2,11 +2,13 @@ package btree
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -243,7 +245,7 @@ func TestCreationJournal_JournalBesideEmptyFileIsDeleted(t *testing.T) {
 }
 
 // filesOf returns the content of the files in a directory by name.
-func filesOf(t *testing.T, dir string) map[string]string {
+func filesOf(t testing.TB, dir string) map[string]string {
 	t.Helper()
 	files := map[string]string{}
 	entries, err := os.ReadDir(dir)
@@ -262,19 +264,26 @@ func filesOf(t *testing.T, dir string) map[string]string {
 // An open waits for the lock on a file that is removed or renamed meanwhile, and
 // somebody else begins at the path. The journal and the WAL there are not of the file
 // this open has: it does not create a database in it, and leaves everything as it is.
+// So does the open of a VACUUM INTO that finds a database in the file.
 func TestOpen_FileMovedDuringTheWait(t *testing.T) {
 	if !hasMmapShm {
 		t.Skip("an in-process open does not wait")
 	}
 	page1, journal := referenceEmptyPage1(t, DefaultOptions()), creationJournalHdr(DefaultPageSize)
 	for name, tc := range map[string]struct {
-		file []byte            // what the open has the lock for
-		then map[string][]byte // what is at the path when it gets it
+		file  []byte            // what the open has the lock for
+		then  map[string][]byte // what is at the path when it gets it
+		fills bool
+		want  error
 	}{
-		"empty, and nobody's now":            {nil, nil},
-		"empty, and a creator begins":        {nil, map[string][]byte{"": nil, "-journal": journal}},
-		"empty, and there is a database":     {nil, map[string][]byte{"": page1, "-wal": []byte("its log")}},
-		"a database, and a creator is there": {page1, map[string][]byte{"": page1, "-journal": journal, "-wal": []byte("stale")}},
+		"empty, and nobody's now":            {nil, nil, false, ErrDatabaseMoved},
+		"empty, and a creator begins":        {nil, map[string][]byte{"": nil, "-journal": journal}, false, ErrDatabaseMoved},
+		"empty, and there is a database":     {nil, map[string][]byte{"": page1, "-wal": []byte("its log")}, false, ErrDatabaseMoved},
+		"a database, and a creator is there": {page1, map[string][]byte{"": page1, "-journal": journal, "-wal": []byte("stale")}, false, ErrDatabaseMoved},
+		"a database, and another is there ":  {page1, map[string][]byte{"": page1, "-wal": []byte("its log")}, false, ErrDatabaseMoved},
+		"a database, and it is nobody's now": {page1, nil, false, ErrDatabaseMoved},
+		"a database, and another is there":   {page1, map[string][]byte{"": page1, "-wal": []byte("its log")}, true, ErrDatabaseExists},
+		"a database, and nobody's now":       {page1, nil, true, ErrDatabaseExists},
 	} {
 		for _, renamed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/renamed=%v", name, renamed), func(t *testing.T) {
@@ -303,8 +312,13 @@ func TestOpen_FileMovedDuringTheWait(t *testing.T) {
 					holder = nil
 				}
 				t.Cleanup(func() { testOpenStageHook = nil })
-				_, err = testOpen(t, path, DefaultOptions())
-				require.ErrorIs(t, err, ErrDatabaseMoved)
+				opts := DefaultOptions()
+				if tc.fills {
+					err = openFill(path, opts, func(*pager) error { return errFill })
+				} else {
+					_, err = testOpen(t, path, opts)
+				}
+				require.ErrorIs(t, err, tc.want)
 				require.Nil(t, holder, "the open has waited")
 				require.Equal(t, want, filesOf(t, dir))
 			})
@@ -393,5 +407,242 @@ func TestOpen_FileMovedDuringItsCreation(t *testing.T) {
 				check()
 			})
 		}
+	}
+}
+
+var errFill = errors.New("the pages cannot be made")
+
+// openFill is the open of a VACUUM INTO, whose pages fill writes.
+func openFill(path string, opts Options, fill func(p *pager) error) error {
+	p, _, err := preparePager(path, &opts)
+	if err != nil {
+		return err
+	}
+	p.fill = func() error { return fill(p) }
+	return p.open()
+}
+
+// The open of a VACUUM INTO writes the database into a file that is missing, empty,
+// or left by a creator that died, however much that one has written, and refuses any
+// other as it is, whatever is in it. While it writes, the lock is exclusive and the
+// journal hot. Then the file is closed and alone. An error or a panic empties it.
+func TestCreateFilled(t *testing.T) {
+	page1 := referenceEmptyPage1(t, DefaultOptions())
+	want := append(bytes.Clone(page1), bytes.Repeat([]byte{1}, 3*DefaultPageSize)...)
+	for _, tc := range []struct {
+		name          string
+		file, journal []byte // nil for none
+		creates       bool
+	}{
+		{"missing", nil, nil, true},
+		{"empty", []byte{}, nil, true},
+		{"empty, and any journal", []byte{}, sqliteJournalHdr(), true},
+		{"a dead creator's page 1", page1, creationJournalHdr(DefaultPageSize), true},
+		{"a dead copy", bytes.Repeat([]byte{2}, 10*DefaultPageSize), creationJournalHdr(DefaultPageSize), true},
+		{"a database", page1, nil, false},
+		{"a finished copy, its journal not removed", want, []byte{}, false},
+		{"no database", []byte("a line of text"), sqliteJournalHdr(), false},
+	} {
+		for _, inProcess := range []bool{false, true} {
+			for _, end := range []string{"done", "error", "panic"} {
+				t.Run(fmt.Sprintf("%s/inProcess=%v/%s", tc.name, inProcess, end), func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "test.db")
+					for name, content := range map[string][]byte{path: tc.file, path + creationJournalSuffix: tc.journal} {
+						if content != nil {
+							require.NoError(t, os.WriteFile(name, content, 0o644))
+						}
+					}
+					opts := DefaultOptions()
+					opts.InProcess = inProcess
+					calls := 0
+					fill := func(p *pager) error {
+						calls++
+						hot, err := p.hasHotCreationJournal()
+						require.NoError(t, err)
+						require.True(t, hot)
+						require.Zero(t, fileSize(t, path))
+						f, err := os.OpenFile(path, os.O_RDWR, 0)
+						require.NoError(t, err)
+						require.ErrorIs(t, acquireSharedDBLock(f), ErrBusy)
+						require.NoError(t, f.Close())
+						_, err = Open(path, opts)
+						require.ErrorIs(t, err, ErrDatabaseOpen)
+						_, err = p.file.WriteAt(want, 0)
+						require.NoError(t, err)
+						switch end {
+						case "error":
+							return errFill
+						case "panic":
+							panic(errFill)
+						}
+						return nil
+					}
+					before := filesOf(t, filepath.Dir(path))
+					var err error
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								err = r.(error)
+							}
+						}()
+						err = openFill(path, opts, fill)
+					}()
+					switch {
+					case !tc.creates:
+						require.Zero(t, calls)
+						require.Equal(t, ErrDatabaseExists, err)
+						require.Equal(t, before, filesOf(t, filepath.Dir(path)))
+						return
+					case end == "done":
+						require.NoError(t, err)
+						require.Equal(t, map[string]string{"test.db": string(want)}, filesOf(t, filepath.Dir(path)))
+						require.Equal(t, ErrDatabaseExists, openFill(path, opts, fill))
+					default:
+						require.Equal(t, errFill, err)
+						require.Equal(t, map[string]string{"test.db": ""}, filesOf(t, filepath.Dir(path)))
+					}
+					require.Equal(t, 1, calls)
+					key, err := openRegistryKey(path)
+					require.NoError(t, err)
+					_, held := openDBs.Load(key)
+					require.False(t, held, "the call still has the file")
+					if end != "done" { // what fill wrote is no database
+						assertValidEmptyDB(t, path, opts)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A file that cannot be opened to write is refused with that error, whatever is in it.
+func TestCreateFilled_NoPermission(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte("a line of text\n"), 10), 0o400))
+	if f, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
+		require.NoError(t, f.Close())
+		t.Skip("this process writes to every file")
+	}
+	err := openFill(path, Options{}, func(*pager) error { return errFill })
+	require.ErrorIs(t, err, os.ErrPermission)
+	require.NotErrorIs(t, err, ErrCorrupt)
+}
+
+// On Windows another program that has the new journal open for a moment makes its delete
+// fail. The delete is tried again ten times, with longer and longer pauses, after an
+// error that can go away and no other: a finished copy is not thrown away for it.
+func TestCreationJournal_DeleteIsTriedAgain(t *testing.T) {
+	errInUse, errOther := errors.New("in use"), errors.New("another error")
+	errs, delay, remove := removeRetryErrs, removeRetryDelay, osRemove
+	t.Cleanup(func() { removeRetryErrs, removeRetryDelay, osRemove = errs, delay, remove })
+	removeRetryErrs, removeRetryDelay = []error{errInUse}, time.Millisecond
+	create := func(path string) error {
+		db, err := Open(path, DefaultOptions())
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	}
+	page1 := referenceEmptyPage1(t, DefaultOptions())
+	fill := func(path string) error {
+		return openFill(path, DefaultOptions(), func(p *pager) error {
+			_, err := p.file.WriteAt(page1, 0)
+			return err
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		refused int // deletes
+		tries   int
+	}{
+		{"for a moment", errInUse, 3, 4},
+		{"until the last", errInUse, 10, 11},
+		{"for longer", errInUse, 11, 11},
+		{"another error", errOther, 1, 1},
+	} {
+		for name, call := range map[string]func(string) error{"creation": create, "copy": fill} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "test.db")
+				var tries []time.Time
+				osRemove = func(name string) error {
+					if name == path+creationJournalSuffix {
+						if tries = append(tries, time.Now()); len(tries) <= tc.refused {
+							return &os.PathError{Op: "remove", Path: name, Err: tc.err}
+						}
+					}
+					return remove(name)
+				}
+				err := call(path)
+				if tc.refused < tc.tries {
+					require.NoError(t, err)
+					require.Len(t, tries, tc.tries)
+				} else {
+					require.ErrorIs(t, err, tc.err)
+					require.GreaterOrEqual(t, len(tries), tc.tries) // the copy's rollback deletes it too
+				}
+				for n := 1; n < tc.tries; n++ {
+					require.GreaterOrEqual(t, tries[n].Sub(tries[n-1]), time.Duration(n)*removeRetryDelay)
+				}
+				if err != nil {
+					require.NoError(t, call(path))
+				}
+				require.NoFileExists(t, path+creationJournalSuffix)
+				require.NoError(t, create(path)) // which opens what is there
+			})
+		}
+	}
+}
+
+// The other deletes of a journal are tried again too: of one that lies beside an empty
+// file, of one that has been played back, and of a failed copy's own.
+func TestCreationJournal_OtherDeletesAreTriedAgain(t *testing.T) {
+	errInUse := errors.New("in use")
+	errs, delay, remove := removeRetryErrs, removeRetryDelay, osRemove
+	t.Cleanup(func() { removeRetryErrs, removeRetryDelay, osRemove = errs, delay, remove })
+	removeRetryErrs, removeRetryDelay = []error{errInUse}, time.Millisecond
+	create := func(path string) error {
+		db, err := Open(path, DefaultOptions())
+		if err != nil {
+			return err
+		}
+		return db.Close()
+	}
+	failedCopy := func(path string) error {
+		return openFill(path, DefaultOptions(), func(*pager) error { return errFill })
+	}
+	for _, tc := range []struct {
+		name          string
+		file, journal []byte // nil for none
+		call          func(path string) error
+		err           error
+		deletes       int // that are not refused
+	}{
+		{"beside an empty file", []byte{}, sqliteJournalHdr(), create, nil, 2}, // and its own
+		{"played back", referenceEmptyPage1(t, DefaultOptions()), creationJournalHdr(DefaultPageSize), create, nil, 2},
+		{"of a failed copy", nil, nil, failedCopy, errFill, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.db")
+			for name, content := range map[string][]byte{path: tc.file, path + creationJournalSuffix: tc.journal} {
+				if content != nil {
+					require.NoError(t, os.WriteFile(name, content, 0o644))
+				}
+			}
+			const refused = 3
+			tries := 0
+			osRemove = func(name string) error {
+				if name == path+creationJournalSuffix {
+					if tries++; tries <= refused {
+						return &os.PathError{Op: "remove", Path: name, Err: errInUse}
+					}
+				}
+				return remove(name)
+			}
+			require.ErrorIs(t, tc.call(path), tc.err)
+			require.Equal(t, refused+tc.deletes, tries)
+			require.NoFileExists(t, path+creationJournalSuffix)
+			require.NoError(t, create(path))
+		})
 	}
 }

@@ -487,6 +487,46 @@ func TestWalIndexMapError_WriterFails(t *testing.T) {
 	require.NoError(t, db.IntegrityCheck())
 }
 
+// A vacuum whose frames need a segment that cannot be mapped fails, in a spill of
+// the copy back or in the commit, and leaves the database as it was: writeFrames
+// has to return the error of setBatch.
+func TestWalIndexMapError_VacuumFails(t *testing.T) {
+	tempFilesIn(t)
+	for _, step := range []string{"vacuum", "commit"} {
+		opts := Options{CacheSize: 20, NoCommitSync: true, DisableAutoCheckpoint: true}
+		if step == "commit" {
+			opts.CacheSize = 2000 // no spill
+		}
+		db, want := holedFile(t, opts, 300)
+		require.NoError(t, db.Checkpoint(CheckpointTruncate))
+		last := lastRows(1, 10)[0]
+		for db.pager.wal.nFrame.Load() < htNPageOne-20 {
+			putRows(t, db, "a", last)
+		}
+		want = want.with("a", last)
+		before := versionOf(t, db)
+		wi := db.pager.wal.index
+		orig := wi.shm
+		wi.shm = &errorRegionShm{shm: orig, failRegion: 1, regionErr: errSegmentMap}
+		tx := beginWrite(t, db)
+		if err := tx.Vacuum(t.Context(), nil); step == "vacuum" {
+			require.ErrorIs(t, err, errSegmentMap)
+		} else {
+			require.NoError(t, err)
+		}
+		require.ErrorIs(t, tx.Commit(), errSegmentMap)
+		wi.shm = orig
+
+		require.Equal(t, before, versionOf(t, db))
+		requireNow(t, db, want)
+		requireReopened(t, db, opts, want)
+		vacuum(t, db)
+		require.Greater(t, db.pager.wal.nFrame.Load(), uint32(htNPageOne), "setup: the vacuum needs a second segment")
+		requireNow(t, db, want)
+		require.NoError(t, db.Close())
+	}
+}
+
 // The lookups themselves, and the raw page read and the page 1 counters read
 // that go through them.
 func TestWalIndexMapError_LookupsFail(t *testing.T) {

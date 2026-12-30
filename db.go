@@ -56,8 +56,9 @@ type DB interface {
 	// Returns a slice of collection names or an error if there is an issue retrieving the names.
 	GetCollectionNames(ctx context.Context) ([]string, error)
 
-	// Stats returns the statistics of the database.
-	// Returns a DBStats struct containing the database statistics or an error if there is an issue retrieving the stats.
+	// Stats returns the size of the database, how many of its pages are free,
+	// which a Vacuum gives back, and how many collections and indexes it has.
+	// With an error all of it is zero.
 	Stats(ctx context.Context) (DBStats, error)
 
 	// QuickCheck performs a quick integrity check. If result not ok returns error.
@@ -142,7 +143,8 @@ type DB interface {
 	// file at path that is damaged can give an error that matches
 	// ErrCorrupt while this database is sound. Rule that out before
 	// discarding this database. A file at path encrypted with another key
-	// is ErrWrongKey, as at Open.
+	// is ErrWrongKey, as at Open, and one that is renamed or removed while
+	// Backup opens it ErrDatabaseMoved.
 	//
 	// Backup never removes the file at path. A rollback before commit leaves
 	// an existing destination as it was and a new destination empty. The
@@ -150,6 +152,112 @@ type DB interface {
 	// transaction committed. An I/O error committing or closing the
 	// destination can leave the persistence of the copy uncertain.
 	Backup(ctx context.Context, path string) (err error)
+
+	// Vacuum writes the database anew without its free pages, one
+	// collection or index after the other, so that its file can get smaller:
+	// SQLite's VACUUM. With long keys, in ids or indexes, the new one can have
+	// a few free pages, or be larger; with thousands of collections it can be a
+	// few pages larger. The file keeps its format; CopyToLatestFormat writes a
+	// copy in the latest one. The package never calls Vacuum by itself.
+	//
+	// After an error, or a crash before the commit, the database is as it
+	// was. Only after an I/O error of the commit can the next Open find the
+	// new one, with the same documents.
+	//
+	// It is one write transaction. Writers wait until it is done, seconds for
+	// a large database: those of this process until their ctx ends, those of
+	// another process for 5 seconds, then they get ErrBusy. Vacuum waits in
+	// the same way for a write transaction that is open when it is called. If
+	// the caller holds that one itself, it waits until ctx ends, or for ever.
+	// Readers go on.
+	//
+	// Open collections, iterators and read transactions stay usable.
+	// GetIndexes can list the indexes in another order afterwards, and a query
+	// its rows where its sort leaves the order open.
+	//
+	// The file gets smaller at a checkpoint, not before:
+	// Flush(ctx, 0, FlushModeCheckpointTruncate) runs one at once, empties
+	// the WAL too and returns the error if it fails. The README, "Reclaiming
+	// space", says when one runs without that, and how much disk space and
+	// memory the vacuum needs.
+	//
+	// In a database with checksums or encryption every page is verified
+	// before it is copied, whatever Config.ContinueOnIntegrityError says.
+	// Damage ends the call with an error that matches ErrCorrupt; the README,
+	// "Integrity", says how to save the documents then. Damage that breaks no
+	// checksum is copied as it is, and IntegrityCheck may not find it
+	// afterwards: check a database in doubt before.
+	//
+	// A ctx that carries a transaction is refused with ErrTxInContext. The
+	// end of ctx or Close ends the call soon, unless it has reached its
+	// commit.
+	Vacuum(ctx context.Context) error
+
+	// VacuumInto writes a copy of the database without its free pages into a
+	// new file at path: SQLite's VACUUM INTO. The copy is one committed state
+	// of the database, which is only read: writers go on while the call runs,
+	// and what they commit is not in the copy. It is a database of the same
+	// kind and format, with the same encryption, and opens with the same
+	// Config; Backup says more of that. An in-memory database gets a file too,
+	// which opens without Config.InMemory. The pages are laid out and
+	// verified, and queries planned on them, as after Vacuum. When to take
+	// Backup or CopyToLatestFormat instead is in the README, "Reclaiming
+	// space".
+	//
+	// Nothing is replaced: whatever is at path is refused with
+	// ErrDestinationExists, unless it is an empty file, or what is left of a
+	// copy or a database whose creation did not end. A link is refused whatever
+	// it leads to. path+"-wal", path+"-wal-shm" and path+"-journal" belong to the
+	// file at path: without a database there, what is under these names is
+	// discarded, another database too. Only a symbolic link to nothing at
+	// path+"-journal" makes the call fail, until it is removed. So let nothing
+	// else create files under the name of path while the call runs.
+	//
+	// Refused with ErrDestinationExists is also a path that is the name of a
+	// file another database keeps beside its own: "a-wal", "a-wal-shm",
+	// "a.lock" or "a-journal", in any case of letters, while there is an "a".
+	// So is the reverse, "a" for a copy of the database at "a-wal". This
+	// database counts as being at the name it was opened by and at the one its
+	// file has now, and another name of its file, its WAL or its wal-index is
+	// refused too. Nothing is made or changed then.
+	//
+	// The call holds one read transaction until it ends. No checkpoint passes
+	// its snapshot until then, and the WAL can grow; a Flush that truncates it
+	// waits, and can end in ErrBusy, as beside any long reader. The copy is
+	// written into the file at path itself, so it needs its own size on the
+	// disk, and it takes up to two page caches (Config.CacheSize) of memory.
+	//
+	// When it returns nil, path alone is the complete copy, closed, and synced
+	// whatever Config.CommitSync says. Where the directory of path cannot be
+	// synced, because its file system has no such sync or because it cannot be
+	// opened, as when this process may not read it, it is up to the file system
+	// whether the copy survives a power loss soon after.
+	//
+	// After an error there is no copy, and nothing to remove: if the call has
+	// made the file, it is empty, and the next call takes it. There are two
+	// exceptions. A process that is killed, files that cannot be written any
+	// more, or a journal that cannot be deleted leave path+"-journal" beside a
+	// part of the copy or an empty file. The next call, or an Open of path, then
+	// empties the file at path, also when you have put another database there:
+	// remove path+"-journal" before you do that. And when the call failed at its
+	// last step and the file could not be emptied, the complete copy is there: a
+	// power loss can still empty it, and the next call refuses it. After a failure
+	// at that step, the sync of the directory, a power loss can also bring back
+	// the path+"-journal" that the call has deleted.
+	//
+	// An Open of path by another process, or its VacuumInto, waits while the
+	// copy is written, for the busy timeout at the most, and ends in ErrBusy
+	// then. Where a database is used by one process only, both end in
+	// ErrDBOpenInOtherProcess at once. In this process both end in
+	// ErrDBAlreadyOpen at once. An Open that has waited ends in ErrDatabaseMoved
+	// when the copy has been renamed or removed by then.
+	//
+	// An error that matches ErrCorrupt means damage of this database, never of
+	// the copy. ErrBusy is returned when the read transaction cannot begin, and
+	// when another process has the file at path locked. The end of ctx or Close
+	// ends the call soon, unless it has written all pages, or waits for such a
+	// lock. Close waits for it until then.
+	VacuumInto(ctx context.Context, path string) error
 
 	// ReadTx starts a new read-only transaction.
 	// Returns a ReadTx or an error if there is an issue starting the transaction.
@@ -179,11 +287,11 @@ type DB interface {
 	//
 	// Close does not wait for a write transaction to end. It waits for the
 	// one step of storage work the transaction is in, however long that
-	// step is (a count walks its whole tree), and then rolls the
-	// transaction back: what it wrote is discarded, an operation that was
-	// running ends with ErrDBIsClosed unless it was already in or past its
-	// last step, every later one fails with ErrDBIsClosed and so does an
-	// iterator opened in the transaction that reads through it, its Commit
+	// step is (a count walks its whole tree; a Vacuum ends soon), and then
+	// rolls the transaction back: what it wrote is discarded, an operation
+	// that was running ends with ErrDBIsClosed unless it was already in or
+	// past its last step, every later one fails with ErrDBIsClosed and so does
+	// an iterator opened in the transaction that reads through it, its Commit
 	// fails with ErrDBIsClosed and its Rollback returns nil; the Rollback
 	// of a WriteTx opened inside it returns ErrDBIsClosed. A Commit that
 	// runs while Close does may commit the transaction or fail with
@@ -213,7 +321,8 @@ type DB interface {
 	VerifyIntegrity(ctx context.Context) (IntegrityReport, error)
 }
 
-// DBStats represents the statistics of the database.
+// DBStats represents the statistics of the database. A size that an int does not
+// hold, of 2 GiB and more in a 32-bit process, is the largest int.
 type DBStats struct {
 	// CollectionsCount is the total number of collections in the database.
 	CollectionsCount int
@@ -221,11 +330,23 @@ type DBStats struct {
 	// IndexesCount is the total number of indexes across all collections in the database.
 	IndexesCount int
 
-	// TotalSizeBytes is the total size of the database in bytes.
+	// TotalSizeBytes is the size of the database file, 0 for an in-memory
+	// database. The WAL is not part of it: while commits are in the WAL only
+	// it can be smaller than the data, and it stays as it was after pages
+	// have gone, until a checkpoint cuts the file.
 	TotalSizeBytes int
 
-	// DataSizeBytes is the total size of the data stored in the database in bytes, excluding free space.
+	// DataSizeBytes is the size of the pages in use, in the database file or
+	// the WAL, without the free ones: (PageCount - FreePageCount) * PageSize.
 	DataSizeBytes int
+
+	// PageCount is the number of pages of the database, FreePageCount how
+	// many of them are free: deletes and drops leave these, later writes use
+	// them, and until then they are part of the file. In a transaction both
+	// are those of its view.
+	PageCount, FreePageCount int
+	// PageSize is the size of a page in bytes.
+	PageSize int
 
 	DirtyOnOpen             bool          // indicates we have sentinel file on open
 	DirtyQuickCheckDuration time.Duration // time spent in quickcheck if dirty
@@ -240,6 +361,9 @@ type DBStats struct {
 // are named from it. On Unix a relative path is joined to the working
 // directory, on Windows the name is GetFullPathNameW's, and on js/wasm and
 // wasip1 it is the path as given.
+//
+// When the file is renamed or removed while Open waits for it, or runs, the
+// error is ErrDatabaseMoved.
 func Open(ctx context.Context, path string, config *Config) (DB, error) {
 	ds, err := open(ctx, path, config, 0)
 	if err != nil {
@@ -548,16 +672,20 @@ func collKey(name string) []byte {
 	return []byte("coll:" + name)
 }
 
+// catalogIDLen is the length of a token of newCatalogID.
+const catalogIDLen = 8
+
 // newCatalogID returns a fresh identity token stored as the coll: record
 // value and cached on the handle at init. It distinguishes a recreated
 // same-named collection from the one a cached handle was opened against —
-// the data-namespace root page alone is unreliable for that (an immediate
-// drop+recreate typically gets the same root back from the freelist).
+// the data-namespace root page is unreliable for that (an immediate
+// drop+recreate typically gets the same root back from the freelist, and a
+// vacuum moves the root of a collection that stays).
 // renameCollection moves the value verbatim, so identity survives a rename.
-// Legacy files store "1" for every collection; any post-fix recreate writes a
-// fresh token, so the comparison still detects recreation of legacy entries.
+// Every release from v2.0.0 on writes one of this length; a collection with
+// another is refused (loadSchema).
 func newCatalogID() []byte {
-	id := make([]byte, 8)
+	id := make([]byte, catalogIDLen)
 	_, _ = rand.Read(id) // crypto/rand never fails on supported platforms
 	return id
 }
@@ -690,7 +818,8 @@ func validateIndexName(name string) error {
 // a write transaction, so an open does not wait behind another process's
 // write transaction (nor fail with ErrBusy when that one outlasts the busy
 // timeout). A connection is opened without the write lock in SQLite too; a
-// handle here needs only the namespace's root, which no commit moves.
+// handle here needs only the namespace's root, which no commit moves, a
+// vacuum's included (systemRoot).
 //
 // Only when the read finds none does init take a write transaction, and it
 // looks again inside it: another process that opened the same new file may
@@ -1378,6 +1507,7 @@ func (db *db) collectionNames(tx *btree.ReadTx) (collectionNames []string, err e
 }
 
 func (db *db) Stats(ctx context.Context) (stats DBStats, err error) {
+	fits := func(size int64) int { return int(min(size, math.MaxInt)) }
 	err = db.doReadTx(ctx, func(tx *btree.ReadTx) error {
 		cursor := tx.NewCursor(db.systemNS)
 		defer cursor.Close()
@@ -1421,13 +1551,26 @@ func (db *db) Stats(ctx context.Context) (stats DBStats, err error) {
 			// the last one, with a nil error.
 			return err
 		}
+		pages, err := tx.DatabaseSize()
+		if err != nil {
+			return err
+		}
+		free, err := tx.FreelistCount()
+		if err != nil {
+			return err
+		}
+		pageSize := db.btreeDB.PageSize()
+		stats.PageCount, stats.FreePageCount = fits(int64(pages)), fits(int64(free))
+		stats.PageSize = int(pageSize)
+		stats.DataSizeBytes = fits(int64(pages-free) * int64(pageSize))
 		return nil
 	})
+	if err != nil {
+		return DBStats{}, err
+	}
 
-	// Get file size for TotalSizeBytes
 	if fi, fErr := osStat(db.btreeDB.Path()); fErr == nil {
-		stats.TotalSizeBytes = int(fi.Size())
-		stats.DataSizeBytes = stats.TotalSizeBytes
+		stats.TotalSizeBytes = fits(fi.Size())
 	}
 
 	stats.DirtyOnOpen = db.dirtyOnOpen

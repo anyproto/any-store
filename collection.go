@@ -270,15 +270,13 @@ type collection struct {
 	regName string
 
 	// identity identifies the collection this handle stands for: the coll:
-	// record value (the catalog token) followed by the data namespace's root
-	// page, fixed at the first load (identify); empty until then. A view
-	// that has another collection under the name — dropped and recreated,
-	// or renamed away and created anew — does not have this one
-	// (loadSchema). The token moves with a rename; the root is the second
-	// check for the entries of old files that share one token. The registry
-	// knows a collection by it, besides its name (db.byIdentity).
+	// record value, the catalog token (newCatalogID), fixed at the first load
+	// (identify); empty until then. A view that has another
+	// collection under the name — dropped and recreated, or renamed away and
+	// created anew — does not have this one (loadSchema). The token moves
+	// with a rename and stays through a vacuum. The registry knows a
+	// collection by it, besides its name (db.byIdentity).
 	identity string
-	dataRoot uint32
 
 	// since is the cookie the handle is proven from: the epoch's known at
 	// the moment it entered the registry, or the cookie of the commit this

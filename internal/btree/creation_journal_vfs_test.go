@@ -3,8 +3,11 @@
 package btree
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"maps"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -30,6 +33,10 @@ import (
 // trace, when set, gets every event on the database file and its journal
 // (create, write, truncate, sync, remove), the WAL's creates, syncs and
 // removes, and the directory syncs. It runs with mu held.
+//
+// wrote, when set, runs after every write and truncate of a file and before and
+// after every sync, without mu. randomImage then writes out what else a power loss
+// there could leave: any part of what is not synced yet.
 type powerLossFS struct {
 	mu       sync.Mutex
 	dir      os.FileInfo // the directory the files are in
@@ -39,6 +46,19 @@ type powerLossFS struct {
 	durable  map[string]int // the names as the last directory sync left them
 	failSync func(name string) error
 	trace    func(event string)
+	wrote    func(event string)
+	lie      func(name string) bool // of a sync that makes nothing durable
+	unsynced map[int][]lossyWrite   // of each file, kept when wrote is set
+	// lazyDirs is how APFS and HFS+ are: a plain fsync of a directory makes nothing
+	// durable, and the sync of any file, or a full one of the directory, all names.
+	lazyDirs bool
+}
+
+// lossyWrite is a write that no sync has made durable, or a truncate, with no
+// data, to off.
+type lossyWrite struct {
+	off  int64
+	data []byte
 }
 
 type powerLossFile struct {
@@ -49,6 +69,7 @@ type powerLossFile struct {
 
 func (f powerLossFile) WriteAt(b []byte, off int64) (int, error) {
 	n, err := f.File.WriteAt(b, off)
+	f.fs.keep("write", f, lossyWrite{off, b[:n]})
 	if err == nil && !strings.HasSuffix(f.Name(), "-wal") {
 		f.fs.mu.Lock()
 		f.fs.record("write", f.Name())
@@ -59,12 +80,27 @@ func (f powerLossFile) WriteAt(b []byte, off int64) (int, error) {
 
 func (f powerLossFile) Truncate(size int64) error {
 	err := f.File.Truncate(size)
+	if err == nil {
+		f.fs.keep("truncate", f, lossyWrite{off: size})
+	}
 	if err == nil && !strings.HasSuffix(f.Name(), "-wal") {
 		f.fs.mu.Lock()
 		f.fs.record("truncate", f.Name())
 		f.fs.mu.Unlock()
 	}
 	return err
+}
+
+// keep records a write for randomImage.
+func (fs *powerLossFS) keep(event string, f powerLossFile, w lossyWrite) {
+	if fs.wrote == nil || strings.HasSuffix(f.Name(), "-shm") {
+		return
+	}
+	w.data = bytes.Clone(w.data)
+	fs.mu.Lock()
+	fs.unsynced[f.ino] = append(fs.unsynced[f.ino], w)
+	fs.mu.Unlock()
+	fs.wrote(event + " " + filepath.Base(f.Name()))
 }
 
 // newPowerLossFS installs a powerLossFS over dir for the rest of the test.
@@ -144,6 +180,9 @@ func (fs *powerLossFS) vfs() VFS {
 					return err
 				}
 			}
+			if fs.lie != nil && fs.lie(pf.Name()) {
+				return nil
+			}
 			info, err := pf.Stat()
 			if err != nil {
 				return err
@@ -154,10 +193,20 @@ func (fs *powerLossFS) vfs() VFS {
 			} else {
 				content = content[:n]
 			}
+			if fs.wrote != nil {
+				fs.wrote("before the sync of " + filepath.Base(pf.Name()))
+			}
 			fs.mu.Lock()
 			fs.synced[pf.ino] = content
+			if fs.lazyDirs {
+				fs.namesDurable()
+			}
+			delete(fs.unsynced, pf.ino)
 			fs.record("sync", pf.Name())
 			fs.mu.Unlock()
+			if fs.wrote != nil {
+				fs.wrote("sync " + filepath.Base(pf.Name()))
+			}
 			return nil
 		},
 	}
@@ -165,7 +214,7 @@ func (fs *powerLossFS) vfs() VFS {
 
 // dirSynced is testSyncDirHook. d is the descriptor that was synced: when it
 // is the files' directory, the names in it are durable as they are now.
-func (fs *powerLossFS) dirSynced(d *os.File) {
+func (fs *powerLossFS) dirSynced(d *os.File, full bool) error {
 	info, err := d.Stat()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -173,12 +222,15 @@ func (fs *powerLossFS) dirSynced(d *os.File) {
 		if fs.trace != nil {
 			fs.trace("sync-dir of another directory: " + d.Name())
 		}
-		return
+		return nil
 	}
-	fs.namesDurable()
+	if full || !fs.lazyDirs {
+		fs.namesDurable()
+	}
 	if fs.trace != nil {
 		fs.trace("sync-dir")
 	}
+	return nil
 }
 
 // namesDurable makes the names durable as they are now. The caller holds mu.
@@ -211,6 +263,50 @@ func (fs *powerLossFS) image(t *testing.T, toDir string) {
 	}
 }
 
+// randomImage writes one more state a power loss now could leave into toDir:
+// each file as of its last sync, with a part of the writes since, some of them
+// cut at a sector, and under the names of the last sync of the directory or those
+// it has now.
+func (fs *powerLossFS) randomImage(t *testing.T, toDir string, rnd *rand.Rand) {
+	t.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	names := fs.durable
+	if rnd.Intn(2) == 0 {
+		names = fs.names
+	}
+	for _, name := range slices.Sorted(maps.Keys(names)) { // the same with the same rnd
+		ino := names[name]
+		if strings.HasSuffix(name, "-shm") {
+			continue
+		}
+		content := bytes.Clone(fs.synced[ino])
+		grow := func(size int64) {
+			if n := size - int64(len(content)); n > 0 {
+				content = append(content, make([]byte, n)...)
+			}
+		}
+		kept := []int{0, 50, 90, 100}[rnd.Intn(4)] // percent
+		for _, w := range fs.unsynced[ino] {
+			if rnd.Intn(100) >= kept {
+				continue
+			}
+			if w.data == nil {
+				grow(w.off)
+				content = content[:w.off]
+				continue
+			}
+			data := w.data
+			if kept < 100 && rnd.Intn(10) == 0 {
+				data = data[:min(len(data), 512*rnd.Intn(len(data)/512+1))]
+			}
+			grow(w.off + int64(len(data)))
+			copy(content[w.off:], data)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(toDir, filepath.Base(name)), content, 0o644))
+	}
+}
+
 // powerLossOpts are the options of the power-loss tests: every commit synced,
 // no checkpoint unless the test asks for one.
 func powerLossOpts(inProcess bool) Options {
@@ -219,14 +315,6 @@ func powerLossOpts(inProcess bool) Options {
 	opts.DisableAutoCheckpoint = true
 	opts.NoCommitSync = false
 	return opts
-}
-
-func forEachLockMode(t *testing.T, f func(t *testing.T, inProcess bool)) {
-	for _, inProcess := range []bool{false, true} {
-		t.Run(map[bool]string{false: "multiprocess", true: "inprocess"}[inProcess], func(t *testing.T) {
-			f(t, inProcess)
-		})
-	}
 }
 
 // reopenAfterPowerLoss takes the image of dir while live is open, closes
@@ -738,5 +826,42 @@ func TestCreation_JournalOfAMovedFileSurvivesPowerLossEmpty(t *testing.T) {
 		journal, ok := filesOf(t, after)["test.db"+creationJournalSuffix]
 		require.True(t, ok, "setup: the journal came back")
 		require.Empty(t, journal)
+	})
+}
+
+// Every call an open that creates makes on a file fails once, or halfway. The error is
+// that of the call, and the next open has the database, or creates it.
+func TestCreation_EveryCallFails(t *testing.T) {
+	forEachLockMode(t, func(t *testing.T, inProcess bool) {
+		for _, torn := range []bool{false, true} {
+			failed := map[string]int{}
+			for n := 1; ; n++ {
+				path := filepath.Join(t.TempDir(), "test.db")
+				opts := powerLossOpts(inProcess)
+				fs := &callFS{on: true, failAt: n, torn: torn}
+				fs.install(t)
+				db, err := testOpen(t, path, opts)
+				ResetVFS()
+				if len(fs.calls) < n {
+					require.NoError(t, err)
+					require.NoError(t, db.Close())
+					break
+				}
+				call := fs.calls[n-1]
+				if err == nil {
+					require.NoError(t, db.Close(), call)
+					// The first one only looks at the header. The second is that
+					// of the database, and the others ask whose file is at the path.
+					require.True(t, n == 1 || call != "open test.db", "call %d", n)
+				} else {
+					require.ErrorIs(t, err, errInjectedFault, call)
+					failed[call]++
+				}
+				assertValidEmptyDB(t, path, opts)
+			}
+			for _, call := range []string{"write test.db-journal", "sync test.db-journal", "write test.db", "sync test.db", "remove test.db-journal", "open test.db-wal", "remove test.db-wal", "remove test.db-wal-shm"} {
+				require.NotZero(t, failed[call], "%s: %v", call, failed)
+			}
+		}
 	})
 }

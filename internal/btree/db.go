@@ -103,20 +103,24 @@ type Options struct {
 
 	// MmapSize enables mmap-backed reads of the database file up to the
 	// given byte limit. Zero disables mmap (reads use pread via ReadAt).
-	// Values > 0 allocate a shared mapping of min(DBsize, MmapSize)
-	// bytes; reads falling within the mapping memcpy from it instead of
-	// issuing pread. Writes still go through WriteAt and are coherent
-	// via the OS unified page cache. Matches SQLite's PRAGMA mmap_size
-	// (sqlitec/src/os_unix.c:4240 SQLITE_FCNTL_MMAP_SIZE).
+	// Values > 0 allocate a shared mapping of the file, at most MmapSize
+	// bytes of it, made anew when a read finds the file longer; reads
+	// falling within the mapping memcpy from it instead of issuing pread.
+	// Writes still go through WriteAt and are coherent via the OS unified
+	// page cache. Matches SQLite's PRAGMA mmap_size
+	// (os_unix.c:4228 SQLITE_FCNTL_MMAP_SIZE).
 	//
 	// Linux/darwin + amd64/arm64 only; no-op on other platforms.
 	//
-	// SAFETY: enabling trades a small perf win for SIGBUS-crash tail
-	// risk on file-shrink / device-removal events (USB unplug, iCloud
-	// eviction, NFS timeout). Go cannot recover from SIGBUS; the whole
-	// process dies. Only enable on stable local storage. Do NOT enable
-	// on mobile / networked filesystems / cloud sync paths. See
-	// anystore.Config.MmapSize for the full rationale.
+	// SAFETY: enabling trades a small perf win for the risk that a read
+	// of mapped bytes that have gone away ends the whole process with a
+	// SIGBUS (USB unplug, iCloud eviction, NFS timeout, a read error of
+	// the disk, a file cut by something else while it is mapped). A
+	// checkpoint of this library, in any process, cuts the file safely.
+	// A file that was cut before it is mapped is safe too: a read of a
+	// page it lacks is ErrCorrupt. Only enable on stable local storage.
+	// Do NOT enable on mobile / networked filesystems / cloud sync paths.
+	// See anystore.Config.MmapSize for the full rationale.
 	MmapSize int64
 
 	PageSize uint32 // Page size in bytes (default: 4096)
@@ -644,17 +648,20 @@ func (db *DB) writerUnwind(pager *pager) func() {
 	}
 }
 
-// Open opens or creates a database at the given path.
-func Open(path string, opts Options) (*DB, error) {
+// preparePager returns the pager of an Open of path, which has opened nothing
+// yet: its options are checked, and the ones not set, or that do not go with the
+// others, are changed in opts. canonicalPath is the lexical absolute path, "" for
+// an in-memory database.
+func preparePager(path string, opts *Options) (p *pager, canonicalPath string, err error) {
 	if opts.PageSize == 0 {
 		opts.PageSize = DefaultPageSize
 	}
 	if opts.PageSize < MinPageSize || opts.PageSize > MaxPageSize {
-		return nil, errors.New("btree: invalid page size")
+		return nil, "", errors.New("btree: invalid page size")
 	}
 	// Page size must be a power of 2
 	if opts.PageSize&(opts.PageSize-1) != 0 {
-		return nil, errors.New("btree: page size must be a power of 2")
+		return nil, "", errors.New("btree: page size must be a power of 2")
 	}
 	if opts.CacheSize <= 0 {
 		opts.CacheSize = defaultCacheSize
@@ -678,33 +685,30 @@ func Open(path string, opts Options) (*DB, error) {
 	}
 
 	if opts.UsePageSlab && !globalPageSlab.initialized.Load() {
-		return nil, ErrPageSlabNotInitialized
+		return nil, "", ErrPageSlabNotInitialized
 	}
 
 	if err := initPageBufferPool(opts.PageSize); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// The database's full name, resolved once (sqlite3OsFullPathname,
 	// pager.c:4792): the first look at the header below and the pager open
 	// the database by it.
-	// canonicalPath is the lexical absolute path, used for db.path.
-	var canonicalPath string
 	if !opts.InMemory {
-		var err error
 		if path, err = FullPathname(path); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		canonicalPath, err = filepath.Abs(path)
 		if err != nil {
-			return nil, fmt.Errorf("btree: cannot resolve path: %w", err)
+			return nil, "", fmt.Errorf("btree: cannot resolve path: %w", err)
 		}
 	}
 
 	if opts.SchemaFormat != 0 && (opts.SchemaFormat < minSchemaFormat || opts.SchemaFormat > maxSchemaFormat) {
-		return nil, fmt.Errorf("btree: cannot create a database of schema format %d", opts.SchemaFormat)
+		return nil, "", fmt.Errorf("btree: cannot create a database of schema format %d", opts.SchemaFormat)
 	}
-	p := newPager(path, opts.PageSize, opts.CacheSize, !opts.InMemory)
+	p = newPager(path, opts.PageSize, opts.CacheSize, !opts.InMemory)
 	p.createFormat = opts.SchemaFormat
 	// The slab is used only when it serves this database's page size: a
 	// mismatched or empty slab leaves the database as if it had not opted
@@ -800,7 +804,7 @@ func Open(path string, opts Options) (*DB, error) {
 					}
 				}
 				var cerr error
-				codec, cerr = buildCodec(opts, salt[:], useCksum)
+				codec, cerr = buildCodec(*opts, salt[:], useCksum)
 				if cerr != nil {
 					return cerr
 				}
@@ -829,19 +833,29 @@ func Open(path string, opts Options) (*DB, error) {
 			_ = p.settleCodec(&existingHeader)
 		case errors.Is(herr, os.ErrNotExist) || errors.Is(herr, errEmptyFile):
 			if err := p.settleCodec(nil); err != nil {
-				return nil, err
+				return nil, "", err
 			}
 		}
 	} else if opts.InMemory && (wantEncryption || opts.Checksum) {
 		// InMemory: build codec from zero salt; no on-disk marker.
 		var salt [SaltLen]byte
-		codec, cerr := buildCodec(opts, salt[:], opts.Checksum)
+		codec, cerr := buildCodec(*opts, salt[:], opts.Checksum)
 		if cerr != nil {
-			return nil, cerr
+			return nil, "", cerr
 		}
 		p.installCodec(codec, opts.OnIntegrityError)
 	}
 	// END ENCRYPTION
+
+	return p, canonicalPath, nil
+}
+
+// Open opens or creates a database at the given path.
+func Open(path string, opts Options) (*DB, error) {
+	p, canonicalPath, err := preparePager(path, &opts)
+	if err != nil {
+		return nil, err
+	}
 
 	// p.open registers the handle in openDBs; a same-process second open
 	// returns ErrDatabaseOpen from here with nothing locked or attached.
@@ -858,7 +872,7 @@ func Open(path string, opts Options) (*DB, error) {
 
 	db := &DB{
 		pager: p,
-		path:  path,
+		path:  p.path,
 		opts:  opts,
 		masterBT: &btree{
 			pager:    p,
@@ -943,17 +957,19 @@ func Open(path string, opts Options) (*DB, error) {
 // touches nothing, its Commit returns ErrClosed and its Rollback nil. The
 // wait has no bound of its own: a call is as long as its work, a Count or
 // the drop of a namespace walks a whole tree, and a Step copies as many
-// pages as it was asked to. A cursor's read or step served entirely from
-// the leaf it pins is not waited for: it runs outside the gate, on a page
-// the teardown keeps back (Cursor.readsPinnedLeaf). An overflow read
-// enters the gate.
+// pages as it was asked to. A vacuum looks every backupCtxPages pages whether
+// a database it works on is closing, and ends then (vacuumPoll):
+// WriteTx.Vacuum, and ReadTx.VacuumInto, whose read transaction the close
+// waits for. A cursor's read or step served entirely from the leaf it pins is
+// not waited for: it runs outside the gate, on a page the teardown keeps back
+// (Cursor.readsPinnedLeaf). An overflow read enters the gate.
 //
 // Close must therefore not be called from inside a call of the write
 // transaction on that call's goroutine: it would wait for itself. That is
 // any code a call runs synchronously: Options.OnIntegrityError, a method of
 // the VFS a page read goes through, the Err of a caller's context, which a
-// count polls. Between two calls of its transaction the writer's goroutine
-// may call Close.
+// count and a vacuum poll. Between two calls of its transaction the writer's
+// goroutine may call Close.
 // See docs/btree/NOTES.md#drift-2026-11-21-25-close-waits-for-the-writers-call-in-flight.
 //
 // A second Close returns ErrClosed.
@@ -1606,22 +1622,10 @@ func (db *DB) CreateNamespace(tx *WriteTx, name string) error {
 		return err
 	}
 
-	// Allocate a new page for the namespace's B-tree root, near the start of
-	// the file (btreeCreateTable, btree.c:10168).
-	rootPg, err := db.pager.allocatePageNear(1)
+	rootPgno, err := db.pager.createTree()
 	if err != nil {
 		return tx.halt(err)
 	}
-	db.pager.rootCreated(rootPg.pgno)
-
-	// Initialize as empty leaf page
-	hdrOff := 0
-	rootPg.header.pageType = pageTypeLeafIdx
-	rootPg.header.cellCount = 0
-	rootPg.header.cellContentOff = uint16(db.pager.usableSize())
-	rootPg.header.serialize(rootPg.data[hdrOff:])
-	rootPgno := rootPg.pgno
-	db.pager.releasePage(rootPg)
 
 	// Store namespace -> root page mapping in master table using proper
 	// btree Put which handles multi-level trees and splits correctly.
@@ -1989,7 +1993,13 @@ func (db *DB) ListNamespaces() ([]string, error) {
 	return names, nil
 }
 
-// Namespace represents a named key-value namespace (separate B-tree).
+// Namespace represents a named key-value namespace (separate B-tree). It holds
+// the root page of the tree, and is good in every transaction whose snapshot has
+// the tree at that root. A deletion, a vacuum and a backup into the database, by
+// any process, end that, for the snapshots from then on, as one got after it is
+// not good before. Nothing refuses it there: it reads and writes the pages of
+// another tree, which can damage that tree without an error, or reports
+// ErrCorrupt for a sound database.
 type Namespace struct {
 	db       *DB
 	name     string
@@ -2518,7 +2528,10 @@ func (tx *ReadTx) CountContext(ctx context.Context, ns *Namespace) (int, error) 
 // writer's live page count, which beginWrite derived by the same rule and
 // which matches sqlite3BtreeLastPage's pBt->nPage for the writing connection.
 func (tx *ReadTx) DatabaseSize() (uint32, error) {
-	if tx.cache == nil {
+	if tx.closed {
+		return 0, ErrTxClosed
+	}
+	if tx.writable {
 		// Once DB.Close has ended the transaction the count is one of a
 		// transaction that was rolled back.
 		if tx.pager.wgate.closed() {
@@ -2526,17 +2539,52 @@ func (tx *ReadTx) DatabaseSize() (uint32, error) {
 		}
 		return tx.pager.dbSize.Load(), nil
 	}
-	pg, err := tx.pager.getPageReader(1, tx.walMaxFrame, tx.cache)
-	if err != nil {
-		return 0, err
-	}
-	var h dbHeader
-	err = h.deserialize(pg.data[:dbHeaderSize])
-	tx.pager.releasePage(pg)
+	h, err := tx.snapshotHeader()
 	if err != nil {
 		return 0, err
 	}
 	return lockBtreePageCount(&h, tx.pager.readerDbSizeBound(tx.cache))
+}
+
+// FreelistCount returns the number of free pages of the database as of this
+// transaction's snapshot, sqlite3BtreeGetMeta of BTREE_FREE_PAGE_COUNT
+// (btree.c:10427): the pages a commit has released and none has taken since,
+// which are part of DatabaseSize. For a write transaction it is the live count,
+// its own changes included. A count that is not below DatabaseSize is ErrCorrupt, as
+// for the write that would take a free page (btree.c:6522-6524): page 1 is not free.
+func (tx *ReadTx) FreelistCount() (free uint32, err error) {
+	pages, err := tx.DatabaseSize()
+	if err != nil {
+		return 0, err
+	}
+	if tx.writable {
+		if err = tx.pager.wgate.enter(); err != nil {
+			return 0, err
+		}
+		defer tx.pager.wgate.leave()
+		free = tx.pager.header.TotalFreelistPgs
+	} else {
+		h, err := tx.snapshotHeader()
+		if err != nil {
+			return 0, err
+		}
+		free = h.TotalFreelistPgs
+	}
+	if free > 0 && free >= pages {
+		return 0, fmt.Errorf("%w: %d free pages in a database of %d", ErrCorrupt, free, pages)
+	}
+	return free, nil
+}
+
+// snapshotHeader is the header on page 1 of a read transaction's snapshot.
+func (tx *ReadTx) snapshotHeader() (h dbHeader, err error) {
+	pg, err := tx.pager.getPageReader(1, tx.walMaxFrame, tx.cache)
+	if err != nil {
+		return h, err
+	}
+	err = h.deserialize(pg.data[:dbHeaderSize])
+	tx.pager.releasePage(pg)
+	return h, err
 }
 
 // CloseState returns the handle that tells whether DB.Close has ended this

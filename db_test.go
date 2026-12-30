@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"net/http"
 	_ "net/http/pprof"
@@ -837,6 +838,93 @@ func TestDb_Stats(t *testing.T) {
 	assert.NotEmpty(t, stats.DataSizeBytes)
 }
 
+// The free pages are counted, and are no data, for each transaction those of its
+// view.
+func TestDb_Stats_Pages(t *testing.T) {
+	fx := newFixture(t)
+	stats := func(ctx context.Context) DBStats {
+		stats, err := fx.Stats(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 4096, stats.PageSize)
+		require.Equal(t, (stats.PageCount-stats.FreePageCount)*4096, stats.DataSizeBytes)
+		return stats
+	}
+	empty := stats(ctx)
+	require.Positive(t, empty.DataSizeBytes)
+	require.Zero(t, empty.FreePageCount)
+	c, err := fx.CreateCollection(ctx, "a", CollectionOptions{Compression: NoCompression})
+	require.NoError(t, err)
+	for i := range 100 {
+		require.NoError(t, c.Insert(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"s":%q}`, i, strings.Repeat("s", 1000)))))
+	}
+	full := stats(ctx)
+	require.Greater(t, full.DataSizeBytes, empty.DataSizeBytes+100_000)
+	require.Zero(t, full.FreePageCount)
+	dropped := full
+	dropped.FreePageCount = full.PageCount - empty.PageCount
+	dropped.DataSizeBytes = empty.DataSizeBytes
+	dropped.CollectionsCount = 0
+
+	old := beginRead(t, fx)
+	wtx, err := fx.WriteTx(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = wtx.Rollback() })
+	require.NoError(t, c.Drop(wtx.Context()))
+	require.Equal(t, dropped, stats(wtx.Context()))
+	require.Equal(t, full, stats(ctx))
+	require.NoError(t, wtx.Commit())
+	require.Equal(t, dropped, stats(ctx))
+	require.Equal(t, full, stats(old.Context()))
+
+	// More pages than the old view has.
+	b, err := fx.CreateCollection(ctx, "b", CollectionOptions{Compression: NoCompression})
+	require.NoError(t, err)
+	for i := range 200 {
+		require.NoError(t, b.Insert(ctx, anyenc.MustParseJson(fmt.Sprintf(`{"id":%d,"s":%q}`, i, strings.Repeat("s", 1000)))))
+	}
+	require.Greater(t, stats(ctx).PageCount, full.PageCount)
+	require.Equal(t, full, stats(old.Context()))
+}
+
+// More free pages than pages, which a file has only when it is damaged, are no
+// size of its data.
+func TestDb_Stats_DamagedFreePageCount(t *testing.T) {
+	path := writeDB(t)
+	overwrite(t, path, 36, []byte{0xff, 0xff, 0xff, 0xff}) // the count on page 1
+	db, err := Open(ctx, path, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	stats, err := db.Stats(ctx)
+	require.ErrorIs(t, err, ErrCorrupt)
+	require.Zero(t, stats)
+	require.NoError(t, db.QuickCheck(ctx))
+	require.NoError(t, db.Close())
+	stats, err = db.Stats(ctx)
+	require.ErrorIs(t, err, ErrDBIsClosed)
+	require.Zero(t, stats)
+}
+
+type sizedInfo struct {
+	os.FileInfo
+	size int64
+}
+
+func (i sizedInfo) Size() int64 { return i.size }
+
+// A size that an int of a 32-bit process cannot hold is the largest one it can.
+func TestDb_Stats_LargeFile(t *testing.T) {
+	skipIfInMemory(t, "the size is that of a file")
+	fx := newFixture(t)
+	defer func() { osStat = os.Stat }()
+	osStat = func(name string) (os.FileInfo, error) {
+		info, err := os.Stat(name)
+		return sizedInfo{info, 5 << 30}, err
+	}
+	stats, err := fx.Stats(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, min(5<<30, int64(math.MaxInt)), stats.TotalSizeBytes)
+}
+
 func TestDb_QuickCheck(t *testing.T) {
 	fx := newFixture(t)
 	assert.NoError(t, fx.QuickCheck(ctx))
@@ -1282,6 +1370,16 @@ func (fx *fixture) finish() {
 	if fx.tmpDir != "" {
 		_ = os.RemoveAll(fx.tmpDir)
 	}
+}
+
+// beginRead begins a read transaction that ends with the test at the latest: the
+// Close of a fixture waits for it.
+func beginRead(t testing.TB, db DB) ReadTx {
+	t.Helper()
+	tx, err := db.ReadTx(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Commit() })
+	return tx
 }
 
 func TestInspectIndexSketch_BasicReturnsCount(t *testing.T) {

@@ -15,7 +15,7 @@ Deviations from original:
 - pagesize-2.$PGSZ.30, .40: Skipped — tests PRAGMA temp.page_size (temp databases out of scope)
 - pagesize-3.*: Skipped — tests PRAGMA page_size rejection during read tx (PRAGMA behavior)
 - Original uses {512, 2048, 4096, 8192}; we test all valid sizes including {1024, 16384, 32768, 65536}
-- VACUUM step skipped (out of scope); delete is done directly
+- The VACUUM after the last delete is left out: it has tests of its own (vacuum_copy_test.go)
 - Random values use deterministic seed per sub-test instead of SQLite's random()
 */
 package btree
@@ -144,7 +144,7 @@ func TestSqlite_PageSize_2(t *testing.T) {
 			require.NoError(t, db.IntegrityCheck())
 
 			// Step 15: Actually delete the rows (no rollback this time)
-			// DEVIATION: Original does DELETE + VACUUM; we skip VACUUM (out of scope)
+			// DEVIATION: Original does DELETE + VACUUM; we skip VACUUM, which has tests of its own
 			tx, err = db.BeginWrite()
 			require.NoError(t, err)
 			ns, err = db.getNamespaceLocked("t1")

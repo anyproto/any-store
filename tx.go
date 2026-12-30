@@ -277,7 +277,8 @@ func (tx *commonTx) tripItersFrom(mark uint64) {
 // (SQLITE_LOCKED, vdbe.c; a statement counts from its first step to its
 // end): with autovacuum a drop can move the root of another table; the
 // pages freed here are the dropped trees' own, so an iterator on another
-// collection goes on.
+// collection goes on. DB.Vacuum does move roots, in a transaction of its own,
+// which has no iterator: this one's stay where they are until it ends.
 func (tx *commonTx) iterOpenOn(root uint32) bool {
 	for _, pi := range tx.iters {
 		if pi.s.ns.RootPage() == root {

@@ -1721,6 +1721,9 @@ type wal struct {
 	// the header they pin from then on (as DB.beginRead normalizes it). The
 	// write lock is held.
 	onPublish func(hdr WalIndexHdr)
+	// onTruncate, when set, runs directly after a checkpoint has truncated the
+	// database file to size bytes.
+	onTruncate func(size int64)
 
 	mu       sync.RWMutex // protects memFrames slice; readers use RLock, writer uses Lock
 	file     fileHandle
@@ -3103,6 +3106,12 @@ func (w *wal) writeFrames(pages []*page, commit bool, dbSize uint32) error {
 	return nil
 }
 
+// leastArena is the size of an arena that no commit needed larger: 256 pages,
+// and 1 MB at least.
+func (w *wal) leastArena() int {
+	return max(1<<20, int(w.pageSize)*256)
+}
+
 // writeFramesMem is the fast in-memory path for writeFrames.
 // No file I/O, no checksums -- just copy page data into a pre-allocated arena.
 // Acquires w.mu to synchronize with readFrame which reads w.memFrames.
@@ -3151,12 +3160,7 @@ func (w *wal) writeFramesMem(pages []*page, commit bool, dbSize uint32) error {
 	// — the arena recycles across txs.
 	needed := len(pages) * pageSz
 	if w.memArenaOff+needed > len(w.memArena) {
-		// Allocate new arena: at least 1MB or enough for 256 pages
-		arenaSize := max(1<<20, pageSz*256)
-		if needed > arenaSize {
-			arenaSize = needed
-		}
-		w.memArena = make([]byte, arenaSize)
+		w.memArena = make([]byte, max(w.leastArena(), needed))
 		w.memArenaOff = 0
 	}
 
@@ -4732,18 +4736,16 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// in the full-backfill block (wal.c:2322-2327), never after the copy loop. The
 	// copied pages stay recoverable from the WAL synced above (wal.c:2271).
 
-	// Full-backfill physical truncation. When this checkpoint copied the entire
+	// Full-backfill truncation. When this checkpoint copied the entire
 	// committed WAL frontier into the DB file, shrink the DB file down to the
-	// committed page count so trailing pages dropped by a shrinking commit (e.g.
-	// pager.truncateTo from backup, or a future VACUUM) are physically reclaimed
-	// rather than left allocated forever. Mirrors SQLite walCheckpoint
-	// (wal.c:2320-2329): on rc==SQLITE_OK and mxSafeFrame==walIndexHdr->mxFrame,
-	// szDb = pWal->hdr.nPage*szPage; OsTruncate(pDbFd, szDb); OsSync(pDbFd).
+	// committed page count, so that the trailing pages dropped by a shrinking
+	// commit (pager.truncateTo: a vacuum, or a backup of a smaller database) are
+	// reclaimed. Mirrors SQLite walCheckpoint (wal.c:2320-2329): on rc==SQLITE_OK
+	// and mxSafeFrame==walIndexHdr->mxFrame, szDb = pWal->hdr.nPage*szPage;
+	// OsTruncate(pDbFd, szDb); OsSync(pDbFd). An in-memory database drops the same
+	// pages of its store.
 	//
 	// Guards (each maps to C):
-	//   - dbFile != nil skips InMemory / masterStore, which has no trailing-disk
-	//     concept (masterStore is a map[uint32][]byte; there is nothing to
-	//     truncate).
 	//   - mxSafeFrame == w.authoritativeMxFrame() re-reads the LIVE committed
 	//     frontier (C's mxSafeFrame==walIndexHdr(pWal)->mxFrame, wal.c:2322): we
 	//     only truncate when no peer commit grew/shrank the DB during backfill,
@@ -4757,13 +4759,20 @@ func (w *wal) checkpointWithMode(dbFile fileHandle, master *masterStore, mode Ch
 	// (mirrors C gating AtomicStore(nBackfill) on rc==SQLITE_OK at wal.c:2330),
 	// so a failed shrink is retried next checkpoint and the WAL stays
 	// authoritative rather than durably advancing the checkpoint frontier.
-	if dbFile != nil && mxPage > 0 && mxSafeFrame == w.authoritativeMxFrame() {
-		szDb := int64(mxPage) * int64(w.pageSize)
-		if err := dbFile.Truncate(szDb); err != nil {
-			return err
-		}
-		if err := fdatasync(dbFile); err != nil {
-			return err
+	if mxPage > 0 && mxSafeFrame == w.authoritativeMxFrame() {
+		if dbFile != nil {
+			szDb := int64(mxPage) * int64(w.pageSize)
+			if err := dbFile.Truncate(szDb); err != nil {
+				return err
+			}
+			if w.onTruncate != nil {
+				w.onTruncate(szDb)
+			}
+			if err := fdatasync(dbFile); err != nil {
+				return err
+			}
+		} else if master != nil {
+			master.truncate(mxPage)
 		}
 	}
 
@@ -4978,7 +4987,16 @@ func (w *wal) doResetWAL(truncate bool) error {
 		return err
 	}
 	if w.inMemory {
+		clear(w.memFrames) // the old frames hold the arenas before the last one
 		w.memFrames = w.memFrames[:0]
+		if truncate {
+			// The log's memory is given back, as its file is below. The last
+			// arena stays for the next commit when it has the least size.
+			w.memFrames = nil
+			if len(w.memArena) > w.leastArena() {
+				w.memArena = nil
+			}
+		}
 		w.memArenaOff = 0
 	}
 
@@ -4998,10 +5016,9 @@ func (w *wal) doResetWAL(truncate bool) error {
 
 // fileInfos returns the FileInfo, from fstat, of the open log file and of
 // the log's index file; index is nil when the index is in memory
-// (DB.OpenFiles).
+// (DB.OpenFiles). The caller holds pager.mu, under which both are opened and
+// closed: w.mu is not taken, as a checkpoint has it while it waits for readers.
 func (w *wal) fileInfos() (log, index os.FileInfo, err error) {
-	w.mu.RLock()
-	defer w.mu.RUnlock()
 	if w.file == nil {
 		return nil, nil, ErrClosed
 	}

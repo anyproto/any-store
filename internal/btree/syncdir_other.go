@@ -8,8 +8,14 @@ package btree
 // as Windows does.
 type dirSync struct{}
 
+// dirSyncs says that no directory can be synced here. A variable for the tests.
+var dirSyncs = false
+
 // set does nothing.
 func (*dirSync) set(string) {}
+
+// removed does nothing.
+func (*dirSync) removed(fileHandle) error { return nil }
 
 // sync syncs f.
 func (*dirSync) sync(f fileHandle) error { return fdatasync(f) }

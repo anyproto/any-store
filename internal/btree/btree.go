@@ -66,6 +66,7 @@ type btree struct {
 	rootPage    uint32
 	walMaxFrame uint32 // WAL snapshot for this operation (0 = use pager default)
 	writable    bool   // true if this btree is used by a write transaction
+	cutDividers bool   // the tree is in the copy of a vacuum, whose long dividers are cut (cutDivider)
 }
 
 // getPage returns a page using this btree's walMaxFrame for snapshot isolation.

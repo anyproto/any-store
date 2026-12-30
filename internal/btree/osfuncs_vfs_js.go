@@ -30,9 +30,9 @@ func init() {
 	}
 	// The browser backends are reached through the VFS alone: a stat is
 	// one through its OpenFile.
-	defaultStat = statThroughOpen
+	defaultStat, defaultLstat = statThroughOpen, statThroughOpen
 	osOpenFile = defaultOpenFile
 	osRemove = defaultRemove
 	fdatasync = defaultFdatasync
-	osStat = defaultStat
+	osStat, osLstat = defaultStat, defaultLstat
 }

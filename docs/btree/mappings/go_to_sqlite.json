@@ -28,6 +28,12 @@
     ],
     "note": "captures the destination write transaction's cookie at first lock (backup.c:366-371) and copies up to nPage pages under the source's process write lock (try-lock, ErrBusy). DONE and every error other than a busy one and the ctx's own are sticky. Restarts by the change epoch."
   },
+  "backup.go:*Backup.destPage": {
+    "sqlite": [
+      "backup.c:backupOnePage"
+    ],
+    "note": "DRIFT: the sqlite3PagerGet and sqlite3PagerWrite of the destination page (backup.c:255-256); without the read for the copy back of a vacuum (drift-2026-12-25-4)"
+  },
   "backup.go:*Backup.finalize": {
     "sqlite": [
       "btree.c:sqlite3BtreeSetVersion",
@@ -136,6 +142,10 @@
     ],
     "note": ""
   },
+  "balance.go:*btree.cutDivider": {
+    "sqlite": [],
+    "note": "DRIFT: the start of a long key as the divider in the copy of a vacuum (drift-2026-12-25-7)"
+  },
   "balance.go:*btree.dividerFor": {
     "sqlite": [
       "btree.c:balance_nonroot",
@@ -143,6 +153,13 @@
       "btree.c:fillInCell"
     ],
     "note": "the divider of two leaves: the last key on the left and a zero byte"
+  },
+  "balance.go:*btree.dividerKey": {
+    "sqlite": [
+      "btree.c:balance_nonroot",
+      "btree.c:balance_quick"
+    ],
+    "note": "DRIFT: the divider's key, the last one on the left and a zero byte where SQLite has a rowid (old-drift-balance-quick-first-key-divider), or a cut one in the copy of a vacuum (drift-2026-12-25-7)"
   },
   "balance.go:*btree.dropInteriorCell": {
     "sqlite": [
@@ -214,6 +231,10 @@
   "balance.go:cellRef.overlaps": {
     "sqlite": [],
     "note": "freeSpace's check that a freed range touches no other, for two dividers"
+  },
+  "balance.go:commonPrefix": {
+    "sqlite": [],
+    "note": "no C counterpart: how far two keys are the same, for cutDivider"
   },
   "balance.go:maxInteriorCell": {
     "sqlite": [],
@@ -659,7 +680,7 @@
   },
   "btree.go:recordSizeErr": {
     "sqlite": [],
-    "note": "no b-tree counterpart: the write side of payloadFits, for Put, CreateNamespace and RenameNamespace. SQLite's is OP_MakeRecord's SQLITE_LIMIT_LENGTH test (vdbe.c:3697), which returns SQLITE_TOOBIG; here ErrKeyTooLarge when the key alone is over the limit, else ErrValueTooLarge"
+    "note": "no b-tree counterpart: the write side of payloadFits, for Put, image.appendRow, CreateNamespace and RenameNamespace. SQLite's is OP_MakeRecord's SQLITE_LIMIT_LENGTH test (vdbe.c:3697), which returns SQLITE_TOOBIG; here ErrKeyTooLarge when the key alone is over the limit, else ErrValueTooLarge"
   },
   "btree.go:searchInteriorPage": {
     "sqlite": [
@@ -835,6 +856,10 @@
     "sqlite": [],
     "note": "closes the journal of a creation that failed before its commit point; the file stays, hot"
   },
+  "creation_journal.go:*creationJournal.close": {
+    "sqlite": [],
+    "note": "closes the handle once; a closed handle of a browser's store cannot be used"
+  },
   "creation_journal.go:*creationJournal.commit": {
     "sqlite": [
       "os_unix.c:unixDelete",
@@ -842,9 +867,41 @@
     ],
     "note": "the commit point: the journal is closed and deleted with no directory sync; SQLite passes extraSync to its delete"
   },
+  "creation_journal.go:*creationJournal.commitFilled": {
+    "sqlite": [
+      "os_unix.c:unixDelete",
+      "pager.c:pager_end_transaction"
+    ],
+    "note": "DRIFT: the commit point of VACUUM INTO's output, commit and a sync of the directory, as with synchronous=EXTRA; where the platform syncs no directory the journal is emptied and synced first (drift-2026-11-21-7)"
+  },
   "creation_journal.go:*creationJournal.disown": {
     "sqlite": [],
     "note": "ends the journal of a creation whose file has lost its name: the name is deleted if it is still this journal's, and the journal is emptied"
+  },
+  "creation_journal.go:*creationJournal.empty": {
+    "sqlite": [
+      "pager.c:pager_end_transaction"
+    ],
+    "note": "the truncation of journal_mode=TRUNCATE (pager.c:2075-2089), synced, for a journal whose name may stay or come back (drift-2026-11-21-7)"
+  },
+  "creation_journal.go:*creationJournal.named": {
+    "sqlite": [
+      "os_unix.c:fileHasMoved"
+    ],
+    "note": "whether the journal is known to have its name still (hasName); SQLite asks that of the database file only (drift-2026-11-21-7)"
+  },
+  "creation_journal.go:*creationJournal.remove": {
+    "sqlite": [
+      "pager.c:pager_end_transaction"
+    ],
+    "note": "the close and the delete of a journal that is rolled back (pager.c:2100-2110)"
+  },
+  "creation_journal.go:*creationJournal.rollback": {
+    "sqlite": [
+      "pager.c:pager_playback",
+      "pager.c:sqlite3PagerRollback"
+    ],
+    "note": "the file is truncated to zero pages and synced before the journal ends; DRIFT: also after a commit whose directory sync failed, and another creation's journal is left alone (drift-2026-11-21-7)"
   },
   "creation_journal.go:*creationJournal.sync": {
     "sqlite": [
@@ -906,7 +963,7 @@
     "sqlite": [
       "os_unix.c:fileHasMoved"
     ],
-    "note": "whether a journal is still the file at its name, before it is deleted by that name; a file without an inode is not"
+    "note": "whether a journal is still the file at its name, before it is deleted by that name; an error of the stat is returned, where fileHasMoved takes it for a move, and a file without an inode counts as unmoved"
   },
   "db.go:*DB.BeginRead": {
     "sqlite": [
@@ -948,10 +1005,9 @@
   },
   "db.go:*DB.CreateNamespace": {
     "sqlite": [
-      "btree.c:btreeCreateTable",
       "btree.c:sqlite3BtreeCreateTable"
     ],
-    "note": ""
+    "note": "with the row of the master tree, which the layer above writes in SQLite (build.c:1376-1380, 2902-2913)"
   },
   "db.go:*DB.DatabaseSize": {
     "sqlite": [
@@ -1130,6 +1186,13 @@
     "sqlite": [],
     "note": ""
   },
+  "db.go:*ReadTx.FreelistCount": {
+    "sqlite": [
+      "btree.c:allocateBtreePage",
+      "btree.c:sqlite3BtreeGetMeta"
+    ],
+    "note": "BTREE_FREE_PAGE_COUNT, with the check of btree.c:6522"
+  },
   "db.go:*ReadTx.Get": {
     "sqlite": [],
     "note": ""
@@ -1183,6 +1246,12 @@
   "db.go:*ReadTx.readOverflow": {
     "sqlite": [],
     "note": ""
+  },
+  "db.go:*ReadTx.snapshotHeader": {
+    "sqlite": [
+      "btree.c:lockBtree"
+    ],
+    "note": "the snapshot's page 1, pBt->pPage1"
   },
   "db.go:*ReadTx.txGetPage": {
     "sqlite": [
@@ -1284,6 +1353,13 @@
     "sqlite": [],
     "note": ""
   },
+  "db.go:preparePager": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeOpen",
+      "pager.c:sqlite3PagerOpen"
+    ],
+    "note": "the part of Open before the file is opened: options, full name, codec"
+  },
   "db.go:readInitialHeader": {
     "sqlite": [],
     "note": ""
@@ -1347,6 +1423,16 @@
   "debug_trace_on.go:trace": {
     "sqlite": [],
     "note": "Thin wrapper over log.Logger.Printf for build-tagged tracing; any-store-specific debug scaffolding with no SQLite origin."
+  },
+  "fullfsync_darwin.go:fullFsync": {
+    "sqlite": [
+      "os_unix.c:full_fsync"
+    ],
+    "note": "DRIFT: F_FULLFSYNC without the plain fsync after an error (drift-2026-11-21-7)"
+  },
+  "fullfsync_other.go:fullFsync": {
+    "sqlite": [],
+    "note": "an fsync: only Darwin has F_FULLFSYNC"
   },
   "fullpath_other.go:FullPathname": {
     "sqlite": [
@@ -1499,7 +1585,7 @@
     "sqlite": [],
     "note": ""
   },
-  "mmap_db.go:*dbMmap.enabled": {
+  "mmap_db.go:*dbMmap.mayHold": {
     "sqlite": [],
     "note": ""
   },
@@ -1509,7 +1595,11 @@
   },
   "mmap_db.go:*dbMmap.remap": {
     "sqlite": [],
-    "note": "mirrors os_unix.c unixRemapfile (not citable: os_unix.c is shm-filtered in the C allowlist)"
+    "note": "mirrors os_unix.c unixMapfile(pFd, -1) and unixRemapfile, without the extension in place (os_unix.c:5585-5699; not citable: os_unix.c is shm-filtered in the C allowlist)"
+  },
+  "mmap_db.go:*dbMmap.truncated": {
+    "sqlite": [],
+    "note": "mirrors the end of os_unix.c unixTruncate, which lowers mmapSize (os_unix.c:3994-4001; not citable: os_unix.c is shm-filtered in the C allowlist)"
   },
   "mmap_db.go:*dbMmap.unmap": {
     "sqlite": [],
@@ -1521,9 +1611,9 @@
   },
   "mmap_db.go:newDBMmap": {
     "sqlite": [],
-    "note": "lazy-init wrapper; mapping deferred to first readAt miss. Mirrors os_unix.c unixMapfile (not citable: os_unix.c is shm-filtered in the C allowlist)"
+    "note": "lazy-init wrapper; mapping deferred to first readAt miss (remap)"
   },
-  "mmap_db_other.go:*dbMmap.enabled": {
+  "mmap_db_other.go:*dbMmap.mayHold": {
     "sqlite": [],
     "note": ""
   },
@@ -1534,6 +1624,10 @@
   "mmap_db_other.go:*dbMmap.remap": {
     "sqlite": [],
     "note": ""
+  },
+  "mmap_db_other.go:*dbMmap.truncated": {
+    "sqlite": [],
+    "note": "no-op platform stub of mmap_db.go:*dbMmap.truncated"
   },
   "mmap_db_other.go:*dbMmap.unmap": {
     "sqlite": [],
@@ -1924,6 +2018,12 @@
     "sqlite": [],
     "note": "InMemory mode backing store; emulates VFS disk reads"
   },
+  "pager.go:*masterStore.truncate": {
+    "sqlite": [
+      "wal.c:walCheckpoint"
+    ],
+    "note": "the truncate of the database file (wal.c:2322-2325) for an in-memory database"
+  },
   "pager.go:*masterStore.writePage": {
     "sqlite": [],
     "note": "InMemory mode backing store; emulates VFS disk writes"
@@ -2028,6 +2128,14 @@
     ],
     "note": "the pager's count for a write begin, the one its readers use"
   },
+  "pager.go:*pager.createFilled": {
+    "sqlite": [
+      "pager.c:sqlite3PagerCommitPhaseOne",
+      "pager.c:sqlite3PagerCommitPhaseTwo",
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the transaction of VACUUM INTO's output (vacuum.c:382): its journal is synced before the first page is written, and the file before the journal ends"
+  },
   "pager.go:*pager.createIfEmpty": {
     "sqlite": [
       "btree.c:newDatabase",
@@ -2044,6 +2152,12 @@
       "pager.c:sqlite3PagerCommitPhaseOne"
     ],
     "note": "page 1 is written after the creation journal and its directory are synced and before the journal's delete commits the creation, as a PGHDR_NEED_SYNC page is"
+  },
+  "pager.go:*pager.createTree": {
+    "sqlite": [
+      "btree.c:btreeCreateTable"
+    ],
+    "note": "without its auto-vacuum branch"
   },
   "pager.go:*pager.databaseIsUnmoved": {
     "sqlite": [
@@ -2757,6 +2871,14 @@
     ],
     "note": "seeds apHash to a power-of-two size (>= maxPages up to maxHashPresize, floor 256), mirroring pcache1Create which calls pcache1ResizeHash at creation (pcache1.c:789) to seed nHash=256"
   },
+  "remove.go:removeJournal": {
+    "sqlite": [
+      "os_unix.c:unixDelete",
+      "os_win.c:winDelete",
+      "os_win.c:winRetryIoerr"
+    ],
+    "note": "the delete of the creation journal; on Windows it is tried again, as winDelete does for every file (drift-2026-11-21-7)"
+  },
   "shm.go:*inProcessShm.close": {
     "sqlite": [
       "os_unix.c:unixShmUnmap"
@@ -2851,6 +2973,10 @@
     "sqlite": [],
     "note": "heap-backed shm fallback for platforms without mmap support"
   },
+  "syncdir_other.go:*dirSync.removed": {
+    "sqlite": [],
+    "note": "does nothing: no directory can be synced here, and commitFilled empties the journal instead"
+  },
   "syncdir_other.go:*dirSync.set": {
     "sqlite": [],
     "note": "no directory sync on Windows and js/wasm, as in SQLite's Windows VFS"
@@ -2860,6 +2986,12 @@
       "os_win.c:winSync"
     ],
     "note": "the file's sync alone, as winSync syncs no directory"
+  },
+  "syncdir_unix.go:*dirSync.removed": {
+    "sqlite": [
+      "os_unix.c:unixDelete"
+    ],
+    "note": "DRIFT: the directory fsync of a delete with dirSync set, F_FULLFSYNC on Darwin; no error where a directory cannot be synced: Darwin syncs the database file in full then (drift-2026-11-21-7)"
   },
   "syncdir_unix.go:*dirSync.set": {
     "sqlite": [
@@ -2873,12 +3005,79 @@
     ],
     "note": "fdatasync, then the directory at the first sync since set; racing first syncs wait for the directory sync"
   },
+  "syncdir_unix.go:noDirSync": {
+    "sqlite": [],
+    "note": "any-store: the errors that say that a directory cannot be synced (drift-2026-11-21-7)"
+  },
   "syncdir_unix.go:syncDir": {
     "sqlite": [
       "os_unix.c:openDirectory",
       "os_unix.c:unixSync"
     ],
-    "note": "the directory fsync unixSync does for a descriptor marked UNIXFILE_DIRSYNC; a directory that does not open, and the fsync's result, are ignored, as there"
+    "note": "the directory fsync of unixSync, for a descriptor marked UNIXFILE_DIRSYNC, and of unixDelete; a directory that does not open is no error, as there, unless the descriptors have run out, nor is one that cannot be synced; dirSync.sync ignores the error of an fsync, as unixSync does"
+  },
+  "tempdb.go:*DB.openTemp": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the ATTACH of a database without a name, or with that of VACUUM INTO's output (vacuum.c:223-287): page size, cache size and codec of the vacuumed database (attach.c:250-260 of SQLCipher for the key)"
+  },
+  "tempdb.go:*tempStore.close": {
+    "sqlite": [
+      "pager.c:sqlite3PagerClose"
+    ],
+    "note": "closing the file removes it; a name that could not be removed while the file was open is removed after it; an output stays open and there"
+  },
+  "tempdb.go:*tempStore.name": {
+    "sqlite": [],
+    "note": "what errors call the file"
+  },
+  "tempdb.go:*tempStore.offset": {
+    "sqlite": [],
+    "note": "(pgno-1)*pageSize, inline in SQLite"
+  },
+  "tempdb.go:*tempStore.readPage": {
+    "sqlite": [
+      "pager.c:readDbPage"
+    ],
+    "note": "a page that is not in the file in full is an error; readDbPage zero-fills a short read"
+  },
+  "tempdb.go:*tempStore.writePage": {
+    "sqlite": [
+      "pager.c:pagerOpentemp",
+      "pager.c:pager_write_pagelist"
+    ],
+    "note": "opens the file on the first call (pager.c:4442-4445)"
+  },
+  "tempdb.go:createTempFile": {
+    "sqlite": [
+      "os_unix.c:unixGetTempname",
+      "os_unix.c:unixOpen"
+    ],
+    "note": "one directory of openTempFile's: a random name, the open with mode 0600 and the unlink"
+  },
+  "tempdb.go:openTempFile": {
+    "sqlite": [
+      "os_unix.c:unixGetTempname",
+      "os_unix.c:unixOpen"
+    ],
+    "note": "DRIFT: the database's directory in place of the working one, and a directory is tried by creating the file (drift-2026-12-25-1)"
+  },
+  "tempfile_js.go:systemTempDirs": {
+    "sqlite": [],
+    "note": "none: the temporary database stays in memory, SQLITE_TEMP_STORE=3"
+  },
+  "tempfile_other.go:systemTempDirs": {
+    "sqlite": [
+      "os_unix.c:unixTempFileDir"
+    ],
+    "note": "the list only; without sqlite3_temp_directory and SQLITE_TMPDIR (drift-2026-12-25-1)"
+  },
+  "tempfile_windows.go:systemTempDirs": {
+    "sqlite": [
+      "os_win.c:winGetTempname"
+    ],
+    "note": "GetTempPath only; without sqlite3_temp_directory (drift-2026-12-25-1)"
   },
   "testseam.go:*DB.TestSeam": {
     "sqlite": [],
@@ -2891,6 +3090,10 @@
   "testseam.go:SetTestBeginWriteRetryHook": {
     "sqlite": [],
     "note": "test seam"
+  },
+  "testseam.go:SetTestOpenStageHook": {
+    "sqlite": [],
+    "note": "test seam: the points of an open that testOpenStageHook names, for tests outside the package"
   },
   "testseam.go:SetTestPublishHeaderHook": {
     "sqlite": [],
@@ -2923,6 +3126,188 @@
   "testseam.go:TestSeam.TearHeader": {
     "sqlite": [],
     "note": "test seam: the header as a writer between its two copies leaves it"
+  },
+  "vacuum.go:*ReadTx.VacuumInto": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: with pOut!=0; a call on a read transaction of the caller's, and the output is synced whatever NoCommitSync says (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*ReadTx.openImage": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the temporary database, or the output, and its close (vacuum.c:223-287, 416-420)"
+  },
+  "vacuum.go:*ReadTx.vacuumInto": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "build, meta values of the snapshot, and the remaining pages (vacuum.c:289-376), as the content of the creation of the output (createFilled)"
+  },
+  "vacuum.go:*WriteTx.Vacuum": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: a call in a write transaction that the caller commits, not a statement (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*WriteTx.copyFrom": {
+    "sqlite": [
+      "backup.c:sqlite3BtreeCopyFile"
+    ],
+    "note": "DRIFT: neither commits nor rolls back; a failure leaves the pager in its error state (drift-2026-12-25-3). No SQLITE_FCNTL_OVERWRITE (backup.c:727-732): a File has no file control"
+  },
+  "vacuum.go:*WriteTx.failVacuum": {
+    "sqlite": [],
+    "note": "DRIFT: the error state of the pager for a transaction that has a part of a copy; SQLite rolls main back in sqlite3BtreeCopyFile (backup.c:600) (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*WriteTx.requireNew": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the refusals (vacuum.c:169-176), for a write transaction (drift-2026-12-25-3)"
+  },
+  "vacuum.go:*WriteTx.vacuum": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the body of Vacuum without its close gate: temporary database, build, meta values, copy back (vacuum.c:223-390)"
+  },
+  "vacuum.go:vacuumPoll": {
+    "sqlite": [],
+    "note": "sqlite3_interrupt's check (progress of the SQL phase), also in the copy back (drift-2026-12-25-3)"
+  },
+  "vacuum.go:wouldCreate": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the look at VACUUM INTO's output (vacuum.c:236-242); DRIFT: made before the file is opened, so an error is returned as it is, where SQLite says that the file exists, and a link is refused (drift-2026-12-25-3)"
+  },
+  "vacuum_build.go:*ReadTx.sourceView": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: every page is verified, whatever the setting (drift-2026-12-25-5); SQLite reads main through the connection's own pager and cache"
+  },
+  "vacuum_build.go:*appendCursor.addToLeaf": {
+    "sqlite": [
+      "btree.c:insertCellFast"
+    ],
+    "note": "behind the last cell; no freeblock to look for on a page only filled this way"
+  },
+  "vacuum_build.go:*appendCursor.append": {
+    "sqlite": [
+      "btree.c:insertCell",
+      "btree.c:sqlite3BtreeInsert"
+    ],
+    "note": "with BTREE_APPEND|BTREE_PREFORMAT; a cell the leaf has no room for goes to balance() as its overflow cell"
+  },
+  "vacuum_build.go:*appendCursor.seekEnd": {
+    "sqlite": [
+      "btree.c:moveToRightmost",
+      "btree.c:sqlite3BtreeLast"
+    ],
+    "note": "the path to the last leaf (OP_SeekEnd); an empty root is a valid end"
+  },
+  "vacuum_build.go:*image.allocatePage": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "its allocateBtreePage call (btree.c:9787)"
+  },
+  "vacuum_build.go:*image.appendCell": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeInsert"
+    ],
+    "note": "with BTREE_APPEND|BTREE_PREFORMAT"
+  },
+  "vacuum_build.go:*image.appendRow": {
+    "sqlite": [
+      "btree.c:fillInCell",
+      "btree.c:sqlite3BtreeInsert"
+    ],
+    "note": "a row the copy makes itself, a name or a record with another value; with BTREE_APPEND"
+  },
+  "vacuum_build.go:*image.createTree": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeCreateTable"
+    ],
+    "note": "OP_CreateBtree, and the OP_SeekEnd of the copy (insert.c:3296, 3358)"
+  },
+  "vacuum_build.go:*image.cursor": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeCursor"
+    ],
+    "note": "DRIFT: at the end of an empty tree, without BTREE_BULKLOAD (drift-2026-12-29-1-the-copy-is-made-without-bulk-mode): page 1 for the names, whose rows SQLite appends to sqlite_schema (build.c:1376-1380)"
+  },
+  "vacuum_build.go:*image.page": {
+    "sqlite": [
+      "btree.c:btreeGetPage"
+    ]
+  },
+  "vacuum_build.go:*image.release": {
+    "sqlite": [
+      "btree.c:releasePage"
+    ]
+  },
+  "vacuum_build.go:*image.setMeta": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "aCopy (vacuum.c:358-376); in place also main's change counter, which SQLite's pager keeps apart from page 1 (dbFileVers, pager_write_changecounter)"
+  },
+  "vacuum_build.go:*image.size": {
+    "sqlite": [
+      "btree.c:btreePagecount"
+    ]
+  },
+  "vacuum_build.go:*image.writeOut": {
+    "sqlite": [
+      "pager.c:pager_write_pagelist",
+      "pcache.c:sqlite3PcacheDirtyList"
+    ],
+    "note": "the write of the dirty pages, in page order, at the commit of VACUUM INTO's output"
+  },
+  "vacuum_build.go:*rowTransfer.chain": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "the loop over the overflow pages (btree.c:9759-9801); page n of the source is page n of the copy, because both have the same usable size and local payload"
+  },
+  "vacuum_build.go:*rowTransfer.overflowPage": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "one page of that loop; the page number is checked against the size of the database, as accessPayload's callers do here"
+  },
+  "vacuum_build.go:*rowTransfer.row": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeTransferRow"
+    ],
+    "note": "the cell, returned to the caller, where SQLite leaves it in pBt->pTmpSpace and nPreformatSize; DRIFT: damaged rows are refused (drift-2026-12-25-8)"
+  },
+  "vacuum_build.go:buildImage": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "DRIFT: the CREATE statements and the INSERT INTO ... SELECT (vacuum.c:293-342), in the order of the old roots, and all names after all roots (drift-2026-12-25-2); an empty key behind the first row is refused (drift-2026-12-25-8)"
+  },
+  "vacuum_build.go:eachRow": {
+    "sqlite": [
+      "btree.c:sqlite3BtreeFirst",
+      "btree.c:sqlite3BtreeNext"
+    ],
+    "note": "the loop of the xfer optimization over the source (insert.c:3277-3316)"
+  },
+  "vacuum_build.go:imageErr": {
+    "sqlite": [],
+    "note": "DRIFT: damage of the database being built does not match ErrCorrupt (drift-2026-12-25-1)"
+  },
+  "vacuum_build.go:sourceTrees": {
+    "sqlite": [
+      "vacuum.c:sqlite3RunVacuum"
+    ],
+    "note": "the SELECT over sqlite_schema (vacuum.c:297-310); refuses rows only damage leaves (drift-2026-12-25-2)"
   },
   "wal.go:*WalIndexHdr.computeCksum": {
     "sqlite": [
@@ -3076,6 +3461,10 @@
   "wal.go:*wal.initHeaderStateLocked": {
     "sqlite": [],
     "note": "lazy WAL header init without disk write; returns the wal-index header's publication error"
+  },
+  "wal.go:*wal.leastArena": {
+    "sqlite": [],
+    "note": "InMemory mode: the log's frames are kept in arenas of this size"
   },
   "wal.go:*wal.open": {
     "sqlite": [

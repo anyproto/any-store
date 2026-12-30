@@ -740,13 +740,18 @@ Three functions:
 - `writeOverflowChainMulti()`: Allocates pages, writes data sequentially
 - `readOverflowChainAt()`: Reads via writer cache (`getPageWriter`) -- for writers
 - `readOverflowChainReader()`: Reads via reader's private cache (`getPageReader`) -- for readers
+- `rowTransfer` (vacuum_build.go): copies a row from one database to another page by page, for a
+  vacuum. ~ `sqlite3BtreeTransferRow` (btree.c:9712-9807). As there, the length of the payload
+  says how many pages are read, so a chain that runs in a circle is copied as a read of the
+  row returns it. Damage that SQLite copies is refused ([its entry](#drift-2026-12-25-8-a-damaged-row-is-not-copied))
 
 Key features:
 - **Per-connection cache isolation**: Readers use their own private cache for overflow
   reads, matching SQLite's per-connection model
 - **Circular chain protection**: `maxIter` counter prevents infinite loops on
   corrupt circular overflow chains
-- **Bounds checking**: Overflow page numbers validated against `dbSize`
+- **Bounds checking**: Overflow page numbers validated against `dbSize`, by all three
+  that read a chain
 - No overflow page number cache (unlike SQLite's `aOverflow[]`)
 - Offset-based partial reads supported via `readOverflowAt` (skips whole pre-offset
   pages by following only the next-pointer); the chain readers
@@ -1180,8 +1185,13 @@ sub-journals. This makes Go savepoints faster but memory-intensive for large tra
 are always set to 0. Freed pages go to the freelist and stay there until reused.
 
 **Classification: Missing** -- Auto-vacuum and incremental vacuum are not implemented.
-The freelist grows monotonically unless pages are reused by new allocations. Database
-file size can only shrink via `VACUUM` (which is also not implemented).
+The freelist grows monotonically unless pages are reused by new allocations. The database
+file shrinks by a vacuum, `WriteTx.Vacuum` (vacuum.go), a port of `sqlite3RunVacuum` that the
+root package exports as `DB.Vacuum`: it builds a compact copy of the database in a temporary
+one and copies that back page by page. The next checkpoint that copies the whole log
+truncates the file. `ReadTx.VacuumInto` (`DB.VacuumInto`) is `VACUUM INTO`: it builds the copy
+in a new database file and leaves this one as it is. The drifts of both are the entries from
+[here](#drift-2026-12-25-1-vacuum-temporary-file) on.
 
 ---
 
@@ -1383,7 +1393,7 @@ counter.
 | 14. Integrity check | Divergent | Low | Same core checks; auto-discovers trees |
 | 15. Cursor | Structural | Low | Read-only; save/restore as SQLite; only leaf pinned |
 | 16. Savepoints | Divergent | Medium | In-memory vs on-disk sub-journal |
-| 17. Auto-vacuum | Missing | Medium | Not implemented |
+| 17. Auto-vacuum | Missing | Medium | Not implemented; `VACUUM` and `VACUUM INTO` are ported as `WriteTx.Vacuum` and `ReadTx.VacuumInto`, exported as `DB.Vacuum` and `DB.VacuumInto` |
 | 18. Table B-trees | Structural | High | Not implemented; index B-trees only |
 | 19. Atomic dbSize | Divergent | Low | Go memory model requires atomics for shared pager field |
 
@@ -1615,6 +1625,12 @@ Default threshold is 10,000 frames vs SQLite's 1,000. Auto-checkpoint runs as
 PASSIVE (`tryCheckpoint()` -> `checkpointPassive()`), matching SQLite's default
 auto-checkpoint behavior. PASSIVE mode does not block writers or readers.
 
+A vacuum shows the difference. The checkpoint after it truncates the file. A database
+of 1,000 pages or more after a `VACUUM` has its new size when SQLite's statement
+returns, because the commit has started that checkpoint. Here the commit starts none
+when the log then holds fewer than 10,000 frames, and the file has its old size until
+the next checkpoint.
+
 <a id="known-gap-wal-frame-counter-has-no-bound"></a>
 **WAL Frame Counter Has No Bound** -- Severity: Minor (accepted; SQLite has the same)
 
@@ -1672,7 +1688,7 @@ breaking the WAL checksum chain there. Invisible in the live process (the page m
 self-heals as later writes re-register the hot page) but **fatal on crash
 recovery**: `recoverLocked`'s chain walk stops at the break, silently discarding
 every later committed transaction. Caught only under cache-spill pressure by
-`TestStressRecovery_CrashedWriterDuringOverflowAlloc` (R-5, `CacheSize=10`); the
+`TestStressRecovery_CrashedWriterDuringOverflowAlloc` (`CacheSize=10`); the
 5000-page default rarely spills, which is why it stayed latent. **Fix:** record
 the appended set inline in the write loop (≡ SQLite's `PGHDR_WAL_APPEND`), never
 re-derive; plus the `maxFrame < nFrame` invariant guard above. This was a drift
@@ -1702,13 +1718,37 @@ Writes remain `WriteAt` and are coherent via the OS unified page
 cache (linux/darwin).
 
 Model: SQLite's `unixFetch` / `unixUnfetch`
-(`sqlitec/src/os_unix.c:5714-5772`) simplified by dropping the
+(`os_unix.c:5714-5776`) simplified by dropping the
 zero-copy fetch pointer (we copy out) and the `nFetchOut` reference
-counting that goes with it. Mapping is lazy (first fetch calls
-`syscall.Mmap`, analog to `os_unix.c:5727`), remaps on miss for
-growth (`os_unix.c:5570-5640` analog via `munmap` + `mmap`), and
-unmaps on `pager.close` (`os_unix.c:5562-5566`). Read-path gate
-follows `getPageMMap → getPageNormal` shape at `pager.c:5670-5710`.
+counting that goes with it. The file is mapped at the first read of a
+page from it (`os_unix.c:5727-5730`) and unmapped on `pager.close`
+(`os_unix.c:5560-5568`). Read-path gate follows
+`getPageMMap → getPageNormal` shape at `pager.c:5641-5706`.
+
+**How much is mapped:** all of the file as it is, at most `MmapSize`
+bytes of it (`dbMmap.remap`), as `unixMapfile` maps `st_size`
+(`os_unix.c:5677-5699`). A read that is not within the mapping asks for
+the file's size and maps the file anew when there is more of it to map;
+otherwise the mapping stays as it is. So the mapping never goes past
+the end the file had when it was made, and a page that a file cut short
+does not hold is read with `ReadAt` and judged as without a mapping:
+`ErrCorrupt` ([drift-7](#drift-7-short-db-file-read-treated-as-hard-error)).
+A page that ends past `MmapSize` is read with `ReadAt` at once, without
+the lock of the mapping (`TestDBMmap_ReadsThatDoNotRemap`).
+A size that cannot be read is the error of the read, as
+`SQLITE_IOERR_FSTAT`; SQLite asks for it only when it has no mapping
+(`os_unix.c:5727-5730`), here each read that is not within the mapping
+does. An `mmap` that fails is no error; it is the last one tried, also
+for the readers that wait for it, and every read goes to the file from
+then on (`os_unix.c:5647-5656`). A file cut by something else while it
+is mapped ends the process at a read past its end, as with SQLite.
+
+A page that is only partly within the mapping is read with `ReadAt`
+whole; `unixRead` copies the part it has (`os_unix.c:3536-3546`), with
+the same result. `unixFetch` also leaves a page to `xRead` that has less
+than 256 bytes of the mapping behind it, because SQLite may read a
+little past a page it points to (`os_unix.c:5722-5731`); a page that is
+copied needs none.
 
 Measured delta on `BenchmarkOverflow10MB_FindId` with
 `MmapSize=64 MiB` (warm-cache): sec/op -6.8% trend, p=0.093 — not
@@ -1720,15 +1760,26 @@ other platforms.
 
 **Race safety:** `dbMmap.readAt(dst, off)` copies into `dst` inside
 its RLock so concurrent `remap`/`unmap` (under Lock) cannot munmap
-the backing memory mid-copy. Covered by
-`TestDBMmap_ConcurrentReadVsRemap` which fails under `-race` in the
-earlier `fetch(off, n) → slice` design and passes post-fix.
+the backing memory mid-copy. Without it
+`TestDBMmap_TruncatedBesideReaders`, `TestDBMmap_RemapBesideTruncate`
+and `TestDBMmap_ConcurrentReadVsRemap` fail under `-race`. `remap`
+asks for the file's size under the same Lock: `truncated` runs after
+the file was cut, so it lowers a mapping made with the size from before
+(`TestDBMmap_RemapBesideTruncate`). It holds the Lock over `fstat`,
+`munmap` and `mmap`, so a slow one holds up every read of the process
+that goes to the mapping, where in SQLite the one connection waits alone.
 
-**Known follow-ups:** (1) If VACUUM / DB-file shrink is ever added,
-`dbMmap.remap` must also shrink the mapping to avoid SIGBUS on the
-now-unbacked tail (SQLite handles this in `unixTruncate` at
-`os_unix.c:3999-4001`). (2) Dynamic resize via FCNTL is not
-supported — `MmapSize` is fixed at `Open`. (3) The copy-out model
+**A file that shrinks:** a checkpoint that truncates the file (after a
+vacuum, or a backup of a smaller database into this one) calls
+`dbMmap.truncated` before it syncs. It lowers the size reads may use
+to that of the file, because reading a mapping past the end of its
+file is a SIGBUS, and leaves the mapping as it is, as `unixTruncate`
+lowers `mmapSize` and not `mmapSizeActual` (`os_unix.c:3994-4001`).
+Another process keeps its larger window: see
+[drift-2026-12-25-6](#drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot).
+
+**Known follow-ups:** (1) Dynamic resize via FCNTL is not
+supported — `MmapSize` is fixed at `Open`. (2) The copy-out model
 loses SQLite's zero-copy win; a follow-up could add a zero-copy path
 with `nFetchOut`-style refcounting if the memcpy cost becomes
 material (measurement shows it is secondary to syscall cost).
@@ -1961,7 +2012,10 @@ The numbers are those at the top of `balance.go`:
 8. **A root in use is found by its pin count.** SQLite asks `anotherValidCursor` (`btree.c:9135`), which could never fire
    here: `saveAllCursors` has just released the tree's cursors. The pin count finds a root that is its own descendant.
    Page 1 as a child is refused by its number, because no reference is held to it all the time.
-9. **There is no pointer map, no secure delete and no bulk load** (`BTREE_BULKLOAD`).
+9. **There is no pointer map, no secure delete and no bulk load** (`BTREE_BULKLOAD`). SQLite fills an index in key order in
+   that mode: in `CREATE INDEX` and `REINDEX` (`build.c:3826`), and where a `VACUUM` or an `INSERT ... SELECT` copies the
+   indexes of a table (`insert.c:3334`). Why the copy of a vacuum does not is in
+   [its entry](#drift-2026-12-29-1-the-copy-is-made-without-bulk-mode).
 10. **A leaf cell can be smaller than four bytes**, SQLite's minimum ([its
    entry](#drift-26-leaf-cell-size-missing-four-byte-minimum-clamp)). It takes its own size when cells are packed.
 
@@ -2301,8 +2355,20 @@ source handle's options with the page geometry of the source file as it is
   at init ([drift-2026-11-19-2](#drift-2026-11-19-2-a-backup-destination-has-the-geometry-of-the-source-file)).
 - No `PENDING_BYTE_PAGE` handling -- any-store has no 1GB lock byte.
 - No attached-db name resolution (`findDatabase`, backup.c:82) -- one b-tree per DB.
-- No `nBackup` counter on source -- nothing for it to block (no
-  VACUUM, immutable page size).
+- No `nBackup` counter on source. In SQLite it keeps the source from being
+  closed and detached (`main.c:1246`, `attach.c:314`). A vacuum does not look at
+  it: `sqlite3RunVacuum` has no such test. A backup of the database that is half
+  done when it is vacuumed gets the pages the vacuum writes, as those of any
+  commit (`sqlite3BackupUpdate`, `pager.c:3222-3226`), and goes on. It starts
+  again when the vacuum is rolled back (`TestVacuum_BackupAttached`), and, as in
+  SQLite, when another process has vacuumed or changed the database
+  (`pager_reset`, `pager.c:1772-1776`).
+
+`sqlite3BtreeCopyFile` (backup.c:718-767), which SQLite's `VACUUM` ends with, is
+`WriteTx.copyFrom` (vacuum.go). It drives `Backup.onePage` and `Backup.finalize`
+itself, for one step over all pages, and its drifts are
+[drift-2026-12-25-3](#drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction) and
+[drift-2026-12-25-4](#drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces).
 
 The KDF salt of an encrypted destination is the one its own codec was keyed
 with, not the source's: see
@@ -2471,7 +2537,7 @@ until its next full checkpoint extends the file. A read of it (`Backup`, `Verify
 - SQLite's cksumvfs would pass such a page: the checksum of a page of zeros is zero (`cksmCompute`, `ext/misc/cksumvfs.c`).
 - Only files written by v2.0.0-v2.2.1 can hold such a page. v2.3.0 writes every freed page's frame.
 
-Tests: `TestReadDBPage_PageCutShortIsCorrupt` (`pager_test.go`), `TestReadDBPage_ShortReadOfBytesTheFileHolds`, `TestOpen_ShortReadInTheKeyProofIsAReadError`, `TestOpen_ShortReadOfPage1IsAReadError`, `TestOpen_ShortReadOfTheHeaderIsAReadError`, `TestOpen_ShortReadOfAnUnwritableFilesHeader`, `TestVerifyIntegrity_ShortReadOfPage1sHeader` (`pager_short_read_vfs_test.go`), `TestOpen_DirtyCatalogPageCutShort` (`test/dirty_open_test.go`), `TestReadFault_IterShortRead` (`iterator_vfs_test.go`).
+Tests: `TestReadDBPage_PageCutShortIsCorrupt` (`pager_test.go`), `TestReadDBPage_ShortReadOfBytesTheFileHolds`, `TestOpen_ShortReadInTheKeyProofIsAReadError`, `TestOpen_ShortReadOfPage1IsAReadError`, `TestOpen_ShortReadOfTheHeaderIsAReadError`, `TestOpen_ShortReadOfAnUnwritableFilesHeader`, `TestVerifyIntegrity_ShortReadOfPage1sHeader` (`pager_short_read_vfs_test.go`), `TestOpen_DirtyCatalogPageCutShort` (`test/dirty_open_test.go`), `TestReadFault_IterShortRead` (`iterator_vfs_test.go`), and with `MmapSize` `TestDBMmap_ShortFile` (`mmap_db_test.go`).
 
 <a id="drift-nocontent-realloc-savepoint-copy"></a>
 ### Drift: NOCONTENT Freelist Reallocation Under A Savepoint Is Journaled
@@ -3115,14 +3181,24 @@ database file is fdatasynced; (5) the journal is deleted, which is the commit po
 file — nothing, a whole page 1 that was never synced, or part of one after a power loss — the
 next open finds the journal hot and truncates the file before it creates the database itself, so
 no process ever attaches to a page 1 whose sync did not complete, and no acknowledged commit rests
-on one. The directory sync of step 2 comes after the stale WAL's removal and before page 1
-exists, so it also makes that removal durable on a file system whose directory fsync covers every
-change to the directory made before it (the POSIX reading, and what ext4, XFS and APFS do; not
-measured here, and SQLite, which deletes the WAL with `dirSync` 0 at `pager.c:3356`, relies on the
-same).
+on one. A `VACUUM INTO` creates its output in the same transaction: `ReadTx.VacuumInto` opens the
+path with `pager.fill` set, and `createFilled` has all pages of the copy written in step 3, for as
+long as that takes, under the exclusive lock. An open that has `fill` creates the database or
+fails (`ErrDatabaseExists`), and returns with the file closed: it opens no WAL. What a killed one
+leaves is a dead creator's file, however large.
 
-The delete of step 5 syncs no directory; SQLite passes `pPager->extraSync` to its delete
-(`pager.c:2109`). A power loss
+The directory sync of step 2 comes after the stale WAL's removal and before page 1
+exists, so it also makes that removal durable on a file system whose directory fsync covers every
+change to the directory made before it (the POSIX reading, and what ext4 and XFS do; not
+measured here, and SQLite, which deletes the WAL with `dirSync` 0 at `pager.c:3356`, relies on the
+same). On APFS and HFS+ that fsync does nothing by itself (measured 2026-12-27 on disk images whose
+backing file was cloned at some time after a call: up to 15 s later a deleted name was back). There
+an `F_FULLFSYNC` of any file made all names durable in every trial, so that of the journal in step 2
+does it. Apple does not promise that.
+
+The delete of step 5 syncs no directory, but for a `VACUUM INTO` (point 6 of
+[drift-2026-11-21-7](#drift-2026-11-21-7-creation-journal)); SQLite passes `pPager->extraSync` to its
+delete (`pager.c:2109`). A power loss
 before the directory is synced again can bring the journal back, hot, beside the committed
 page 1, and the open after it rolls the creation back and creates the database again. Nothing is
 lost by that as long as nothing was committed to the database, and nothing is durable in the
@@ -3239,7 +3315,9 @@ if this open is the one that writes page 1.
    the WAL by name whatever has become of the file (`pagerOpenWal`, `pager.c:7581`). Without these
    questions an open returned a handle of a file that has no name, attached to the WAL and the
    wal-index of the database that is at the path, and its checkpoint moved that one's commits into
-   its own file. A creator that finds its file moved before the commit deletes its journal
+   its own file. An open also waits for as long as another process writes a `VACUUM INTO`, whose
+   caller can rename the copy at once and make the next one at the path.
+   A creator that finds its file moved before the commit deletes its journal
    only if the file at that name is still the one it has open, and empties it, durably
    (`creationJournal.disown`): a finished database that is renamed to the path later must not meet a
    hot journal. Between a question and the use of the name some microseconds stay.
@@ -3304,7 +3382,8 @@ passphrase, both wal-index modes), `TestCreationJournal_CreatorKilled` (a creato
 SIGKILL at each step of its creation, plain and passphrase),
 `TestCreationJournal_WaitingOpenerRollsBack` (the creator is killed once the opener has been
 refused the lock), `TestOpen_CreatesBesideTheWALIndexOfAMovedDatabase` (the old handle in another
-process or in this one); `TestInitNewDB_Page1_CrashRecoverable`,
+process or in this one); `TestCreateFilled` (`creation_journal_test.go`), with the tests of
+a `VACUUM INTO` listed under drift-2026-12-25-3; `TestInitNewDB_Page1_CrashRecoverable`,
 `TestInitNewDB_Page1_CrossProcessSerialization` (`pager_test.go`); the single-process tests of
 the journal, `TestOpen_FileMovedDuringTheWait` and `TestOpen_FileMovedDuringItsCreation`, in
 `creation_journal_test.go`; and, under the `vfs` tag, `TestOpen_FileMovedBeforeItsLogOpens`
@@ -3317,7 +3396,7 @@ synced it), `TestCreation_CommitAfterTheCreationsLastJournalStepSurvivesPowerLos
 not yet durable when a peer commits), `TestCreation_PowerLossBeforeAnyCommitCreatesTheDatabaseAgain`,
 `TestCreation_PowerLossAfterAKilledPlayback`, `TestCreation_JournalOfAMovedFileSurvivesPowerLossEmpty`,
 `TestCreationJournal_JournalFoundIsDeletedAfterTheDatabaseFilesSync`,
-`TestCreationJournal_OrderOfTheSyncs` (the writes and syncs as the file system sees them: one
+`TestCreation_EveryCallFails`, `TestCreationJournal_OrderOfTheSyncs` (the writes and syncs as the file system sees them: one
 directory sync at the first sync of each journal and WAL descriptor, and none after) and
 `TestOpen_FirstLookRacingARecoveryDoesNotFail`; `TestDirSync_DirectoryIsTheOneResolvedAtOpen`,
 `TestOpen_ChdirBeforeTheFilesOpenKeepsThemInTheResolvedDirectory` (`syncdir_unix_test.go`);
@@ -3333,7 +3412,11 @@ directory sync at the first sync of each journal and WAL descriptor, and none af
   `creation_journal.go:*pager.finalizeJournalOfEmptyDatabase`,
   `creation_journal.go:*pager.openCreationJournal`,
   `creation_journal.go:*creationJournal.sync`, `creation_journal.go:*creationJournal.commit`,
-  `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`.
+  `creation_journal.go:*creationJournal.commitFilled`, `creation_journal.go:*creationJournal.remove`,
+  `creation_journal.go:*creationJournal.rollback`, `creation_journal.go:*creationJournal.named`,
+  `creation_journal.go:hasName`, `creation_journal.go:creationJournalHdr`, `pager.go:*pager.createPage1`, `pager.go:*pager.createFilled`,
+  `syncdir_unix.go:*dirSync.removed`, `syncdir_unix.go:noDirSync`, `syncdir_unix.go:syncDir`,
+  `fullfsync_darwin.go:fullFsync`, `remove.go:removeJournal`.
 
 The creation of a database is a port of SQLite's rollback-journal transaction around
 `newDatabase` in `journal_mode=DELETE` (see
@@ -3374,7 +3457,12 @@ point. It differs from `pager.c` in these points.
 4. *Platforms.* The directory sync at a descriptor's first sync (`dirSync`) is built on Unix and
    wasip1: SQLite's unix VFS also serves its WASI builds and keeps `UNIXFILE_DIRSYNC` there
    (`os_unix.c:326-330`); whether a WASI host makes it durable is the host's. On Windows and
-   js/wasm a sync is the file's alone, as SQLite's Windows VFS syncs no directory. The database,
+   js/wasm a sync is the file's alone, as SQLite's Windows VFS syncs no directory. On Windows a
+   delete of the journal that is refused, as while another program has the file open, is tried again
+   up to ten times (`removeJournal`), after the same errors and pauses as in `winDelete`
+   (`os_win.c:5573-5658`, `2101-2139`). `winDelete` does it for every file. Here the stale WAL and
+   wal-index beside an empty file are tried once: when that fails, the open fails before it has
+   written anything. The database,
    the journal and the WAL are opened by the database's full name, resolved once at open
    (`FullPathname`, as `pager.c:4792`, `4915`, `4929`, `4948`), and the directory synced is that
    of the name the file was opened by, cut at its last `/` (`databaseDir`, as `openDirectory`,
@@ -3397,13 +3485,78 @@ point. It differs from `pager.c` in these points.
    the database the handle commits to, and the next open would play it back and truncate the
    database to nothing. `readJournalHdr` reads a header only within the journal's size
    (`pager.c:1597-1599`) and returns a failed read's code (`pager.c:1608-1611`).
+6. *A `VACUUM INTO` commits with a sync of the directory* (`creationJournal.commitFilled`). In SQLite
+   its output has the default mode, DELETE, whose delete syncs no directory unless `synchronous` is
+   EXTRA (`pager.c:2109`), so a power loss can bring the journal back, hot, and the open after it
+   empties the file. For a new page 1 that loses nothing (drift-63). Here it would lose a copy whose
+   call has returned nil, and whose source the caller may have removed since. An emptied journal
+   (`journal_mode=TRUNCATE`, `pager.c:2075-2089`) would not do: no later sync covers its size, and a
+   power loss could empty a file that others had committed to.
+   - A process killed before that sync leaves the whole copy, and the first sync of the WAL makes the
+     delete durable before a commit of the next process is (drift-63). A process that only finds that
+     copy, by reading it or by the `ErrDatabaseExists` of another `VACUUM INTO`, makes nothing
+     durable: a power loss can still empty it.
+   - On Darwin the sync is an `F_FULLFSYNC`, where `unixDelete` has a plain fsync (`os_unix.c:6858`):
+     after that the journal was back on APFS and HFS+ when the power went up to 15 s after nil, and
+     the copy was emptied (disk images, as in drift-63). The system's `sqlite3` 3.54.0 lost its copy
+     the same way with `synchronous=EXTRA` and `fullfsync=1`, and without `fullfsync` the whole file.
+     FAT32 and exFAT have this sync for a directory too: in an image copied right after nil the copy
+     was whole and the journal gone (macOS 27.2, one trial each).
+     `fullFsync` asks the kernel, not Go's `File.Sync`: that tries a plain fsync after `ENOTSUP`, as
+     `full_fsync` does after any error (`os_unix.c:3829`), which can succeed for a directory and do
+     nothing.
+   - A sync that fails is an error of the call, as in `unixDelete` (`SQLITE_IOERR_DIR_FSYNC`,
+     `os_unix.c:6858-6860`), and the file is emptied (point 7). A power loss can then bring the
+     journal back, hot, beside the empty file or a database that somebody has put there since, which
+     the next open empties. In SQLite it can come back too, beside its own copy.
+   - A directory that cannot be synced is no error. That is one that does not open, as in `unixDelete`
+     (`os_unix.c:6862-6865`), unless the descriptors have run out, and one whose sync gives an error
+     that says that the file system has none (`noDirSync`), where `unixDelete` returns every error.
+     SQLite's delete syncs no directory by default, and succeeds there; here every `VACUUM INTO` would
+     fail, after all of the copying. A FUSE server without such a sync can answer `EIO`, which is
+     taken for a failure. On Darwin the database file gets an `F_FULLFSYNC` instead. On APFS and HFS+
+     that made the names durable too; no file system that refuses the directory's was tried.
+     Elsewhere it is up to the file system how long the copy stands after nil, as with SQLite's own
+     directory syncs.
+   - Where no sync of a directory can be relied on (`dirSyncs`) the journal is emptied and synced
+     before the delete, so that one that comes back is not hot. That is on Windows and js/wasm, which
+     have none, and on wasip1, where it is the host's: wasmtime answers it with `EBADF` and wasmer with
+     `EISDIR` for every directory. What is said of an emptied
+     journal above can happen there, after a kill between the two. When that sync or the delete fails
+     and the file cannot be emptied either, the complete copy stays, after a failed sync in the same
+     danger.
+7. *A failed creation is rolled back by the call that made it if it is a `VACUUM INTO`*
+   (`creationJournal.rollback`): the file is truncated and synced, then the journal
+   emptied and removed. If the truncation of the file or its sync fails, the journal stays hot, or,
+   when it is deleted already, the complete copy stays. A journal is closed before its delete, on
+   every platform, so one whose delete has failed can no longer be emptied: a second delete is tried,
+   and if that fails too it stays, hot, beside the empty file, where the next open deletes it.
+   The file or the journal can have lost its name to another creation by then. Each is asked for
+   before it is truncated (`unmovedNow`, `creationJournal.named`), because an empty file can have
+   no inode to tell it by. The other one's journal stays, and this one's is removed only if the name
+   is known to be still its own. The two answers are kept apart. A journal is given up (`disown`) when
+   the file has lost its name, and only a missing file or another one there says that. As long as the
+   file has it, or the look at it fails, the journal stays hot until the file is empty, whatever has
+   become of the journal's own name: without it a part of a copy would be taken for a database.
+   `fileHasMoved` takes any error of its stat for a move (`os_unix.c:1623-1632`), which is asked before a
+   journal is opened there and costs a refused write. The close of a database, which skips its
+   checkpoint then, still does (`dbFileUnmoved`).
+   SQLite does it for an error of the last writes and syncs (`pager_playback`, `pager.c:6799`). Not
+   for one of the journal's delete or the directory's sync (`pager.c:6738-6739`), nor for a write that
+   failed while the cache spilled (`pagerStress`, `pager.c:4680`): each puts the pager into its error
+   state (`pager.c:1955-1959`), in which `pagerUnlockAndRollback` rolls nothing back
+   (`pager.c:2191-2207`), and what is in the file stays with a hot journal until the next open. After
+   the directory's sync that is the complete copy, and no journal (seen with 3.54.0). A failed
+   creation of page 1 leaves its journal to the next open, unless its file has lost its name.
 
 Tests: `creation_journal_test.go` (`TestCreationJournal_WhichHeaderIsHot`,
 `_HotJournalRollsBackWhateverIsInTheFile`, `_JournalThatIsNotHotIsLeftAlone`,
-`_JournalBesideEmptyFileIsDeleted`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
+`_JournalBesideEmptyFileIsDeleted`, `_DeleteIsTriedAgain`, `_OtherDeletesAreTriedAgain`), `TestCreationJournal_ShortReadOfAHotJournalFailsTheOpen`
 (`pager_short_read_vfs_test.go`), `TestCreationJournal_HeaderWrittenDuringTheLook`, `_HeaderCutDuringTheLook`
-(`creation_journal_vfs_test.go`), and the process-kill and power-loss tests listed under
-drift-63.
+(`creation_journal_vfs_test.go`), `TestSyncDir_FileSystemHasNone`, `TestSyncDir_Errors`,
+`TestSyncDir_NoDescriptorLeft` (`syncdir_unix_test.go`), `TestVacuumInto_UnstableVolumeNextJournal`,
+`TestOpen_PlaybackLooksForItsJournalThroughTheVFS` (`openregistry_vfs_test.go`),
+`TestVacuumInto_RollbackFails`, `_RollbackWithoutALookAtTheNames` (`vacuum_into_vfs_test.go`), and the process-kill and power-loss tests listed under drift-63.
 
 <a id="drift-68-pageslab-and-configpagecache-idempotent-versus-reconfigurabl"></a>
 ### Drift: pageSlab And ConfigPageCache Idempotent Versus Reconfigurable Setup
@@ -3668,9 +3821,11 @@ when `newDbSize >= cur` (`pager.go:3104-3106`), where C instead asserts
 `pPager->dbSize >= nPage || CORRUPT_DB` (`pager.c:4018`). The consequence is a savepoint-rollback
 hazard SQLite avoids: eagerly discarding dirty above-size pages means a later rollback to a
 pre-truncate savepoint can no longer restore them, plus the added guards diverge from C's documented
-shrink-only contract. In practice the sole production caller is backup finalization
-(`backup.go:355`, invoked right before commit), matching C's documented single-call-site contract,
-so the savepoint hazard is latent.
+shrink-only contract. The sole production caller is `Backup.finalize`. For a `Backup` the
+transaction is its own, and nothing can write in it between the truncate and the commit, as C's
+contract asks. The transaction of a vacuum (`copyFrom`) is its caller's, who can write on in it.
+The savepoint hazard is latent all the same, because no savepoint is older than the truncate: a
+vacuum is refused while one is open, and one opened after it has the new size.
 
 <a id="drift-80-inprocessshm-close-non-terminal-teardown"></a>
 ### Drift: inProcessShm close Non Terminal Teardown
@@ -4505,6 +4660,10 @@ real file VFS with no SQLite analogue, and it is entirely undocumented in NOTES.
 maintainer tracing where checkpointed pages physically land for an InMemory DB has no documentation pointing at the
 map-backed "disk", and any reasoning about durability or post-checkpoint page state must reverse-engineer this layer.
 
+A checkpoint that would truncate the file (`wal.c:2322-2325`) drops the same pages from the map (`masterStore.truncate`), under the same condition: the whole log is copied, so no reader needs them. A `CheckpointTruncate`, which would cut the log file to nothing, gives back the memory of the log, all but one arena of the least size (256 pages, 1 MB at least), which the next commit would make again: without it a database that is checkpointed after each commit cleared a new megabyte each time (61 us against 4 us for a commit and its checkpoint). Every other restart of the log keeps the last arena, whatever its size, for the next frames, as the file keeps its size. No frame is written into the arenas before that one again, so the restart lets go of them (`doResetWAL` clears the frames). Test: `TestCheckpoint_InMemoryShrink` (wal_test.go).
+
+So the memory of pages a vacuum or a backup has cut off comes back at a checkpoint. In SQLite an in-memory database has no log, and it comes back as the transaction ends (`sqlite3PcacheTruncate`, `pager.c:2134`). Here the old pages stay in the store until a checkpoint that copies the whole log: an automatic one, which starts at 10,000 frames, or one the application asks for (`Flush`, or `AutoFlush` of the durability settings). These are passive unless the application says otherwise, and a passive one leaves the log its frames, which are a second copy of the new pages. Only a `CheckpointTruncate` gives that back. A process that never does either keeps the memory.
+
 <a id="drift-123-process-global-page-buffer-pool-single-page-size-constraint"></a>
 ### Drift: Process Global Page Buffer Pool Single Page Size Constraint
 - **Category:** changed-logic  -  **Severity:** low
@@ -4729,9 +4888,9 @@ In-process mode is not part of this: its index is heap memory that only this pro
 - **Category:** changed-logic  -  **Severity:** low
 - **Affected functions:** `pager.go:*pager.open` (registration and the create/existing decision), `pager.go:*pager.rekeyRegistry`, `pager.go:*pager.lockUnstable`, `pager.go:*pager.createIfEmpty`, `db.go:registryKey`, `db.go:unstableOpenMu`, `inode_unstable_darwin.go`.
 
-SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. An open that fails lets go of it last, when its file is closed and its entry is gone. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). It has the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`, `TestOpen_FailedCreationKeepsTheMutexToItsEnd`.
+SQLite's `findInodeInfo` keys its per-process inode registry on an fstat of the just-opened fd, under the process-wide `unixBigLock`; on macOS msdos volumes, where a zero-size file reports a wrong inode (ticket #3260; a FAT32 image on macOS 2026-10-15 reported 2^64−13 for an empty file and 13 after its first byte), it first writes one byte and fsyncs so the fstat sees a real inode (`os_unix.c:1553-1576`, 3.52.0) — safe there because 'S' is the first byte of every SQLite header and `unixFileSize` reports a size of 1 as 0. any-store's header does not start with that byte and a 1-byte file would not read as empty to `readInitialHeader`, the create/existing decision or another process, so on such a volume (darwin, `fstatfs` type `msdos` or `exfat`) an empty file is keyed by its absolute path instead, and `rekeyRegistry` moves the entry to the inode once the file has content: in `pager.open` after the create/existing decision, when the file holds a page 1 that this open (`createIfEmpty`, written and fdatasynced) or another process wrote — before any WAL open. Every open on such a volume takes `unstableOpenMu` for its key stat and store, and one that may give the file its first byte keeps it until its re-key: a path-keyed handle, and one that finds a dead creator's journal beside a file with content. An open that fails lets go of it last, when its file is closed and its entry is gone. The playback of that journal empties the file, and the file's next first byte gives it another inode, so `rekeyRegistry` moves an entry from one inode to another too. An open whose first look, without a lock, found no such journal has let go of the mutex, and takes it again before it empties the file (`lockUnstable`). A `VACUUM INTO` writes for as long as its database is large, so it does what SQLite does: under its journal it writes one byte, moves the entry to the inode and releases the mutex before it writes the copy (`createFilled`). When it fails it empties the file, and has the mutex again until the entry is under the path. Both have the DB-file lock by then, and the open that has the mutex can be waiting for that lock, if it found the file empty in between; its busy handler ends that wait. If another process empties the file between an open's first look at it and its lock, the opens of the same path that queue at the mutex each use up their 5 s and return `ErrBusy`, one after the other, before that open goes on. The move is atomic to the other openers in the process: two spellings of one empty file, or a joiner and its creator, meet on the mutex, the later one stats after the earlier one is keyed by inode and is refused at registration, and only one handle ever runs `createIfEmpty` on the file. The mutex is held across the open's waits for the DB-file lock (the busy handler's, against a closing or creating peer; [drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), item 4), which SQLite's lock never is: latency only, for other opens on such volumes in this process. Wherever a (dev,ino) identity exists on a stable volume the key is the inode from the first stat, as in SQLite, and the mutex is never taken; Windows and wasm, and a VFS handle whose FileInfo carries no identity, key by path throughout, as before. Two processes creating one empty file at once are serialized by the exclusive DB-file lock ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal)). Regression tests (`openregistry_vfs_test.go`, vfs tag, a VFS that reports one inode for every empty file with `emptyFileInodeUnstable` forced on): `TestOpen_RegistryFollowsInodeOfNewFile`, `TestOpen_OpensOnUnstableVolumeSerializeOnCreate`, `TestOpen_PathKeyedOpenJoinsContentByInode`, `TestOpen_TwoSpellingsSettleBeforeWAL`, `TestOpen_CreatesWhereAnEmptyFilesInodeChanges`, `TestOpen_RegistryFollowsInodeOfRolledBackFile`, `TestOpen_JournalFoundAfterTheFirstLook`, `TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile`, `TestOpen_FailedCreationKeepsTheMutexToItsEnd`, `TestVacuumInto_UnstableVolume`, `TestVacuumInto_UnstableVolumeOpenDuringTheRollback`.
 
-*What an empty file's inode says there.* Measured 2026-12-29 on macOS 27.2 with FAT32 and exFAT disk images: each empty file has a number of its own near 2^64, the same by descriptor and by name. It did not change while 4000 other files were made. The file gets another one with its first byte (its first cluster), a third when it is emptied, and an empty file gets a new one when it is renamed. So an empty file that another empty file has replaced could be told from it on this system. `unmovedAtCreate` still does not compare the two. The number is no property of the file, nothing says that it stays, and older systems reported a wrong one (ticket #3260). A difference taken for a move would refuse every creation on such a volume (`TestOpen_CreatesWhereAnEmptyFilesInodeChanges`). A move that is not seen costs less: the creation asks again when page 1 is written and the inode is a real one, and the open fails with `ErrDatabaseMoved`. By then it has deleted the journal of a creation that runs at the path in another process. That one's open fails, and only if its process is killed while it writes page 1 a part of a page stays without a journal. The case "empty, and a creator begins" of `TestOpen_FileMovedDuringTheWait` fails on such a volume for that reason.
+*What an empty file's inode says there.* Measured 2026-12-29 on macOS 27.2 with FAT32 and exFAT disk images: each empty file has a number of its own near 2^64, the same by descriptor and by name. It did not change while 4000 other files were made. The file gets another one with its first byte (its first cluster), a third when it is emptied, and an empty file gets a new one when it is renamed. So an empty file that another empty file has replaced could be told from it on this system. `unmovedAtCreate` still does not compare the two. The number is no property of the file, nothing says that it stays, and older systems reported a wrong one (ticket #3260). If that is the same one for every empty file, an empty output of a `VACUUM INTO` is taken for the source's empty log and refused (`outsideDatabases`). A difference taken for a move would refuse every creation on such a volume (`TestOpen_CreatesWhereAnEmptyFilesInodeChanges`). A move that is not seen costs less: the creation asks again when page 1 is written and the inode is a real one, and the open fails with `ErrDatabaseMoved`. By then it has deleted the journal of a creation that runs at the path in another process. That one's open fails, and only if its process is killed while it writes page 1 a part of a page stays without a journal. The case "empty, and a creator begins" of `TestOpen_FileMovedDuringTheWait` fails on such a volume for that reason. Some other tests are not meant to run there either (`TestCreateFilled`, `TestOpen_FileMovedDuringItsCreation`, `TestVacuumInto_StopsInTheLastWrites`, `_DeadCopyMovedMeanwhile`, `_TwoCallers`, `_RemovedUnderTheOpen`): their hooks open a second file while the first open holds the mutex, or they expect an empty file where a copy has written its one byte.
 
 A playback knows more: its file has content and an inode when it begins, and only the truncation takes them. So it holds the journal it plays back open, and after the sync of the file it deletes the journal at the path only if it is still that one (`TestOpen_FileReplacedDuringAPlaybackWhereItsInodeSaysNothing`). The journal has to stay open for that: on a FAT32 image a new journal got the inode of the one deleted just before in 20 of 20 tries, and in none while the old one was open (exFAT: in none either way). What is left is the open that finds its file empty.
 
@@ -4768,7 +4927,7 @@ SQLite keeps the two cases strictly apart. `sqlite3BtreeFirst` calls `moveToRoot
 `VerifyIntegrity` opened a read transaction and then drove the page loop from `db.pager.header.DatabaseSize`, the pager's in-memory header, while reading each page at the transaction's `walMaxFrame`. That header is the writer's: it is refreshed at open, at a write begin (`refreshHeaderFromPage1`) and by a commit, never by a read transaction, and `pager.commit` sets its size before it writes a frame. The count and the page reads described two different database images, in both directions:
 
 - **Too few pages.** In a process that had only read since a peer process grew the database, the header still held the size from open. The sweep verified those pages and reported the rest clean without reading them (`TestVerifyIntegritySweepsPagesAPeerAdded`: 2 pages swept of 170, a damaged page among the others).
-- **Too many pages.** A sweep that began while a commit which grew the database had not yet published its frames read past its snapshot: the new pages are in no frame at or below its `walMaxFrame` and not in the database file, so each was listed as a page error on a healthy database. With mmap on the read went to mapped memory past the end of the file and the process died of SIGBUS (`dbMmap.remap` maps the requested length whatever the file's size). `TestVerifyIntegritySweepBesideGrowingCommit` covers both read paths. The header field was also read with no lock against the committing goroutine.
+- **Too many pages.** A sweep that began while a commit which grew the database had not yet published its frames read past its snapshot: the new pages are in no frame at or below its `walMaxFrame` and not in the database file, so each was listed as a page error on a healthy database. With mmap on the read went to mapped memory past the end of the file and the process died of SIGBUS (until 2026-12-28 `dbMmap.remap` mapped the requested length whatever the file's size). `TestVerifyIntegritySweepBesideGrowingCommit` covers both read paths. The header field was also read with no lock against the committing goroutine.
 
 SQLite has one page count per read transaction. `sqlite3PagerPagecount` returns `pPager->dbSize` (`pager.c:3925-3929`), which `pagerPagecount` sets at the read begin from `sqlite3WalDbsize`, `pWal->hdr.nPage` of the snapshot, or from the file's size when the WAL has no commit (`pager.c:3279-3306`, `wal.c:3669-3674`). `lockBtree` derives the b-tree's `nPage` from page 1 and that count (`btree.c:3294-3298`, `3401-3408`), and both whole-file walks use it: `sqlite3BtreeIntegrityCheck` (`btreePagecount`, `btree.c:11163`) and the `sqlite_dbpage` table (`sqlite3BtreeLastPage`, `dbpage.c:260`), which is what a `verify_checksum(data) FROM sqlite_dbpage` scan of a cksumvfs database is bounded by. `IntegrityCheckN` and `Backup.Step` already took their count from the snapshot's page 1 and the pager's count for the snapshot. They do not treat a header that is not valid alike: `Backup.Step` goes through `lockBtreePageCount` and fails with `ErrHeaderCorrupt` on a size above the pager's count or on unequal non-zero change counters, as `lockBtree` fails the first (`SQLITE_CORRUPT_BKPT`, `btree.c:3401-3408`); `IntegrityCheckN` caps the size at the pager's count, takes the pager's count on any counter mismatch, and goes on. The sweep follows `lockBtreePageCount`, with the difference below when a WAL commit recorded the size.
 
@@ -4891,19 +5050,55 @@ SQLite's cksumvfs, by contrast, checksums the entire page including page 1's 100
 <a id="drift-2026-06-25-15-remap-grows-mapping-to-a-single-page-end-and-always-full-unmaps-re-mma"></a>
 ### Drift: Remap Always Unmaps And Re-mmaps The Whole Region Instead Of Extending In Place
 - **Category:** performance  -  **Severity:** low
-- **Affected functions:** `mmap_db.go:*dbMmap.remap` (`internal/btree/mmap_db.go:81-128`), `pager.go:readDBPage` (`internal/btree/pager.go:351-353`).
+- **Affected functions:** `mmap_db.go:*dbMmap.remap`.
 
-Go's `remap` grows the database mapping by computing `target = need` capped at `maxSize` (`internal/btree/mmap_db.go:87-90`), and whenever the target exceeds the current region it unconditionally `munmap`s the entire existing region (`internal/btree/mmap_db.go:98-103`) and re-`mmap`s the whole `[0, target)` range from offset 0 (`internal/btree/mmap_db.go:119`). The sole grower, `readDBPage`, requests `need = offset + len(buf)` — just past the page being fetched (`internal/btree/pager.go:351`) — so every miss extends the window by only a single page-end. SQLite instead maps the whole file at once: `unixMapfile` `fstat`s the file and maps `st_size` (capped at `mmapSizeMax`) when `nMap < 0` (`os_unix.c:5682-5696`), and its non-`HAVE_MREMAP` branch extends in place — it keeps the reusable prefix and `mmap`s only the new tail at `pReq = &pOrig[nReuse]` with file offset `nReuse` (`os_unix.c:5607-5645`), fully unmapping the old region only if that in-place extension fails (`os_unix.c:5637-5639`). The code comment at `internal/btree/mmap_db.go:95-97` asserting that "SQLite's non-HAVE_MREMAP branch does the same: unmap+remap" misreads the C: that branch extends the mapping rather than tearing it down wholesale.
+`remap` maps the whole file, as `unixMapfile` does (`os_unix.c:5682-5696`), so a file that does not grow is mapped once. What is left is what becomes of a mapping that is too small. `unixRemapfile` keeps the part of it that may be used and maps the rest of the file behind it, or has `mremap` make it longer (`os_unix.c:5607-5633`); it unmaps the old one whole only when that fails (`os_unix.c:5636-5639`). `remap` unmaps it and maps the file anew.
 
-The consequence is that a forward scan over N pages not yet in the window triggers N separate `munmap`+`mmap` syscall pairs, each re-mapping the entire growing region from scratch and flushing the TLB, where SQLite maps once (or cheaply extends in place); for sequential reads this can make the mmap fast-path slower than plain `pread`, undermining the feature, and the misleading comment overstates the alignment with SQLite.
+Extending in place is not ported: Go's `syscall.Mmap` takes no address to map at, and what follows is paid once each time the file has grown, at the first read of a page behind the mapping. SQLite pays it less often. A connection that is alone does not, unless the extension fails: its own commits do not unmap (`wal.c:2624-2626`), and its checkpoint asks for the file's new size before it writes, which extends the mapping (`SQLITE_FCNTL_SIZE_HINT`, `wal.c:2289-2290`, `os_unix.c:4094-4106`). The checkpoint here sends no such hint, the file grows page by page. After a commit of another connection SQLite has no mapping to extend either ([drift-2026-12-25-6](#drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot)). To map all of `MmapSize` in advance, for the file to grow into, is no way out: the limit is often far above the size of the file, address space is short on phones, and SQLite maps what the file has.
+
+The cost has two parts. `remap` gives up the old mapping, which takes longer the more of it was read: with the new mapping made, 15 us when none of it was read, 0.12 ms for 40 MB, 0.37 ms for 100 MB and 0.84 ms for 200 MB. Then each page is entered into the new mapping again when it is read next. Measured with a commit of 20 rows and a checkpoint before each transaction, whose first gets are of these rows and all after the 20th of random ones; medians of 60, the mean of two runs. The rows were the same ones each time, and no transaction mapped anew, or new ones behind all others, and all 60 did (Apple M2, macOS, the syncs left out, `pread` and the mapping in turn):
+
+| File | Gets | The file stays as long: `pread`, mapped | The file has grown: `pread`, mapped anew |
+|---|---|---|---|
+| 4 MB | 1 | 7 us, 5 us | 7 us, 14 us |
+| | 20 | 18 us, 14 us | 19 us, 24 us |
+| | 100 | 120 us, 83 us | 127 us, 137 us |
+| | 500 | 550 us, 374 us | 584 us, 513 us |
+| 41 MB | 1 | 7 us, 5 us | 7 us, 37 us |
+| | 20 | 20 us, 15 us | 19 us, 48 us |
+| | 100 | 174 us, 132 us | 175 us, 225 us |
+| | 500 | 826 us, 557 us | 845 us, 851 us |
+| 197 MB | 1 | 7 us, 6 us | 10 us, 52 us |
+| | 20 | 21 us, 16 us | 21 us, 53 us |
+| | 100 | 221 us, 181 us | 222 us, 395 us |
+| | 500 | 1.11 ms, 0.81 ms | 1.13 ms, 1.32 ms |
+
+So the transaction that maps a grown file anew is slower than with `pread`, without the syncs up to somewhere between 100 and 500 gets at 4 MB, up to about 500 at 41 MB, and with 500 still at 197 MB. The worst case is a file that was read whole through the old mapping: with a scan before each commit, the 1 get took 24 us at 4 MB, 0.20 ms at 41 MB and 0.98 ms at 197 MB.
+
+With the syncs, on a quiet machine, all of it takes 5 to 10 times as long, because the processor has slowed down while it waited, and the two are about even at 100 gets (at 4 and 41 MB).
+
+It is rare. The file grows in a checkpoint alone, which always syncs the log first, and one sync of 80 KB took 4 ms on the same machine. A database filled to 100 MB by 700 commits of 100 random rows each, with automatic checkpoints and a cache of 200 pages, made 22 mappings and took as long as without `MmapSize` (3.4 s).
+
+Until 2026-12-28 `remap` mapped the file up to the end of the page asked for, and never asked how long it was. A page behind the end of a file cut short was read as zeros, or ended the process; and each read of a new highest page made a new mapping, for a file whose pages are in the order of the scan, as after a vacuum, one for each page. The first scan of such a file after an open, medians of 15 (Apple M2, macOS, the file in the system's cache):
+
+| File | `pread` | Mapped up to the page asked for | Whole file mapped |
+|---|---|---|---|
+| 0.27 MB | 0.09 ms | 0.33 ms | 0.06 ms |
+| 3.5 MB | 1.0 ms | 2.2 ms | 0.66 ms |
+| 35 MB | 9.3 ms | 73 ms | 5.8 ms |
+| 177 MB | 45 ms | 397 ms | 29 ms |
+
+Tests: `TestDBMmap_OneMapUntilTheFileGrows`, `TestDBMmap_RemapFollowsTheFile`, `TestDBMmap_ShortFile` (mmap_db_test.go), `TestVacuum_FileCutShort` (test/vacuum_test.go).
 
 <a id="drift-2026-06-25-16-mmap-syscall-failure-does-not-permanently-disable-mmap-sqlite-sets-mma"></a>
 ### Drift: mmap() Syscall Failure Does Not Permanently Disable mmap (SQLite Sets mmapSizeMax=0 To Stop Retrying)
 
-- **Category:** error-handling  -  **Severity:** low
-- **Affected functions:** `mmap_db.go:*dbMmap.remap` (`internal/btree/mmap_db.go:119-124`).
+- **Category:** error-handling  -  **Severity:** low  -  **Status:** RESOLVED 2026-12-28: `remap` sets `maxSize` to 0 when `mmap` fails, as `unixRemapfile` sets `mmapSizeMax` (`os_unix.c:5652-5655`). What follows describes the code before that.
+- **Affected functions:** `mmap_db.go:*dbMmap.remap`.
 
-In Go's `dbMmap.remap`, when the `syscall.Mmap` call fails the error is treated as purely transient: the failure branch (`internal/btree/mmap_db.go:120-124`) returns a wrapped error and leaves `m.maxSize` unchanged, so the next page fetch re-enters `remap` (gated only on `m.maxSize == 0` at `internal/btree/mmap_db.go:84`) and re-attempts the same failing `syscall.Mmap` again. The in-code comment at `internal/btree/mmap_db.go:121-123` cites SQLite's "continue accessing the database using the xRead()/xWrite() methods" fallback note but stops short of mirroring the second half of that behavior. SQLite's `unixRemapfile` instead assumes that once an `mmap()` fails, all subsequent ones will likely fail too, so it permanently disables memory-mapped I/O for the file by setting `pFd->mmapSizeMax = 0` (`os_unix.c:5652-5655`), causing every later access to go straight to xRead/xWrite with no further syscall attempts. The consequence is that under sustained mmap failure (address-space/ENOMEM pressure or `vm.max_map_count` exhaustion) the Go port issues — and fails — a fresh `mmap` syscall on every page read that would otherwise be served from the mapping, adding one failing syscall per read, whereas SQLite gives up once and never retries.
+`remap` returned the error of a failed `syscall.Mmap` and left `maxSize` as it was. The read went to the file, as `unixRemapfile`'s comment asks ("continue accessing the database using the xRead() and xWrite() methods", `os_unix.c:5581-5583`), but the next read of a page tried to map again. Under a lasting failure (no address space, `ENOMEM`, `vm.max_map_count` exhausted) every read of a page paid a failing system call. SQLite assumes that an `mmap()` after a failed one will probably fail too, and tries again only when the limit is set anew: by `PRAGMA mmap_size`, by a call that sets the page size, and when it opens or closes the log (`pagerFixMaplimit`, `pager.c:3551`, `3823`, `7610`, `7701`; `os_unix.c:4243-4244`). Since then it is the next open of the database that tries again here, for all transactions of the process.
+
+Tests: `TestDBMmap_MapFails`, `TestDBMmap_MapFailsBesideWaiters` (mmap_db_test.go).
 
 <a id="drift-2026-06-25-17-walksize-descends-child-right-child-page-numbers-without-the-bounds-gu"></a>
 ### Drift: walkSize Descends Child/Right-Child Page Numbers Without The Bounds Guard Used By descendChild And SQLite getAndInitPage
@@ -5318,3 +5513,241 @@ The shape of the tree (pages, cells, free bytes) is the same with either order, 
 An update to the same payload size is another case. SQLite overwrites the record in place and writes only the pages whose bytes differ (`btreeOverwriteCell`, `btreeOverwriteContent`, `btree.c:9249-9361`). any-store has no counterpart and writes the leaf and the whole chain.
 
 A failure between the two steps leaves a cell that points at freed pages. The b-tree opens no savepoint of its own ([its entry](#drift-2026-06-25-30-b-tree-mutations-open-no-implicit-per-statement-savepoint-a-mid-balanc)), so the caller has to roll back, as after a failure in SQLite's order. Test: `overflow_test.go` (`TestUpdateLeafCell_WritesChainOnce`: the new chain is allocated once, also when the cell cannot take the old one's place).
+
+<a id="drift-2026-12-25-1-vacuum-temporary-file"></a>
+### Drift: Where The Temporary File Of A Vacuum Goes, And What Its Errors Say
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `tempdb.go:openTempFile`, `tempdb.go:createTempFile`, `tempdb.go:*DB.openTemp`, `systemTempDirs` (tempfile_other.go, tempfile_windows.go, tempfile_js.go), `vacuum_build.go:imageErr`.
+
+A vacuum builds its copy in a temporary database whose pages go to a file once its page cache is full. For a `VACUUM INTO` that file is the output (`tempStore.out`), here as in SQLite, and only the last two points below concern it. SQLite puts such a file into the first directory that exists and is writable of `sqlite3_temp_directory`, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and `.` (`os_unix.c:6262-6303`), names it `etilqs_` and random characters (`os_unix.c:6310-6342`), opens it with mode 0600 (`os_unix.c:6501-6502`) and unlinks it at once (`os_unix.c:6749`). On Windows the directory is `sqlite3_temp_directory` or `GetTempPathW`'s and the file is deleted when it is closed (`os_win.c:5036-5234`, `5425-5432`). The mode, the unlink and the deletion on close are the same here. What differs:
+
+- **The name** begins with `anystore_`, for whoever finds one left behind. When a file has it already, up to eleven are tried, as SQLite does on Unix (`os_unix.c:6327-6338`). On Windows SQLite makes one and does not look (`os_win.c:5218-5233`); here eleven are tried there as well.
+- **The last directory** is the database's own. On Unix it takes the place of the working one: a library must not write into whatever the working directory happens to be. On Windows it replaces nothing and is tried after the one directory SQLite has.
+- **On Windows the file is not marked** `FILE_ATTRIBUTE_TEMPORARY` and `FILE_ATTRIBUTE_HIDDEN` (`os_win.c:5430-5431`). `os.OpenFile` passes the file flags on, but no attributes. The first asks the system to keep the pages in its cache when it can, the second leaves the file out of listings; neither changes what is read or when the file goes.
+- **No setting of its own.** `sqlite3_temp_directory` and `SQLITE_TMPDIR` have no counterpart; `TMPDIR` does the same.
+- **A directory is tried by creating the file in it**, not by `stat` and `access`. One where that fails is passed over, and with none left the last error is returned, which hides an earlier one, such as a full `TMPDIR` behind a database's directory without write permission. SQLite's is `SQLITE_IOERR_GETTEMPPATH`. The file system under a VFS build has no `access`, and one that knows only the application's directory gets to the database's this way.
+- **An in-memory database's temporary database has no file.** SQLite's has one unless `SQLITE_TEMP_STORE`, `PRAGMA temp_store` or a connection opened with `SQLITE_OPEN_MEMORY` says otherwise (`btree.c:2552-2554`), whatever database is vacuumed. Here nothing of a database the application chose to hold in memory goes to a disk, and no directory is needed. The cost is memory for the whole second copy.
+- **`js/wasm`** keeps the temporary database in memory, as `SQLITE_TEMP_STORE=3` does. The file systems of that build cannot remove an open file.
+- **A page that the file does not hold in full is an error.** `readDbPage` zero-fills a short read ([drift-7](#drift-7-short-db-file-read-treated-as-hard-error)). A read that returns the whole page and an error is judged as one of the database file is (`dbFileReadErr`): only `io.EOF` is none.
+- **Errors.** An error of the temporary database, or of the output of a `VACUUM INTO`, never matches `ErrCorrupt` or `ErrPageIntegrity`, and `OnIntegrityError` is not called for it. SQLite returns `SQLITE_CORRUPT` for either database. Here `ErrCorrupt` tells the application that the files of its database are damaged and may be discarded. As in SQLite, the damage itself can go unnoticed, and the copy has it: in a database without checksums any that the build does not trip over, because the copy back parses nothing, and with every codec a write that the disk lost, because the page from before it is a valid one.
+
+The temporary database of a database with checksums has checksums as well, verified whatever `ContinueOnIntegrityError` says; SQLite's has none, because `cksmOpen` passes on every file but a main database (`cksumvfs.c:674-676`). That of an encrypted one shares its codec, as `ATTACH` without a `KEY` does in SQLCipher (`attach.c:250-260`).
+
+Tests: `TestTempDB_Directory` (tempdb_dir_test.go), `TestTempDB_SpilledPagesAreSealed`, `TestTempDB_InMemoryMain`, `TestTempDB_FileIsGone` (tempdb_test.go), `TestTempDB_Damage` (vacuum_build_test.go), `TestTempDB_VFSDirectory`, `TestTempDB_NameTaken`, `TestTempDB_NameRemovedAtClose`, `TestTempDB_ShortRead`, `TestTempDB_FullReadWithAnError` (tempdb_vfs_test.go), `TestImage_ErrorsAreItsOwn` (vacuum_test.go).
+
+<a id="drift-2026-12-25-7-the-copy-cuts-long-dividers"></a>
+### Drift: The Copy Of A Vacuum Cuts Long Dividers
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `balance.go:*btree.dividerKey`, `balance.go:*btree.cutDivider`.
+
+The divider between two leaves is the last key on the left and a zero byte ([its entry](#old-drift-balance-quick-first-key-divider)). An interior page holds a key of up to `maxLocalPayload(usable)` bytes whole: 997 on a 4,096-byte page with checksums, which are the default, and 1,002 on one without. Of a longer key it holds 487 to 997 bytes, and the rest takes an overflow chain, also where the row has none in its leaf, whose cells hold up to 4,045 bytes in format 6. SQLite does not have this: the dividers of a rowid table are integers, and in an index the entry itself moves up.
+
+So in the copy of a vacuum (`btree.cutDividers`) a balance cuts a divider that would need a chain. It is then the first key on the right without the pages at the end of its overflow chain that it can do without, being greater than the last key on the left. Mostly that is all of them. A search and `IntegrityCheck` need no more than `max(left) < divider <= min(right)`, and so does every release that opens the file.
+
+What an interior page holds of the divider is what it would hold of the whole key. `Cursor.keyRank` takes the children of a page for equally large, so a group of keys with longer dividers than the rest, and therefore fewer on a page, is taken for more than it is, once more at every level. This was measured in 36 trees of 11,000 to 66,000 rows, each with keys of one size between 60 and 12,000 bytes, where one row in eleven belongs to a group of keys with the same start. The range of the group, 0.091 of all rows, is estimated as 0.061 to 0.096 in the sources. Two ways to make dividers shorter still were tried:
+
+- Only the bytes that a divider needs. The copies are the smallest, but the estimate goes up to 0.99.
+- These, but at least a 16th of a page. The estimate goes up to 0.85.
+
+With the rule here it is 0.069 to 0.121, as with whole keys, but for one exception. When the divider needs more bytes than the page would hold of the whole key, but not more than 997, it has just these, and takes more room than the rest. The tree can be a level deeper than its source then: 76 rows with keys of 1,100 bytes, 980 of them alike, have 4 levels instead of 3. With a chain it would be back at that size, but that is a page for every leaf. With keys of 1,500 bytes the estimate is 0.12 to 0.14 with 600 bytes alike, 0.24 to 0.28 with 800 and 0.33 to 0.51 with 980, and as much with keys of 1,100 bytes and 1,000 alike. When the group's keys have another size than the rest, the estimate can be wrong in the source too: with keys of 990 bytes beside others of 1,100 it is 0.40 to 0.42 there, and 0.32 to 0.33 in the copy.
+
+The table has the pages of 60 trees of keys alone in format 6, on 4,096-byte pages, of 1,000 to 13,000 rows each. A long key has 512 to 2,559 bytes, one near the limit 984 to 1,043, a short one 8 to 31. On 512-byte pages, with keys an eighth as long, the pages of the last three rows are 49,079 and 39,702, 199,848 and 113,486, 104,887 and 63,063.
+
+| Keys | put in any order | copy, whole keys | copy, long ones cut |
+|---|---|---|---|
+| short | 2,998 | 2,745 | 2,745 |
+| 3% long | 12,545 | 9,141 | 8,955 |
+| 30% long | 115,786 | 83,267 | 68,391 |
+| all long | 437,495 | 401,591 | 243,313 |
+| near the limit | 266,224 | 225,715 | 144,077 |
+
+With checksums, 15 kinds of keys were measured: of 600 bytes to 110 KB, each once or in runs of rows with one value, alone or among short ones, or many with one start. Each kind was put in random and in key order, with 8 seeds, 240 databases in all. The sources use 330,149 pages, copies with whole keys 321,262, and copies with cut ones 239,492. No copy is larger than its source, and none has a free page.
+
+What it costs:
+
+- **A leaf that ends between two long keys that begin alike.** When the two are the same for 997 bytes or more, the divider needs a chain, of about as many pages as what they have alike. It is needed only where a leaf ends between them, so not when both cells are in one leaf. If no leaf of the source ends there, the copy can be larger: of 960 small trees with one such pair one grew with 1,200 bytes alike and 20 with 5,000, by one page of 7 at the worst. It is much more when most leaves end inside a pair, which takes rows of nearly one size. An index of 3,000 rows on a text of 2,000 bytes that two documents each have, put in any order, has 3,610 pages. Its copy has 1,717, or 3,218 with one more row in front of the others.
+- **Reads.** For a divider that can be cut, the overflow chains of both keys are read when the cells do not tell the two keys apart, and that of the right one when its cell holds less than the divider. That is at most once for each leaf.
+
+`Put` and the balances of ordinary writes keep whole keys as dividers. Shorter ones would change the layout of every tree that regular writes make, so only the copy has them. When the leaves of a copy are balanced later, their dividers are whole keys again.
+
+Rows that a damaged source has out of order have no sound divider. The copy has them as they were read, as the row transfer of SQLite does not compare keys either (`insert.c:3295-3309`), and its `IntegrityCheck` fails.
+
+Tests: `TestBalance_CutDividersModel` (balance_cut_test.go), `TestDividerKey_Cut`, `TestAppendCell_FullLeaves`, `TestAppendCell_RowShapes`, `TestAppendCell_LargeTree`, `TestAppendCell_RowsOutOfOrder` (vacuum_test.go).
+
+<a id="drift-2026-12-29-1-the-copy-is-made-without-bulk-mode"></a>
+### Drift: The Copy Of A Vacuum Is Made Without Bulk Mode
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `vacuum_build.go:*image.cursor`, `balance.go:*btree.balanceNonroot`, `balance.go:*packing.pack`.
+
+SQLite fills the indexes of a `VACUUM` in key order with `BTREE_BULKLOAD` (`insert.c:3334`). A balance then takes one sibling less (`btree.c:8300-8308`), moves cells to the right only if the last page is empty (`btree.c:8616`), and takes new pages near page 1 (`btree.c:8666`). The interior pages are filled from the left, and the last one gets what is left, which can be one child beside full pages. There that costs nothing: a range is estimated from `ANALYZE` data or by constants.
+
+Here `Cursor.keyRank` takes the children of a page for equally large. It weighs the last two leaves by what they hold, but not the pages above them. So the newest rows of a tree, the range many a query asks for, were estimated as up to 30 times what they are, and the planner could scan the whole collection instead of the index. The copy is made by the balance of ordinary writes, which shares the cells among the siblings.
+
+Measured in copies of 240 trees of 5,000 to 46,300 rows, with keys of 24, 60, 150 and 300 bytes on 4,096-byte pages. The table has the estimate for the newest hundredth of the rows, as a multiple of what is true:
+
+| | median, by size of the keys | highest | pages |
+|---|---|---|---|
+| the sources | 1.0, 1.1, 1.3, 1.3 | 2.3 | |
+| the copy | 1.0, 1.0, 1.0, 1.2 | 2.3 | 226,268 |
+| in bulk mode | 1.3, 1.9, 2.5, 3.9 | 30 | 225,226 |
+| in bulk mode, the last pages balanced once more at the end | 1.0, 1.5, 1.8, 2.1 | 5.0 | 225,226 |
+
+So bulk mode would save half a percent of the pages. By the size of the keys it is 0 to 0.6%, and up to 0.8% on 512-byte pages. The leaves are the same: a full one stays as it is and the next row begins a new one (`balance_quick`). Only the tree of the names can have more leaves, 12 instead of 11 for 200 names of 200 bytes: SQLite does not use `balance_quick` for a leaf right below page 1 (`btree.c:9173`), so an ordinary balance shares out the names there. So the copy of a database with thousands of trees can be a few pages larger than its source, also when the names are short: 20,132 pages instead of 20,127 with 20,000 empty trees.
+
+Tests: `TestBuildImage_NewestRows`, `TestBuildImage_RangeFraction` (vacuum_build_test.go).
+
+<a id="drift-2026-12-25-5-vacuum-verifies-every-page-it-reads"></a>
+### Drift: A Vacuum Verifies Every Page It Reads
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `vacuum_build.go:*ReadTx.sourceView`, `codec_cksum.go:*cksumCodec.Decrypt`.
+
+With `Config.ContinueOnIntegrityError` a read serves a page whose checksum is wrong and only reports it. SQLite's `ext/misc/cksumvfs.c` serves it without a report with `PRAGMA checksum_verification=OFF` (`cksmRead` compares only with `verifyCksm` set). `VACUUM` reads through the same VFS, so there it copies the content of such a page into a page with a new, valid checksum.
+
+any-store refuses that. Other calls do it with this setting too: a `Backup`, a write to another document of the page, an `Open` that writes the record of the index formats. But a `Backup` keeps the dividers, and a write makes only those of the pages it balances. A vacuum makes all of them anew from the keys in the leaves, and one made from a damaged key hides sound rows. Without the check, of the copies of 900 files, each the same database of 3,000 rows with another bit flipped, the worst missed 789 rows, where the file and a `Backup` of it missed 1.
+
+A vacuum reads the database through a page cache of its own, and `cksumCodec.Decrypt` verifies for a scratch that is `strict` whatever the codec's flag says: the vacuum ends with `ErrPageIntegrity`, and the database is as it was. No other reader is affected, and `OnIntegrityError` is called as for any read. A page that another cache took in unverified does not matter until the writer has written it, which gives it a valid checksum. The other way round, a page that is damaged in the file and sound in the caches ends the vacuum. SQLite's `VACUUM` reads main through the cache of its connection and does not see that damage. The header of page 1, its first 100 bytes, is outside its checksum. `CopyToLatestFormat` verifies its copy, not its source. An encrypting codec always verifies. The cost is one more page cache of `CacheSize` pages while the copy is built. With the writer's and the temporary database's there are three at most: for a database of 595 MB with the default cache the heap in use went from 1 MB to 45 MB.
+
+A damaged page the vacuum does not need is not read and is gone afterwards: a free page, or an overflow page of a divider, because the copy makes its dividers from the keys in the leaves.
+
+Tests: `TestCksumCodec_VerifyOff_StrictScratch` (codec_cksum_test.go), `TestSourceView_VerifiesEveryPage`, `TestSourceView_KeepsTheSnapshotsSize`, `TestSourceView_KeepsTheSnapshotsEnd` (vacuum_test.go), `TestBuildImage_VerifiesSource` (vacuum_build_test.go).
+
+<a id="drift-2026-12-25-2-vacuum-recreates-trees-in-root-page-order"></a>
+### Drift: A Vacuum Recreates Trees In The Order Of Their Root Pages
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `vacuum_build.go:buildImage`, `vacuum_build.go:sourceTrees`, `vacuum_build.go:*image.createTree`, `vacuum_build.go:*image.appendRow`.
+
+SQLite recreates the tables in `sqlite_schema` rowid order, which is the order they were created in, each with its automatic indexes, and then the other indexes (`vacuum.c:297-309`). The rows follow table by table, and those of a table's indexes right after its own (`vacuum.c:317-323`, `insert.c:3274-3379`). any-store's master tree is keyed by name, so it holds no order of creation. The order here is that of the old root pages, ascending, for the roots and for the rows. It is the order of creation as long as no root came from the freelist. Name order would be no closer to SQLite's.
+
+So an index lies beside its collection only when it was created right after it. The root package knows which is which and could pass an order down, but no gain was measured. The first 8,000 documents in the order of an index, of a collection of 20,000 with 600 bytes each, were read from a file that the system had not cached, with the index beside its collection and with another collection of that size between the two. A median of 15 reads was between 10 and 40 ms from run to run, neither layout was the faster one in every run, and the ranges always overlapped.
+
+The copy is written in this order:
+
+1. The roots: N trees have pages 2 to N+1.
+2. The names, into the master tree, in key order. Each is appended behind the last one, like the rows of any other tree.
+3. The rows, tree after tree in the order of the roots, each in key order.
+
+So each tree apart from its root is in one piece, with its leaves in key order, and no page of the copy is free. There is one exception, as in a `WITHOUT ROWID` table of SQLite. Dividers have different lengths here, so a balance can leave an interior page under a third full, and the next one then merges it with its left sibling. The page that gives up is taken by whatever is written next, mostly the next leaf, which is then out of the file order, or it stays free. It was seen in trees with long keys of mixed lengths. In 8,134 of these, of up to 3,000 rows, one leaf in 565 was out of order on average, and 7 of 245 in the worst tree; 19 trees had free pages, 23 in all. With all keys near the limit, on 512-byte pages, it was one leaf in 190 on average. These are measurements, not bounds. Of 2,200 sets of up to 400 random names, of up to 6,000 bytes, four left one or two free pages.
+
+What the copy is depends on the names, the rows and the order of the roots alone. So a vacuum of the copy gives every tree the root it has and the same pages, whatever the names are.
+
+In SQLite the row of a table or index goes into `sqlite_schema` before the next root is made (`build.c:1374-1380`, a place-holder that `2902-2913` fills in; for an index `4439`, `4459-4466`), so pages of that tree can lie between the roots. That does no harm there: the rows are appended and the dividers are integers, so no page is freed. Here the order of the roots is not that of the names. If each name is put into its place right after its root is made, the balances of the master tree free pages, a later root takes one, and the next vacuum moves that root again.
+
+The table has the pages of three copies in a row, in format 6 without checksums. A third of the trees had been dropped and made anew, and one in ten has up to five small rows. With each name after its root many roots moved in the second and in the third copy, 1,792 and 1,658 of them in the second row, except in the row of 2,085 pages. With all names after all roots none ever moved. The pages saved come from the names in key order.
+
+| Trees, longest name, page size | each name after its root | all names after all roots |
+|---|---|---|
+| 300, 255 bytes, 512 | 455, 455, 453 | 441, 441, 441 |
+| 2,000, 255 bytes, 512 | 3,057, 3,056, 3,064 | 2,963, 2,963, 2,963 |
+| 2,000, 255 bytes, 4,096 | 2,085, 2,085, 2,085 | 2,075, 2,075, 2,075 |
+| 2,000, 1,500 bytes, 4,096 | 2,583, 2,575, 2,581 | 2,488, 2,488, 2,488 |
+
+The vacuum ends with `ErrCorrupt`, before it creates a tree, when the master tree has a value that is not the number of a page of the database, names that do not ascend, or one root page under two names. For the first there is nothing to copy. SQLite does not load a schema with a root page past the end (`prepare.c:135-140`); a table with root page 0 is one without storage there, a virtual table, whose row alone is copied (`vacuum.c:301`, `337`), and any-store has no such namespace. The same name twice makes no two namespaces, and SQLite's `CREATE TABLE` fails too. Of the rest two sound trees could be made: SQLite copies a page that two tables have as their root once for each, and reads `sqlite_schema` in whatever order its rows are in. It has an error for two indexes of one table on one root when it loads the schema (`build.c:4393-4397`, `prepare.c:62-68`, `181`), and for an index on the root of its table when it reads that (`btree.c:5597`). any-store refuses each, because only damage leaves such a tree and the copy would hide it. The rows of one namespace would be there under two names, or a name that a search in the master tree did not find would be found. A name whose root is another page of a tree, or a free page that reads as one, is not noticed, and the copy has what is read there; `IntegrityCheck` of the source finds it.
+
+Tests: `TestBuildImage_Again`, `TestBuildImage_NamesOnPageOne`, `TestBuildImage_RootOrder`, `TestBuildImage_Layout`, `TestBuildImage_NoFreePages`, `TestBuildImage_DamagedMasterRows` (vacuum_build_test.go), `TestAppendCell_RowShapes`, `TestImage_AppendRow`, `TestImage_ErrorBelowANewRoot` (vacuum_test.go).
+
+<a id="drift-2026-12-25-8-a-damaged-row-is-not-copied"></a>
+### Drift: A Vacuum Does Not Copy A Row That Is Damaged
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `vacuum_build.go:*rowTransfer.row`, `vacuum_build.go:*rowTransfer.overflowPage`, `vacuum_build.go:buildImage`.
+
+`sqlite3BtreeTransferRow` (`btree.c:9712-9807`) copies four kinds of damaged rows without an error. Here each ends the vacuum with `ErrCorrupt`. Of the first three nothing could find the damage in the copy:
+
+- **A payload larger than the database.** It is refused before a page of the copy is allocated. In SQLite a read of an index has this test (`sqlite3VdbeMemFromBtree`, `vdbemem.c:1428`), and a read of a long column of a table has none (`vdbe.c:734-762`). Every tree here is read by the first rule, so a read reports such a row.
+- **A page number past the end of the database**, which a read refuses here too. `sqlite3PagerGet` returns zeros for such a page (`pager.c:5590-5615`), and they become part of the row when it is the last page of the chain. Before that the zeros name page 0 as the next one, which is an error (`pager.c:5551`).
+- **A cell that ends in the reserved bytes.** The cell parser refuses it, for a vacuum as for a read of the value ([its entry](#drift-2026-12-29-1-the-cell-parsers-refuse-a-cell-that-ends-in-the-reserved-bytes)). `sqlite3BtreeTransferRow` tests the end of the page (`btree.c:9728-9730`), and copies bytes of the page's checksum or tag into the row.
+- **An empty key behind the first row of its tree.** A sound tree has one empty key at most, and its first. With more of them the pages of the copy can be unsound: the cell of an empty row is 2 bytes, so a leaf takes more cells than `validTreePage` allows, and the divider between a long key and an empty one is empty and shorter than any cell of an interior page. The build then ended on a page of the copy, with an error that does not match `ErrCorrupt`. SQLite has no such cells: one takes 4 bytes at least (`btree.c:1341`), and its divider is a rowid or a whole entry.
+
+Other rows out of order are copied as they are, as in SQLite, which does not look at the order in `sqlite3BtreeTransferRow`. The pages of the copy are sound, and `IntegrityCheck` reports the order there as it does in the source.
+
+A chain that ends early is `ErrCorrupt`, as in SQLite. One that is longer than the payload, or runs in a circle, is copied as every read of the row returns it.
+
+Tests: `TestRowTransfer_CorruptSource`, `TestRowTransfer_LargerThanTheLiveSize`, `TestAppendCell_RowsOutOfOrder` (vacuum_test.go), `TestBuildImage_DamagedEmptyKeys` (vacuum_build_test.go).
+
+<a id="drift-2026-12-25-3-vacuum-is-a-call-in-a-write-transaction"></a>
+### Drift: A Vacuum Is A Call In A Write Transaction, Not A Statement
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `vacuum.go:*WriteTx.Vacuum`, `vacuum.go:*WriteTx.requireNew`, `vacuum.go:*WriteTx.copyFrom`, `vacuum.go:*WriteTx.failVacuum`, `vacuum.go:*ReadTx.VacuumInto`, `vacuum.go:wouldCreate`; in the root package `vacuum.go:*db.Vacuum`, `vacuum.go:*db.VacuumInto`, `vacuum.go:outsideDatabases`, `vacuum.go:checkSystemRoot`, `schema.go:*collection.loadSchema`, `index_format.go:*db.settledRecord`.
+
+`VACUUM` is a statement that begins its own transaction (`vacuum.c:268-271`) and commits it, in `sqlite3BtreeCopyFile` (`backup.c:718-767`). `WriteTx.Vacuum` works in a write transaction the caller has begun and commits.
+
+- **Refusals.** SQLite refuses a `VACUUM` within a transaction, and while another statement of the connection runs (`vacuum.c:169-176`): the copy commits, and with it whatever the transaction had changed, which its owner could no longer roll back; and a statement that runs has its pages replaced under it. `vacuum.c` gives no reason of its own. Here a write transaction is refused with `ErrVacuumInTransaction` when it has changed anything, when `MarkSchemaChanged` was called, or when a savepoint or a cursor is open in it. The other transactions of the process are what other connections are in SQLite: in WAL mode they neither stop a vacuum nor see it before they begin again.
+- **The caller commits**, as after a backup into a database ([drift-43](#drift-43-backup-commit-point-moved-from-step-to-finish)). The layer above has work of its own to do with each commit. The schema cookie is raised by the vacuum, as in SQLite (`vacuum.c:359`), and not once more by the commit.
+- **The transaction goes on after the vacuum**, a state SQLite does not have, because its statement has committed by then. The trees have new root pages. SQLite throws all schemas of the connection away when a vacuum ends (`sqlite3ResetAllSchemasOfConnection`, `vacuum.c:424`), and the new cookie makes every statement prepared before, on any connection, prepare again (`SQLITE_SCHEMA`, `OP_Transaction`, `vdbe.c:4102-4192`). Here a `Namespace` is a root page the caller holds, and nothing looks at the cookie when it is used. With namespaces got after the vacuum the transaction can write, open savepoints, create and drop as any other. What one from before it does depends on what has its page now:
+  - the root of another tree: reads and writes go there without an error;
+  - a page inside another tree: `Put` and the commit return nil, and the tree has keys out of order from then on, which `IntegrityCheck` reports (measured);
+  - an overflow page, or a number past the end: `ErrCorrupt`, though the database is sound.
+
+  The same goes for a namespace of the new snapshot in a reader of the old one, and for one got in the vacuum's transaction after that was rolled back. The schema change that comes next then gives the database the cookie the vacuum had set, so a root learned in a transaction may be kept, by its cookie, only once it has committed. A refusal of old namespaces in the vacuum's own transaction would catch only the first of these cases; the callers get theirs again, by the cookie.
+- **The layer above is the statement.** `DB.Vacuum` in the root package begins the write transaction, vacuums and commits, and refuses a context that carries a transaction (`ErrTxInContext`). Its handles stand where SQLite has prepared statements, and follow the same rule: a table is known by its name in the schema, a collection by the token in its catalog row (`newCatalogID`), and the root page is only what the schema of a snapshot says. `sqlite3ResetAllSchemasOfConnection` has no counterpart as a call. The commit is not announced as a schema change of this process, so the next transaction that sees the new cookie takes it for one of another process: it starts a schema generation, and each handle loads the roots of its snapshot at its next use, as a statement is prepared again after `SQLITE_SCHEMA`. What a vector index keeps in memory goes with its old roots, and the searches after it read that again. A handle in an older read transaction loads the schema of that snapshot. A rolled-back vacuum leaves nothing to undo, because no handle is used in its transaction.
+
+  The root of the `_system` namespace is kept by the open handle and looked up by none again. It is page 2, the first tree of every database, and stays page 2, because the trees are made in the order of their roots ([drift-2026-12-25-2](#drift-2026-12-25-2-vacuum-recreates-trees-in-root-page-order)). `checkSystemRoot` refuses any other with `ErrCorrupt`.
+
+  The record that the index formats are settled is bound to the schema cookie. Every schema change of this package moves it along, and a vacuum raises the cookie as one: the copy gets the record with the new cookie as it is made (`VacuumRecord`, `settledRecord`). Without it the next `Open` would walk the whole catalog, whose indexes the vacuum has not changed. One that does not speak for the catalog is copied as it is.
+- **Queries can get another plan.** In SQLite nothing changes that a plan is made from. The indexes keep their order in the schema, because they are created again in the order of their rows (`vacuum.c:304-309`), and the planner estimates from the statistics tables, which are copied as any other, not from pages (`sqlite3BtreeRowCountEst` is called by opcodes, while a statement runs: `vdbe.c:3805`, `6315`). Here the planner rates a range by where its ends lie in the tree of the index (`Cursor.RangeFraction`), and takes all children of a page for equally full. Rows that were put in random order leave pages of different fill. A vacuum fills them alike, so a range is mostly rated better than before: the mean error of the share of a one-sided range, in 20 random indexes of each size, was 0.2% before and under 0.01% after with 300 entries, 1.3% and under 0.01% with 1,500, 0.5% and 0.05% with 10,000. For the newest rows of a tree see [its entry](#drift-2026-12-29-1-the-copy-is-made-without-bulk-mode).
+
+  Of 12,000 random queries over five collections, each of 1,500 documents and six indexes, 1,667 got another index by the vacuum, and none by an open before it or by a second vacuum. The plan decides the order of rows that a query's sort leaves open, and so which of them a limit keeps: 1,124 of these queries returned other rows, or the same in another order. Without a limit the rows of each were the same ones. An approximate `$knn` with a filter depends on its plan too: one that searches the vector index filters what that has found, one that begins with another index compares every document that matches.
+- **The temporary database is not committed.** SQLite commits it once main is (`vacuum.c:382`), before it closes it. Here the image is built and copied in one write transaction, which is rolled back when the copy back is done, and the file goes with it.
+- **A failed copy back leaves the transaction failed, not rolled back.** SQLite rolls main back before `sqlite3BtreeCopyFile` returns (`backup.c:600`). Here the transaction is the caller's. Once `copyFrom` has replaced a page, an error, a cancellation or a panic puts the pager into its error state, as a failed spill does (`pagerStress`). Reads and writes in the transaction, savepoints and `Commit` return that error from then on, and the end of the transaction rolls it back. Without it a caller who ignores the error of `Vacuum` could commit a database made of pages of two. An error before that, in the build, changes nothing, and the transaction can be used.
+- **The format stays.** The first `CREATE TABLE` in SQLite's temporary database writes the newest file format (`build.c:1348-1353`), so a `VACUUM` can raise a database's. In any-store the format of a file does not change as long as the file exists, because every open handle holds the rule for its leaves ([drift-2026-11-11-8](#drift-2026-11-11-8-backup-refuses-a-destination-of-another-schema-format)).
+- **Interruption.** `sqlite3_interrupt` stops the statements that fill the temporary database, not the copy back, which runs in one `sqlite3_backup_step`. Here the context and `DB.Close` are looked at every 256 pages in both, and in the copy of a `VACUUM INTO`, and while what its cache still has is written. For the context a backup's step does the same ([drift-2026-11-16-1](#drift-2026-11-16-1-a-long-backup-step-ends-early-when-its-ctx-ends)). A `VACUUM INTO` looks once more before it touches a file.
+- **`VACUUM INTO` is `ReadTx.VacuumInto`**, a call on a read transaction of the caller's; `DB.VacuumInto` in the root package begins it. The output is written as in SQLite: the pages go into the file itself, in one transaction with a rollback journal, which begins with the file empty and is committed before the read transaction ends (`vacuum.c:382`, `414`). After an error the file is empty again, but for what points 6 and 7 of [drift-2026-11-21-7](#drift-2026-11-21-7-creation-journal) say, and the next `VACUUM INTO` takes it. An error of the directory sync after the journal's first sync is dropped, as in SQLite (`os_unix.c:3937-3954`). When the journal's name is not durable for that reason, a power loss during the copy can leave a part of it without a journal: it looks like a damaged database, and the next `VACUUM INTO` refuses the path. The transaction is that of a creation ([drift-63](#drift-63-new-db-page-1-written-directly-to-file-bypassing-wal), [drift-2026-11-21-7](#drift-2026-11-21-7-creation-journal)). What differs:
+  - The output is synced whatever `NoCommitSync` says. SQLite gives it the pager flags of main (`vacuum.c:248`), and with `synchronous=NORMAL`, the setting that `NoCommitSync` stands for, a rollback-journal commit syncs too. There is no counterpart to `synchronous=OFF`.
+  - The path is looked at once without opening it (`wouldCreate`), and again when the file is locked. SQLite opens the file first (`vacuum.c:226`). The open here would create a file for a call that is refused, and the open of a named pipe can wait for its other end. What is no regular file is refused like a file with something in it. A link is one, also to an empty or a missing file, which SQLite would open: the journal of a creation lies beside the name that was given ([drift-2026-11-23-1](#drift-2026-11-23-1-full-pathname-follows-no-symbolic-link)), and an open by the file's own name would take a part of a copy for a database. What is in a file is not looked at: one that is no database, a database that another process has locked, and a directory are `ErrDatabaseExists`, like any other. In SQLite the `ATTACH` fails first, with "file is not a database", "database is locked" and "unable to open database". A file of one byte is refused too. SQLite takes it for an empty one (`unixFileSize`, `os_unix.c:4029`). An error of the look is returned as it is. SQLite calls a size it cannot read "output file already exists" (`vacuum.c:238`).
+  - A path is refused when it is a name that a database keeps beside its file (`-wal`, `-wal-shm`, `.lock`, `-journal`) and there is something at that database's own name, or when the source is at the path or at such a name of it (`outsideDatabases` in the root package, `ErrDestinationExists`). Another database under such a name of the path is discarded, as in SQLite. SQLite looks at nothing but the size of the output (`vacuum.c:238`), and the source is damaged or the copy lost. With the source `x-wal` and the output `x`, the source is the log of a database of no pages, and is deleted (`pagerOpenWalIfPresent`, `pager.c:3355-3356`). With the source `x`, whose log is empty, and the output `x-wal`, the copy is written into the log, and the next commit over it. SQLite 3.53.4 was seen to do both, without an error. `.lock` has no counterpart as a sentinel: a database opened with `Durability.Sentinel` removes the file of that name.
+    - The source's file, its log and the log's index are known by their identity, so a link, another spelling, a new name, or another case where the file system ignores it, makes no difference. The name of a link to an empty log would pass for an output of no bytes. The name it was opened by counts too when the file is not there any more: in any case, and with the identity of the folder.
+    - The suffixes are recognised in any case on every file system, as `CopyToLatestFormat` does: `x-WAL` is refused beside `x` where it would be no name of its log too.
+    - In a browser (`js/wasm`) the system does not tell what is at a name. The name of the source is all that is compared there, in any case: `X` is refused for `x`. On Windows, and on `js/wasm` under Node, files have an identity here, though the b-tree does not use it there.
+  - The read transaction begins before the output is opened, so that a call that cannot read creates nothing. SQLite attaches the output (`vacuum.c:226`) before it begins on main (`vacuum.c:268`).
+  - The file is locked exclusively from the beginning. In SQLite the output has a RESERVED lock until its first page is written, and two calls that have both found the file empty go on until one has it. Here the second waits for the busy timeout and gets `ErrBusy`, or finds the finished copy (`ErrDatabaseExists`). One of the same process ends at once (`ErrDatabaseOpen`).
+  - The output keeps the format, the page size, the reserved space and the kind of codec of the source, as a backup's destination ([drift-2026-11-11-8](#drift-2026-11-11-8-backup-refuses-a-destination-of-another-schema-format)). SQLite's `INTO` takes a new `PRAGMA page_size`, also from a WAL database, whose page size a plain `VACUUM` cannot change (`vacuum.c:273-284`), and `reserve=N` from the name of the output (`vacuum.c:250-257`). Here all databases of a process have the page size of its buffer pool, and the reserved bytes are the codec's.
+  - An error of the output never matches `ErrCorrupt`, as one of the temporary database does not ([drift-2026-12-25-1](#drift-2026-12-25-1-vacuum-temporary-file)) and for the same reason.
+  - An empty path is an error of `DB.VacuumInto`. SQLite takes it for a temporary database and succeeds, and the copy is gone when the statement ends.
+
+Tests: `TestVacuum_Refusals`, `TestVacuum_WritesAfterInTransaction`, `TestVacuum_ChangesAfter`, `TestVacuum_FailedCopyBack`, `TestVacuum_FailedBeforeCopyBack`, `TestVacuum_Panic`, `TestVacuum_CancelAndClose`, `TestVacuum_Header`, `TestVacuum_BackupAttached` (vacuum_copy_test.go), `TestVacuumFault_EveryCall` (vacuum_vfs_test.go), `TestVacuum_PowerLoss`, `TestVacuumInto_PowerLoss`, `TestVacuumInto_PowerLossOfAFailedCall`, `TestVacuumInto_PowerLossAfterAKilledCommit` (vacuum_power_vfs_test.go), `TestVacuumCrash_Killed`, `TestVacuumInto_Killed`, `TestVacuum_PeerProcess`, `TestVacuumInto_PeerWrites` (vacuum_crash_test.go), `TestVacuumInto_Copy`, `TestVacuumInto_FreePages`, `TestVacuumInto_WritersGoOn`, `TestVacuumInto_Refusals`, `TestVacuumInto_StopsAnywhere`, `TestVacuumInto_StopsBeforeTheFile`, `TestVacuumInto_StopsInTheLastWrites`, `TestVacuumInto_DamagedSource`, `TestVacuumInto_FileMovedMeanwhile`, `TestVacuumInto_LeavesTheNextJournal`, `TestVacuumInto_DeadCopyMovedMeanwhile`, `TestWouldCreate` (vacuum_into_test.go), `TestVacuumIntoFault_EveryCall`, `TestVacuumInto_DirectoryDoesNotOpen`, `TestVacuumInto_RollbackFails`, `TestVacuumInto_RollbackWithoutALookAtTheNames`, `TestVacuumInto_OutputErrorIsNoDamage` (vacuum_into_vfs_test.go); in the root package `TestLoadSchema_MovedRootReloads`, `TestLoadSchema_MovedRootOfAnotherCollection`, `TestVacuum_OldRootsAnywhere`, `TestVacuum_IndexMovedInPart`, `TestVacuum_RolledBack`, `TestVacuum_SettledRecord`, `TestVacuum_SystemRootMoved` (vacuum_test.go), `TestVacuumPublic_EveryBusyMatchesErrBusy`, `TestVacuumPublic_WalIndexVersion` (backup_public_test.go), `TestVacuumInto_FileAlone`, `TestVacuumInto_DestinationExists`, `TestVacuumInto_SourceFiles`, `TestVacuumInto_LinkToSourceFile`, `TestVacuumInto_SourceRenamed`, `TestVacuumInto_BesideAnother`, `TestVacuumInto_NotSourceFiles`, `TestVacuumInto_WorkingDirectoryChanges`, `TestVacuumInto_WaitsForNoOther`, `TestVacuumInto_ClosedSource`, `TestVacuumInto_LookFails`, `TestVacuumInto_NamesAlone`, `TestVacuumInto_SourceFolderLocked`, `TestVacuumInto_TakenAfterTheLook`, `TestVacuumInto_TwoCallers`, `TestVacuumInto_FailureAndRetry`, `TestVacuumInto_Close` (vacuum_into_test.go), `TestVacuumIntoPublic_TwoProcesses`, `TestVacuumIntoPublic_NamedPipe`, `TestVacuumIntoPublic_PeerOpensTheOutput`, `TestVacuumIntoPublic_BusyAndVersion` (vacuum_into_public_test.go), `TestVacuumInto_RemovedUnderTheOpen`, `TestVacuumInto_BusyOpen`, `TestVacuumInto_Syncs`, `TestVacuumInto_OutputFault`, `TestVacuumInto_VFS` (vacuum_into_vfs_test.go), and the suite over the exported API (test/vacuum_test.go, test/vacuum_into_test.go, test/vacuum_peer_test.go).
+
+<a id="drift-2026-12-25-4-copy-back-does-not-read-the-pages-it-replaces"></a>
+### Drift: The Copy Back Of A Vacuum Does Not Read The Pages It Replaces
+- **Category:** changed-logic  -  **Severity:** none
+- **Affected functions:** `backup.go:*Backup.destPage`, `vacuum.go:*WriteTx.copyFrom`.
+
+`backupOnePage` gets each page of the destination with its content before it overwrites it (`backup.c:255-256`). A page of a stock SQLite database has no checksum, so that read fails only when the file cannot be read. A page here has a checksum or an authentication tag, and a sound database can hold a free page whose tag is wrong: releases v2.0.0 to v2.2.1 could leave a freed page unwritten (see `ErrPageIntegrity`). No read of a tree and no `IntegrityCheck` looks at such a page (`VerifyIntegrity` and a `Backup` do, and report it), and the vacuum of that database would fail for a page it is about to replace.
+
+So `copyFrom` takes each page without its content, as `PAGER_GET_NOCONTENT` does (`getPageNoContent`), and marks it dirty. `getPageNoContent` tests neither the state of the writer nor savepoints, which `getWritablePage` does for a `Backup`; `requireNew` has tested both before the first page.
+
+The read would also cost something: a copy back of 12,554 pages over 25,108 took 103 ms without and 113 ms with it, 124 and 141 ms with encryption (macOS, the file in the system's cache).
+
+The consequence: an old page that cannot be read is replaced without a report, unless the vacuum needed what was on it. A `Backup` reads its destination as SQLite does, and fails on such a page.
+
+Tests: `TestVacuum_FreePageNeverWritten`, `TestVacuum_FreePagePastTheFile` (vacuum_copy_test.go).
+
+<a id="drift-2026-12-25-6-the-mapping-outlives-a-changed-snapshot"></a>
+### Drift: The Mapping Of The Database File Outlives A Changed Snapshot
+- **Category:** changed-logic  -  **Severity:** low
+- **Affected functions:** `mmap_db.go:*dbMmap.readAt`, `mmap_db.go:*dbMmap.truncated`.
+
+When a read transaction begins on a snapshot other than the one this connection saw last, SQLite gives its mapping back (`sqlite3OsUnfetch(pPager->fd, 0, 0)`, `pager.c:3261-3264`): another process may have truncated the file and extended it again since, and the mapping would look right in size and not be valid (`pager.c:5421-5426`). The snapshot is another one when the header in the wal-index is not the connection's own copy of it (`wal.c:2624-2626`), which a commit of its own has brought up to date. So the mapping goes after a commit of another connection, and not after its own. A checkpoint of another connection that empties the log without a commit changes the header too (`wal.c:2377`, `2154`). A checkpoint that finds such a header gives it back too (`wal.c:4375-4377`).
+
+any-store keeps the mapping. A process has one for all its transactions, and lowers it itself when it truncates the file, so SQLite's rule would be to unmap after a commit of another process (in a test, after each of 63 commits of a peer and after none of 63 of its own). With it the first read after a peer's commit would take 35 to 60 us longer (a prototype, a file of 64 MB), and a process that is alone would pay nothing. Keeping the mapping saves that, and is safe on Linux and macOS, as shown below.
+
+What a new mapping costs is seen when it is made more often than SQLite makes it, before every transaction, each of which follows a commit. Measured on a file of 100 MB that the commits did not lengthen, medians, all three in any-store (the last one a prototype):
+
+| Reads in the transaction | `pread` | mapping kept | whole file mapped anew before each transaction |
+|---|---|---|---|
+| 1 get | 14 us | 12 us | 56 us |
+| 10 gets | 32 us | 22 us | 102 us |
+| 100 gets | 189 us | 115 us | 301 us |
+| A scan of the whole file | 31 ms | 8 ms | 14 ms |
+
+A mapping that is kept must also grow. `unixFetch` maps the file only when there is no mapping (`os_unix.c:5727-5730`), and reads a page behind the one it has with `xRead`: the unmap above is how SQLite comes to a longer one, besides the size hint of its own checkpoint (`os_unix.c:4094-4106`), which the checkpoint here does not send. Here a read of a page behind the mapping asks for the size of the file and maps it anew when it has grown. So once a checkpoint has lengthened the file, the kept mapping is no better than SQLite's rule: the first read behind it gives it up for a new one, and the transaction of that read is slower than with `pread` unless it reads much ([drift-2026-06-25-15](#drift-2026-06-25-15-remap-grows-mapping-to-a-single-page-end-and-always-full-unmaps-re-mma) has the numbers).
+
+The process that truncates the file lowers its own window at once (`dbMmap.truncated`). A peer's window can be larger than the file, and what keeps the peer from reading there is the snapshot:
+
+- a page above the snapshot's page count is refused, or made as an empty page, before the file is read;
+- a checkpoint truncates the file only when the whole log is in it and it holds the lock of read slot 0, so no reader is left that uses an older snapshot and the file. A reader that comes later has the new page count;
+- `readAt` copies, so no pointer into the mapping outlives a read.
+
+So a truncation by a peer between the moment `remap` asks for the size and the copy of a page makes the window too long and nothing else: a snapshot that could read there holds the truncation back.
+
+What is left is a page that was cut off and written again while a peer's mapping covered it. POSIX does not say what such a mapping shows. Linux and macOS, the only systems on which `MmapSize` has an effect (with Android and iOS, which have their kernels), show the page of the file.
+
+Tests: `TestDBMmap_Truncated`, `TestDBMmap_RemapBesideTruncate`, `TestDBMmap_BackupShrinks` (mmap_db_test.go), `TestReadPageUncached_PageBeyondDbSize`, `TestGetPage_BeyondDbSizeZeroesStaleDiskBytes` (pager_test.go, a page above the snapshot's count), `TestVacuum_Mmap` (vacuum_mmap_test.go), `TestVacuum_MmapSyncFails` (vacuum_power_vfs_test.go), `TestVacuum_PeerProcess` (vacuum_crash_test.go).

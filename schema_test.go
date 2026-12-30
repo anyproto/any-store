@@ -2,8 +2,10 @@ package anystore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -923,4 +925,83 @@ func TestDiscardLog_RestoresAMarkOfAnySize(t *testing.T) {
 	require.Equal(t, mark, c.logLast, "the rollback gives the handle its mark back")
 	require.Zero(t, c.pinned, "setup: the entry's pin is released")
 	c.logLast = 0
+}
+
+// A collection whose catalog record is no id is refused by everything that uses
+// it, also by a handle from before, and none of these calls changes anything. (An
+// Open has rebuilt its indexes of an old format by then, as those of any other.)
+// The database opens, the other collections work, and CopyToLatestFormat copies
+// the documents.
+func TestLoadSchema_NoValidID(t *testing.T) {
+	skipIfInMemory(t, "the database is opened again")
+	for _, token := range []string{"1", "", "1234567", "123456789"} {
+		t.Run(fmt.Sprintf("%d bytes", len(token)), func(t *testing.T) {
+			dir := t.TempDir()
+			fx := newFixturePath(t, dir)
+			colls := map[string]Collection{}
+			for _, name := range []string{"a", "b", "c"} {
+				c, err := fx.CreateCollection(ctx, name)
+				require.NoError(t, err)
+				insertID(ctx, t, c, "of "+name)
+				colls[name] = c
+			}
+			a, b := colls["a"], colls["b"]
+			require.NoError(t, colls["c"].Close())
+			require.NoError(t, fx.DB.(*db).doWriteTx(ctx, func(tx *btree.WriteTx) error {
+				tx.MarkSchemaChanged()
+				return errors.Join(tx.Put(fx.DB.(*db).systemNS, collKey("b"), []byte(token)),
+					tx.Put(fx.DB.(*db).systemNS, collKey("c"), []byte(token)))
+			}))
+			peerSchemaChangeNow(t, fx.DB.(*db))
+			cookie := schemaCookie(t, fx)
+			refused := func(err error) {
+				t.Helper()
+				require.ErrorIs(t, err, ErrIncompatibleVersion)
+				require.NotErrorIs(t, err, ErrCorrupt)
+				require.ErrorContains(t, err, "CopyToLatestFormat")
+			}
+			look := func() {
+				t.Helper()
+				_, err := fx.OpenCollection(ctx, "c")
+				refused(err)
+				_, err = fx.Collection(ctx, "c")
+				refused(err)
+				_, err = fx.CreateCollection(ctx, "c")
+				require.ErrorIs(t, err, ErrCollectionExists)
+				require.ErrorIs(t, a.Rename(ctx, "c"), ErrCollectionExists)
+				requireIDs(ctx, t, a, "of a")
+				require.NoError(t, fx.IntegrityCheck(ctx))
+				names, err := fx.GetCollectionNames(ctx)
+				require.NoError(t, err)
+				require.ElementsMatch(t, []string{"a", "b", "c"}, names)
+			}
+			look()
+			_, err := b.FindId(ctx, "of b")
+			refused(err)
+			refused(b.Insert(ctx, anyenc.MustParseJson(`{"id":"another"}`)))
+			refused(b.EnsureIndex(ctx, IndexInfo{Fields: []string{"x"}}))
+			refused(b.Rename(ctx, "d"))
+			refused(b.Drop(ctx))
+			require.Equal(t, cookie, schemaCookie(t, fx))
+
+			require.NoError(t, fx.Close())
+			fx = newFixturePath(t, dir)
+			a, err = fx.OpenCollection(ctx, "a")
+			require.NoError(t, err)
+			look()
+			require.NoError(t, fx.Vacuum(ctx))
+			look()
+
+			_, err = CopyToLatestFormat(ctx, fx.DB, filepath.Join(dir, "copy.db"), nil)
+			require.NoError(t, err)
+			copied, err := Open(ctx, filepath.Join(dir, "copy.db"), nil)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, copied.Close()) }()
+			for _, name := range []string{"a", "b", "c"} {
+				c, err := copied.OpenCollection(ctx, name)
+				require.NoError(t, err)
+				requireIDs(ctx, t, c, "of "+name)
+			}
+		})
+	}
 }

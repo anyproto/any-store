@@ -161,16 +161,16 @@ var (
 
 	// ErrBusy is returned when a lock stayed held past the busy timeout:
 	// another process's writer or checkpoint, or, for Backup, a write
-	// transaction of this process. The operation can be tried again. Match
-	// it with errors.Is. Open, Backup and IntegrityCheck return every busy
+	// transaction of this process. DB.Vacuum is such a writer for as long as
+	// it runs. The operation can be tried again. Match it with errors.Is.
+	// Open, Backup, Vacuum, VacuumInto and IntegrityCheck return every busy
 	// error of the storage layer as one that matches it: a lock that stayed
 	// held, a snapshot that another process's commit overtook, a recovery of
 	// the write-ahead log that another process is running, no free reader
 	// slot. The begin of a transaction does not (ReadTx, WriteTx, and the
-	// transaction an operation begins for itself): it returns this error for
-	// a lock that stayed held, and the storage layer's other busy errors as
-	// they are. What a Backup that returned it has done is described at
-	// DB.Backup.
+	// transaction an operation begins for itself): it returns this error for a
+	// lock that stayed held, and the storage layer's other busy errors as they
+	// are. What a Backup that returned it has done is described at DB.Backup.
 	//
 	// CopyToLatestFormat returns it (wrapped) at once, without waiting, when
 	// another call holds a copy lock it needs, as a call copying to the same
@@ -184,21 +184,23 @@ var (
 
 	ErrDBIsNotOpened = errors.New("any-store: database is not opened")
 
-	// ErrDBAlreadyOpen is returned by Open, and (wrapped) by Backup for its destination, when
-	// this process already has the file open, or is opening it: one process holds one handle
-	// on a database file. The file is recognised by its identity, not by its name, so a second
-	// path to it (a hard link or a symbolic link) is refused too; on Windows, js/wasm, wasip1
-	// and plan9 it is recognised by its full path. Nothing was locked or changed. Use the handle
-	// that is open, or close it first.
+	// ErrDBAlreadyOpen is returned by Open, and (wrapped) by Backup and VacuumInto for the file
+	// at their path, when this process already has the file open, or is opening it: one process
+	// holds one handle on a database file. (VacuumInto returns it while the file is created; for
+	// one that holds a database it returns ErrDestinationExists.) The file is recognised by its
+	// identity, not by its name, so a second path to it (a hard link or a symbolic link) is
+	// refused too; on Windows, js/wasm, wasip1 and plan9 it is recognised by its full path.
+	// Nothing was locked or changed. Use the handle that is open, or close it first.
 	ErrDBAlreadyOpen = btree.ErrDatabaseOpen
 
-	// ErrDBOpenInOtherProcess is returned by Open, and (wrapped) by Backup for its destination,
-	// on a platform without multi-process access, when another process has the file open.
-	// Multi-process access needs a target Go builds with the linux or darwin tag (linux,
-	// android, darwin, ios) on amd64 or arm64; everywhere else a database file belongs to one
-	// process at a time, and a second process is refused at once, without waiting. Nothing was
-	// changed. On Windows a second Open in the same process that names the file by another path
-	// (a link) is refused with this error too.
+	// ErrDBOpenInOtherProcess is returned by Open, and (wrapped) by Backup and VacuumInto for the
+	// file at their path, on a platform without multi-process access, when another process has
+	// the file open. (VacuumInto returns it while the file is created, as above.) Multi-process
+	// access needs a target Go builds with the linux or darwin tag (linux, android, darwin, ios)
+	// on amd64 or arm64; everywhere else a database file belongs to one process at a time, and a
+	// second process is refused at once, without waiting. Nothing was changed. On Windows a second
+	// Open in the same process that names the file by another path (a link) is refused with this
+	// error too.
 	//
 	// It is not returned on linux, android, darwin or ios on amd64 or arm64, where a second
 	// process opens the file, nor on js/wasm, wasip1 and plan9, which take no lock on the file:
@@ -213,6 +215,7 @@ var (
 	// made again; it fails each time on a volume where an open file and its name have different
 	// inodes. It is not returned on Windows, js/wasm, wasip1 and plan9, where a file is not
 	// recognised by its identity.
+	// VacuumInto returns ErrDestinationExists instead.
 	ErrDatabaseMoved = btree.ErrDatabaseMoved
 
 	// ErrUnsupportedDB is returned by a package function that takes a DB,
@@ -220,10 +223,10 @@ var (
 	// type of the caller's own that implements the interface.
 	ErrUnsupportedDB = errors.New("any-store: database was not opened by this package")
 
-	// ErrTxInContext is returned by CopyToLatestFormat when its ctx carries a
-	// transaction, read or write: the copy reads its source in a transaction
-	// of its own, and SQLite refuses VACUUM inside a transaction the same
-	// way. Pass a ctx without one.
+	// ErrTxInContext is returned by DB.Vacuum, DB.VacuumInto and
+	// CopyToLatestFormat when their ctx carries a transaction, read or write,
+	// of any database: each works in a transaction of its own, and SQLite
+	// refuses VACUUM inside a transaction the same way. Pass a ctx without one.
 	ErrTxInContext = errors.New("any-store: cannot run inside a transaction")
 
 	// ErrDestinationExists is returned (possibly wrapped) by
@@ -242,6 +245,18 @@ var (
 	// as any reader's does, no file but the copy's own lock and staging
 	// files has been created, written or removed; the source's files are
 	// never renamed, removed or otherwise written.
+	//
+	// DB.VacuumInto returns it when a file that is not empty is at its path, or
+	// something that is not a file. What is left of a copy or a database whose
+	// creation did not end counts as empty. A file beside the path makes it return
+	// this error only when the path is a name such as "a-wal" and there is an "a", or
+	// the path is the name the copied database was opened by, or "a" while that
+	// database is at a name such as "a-wal", or a file of that database has another
+	// name there (see DB.VacuumInto). It also returns it when its
+	// own file was removed or renamed while the call wrote it. Whatever is at the
+	// path is somebody else's, the copied database's, or the complete copy of an
+	// earlier call that failed at its last step: do not remove it because of this
+	// error.
 	ErrDestinationExists = errors.New("any-store: destination exists")
 
 	// ErrCopyPublished is returned by CopyToLatestFormat, always wrapped
@@ -292,6 +307,10 @@ var (
 	// has a version this release does not read, or a process that has the file open uses an
 	// index of the log (path+"-wal-shm") of a version this release does not use. The files are
 	// left unchanged; open them with the release that wrote them. It does not match ErrCorrupt.
+	//
+	// DB.Vacuum and DB.VacuumInto return it for such an index too. And whatever uses a collection
+	// returns it when the catalog has no valid id for the collection, which only a pre-release
+	// version or damage leaves: its documents may be intact, and CopyToLatestFormat copies them.
 	ErrIncompatibleVersion = errors.New("any-store: incompatible version")
 
 	// ErrV1Database is returned by Open when the file was created by any-store
@@ -359,11 +378,14 @@ var (
 	//
 	//	if errors.Is(err, anystore.ErrCorrupt) { ... }
 	//
+	// The README, "Integrity", says how to save what is sound before.
+	//
 	// It means damage that is in the files and will be there at the next Open: of the database
 	// the call read. Backup reads two, and can return it, or ErrHeaderCorrupt, for a damaged
 	// file at its path while the database it copies is sound (see DB.Backup): rule that out
-	// before discarding the source. It is not returned for a state that passes or that the
-	// caller can change:
+	// before discarding the source. An error of the temporary file of DB.Vacuum, or of the copy
+	// that DB.VacuumInto makes, does not match it. It is not returned for a state that passes or
+	// that the caller can change:
 	//
 	//   - a wrong encryption key (ErrWrongKey), or a Config.Encryption that does not fit the
 	//     file (ErrEncryptionKeyRequired, ErrNotEncrypted);
@@ -385,7 +407,8 @@ var (
 	// Known: a file written by v2.0.0-v2.2.1 can hold a freed page whose bytes were never
 	// written. Backup and VerifyIntegrity, which read every page, report it as ErrCorrupt (before
 	// the file's next checkpoint) or, in a checksummed or encrypted file, as ErrPageIntegrity
-	// (after it) until a write reuses the page; IntegrityCheck passes. For such a file, don't
+	// (after it) until a write reuses the page or DB.Vacuum, which does not read it, removes it
+	// (a copy of DB.VacuumInto does not have it); IntegrityCheck passes. For such a file, don't
 	// discard it on the result of those two calls alone.
 	ErrCorrupt = btree.ErrCorrupt
 

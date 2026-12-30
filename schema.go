@@ -1,8 +1,8 @@
 package anystore
 
 import (
-	"encoding/binary"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -146,7 +146,8 @@ type schemaEpoch struct {
 
 // observeCookie brings the epoch up to the snapshot a transaction begins at:
 // a cookie past known that this process is not committing right now is
-// another process's schema change.
+// another process's schema change, or a vacuum's of this one, which announces
+// nothing (db.Vacuum).
 //
 // The cookie this process announced is its commit becoming visible: the
 // heads it changed are installed, the registry settled and known moved
@@ -795,9 +796,15 @@ func (c *collection) retire() {
 // the same definition, format and roots for it; any other is opened from the
 // view. The result is prev itself when nothing differs.
 //
+// Every root page is the view's: a vacuum moves the roots of a collection that
+// keeps its identity and its names, so prev can be from before it, or from after
+// it when tx is older.
+//
 // ErrCollectionNotFound: the view has no collection of that name, or another
-// one than this handle's (the catalog token, and the data root for the
-// entries of old files that share one token).
+// one than this handle's: its catalog token is not the handle's identity. The
+// root page is no part of that, as in SQLite, where a statement names its table,
+// with the root the schema has at the time. ErrIncompatibleVersion: the token is
+// none, and nothing would tell the collection from another.
 func (c *collection) loadSchema(tx *btree.ReadTx, name string, prev *collSchema) (*collSchema, error) {
 	if testHookLoadSchema != nil {
 		testHookLoadSchema()
@@ -810,6 +817,9 @@ func (c *collection) loadSchema(tx *btree.ReadTx, name string, prev *collSchema)
 		}
 		return nil, err
 	}
+	if len(token) != catalogIDLen {
+		return nil, fmt.Errorf("%w: collection %q has no valid id: it is from a pre-release version, or damaged; CopyToLatestFormat copies its documents", ErrIncompatibleVersion, name)
+	}
 	ns, err := tx.GetNamespace(name)
 	if err != nil {
 		if errors.Is(err, btree.ErrNamespaceNotFound) {
@@ -818,10 +828,10 @@ func (c *collection) loadSchema(tx *btree.ReadTx, name string, prev *collSchema)
 		return nil, err
 	}
 	if c.identity == "" {
-		if err = c.identify(tx, name, token, ns); err != nil {
+		if err = c.identify(tx, name, string(token)); err != nil {
 			return nil, err
 		}
-	} else if ns.RootPage() != c.dataRoot || !c.sameToken(token) {
+	} else if c.identity != string(token) {
 		return nil, ErrCollectionNotFound
 	}
 	infos, err := db.getIndexInfos(tx, name)
@@ -830,10 +840,8 @@ func (c *collection) loadSchema(tx *btree.ReadTx, name string, prev *collSchema)
 	}
 
 	s := &collSchema{name: name, ns: ns, validFrom: tx.SnapshotSchemaCookie()}
-	if prev != nil {
-		if prev.name == name {
-			s.ns, s.names = prev.ns, prev.names
-		}
+	if prev != nil && prev.name == name {
+		s.names = prev.names
 	}
 	for _, info := range infos {
 		switch {
@@ -868,9 +876,8 @@ func (c *collection) loadSchema(tx *btree.ReadTx, name string, prev *collSchema)
 var testHookLoadSchema func()
 
 // identify fixes the identity of the collection this handle stands for, at
-// its first load: the catalog token, the data root and the settings that
-// never change for a collection.
-func (c *collection) identify(tx *btree.ReadTx, name string, token []byte, ns *btree.Namespace) error {
+// its first load, and the settings that never change for a collection.
+func (c *collection) identify(tx *btree.ReadTx, name, identity string) error {
 	cfg, err := c.db.loadCollConfig(tx, name)
 	if err != nil {
 		return err
@@ -880,17 +887,8 @@ func (c *collection) identify(tx *btree.ReadTx, name string, token []byte, ns *b
 	if c.primaryKey == "" {
 		c.primaryKey = "id"
 	}
-	c.dataRoot = ns.RootPage()
-	// The root tells apart the collections of old files that share one
-	// token; no two live collections share a root.
-	c.identity = string(binary.BigEndian.AppendUint32(append([]byte(nil), token...), c.dataRoot))
+	c.identity = identity
 	return nil
-}
-
-// sameToken reports that token is the catalog token of the handle's
-// identity.
-func (c *collection) sameToken(token []byte) bool {
-	return len(c.identity) == len(token)+4 && c.identity[:len(token)] == string(token)
 }
 
 func (c *collection) loadRangeIndex(tx *btree.ReadTx, name string, info IndexInfo, prev *collSchema) (*index, error) {

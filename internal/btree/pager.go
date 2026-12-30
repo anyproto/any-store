@@ -46,6 +46,7 @@ const (
 type masterStore struct {
 	mu    sync.RWMutex
 	pages map[uint32][]byte // pgno -> page data copy
+	last  uint32            // no page above it is in pages
 }
 
 // readPageInto copies the page data for pgno into dst. Returns true if found.
@@ -68,8 +69,20 @@ func (ms *masterStore) writePage(pgno uint32, src []byte) {
 		data := make([]byte, len(src))
 		copy(data, src)
 		ms.pages[pgno] = data
+		ms.last = max(ms.last, pgno)
 	}
 	ms.mu.Unlock()
+}
+
+// truncate drops the pages above nPage (~ the truncate of a checkpoint,
+// wal.c:2322-2325). Nobody reads them any more.
+// DRIFT: an in-memory database gives the pages it no longer has back at a checkpoint; SQLite drops them as the transaction ends (pager.c:2134). See docs/btree/NOTES.md#drift-122-inmemory-masterstore-disk-emulation-undocumented
+func (ms *masterStore) truncate(nPage uint32) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for ; ms.last > nPage; ms.last-- {
+		delete(ms.pages, ms.last)
+	}
 }
 
 // pager manages database pages, cache, and WAL interaction.
@@ -94,6 +107,7 @@ type pager struct {
 	lentMu      sync.Mutex
 	lent        map[*page]lentPage
 	master      *masterStore // InMemory "disk" — holds checkpointed page data
+	temp        *tempStore   // a temporary database's file, nil in any other (openTemp)
 	header      dbHeader
 	pageSize    uint32
 	path        string // the database's full name once open has run (FullPathname)
@@ -242,6 +256,11 @@ type pager struct {
 	unstableLocked bool
 	unstableVolume bool // emptyFileInodeUnstable of the file
 
+	// fill, if not nil, makes open a VACUUM INTO: it creates the database or
+	// fails, fill writes all of its pages into file, and open returns with the
+	// file closed again (createFilled). No WAL is opened.
+	fill func() error
+
 	// noCommitSync skips fdatasync on WAL commit (deferred durability)
 	noCommitSync bool
 
@@ -328,8 +347,8 @@ type pager struct {
 	closeInvalidated atomic.Bool
 
 	// mmapSize caps the DB-file mmap region. 0 disables. Populated
-	// from Options.MmapSize at open time; the dbMmap fetcher reads
-	// this via newDBMmap. See mmap_db.go.
+	// from Options.MmapSize at open time; passed to newDBMmap. See
+	// mmap_db.go.
 	mmapSize int64
 
 	// dbMmap is the optional mmap-backed DB-file reader. nil or
@@ -371,19 +390,20 @@ type pager struct {
 	// proves the key on page 1 (readPage1AtOpen).
 	keyed bool
 	// codecScratch is a reusable page-sized scratch buffer used on the
-	// writer side (createPage1, getPageWriter, wal.writeFrame) to hold
-	// ciphertext while the source plaintext stays live in the pcache.
+	// writer side (createPage1, getPageWriter, wal.writeFrame, tempStore)
+	// to hold ciphertext while the source plaintext stays live in the pcache.
 	// Allocated once in installCodec; reused for the pager's lifetime.
-	// Safe to share because all three users are writer-serialized
+	// Safe to share because all its users are writer-serialized
 	// (single-writer invariant). Reader paths cannot use this buffer
 	// because multiple read transactions may run concurrently.
 	// Modeled after SQLCipher's codec_ctx->buffer (crypto_impl.c).
 	codecScratch []byte
 	// codecAEAD holds the nonce/AAD scratch for writer-side codec calls,
-	// and the nonce pool createPage1's page-1 encrypt draws from: this
-	// pager's own, never shared with another database that has the same
-	// codec. Heap-allocated as part of the pager struct; passed by pointer
-	// so the crypto/cipher.AEAD interface calls don't force per-call escape.
+	// and the nonce pool that createPage1's page-1 encrypt and a temporary
+	// database's file (tempStore) draw from: this pager's own, never shared
+	// with another database that has the same codec. Heap-allocated as part
+	// of the pager struct; passed by pointer so the crypto/cipher.AEAD
+	// interface calls don't force per-call escape.
 	codecAEAD aeadScratch
 	// settleCodec, when set, installs the codec that goes with the database
 	// header given, or with a file that has no database yet (nil). open
@@ -440,42 +460,37 @@ func newPager(path string, pageSize uint32, cacheSize int, purgeable bool) *page
 }
 
 // readDBPage fills buf with the contents of pgno from the DB file.
-// Tries the mmap fetcher first; on miss (disabled, or offset outside
-// the current window), falls back to ReadAt. Matches SQLite's
-// getPageMMap → getPageNormal gate (pager.c:5670-5710).
+// Tries the mapping first; what it does not hold (disabled, past its limit,
+// or not in the file) is read with ReadAt. Matches SQLite's
+// getPageMMap → getPageNormal gate (pager.c:5641-5706).
 //
 // The caller reads the page only when it is within the snapshot's page
 // count. A read that does not return the whole page with no error is
 // judged by dbFileReadErr, and only then: a page the file holds only in
 // part is damage, a read that came up short of bytes the file holds is
 // that read's error, and any other failure of the read is returned as it
-// is. The mmap path returns nil on success because the slice is exactly
-// len(buf) (checked in dbMmap.fetch).
+// is. A read from the mapping is always whole (dbMmap.remap has the reason).
 func (p *pager) readDBPage(pgno uint32, buf []byte) error {
 	if p.file == nil {
 		return fmt.Errorf("btree: db file closed")
 	}
 	offset := int64(pgno-1) * int64(p.pageSize)
 
-	if p.dbMmap.enabled() {
+	if end := offset + int64(len(buf)); p.dbMmap.mayHold(end) {
 		if p.dbMmap.readAt(buf, offset) {
 			return nil
 		}
-		// Miss: mapping not yet created or offset beyond current
-		// window. Try a remap to cover this page, then retry.
-		need := offset + int64(len(buf))
-		if err := p.dbMmap.remap(need); err == nil {
-			if p.dbMmap.readAt(buf, offset) {
-				return nil
-			}
-		} else if debugTrace {
-			// Silent mmap failure loses the fast path in production;
-			// log it under debug so operators can diagnose.
-			trace("readDBPage: dbMmap.remap(%d) failed: %v", need, err)
+		// Miss: nothing is mapped yet, or the file may have grown.
+		if err := p.dbMmap.remap(end); err != nil {
+			return err
 		}
-		// Still a miss (mapping cap reached or mmap failed). Fall
-		// through to ReadAt — matches SQLite's "continue accessing
-		// using xRead()" pattern (os_unix.c:5579-5582).
+		if p.dbMmap.readAt(buf, offset) {
+			return nil
+		}
+		// Still a miss: past the end of the file, or the mapping
+		// failed. Fall through to ReadAt — matches SQLite's "continue
+		// accessing the database using the xRead() and xWrite()
+		// methods" (os_unix.c:5581-5583).
 	}
 
 	n, err := p.file.ReadAt(buf, offset)
@@ -555,6 +570,9 @@ func (p *pager) open() (err error) {
 
 	f, err := osOpenFile(p.path, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
+		if p.fill != nil { // what is in the file does not matter
+			return err
+		}
 		if herr := p.headerErrorOfUnwritableFile(); herr != nil {
 			return herr
 		}
@@ -654,8 +672,8 @@ func (p *pager) open() (err error) {
 	}
 
 	// Initialize the optional mmap reader. No syscalls here — the
-	// underlying syscall.Mmap is deferred until the first fetch() to
-	// match SQLite's lazy initialization in unixFetch (os_unix.c:5727).
+	// file is mapped at the first read of a page from it (readDBPage),
+	// matching SQLite's lazy initialization in unixFetch (os_unix.c:5727).
 	p.dbMmap = newDBMmap(f, p.mmapSize)
 
 	// Acquire a DB-file flock, held for the lifetime of this pager and released
@@ -716,6 +734,9 @@ func (p *pager) open() (err error) {
 			return err
 		}
 		if !pending {
+			if p.fill != nil {
+				return ErrDatabaseExists
+			}
 			break
 		}
 		if created {
@@ -727,6 +748,9 @@ func (p *pager) open() (err error) {
 		}
 		if created, err = p.createIfEmpty(f, dbLockBusy); err != nil {
 			return err
+		}
+		if created && p.fill != nil {
+			return nil // the file is all of it, and closed now, with its lock
 		}
 	}
 
@@ -867,6 +891,7 @@ func (p *pager) open() (err error) {
 	p.wal.onIntegrityError = p.onIntegrityError
 	p.wal.keySalt = p.keySalt
 	// END ENCRYPTION
+	p.wal.onTruncate = p.dbMmap.truncated
 	if err := p.wal.open(); err != nil {
 		// The log that does not fit can be the other database's.
 		if merr := p.unmovedNow(f); errors.Is(merr, ErrDatabaseMoved) {
@@ -1265,7 +1290,9 @@ var testOpenAfterWALOpenHook func(p *pager)
 // synced), "before-page1-sync", "before-journal-delete" (page 1 is synced),
 // "journal-deleted" (the creation is committed) and "after-page1-sync" (the
 // creation is over; in multi-process mode the exclusive DB-file lock is
-// still held). Nil outside tests.
+// still held). A VACUUM INTO (createFilled) has "filled" (all pages are
+// written, not synced) and "journal-deleted" (the directory is not synced
+// yet). Nil outside tests.
 var testOpenStageHook func(p *pager, stage string)
 
 // BEGIN ENCRYPTION
@@ -1493,6 +1520,9 @@ func (p *pager) createIfEmpty(f fileHandle, busy *beginBusy) (created bool, err 
 	// No handle of this file is attached to it: each holds the shared lock.
 	if err := osRemove(p.path + "-wal-shm"); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("btree: delete the wal-index beside an empty database file: %w", err)
+	}
+	if p.fill != nil {
+		return true, p.createFilled()
 	}
 	if err := p.createPage1(); err != nil {
 		return false, err
@@ -1735,6 +1765,60 @@ func (p *pager) createPage1() error {
 	return j.commit(p)
 }
 
+// createFilled is createPage1 for a database that fill writes whole, page 1 with
+// it. Where that one leaves its journal hot after an error, for the next open, this
+// one rolls back itself: the file can be large, and the caller may never come back
+// to it.
+// ~ the commit of VACUUM INTO's output (vacuum.c:382), a database in rollback
+// journal mode: sqlite3PagerCommitPhaseOne (pager.c:6612-6676) and
+// pager_end_transaction
+// DRIFT: every failed VACUUM INTO is rolled back at once; SQLite leaves some, with a hot journal, to the next open. See docs/btree/NOTES.md#drift-2026-11-21-7-creation-journal
+func (p *pager) createFilled() error {
+	j, err := p.openCreationJournal()
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() { // also when fill panics
+		if !committed {
+			j.rollback(p)
+		}
+	}()
+	if err = j.sync(); err != nil {
+		return err
+	}
+	if p.unstableVolume {
+		// The file gets content at once, and with it its inode, so that the
+		// opens on the volume need not wait for all of it (see open).
+		if _, err = p.file.WriteAt([]byte{0}, 0); err != nil {
+			return err
+		}
+		if err = p.rekeyRegistry(); err != nil {
+			return err
+		}
+		p.releaseUnstable()
+	}
+	if err = p.fill(); err != nil {
+		return err
+	}
+	if h := testOpenStageHook; h != nil {
+		h(p, "filled")
+	}
+	if err = fdatasync(p.file); err != nil {
+		return err
+	}
+	// The writes took their time: the journal at the name can be that of another
+	// creation, and the copy would not be where the caller wants it.
+	if err = p.unmovedNow(p.file); err != nil {
+		return err
+	}
+	if err = j.commitFilled(p); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 // initNewDB initializes a brand new in-memory database: page 1 goes to the
 // master store and the WAL is heap-backed. A database in a file is created
 // by createIfEmpty and then opened like an existing one.
@@ -1811,11 +1895,11 @@ func (p *pager) rekeyRegistry() error {
 }
 
 // lockUnstable takes unstableOpenMu again for an open that let go of it and is about
-// to empty its file or to create a database in it: the file loses the inode it is
-// registered by, and another open would not find it until the entry follows
-// (rekeyRegistry). The open has the DB-file lock by now, and the holder of the mutex
-// can be waiting for that one, if it found the file empty before. Each wait under the
-// mutex ends with its busy handler, so neither waits for good.
+// to empty its file or to create a database in it, or whose copy failed (rollback): the
+// file loses the inode it is registered by, and another open would not find it until the
+// entry follows (rekeyRegistry). The open has the DB-file lock by now, and the holder of
+// the mutex can be waiting for that one, if it found the file empty before. Each wait
+// under the mutex ends with its busy handler, so neither waits for good.
 func (p *pager) lockUnstable() {
 	if p.unstableVolume && !p.unstableLocked {
 		unstableOpenMu.Lock()
@@ -2119,6 +2203,13 @@ func (p *pager) getPageWriter(pgno, walMaxFrame uint32) (*page, error) {
 			}
 			// END ENCRYPTION
 		}
+	} else if p.temp != nil && pgno != 1 {
+		// A temporary database: the page was spilled (pagerStress). Page 1
+		// never is, and before its first change it is in the master store.
+		if err := p.temp.readPage(pgno, pg.data); err != nil {
+			p.writerCache.discard(pg.pgno)
+			return nil, err
+		}
 	} else if p.master != nil {
 		// InMemory: read from masterStore (replaces the DB file)
 		if !p.master.readPageInto(pgno, pg.data) {
@@ -2402,11 +2493,10 @@ func (p *pager) getPageReader(pgno, walMaxFrame uint32, cache *pcache) (*page, e
 	return pg, nil
 }
 
-// getPageNoContent returns a page without reading from disk/WAL (fix 5.4).
-// If the page is already in cache, it's returned as-is (matching SQLite's
-// behavior where PAGER_GET_NOCONTENT still returns cached pages). If not in
-// cache, a new blank page is created. This is used when allocating pages from
-// the freelist or growing the database, where the old content is irrelevant.
+// getPageNoContent returns a page of zeros without reading from disk/WAL
+// (fix 5.4), also when the cache has the page. It is for pages whose old content
+// is irrelevant: those allocated from the freelist or by growing the database,
+// and those that the copy back of a vacuum replaces.
 // Modeled after SQLite's PAGER_GET_NOCONTENT flag in pager.c:5507.
 // DRIFT: no mxPgno / SQLITE_FULL max-page-count guard in page getters See docs/btree/NOTES.md#drift-8-max-page-count-sqlite-full-enforcement-absent
 func (p *pager) getPageNoContent(pgno uint32) (*page, error) {
@@ -2700,6 +2790,22 @@ func (p *pager) allocatePageNear(nearby uint32) (*page, error) {
 	clear(pg.data)
 	p.writerCache.makeDirty(pg)
 	return pg, nil
+}
+
+// createTree allocates the root page of a new tree, an empty leaf near the start
+// of the file, and returns its number. ~ btreeCreateTable (btree.c:10039-10183)
+func (p *pager) createTree() (uint32, error) {
+	pg, err := p.allocatePageNear(1)
+	if err != nil {
+		return 0, err
+	}
+	defer p.releasePage(pg)
+	p.rootCreated(pg.pgno)
+	pg.header.pageType = pageTypeLeafIdx
+	pg.header.cellCount = 0
+	pg.header.cellContentOff = uint16(p.usableSize())
+	pg.header.serialize(pg.data)
+	return pg.pgno, nil
 }
 
 // Freelist format (SQLite-compatible trunk/leaf linked list):
@@ -3464,7 +3570,8 @@ func (p *pager) readWalFrameDataRaw(frame uint32, buf []byte) error {
 
 // pagerStress is the pcache stress callback invoked when the writer's cache
 // is full and all clean pages are exhausted. It spills a single dirty page
-// to the WAL without committing, making it clean and evictable.
+// to the WAL without committing, or to the file of a temporary database,
+// making it clean and evictable.
 // Only the writer's cache has xStress set; reader caches have no stress callback.
 // Modeled after SQLite's pagerStress() (pager.c:4609-4681).
 // DRIFT: pagerStress guards pgno==1; C relies on page-1 staying pinned (never a victim) See docs/btree/NOTES.md#old-drift-pagerstress-page1-exclusion
@@ -3537,8 +3644,15 @@ func (p *pager) pagerStress(pg *page) error {
 		}
 	}
 
-	// Write the page to WAL without commit (SQLite pager.c:4649).
-	if err := p.wal.writeFrames([]*page{pg}, false, 0); err != nil {
+	// Write the page to WAL without commit (SQLite pager.c:4649), or to a
+	// temporary database's file (pager_write_pagelist, pager.c:4670).
+	var err error
+	if p.temp != nil {
+		err = p.temp.writePage(pg.pgno, pg.data)
+	} else {
+		err = p.wal.writeFrames([]*page{pg}, false, 0)
+	}
+	if err != nil {
 		if errors.Is(err, errWriteEndedByClose) {
 			// Close ended the transaction after the guard above: nothing
 			// was written, and the transaction is not this goroutine's to
@@ -4977,6 +5091,11 @@ func (p *pager) close() error {
 	p.savepoints = nil
 	p.dirtyBuf = nil
 
+	var err error
+	if p.temp != nil {
+		err = p.temp.close()
+	}
+
 	// Tear down the mmap reader before closing the file so the fd
 	// remains valid during munmap. Matches SQLite's unixUnmapfile
 	// ordering (os_unix.c:5562-5566, called before the fd close).
@@ -4985,7 +5104,6 @@ func (p *pager) close() error {
 		p.dbMmap = nil
 	}
 
-	var err error
 	if p.file != nil {
 		err = p.file.Close()
 		p.file = nil

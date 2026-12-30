@@ -4,8 +4,6 @@ package btree
 
 import (
 	"os"
-	"runtime"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,20 +26,6 @@ func (f *dbLockStallFile) Fd() uintptr {
 		}
 	}
 	return f.File.Fd()
-}
-
-func calledFrom(fn string) bool {
-	var pcs [16]uintptr
-	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
-	for {
-		fr, more := frames.Next()
-		if strings.HasSuffix(fr.Function, fn) {
-			return true
-		}
-		if !more {
-			return false
-		}
-	}
 }
 
 // A peer holds the write lock in an open transaction for longer than the

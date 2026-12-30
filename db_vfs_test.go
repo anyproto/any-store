@@ -24,6 +24,7 @@ func TestReadFault_Stats(t *testing.T) {
 		})
 		if err != nil {
 			require.ErrorIs(t, err, errInjectedRead)
+			require.Zero(t, stats)
 			return
 		}
 		assert.Equal(t, 151, stats.CollectionsCount, "fault fired: %v", rf.fired.Load())
