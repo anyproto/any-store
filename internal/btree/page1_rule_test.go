@@ -203,8 +203,10 @@ func TestPage1Rule_FrameShape(t *testing.T) {
 	sc := rtx.SnapshotSchemaCookie()
 	require.NoError(t, rtx.Rollback())
 	require.Equal(t, cookie+1, sc, "a reader sees the committed cookie")
-	require.Equal(t, []string{fmt.Sprintf("GET cookie %d", cookie+1)}, runP1Child(t, path, Options{}, "cookie"),
-		"another process sees it")
+	if hasMmapShm {
+		require.Equal(t, []string{fmt.Sprintf("GET cookie %d", cookie+1)}, runP1Child(t, path, Options{}, "cookie"),
+			"another process sees it")
+	}
 
 	// Every dirty page spilled before the commit: page 1 carries the mark.
 	tx, err := db.BeginWrite()
@@ -315,6 +317,7 @@ func p1CounterOf(t *testing.T, r *p1Recorder, what string) uint32 {
 // connection's (4, 4); a savepoint around a create table that is rolled back
 // (one frame, page 1: 5); two growing inserts (5, 5).
 func TestPage1Rule_FCCLikeSQLite(t *testing.T) {
+	needsSharedIndex(t)
 	skipInLegacyFormatSuite(t)
 	db, path := p1Open(t, Options{})
 	r := newP1Recorder(t, db, path)
@@ -617,8 +620,8 @@ func restartPutNS(t *testing.T, db *DB, name string) {
 
 const p1ChildEnv = "BTREE_TEST_P1_CHILD"
 
-// runP1Child runs TestPage1Rule_Child on path in another process, with ops
-// separated by ";":
+// runP1Child runs TestPage1Rule_Child on path in another process, which the caller's
+// open file has only where hasMmapShm says so, with ops separated by ";":
 //
 //	get:NS:K   print "GET NS K <first byte> <length>" of key K in NS
 //	put:NS:K   commit one big value (fill 6) at key K in NS
@@ -761,8 +764,10 @@ func TestPage1Rule_SpilledOnlyCommitCarriesPage1(t *testing.T) {
 	frames := p1Frames(t, path, 4096, db.pager.wal.nFrame.Load())
 	require.Equal(t, uint32(1), frames[len(frames)-1].pgno, "as the last frame")
 
-	gets := runP1Child(t, path, Options{}, "get:t:7;check")
-	require.Equal(t, []string{fmt.Sprintf("GET t 7 %d %d", 'n', len("new-value"))}, gets)
+	if hasMmapShm {
+		gets := runP1Child(t, path, Options{}, "get:t:7;check")
+		require.Equal(t, []string{fmt.Sprintf("GET t 7 %d %d", 'n', len("new-value"))}, gets)
+	}
 
 	// The other process adopted this one's wal-index. Recovery, which is
 	// what reads the commit mark from the log, runs on a copy of the
@@ -827,8 +832,10 @@ func TestPage1Rule_BackupDestinationHeader(t *testing.T) {
 	require.Equal(t, src.pager.header.FirstFreelistPg, dst.pager.header.FirstFreelistPg)
 	require.Equal(t, src.pager.header.TotalFreelistPgs, dst.pager.header.TotalFreelistPgs)
 
-	gets := runP1Child(t, dstPath, Options{}, "get:t:3;put:t:200;check;get:t:200")
-	require.Equal(t, []string{"GET t 3 2 3000", "GET t 200 6 3000"}, gets)
+	if hasMmapShm {
+		gets := runP1Child(t, dstPath, Options{}, "get:t:3;put:t:200;check;get:t:200")
+		require.Equal(t, []string{"GET t 3 2 3000", "GET t 200 6 3000"}, gets)
+	}
 	restartPutNS(t, dst, "t")
 	require.NoError(t, dst.IntegrityCheck())
 }

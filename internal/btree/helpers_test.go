@@ -40,6 +40,27 @@ func testOpen(t testing.TB, path string, opts Options) (*DB, error) {
 	return Open(path, opts)
 }
 
+// needsSharedIndex skips a test of several handles on one file, or of the wal-index as a
+// file: where the wal-index is the memory of one process, a file has one handle.
+func needsSharedIndex(t testing.TB) {
+	t.Helper()
+	if !hasMmapShm {
+		t.Skip("needs a wal-index in shared memory")
+	}
+}
+
+// needsOpenFileRemoved skips a test that removes or renames a file under its open handle:
+// Windows refuses both.
+func needsOpenFileRemoved(t testing.TB) {
+	t.Helper()
+	f, err := os.Create(filepath.Join(t.TempDir(), "open"))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, f.Close()) }()
+	if err := os.Remove(f.Name()); err != nil {
+		t.Skipf("an open file cannot be removed: %v", err)
+	}
+}
+
 // putN inserts rows 1..n with 4-byte big-endian keys and zero-filled values of valSize.
 func putN(t *testing.T, db *DB, nsName string, n int, valSize int) {
 	t.Helper()

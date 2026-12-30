@@ -796,13 +796,14 @@ func TestCheckpointBackfill_FdatasyncFailure_NoTruncate(t *testing.T) {
 
 // --- Crash simulation helpers ---
 
-// cpFile copies src to dst, creating dst if needed.
+// cpFile copies src to dst, creating dst if needed. A src that does not exist is skipped.
 func cpFile(t *testing.T, src, dst string) {
 	t.Helper()
 	data, err := os.ReadFile(src)
-	if err != nil {
-		return // file may not exist
+	if errors.Is(err, os.ErrNotExist) {
+		return
 	}
+	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(dst, data, 0644))
 }
 

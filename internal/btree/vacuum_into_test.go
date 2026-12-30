@@ -6,6 +6,7 @@ package btree
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -52,9 +53,14 @@ func TestWouldCreate(t *testing.T) {
 	free, err = wouldCreate(filepath.Dir(path))
 	require.NoError(t, err)
 	require.False(t, free, "a directory")
-	_, err = wouldCreate(filepath.Join(path, "below a file"))
-	require.Error(t, err)
-	require.NotErrorIs(t, err, fs.ErrNotExist)
+	for _, name := range []string{filepath.Join(path, "below a file"), path + "\x00"} {
+		if _, err = os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+			continue // Windows says that of a name below a file
+		}
+		_, err = wouldCreate(name)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, fs.ErrNotExist)
+	}
 	for name, target := range map[string]string{"a": "missing", "b": path} {
 		link := filepath.Join(t.TempDir(), name)
 		if err := os.Symlink(target, link); err != nil {
@@ -500,6 +506,7 @@ func TestVacuumInto_StopsInTheLastWrites(t *testing.T) {
 // begins at path. The journal there is that one's, and stays: if its process is killed
 // too, what it has written is not taken for a database.
 func TestVacuumInto_DeadCopyMovedMeanwhile(t *testing.T) {
+	needsOpenFileRemoved(t)
 	db, want := holedFile(t, Options{InMemory: true, CacheSize: 20}, 300)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.db")
@@ -533,6 +540,7 @@ func TestVacuumInto_DeadCopyMovedMeanwhile(t *testing.T) {
 // An Open creates its database in a file that is removed before the creation commits,
 // and a VacuumInto writes at the path by then. The Open leaves the journal of that one.
 func TestVacuumInto_BesideTheCreationOfARemovedFile(t *testing.T) {
+	needsOpenFileRemoved(t)
 	want := content{"a": lastRows(40, 1000), "b": {{[]byte("long"), make([]byte, 1_200_000)}}} // two looks
 	opts := Options{Checksum: true, CacheSize: 20, NoCommitSync: true}
 	db := treesFile(t, opts, []string{"a", "b"}, [][]row{want["a"], want["b"]})
@@ -605,6 +613,7 @@ func TestVacuumInto_LeavesTheNextJournal(t *testing.T) {
 // file has no such name any more, and what is there now is as the others made it,
 // their journal too.
 func TestVacuumInto_FileMovedMeanwhile(t *testing.T) {
+	needsOpenFileRemoved(t)
 	want := content{"a": lastRows(40, 1000), "b": {{[]byte("long"), make([]byte, 1_200_000)}}} // two looks
 	opts := Options{Checksum: true, CacheSize: 20, NoCommitSync: true}
 	db := treesFile(t, opts, []string{"a", "b"}, [][]row{want["a"], want["b"]})
