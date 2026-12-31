@@ -1,5 +1,5 @@
-github.com/anyproto/any-store/v2 v2.7.0 h1:s80AtlVcXTW4yhyRwfUAdUS2dP7k46McCNns8hXkIgI=
-github.com/anyproto/any-store/v2 v2.7.0/go.mod h1:9c1GyJ/nGrc3OApsTIKELGWGyGyjJd3WGsmnSCzzltM=
+github.com/anyproto/any-store/v2 v2.7.1 h1:RSCMz+lDUCmXVgdlXl3HrsF0j7XriPKtTBEyIuSa7rQ=
+github.com/anyproto/any-store/v2 v2.7.1/go.mod h1:9c1GyJ/nGrc3OApsTIKELGWGyGyjJd3WGsmnSCzzltM=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJv2v7Vk=
