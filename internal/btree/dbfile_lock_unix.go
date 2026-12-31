@@ -9,6 +9,38 @@ import (
 	"syscall"
 )
 
+var errNoLockFile = errors.New("btree: dbfile lock: nil fd")
+
+// flockLock is a BSD flock. It belongs to the open file description: two
+// descriptors opened apart exclude each other in one process too.
+type flockLock struct{}
+
+func (flockLock) shared(f fileHandle) error    { return flockNB(f, syscall.LOCK_SH) }
+func (flockLock) exclusive(f fileHandle) error { return flockNB(f, syscall.LOCK_EX) }
+func (flockLock) unlock(f fileHandle) error    { return flockNB(f, syscall.LOCK_UN) }
+func (flockLock) holder(fileHandle) int        { return 0 }
+func (flockLock) perProcess() bool             { return false }
+
+// recordLock is a POSIX record lock over the whole file. It belongs to the process
+// and the file. A conversion is atomic, and a refused one keeps the lock held before.
+type recordLock struct{}
+
+func (recordLock) shared(f fileHandle) error    { return setRecordLock(f, syscall.F_RDLCK) }
+func (recordLock) exclusive(f fileHandle) error { return setRecordLock(f, syscall.F_WRLCK) }
+func (recordLock) unlock(f fileHandle) error    { return setRecordLock(f, syscall.F_UNLCK) }
+func (recordLock) perProcess() bool             { return true }
+
+func (recordLock) holder(f fileHandle) int {
+	if f == nil {
+		return 0
+	}
+	l := syscall.Flock_t{Type: syscall.F_WRLCK}
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &l); err != nil || l.Type == syscall.F_UNLCK || l.Pid <= 0 {
+		return 0 // -1 for a lock of an open file description (F_OFD_SETLK)
+	}
+	return int(l.Pid)
+}
+
 // platformDBLock is the one place that chooses the kind of DB-file lock: a record
 // lock on Android, a flock everywhere else.
 //
@@ -50,18 +82,6 @@ func UseRecordLockForTest(on bool) (restore func()) {
 	return func() { dbLock = was }
 }
 
-var errNoLockFile = errors.New("btree: dbfile lock: nil fd")
-
-// flockLock is a BSD flock. It belongs to the open file description: two
-// descriptors opened apart exclude each other in one process too.
-type flockLock struct{}
-
-func (flockLock) shared(f fileHandle) error    { return flockNB(f, syscall.LOCK_SH) }
-func (flockLock) exclusive(f fileHandle) error { return flockNB(f, syscall.LOCK_EX) }
-func (flockLock) unlock(f fileHandle) error    { return flockNB(f, syscall.LOCK_UN) }
-func (flockLock) holder(fileHandle) int        { return 0 }
-func (flockLock) perProcess() bool             { return false }
-
 // flockNB maps EWOULDBLOCK to ErrBusy so callers share the same BUSY handling they
 // use for shm fcntl locks, and asks again after EINTR.
 // ~ robust_flock (os_unix.c:2615-2619)
@@ -82,26 +102,6 @@ func flockNB(f fileHandle, how int) error {
 			return fmt.Errorf("btree: flock(%d): %w", how, err)
 		}
 	}
-}
-
-// recordLock is a POSIX record lock over the whole file. It belongs to the process
-// and the file. A conversion is atomic, and a refused one keeps the lock held before.
-type recordLock struct{}
-
-func (recordLock) shared(f fileHandle) error    { return setRecordLock(f, syscall.F_RDLCK) }
-func (recordLock) exclusive(f fileHandle) error { return setRecordLock(f, syscall.F_WRLCK) }
-func (recordLock) unlock(f fileHandle) error    { return setRecordLock(f, syscall.F_UNLCK) }
-func (recordLock) perProcess() bool             { return true }
-
-func (recordLock) holder(f fileHandle) int {
-	if f == nil {
-		return 0
-	}
-	l := syscall.Flock_t{Type: syscall.F_WRLCK}
-	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &l); err != nil || l.Type == syscall.F_UNLCK || l.Pid <= 0 {
-		return 0 // -1 for a lock of an open file description (F_OFD_SETLK)
-	}
-	return int(l.Pid)
 }
 
 // setRecordLock sets this process's lock on f to typ. The zero start and length

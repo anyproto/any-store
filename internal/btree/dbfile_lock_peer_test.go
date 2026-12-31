@@ -26,23 +26,6 @@ type lockPeer struct {
 	cmd *exec.Cmd
 }
 
-// startLockPeer starts a peer that has the file at path open and no lock on it.
-func startLockPeer(t testing.TB, path string) *lockPeer {
-	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestDBLockPeer_Child$", "-test.timeout=120s")
-	cmd.Env = append(os.Environ(), lockPeerEnv+"="+path)
-	cmd.Stderr = os.Stderr
-	in, err := cmd.StdinPipe()
-	require.NoError(t, err)
-	out, err := cmd.StdoutPipe()
-	require.NoError(t, err)
-	require.NoError(t, cmd.Start())
-	p := &lockPeer{t: t, pid: cmd.Process.Pid, in: in, out: bufio.NewReader(out), cmd: cmd}
-	t.Cleanup(p.stop)
-	require.NoError(t, p.ask("open"))
-	return p
-}
-
 // ask makes the peer call a method of dbLock and returns nil or ErrBusy.
 func (p *lockPeer) ask(method string) error {
 	p.t.Helper()
@@ -73,6 +56,23 @@ func (p *lockPeer) stop() {
 		_ = p.cmd.Wait()
 		p.cmd = nil
 	}
+}
+
+// startLockPeer starts a peer that has the file at path open and no lock on it.
+func startLockPeer(t testing.TB, path string) *lockPeer {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestDBLockPeer_Child$", "-test.timeout=120s")
+	cmd.Env = append(os.Environ(), lockPeerEnv+"="+path)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	out, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	p := &lockPeer{t: t, pid: cmd.Process.Pid, in: in, out: bufio.NewReader(out), cmd: cmd}
+	t.Cleanup(p.stop)
+	require.NoError(t, p.ask("open"))
+	return p
 }
 
 // TestDBLockPeer_Child is the process of a lockPeer.

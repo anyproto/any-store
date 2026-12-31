@@ -52,81 +52,25 @@ type dbFileLock interface {
 // (UseRecordLockForTest).
 var dbLock = platformDBLock()
 
-// upgradeDBLock asks for the exclusive lock in place of the shared one f holds.
-// It returns true if the caller is the only holder now, so that it is safe to
-// unlink the shm and to truncate the WAL, and false if another holder is in the
-// way. A flock can be lost in a refused conversion (flock(2)), a record lock is not.
-func upgradeDBLock(f fileHandle) (bool, error) {
-	err := dbLock.exclusive(f)
-	if errors.Is(err, ErrBusy) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-// lockHolder names, for an error message, the process that has the lock on f, if
-// the system tells.
-func lockHolder(f fileHandle) string {
-	if pid := dbLock.holder(f); pid != 0 {
-		return fmt.Sprintf(", held by process %d", pid)
-	}
-	return ""
-}
-
 // openDBsMu makes the close of a second descriptor (closeSecond) one step with
 // the look whether its file is open: openDBs is changed under it, and a handle has
 // its entry before it takes its lock.
 var openDBsMu sync.Mutex
 
-// enterOpenDBs adds p to openDBs under key, unless another handle is there. A look
-// (pager.look) that is there is waited for: it takes the time of a few reads.
-func enterOpenDBs(key string, p *pager) bool {
-	for {
-		openDBsMu.Lock()
-		owner, loaded := openDBs.LoadOrStore(key, p)
-		openDBsMu.Unlock()
-		if !loaded {
-			return true
-		}
-		look := owner.(*pager).look
-		if look == nil {
-			return false
-		}
-		<-look
-	}
+// FileLock is the DB-file lock of a file that is not open as a database: it excludes
+// a database that is, and every other FileLock, in this process and in others.
+// Package anystore has it on files that it opens by itself, without a VFS.
+type FileLock struct{ p *pager }
+
+// LockFile locks f exclusively, without waiting, and returns ErrBusy if it is locked.
+// f is open for writing, and belongs to the lock from here on. It is closed when the
+// call fails.
+func LockFile(f *os.File) (*FileLock, error) {
+	return lockFile(&pager{path: f.Name(), file: f})
 }
 
-// closeSecond closes f, a descriptor of a file which holds no lock and is not the
-// one an open handle uses: that of a look at the header, or of an open that was
-// refused. If this process has the file open as a database and its lock is
-// perProcess, the close would drop that lock. f then goes to the handle, which
-// closes it with its own (leaveOpenDBs).
-//
-// Everything that opens a file that can be a database, and is not the pager's
-// own descriptor, closes it here.
-// ~ unixClose, setPendingFd (os_unix.c:2356-2364, 2101-2109)
-func closeSecond(f fileHandle) error {
-	if !dbLock.perProcess() {
-		return f.Close()
-	}
-	openDBsMu.Lock()
-	defer openDBsMu.Unlock()
-	return closeSecondLocked(f)
-}
-
-// closeSecondLocked is closeSecond for a caller that holds openDBsMu.
-func closeSecondLocked(f fileHandle) error {
-	if info, err := f.Stat(); err == nil {
-		if key, ok := fileIdentityKey(info); ok {
-			if owner, ok := openDBs.Load(key); ok {
-				p := owner.(*pager)
-				p.secondFiles = append(p.secondFiles, f)
-				return nil
-			}
-		}
-	}
-	return f.Close()
-}
+// Close releases the lock and closes the file.
+func (l *FileLock) Close() { l.p.leaveFile() }
 
 // closeFile unlocks the database file and closes it.
 //
@@ -226,38 +170,6 @@ func (p *pager) leaveFile() {
 	p.leaveOpenDBsLocked()
 }
 
-// ownedInThisProcess reports whether a handle of this process has an entry under key,
-// so that pager.open would refuse the file. A look is no handle. On a volume where an
-// open waits for the one before it (unstableOpenMu) it reports false: that one can
-// fail, and pager.open tells after the wait.
-func ownedInThisProcess(key string) bool {
-	owner, ok := openDBs.Load(key)
-	return ok && owner.(*pager).look == nil && !owner.(*pager).unstableVolume
-}
-
-// openInThisProcess reports whether this process has the database at path open, or is
-// opening it. It opens nothing.
-func openInThisProcess(path string) bool {
-	key, err := openRegistryKey(path)
-	return err == nil && ownedInThisProcess(key)
-}
-
-// The rest is for a file that package anystore opens by itself, without a VFS.
-
-// FileLock is the DB-file lock of a file that is not open as a database: it excludes
-// a database that is, and every other FileLock, in this process and in others.
-type FileLock struct{ p *pager }
-
-// LockFile locks f exclusively, without waiting, and returns ErrBusy if it is locked.
-// f is open for writing, and belongs to the lock from here on. It is closed when the
-// call fails.
-func LockFile(f *os.File) (*FileLock, error) {
-	return lockFile(&pager{path: f.Name(), file: f})
-}
-
-// Close releases the lock and closes the file.
-func (l *FileLock) Close() { l.p.leaveFile() }
-
 func lockFile(p *pager) (*FileLock, error) {
 	err := p.enterFile()
 	if err == nil {
@@ -301,3 +213,90 @@ func FileInUse(fi os.FileInfo) bool {
 // CloseSecond closes f, a file that can be a database, or locked with LockFile, and
 // that the caller has not locked.
 func CloseSecond(f *os.File) { _ = closeSecond(f) }
+
+// closeSecond closes f, a descriptor of a file which holds no lock and is not the
+// one an open handle uses: that of a look at the header, or of an open that was
+// refused. If this process has the file open as a database and its lock is
+// perProcess, the close would drop that lock. f then goes to the handle, which
+// closes it with its own (leaveOpenDBs).
+//
+// Everything that opens a file that can be a database, and is not the pager's
+// own descriptor, closes it here.
+// ~ unixClose, setPendingFd (os_unix.c:2356-2364, 2101-2109)
+func closeSecond(f fileHandle) error {
+	if !dbLock.perProcess() {
+		return f.Close()
+	}
+	openDBsMu.Lock()
+	defer openDBsMu.Unlock()
+	return closeSecondLocked(f)
+}
+
+// closeSecondLocked is closeSecond for a caller that holds openDBsMu.
+func closeSecondLocked(f fileHandle) error {
+	if info, err := f.Stat(); err == nil {
+		if key, ok := fileIdentityKey(info); ok {
+			if owner, ok := openDBs.Load(key); ok {
+				p := owner.(*pager)
+				p.secondFiles = append(p.secondFiles, f)
+				return nil
+			}
+		}
+	}
+	return f.Close()
+}
+
+// enterOpenDBs adds p to openDBs under key, unless another handle is there. A look
+// (pager.look) that is there is waited for: it takes the time of a few reads.
+func enterOpenDBs(key string, p *pager) bool {
+	for {
+		openDBsMu.Lock()
+		owner, loaded := openDBs.LoadOrStore(key, p)
+		openDBsMu.Unlock()
+		if !loaded {
+			return true
+		}
+		look := owner.(*pager).look
+		if look == nil {
+			return false
+		}
+		<-look
+	}
+}
+
+// ownedInThisProcess reports whether a handle of this process has an entry under key,
+// so that pager.open would refuse the file. A look is no handle. On a volume where an
+// open waits for the one before it (unstableOpenMu) it reports false: that one can
+// fail, and pager.open tells after the wait.
+func ownedInThisProcess(key string) bool {
+	owner, ok := openDBs.Load(key)
+	return ok && owner.(*pager).look == nil && !owner.(*pager).unstableVolume
+}
+
+// openInThisProcess reports whether this process has the database at path open, or is
+// opening it. It opens nothing.
+func openInThisProcess(path string) bool {
+	key, err := openRegistryKey(path)
+	return err == nil && ownedInThisProcess(key)
+}
+
+// upgradeDBLock asks for the exclusive lock in place of the shared one f holds.
+// It returns true if the caller is the only holder now, so that it is safe to
+// unlink the shm and to truncate the WAL, and false if another holder is in the
+// way. A flock can be lost in a refused conversion (flock(2)), a record lock is not.
+func upgradeDBLock(f fileHandle) (bool, error) {
+	err := dbLock.exclusive(f)
+	if errors.Is(err, ErrBusy) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// lockHolder names, for an error message, the process that has the lock on f, if
+// the system tells.
+func lockHolder(f fileHandle) string {
+	if pid := dbLock.holder(f); pid != 0 {
+		return fmt.Sprintf(", held by process %d", pid)
+	}
+	return ""
+}

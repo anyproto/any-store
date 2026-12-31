@@ -9,11 +9,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// platformDBLock returns the lock of Windows. mmap-backed WAL-index SHM is
-// unavailable there, so any-store forces InProcess=true for file-backed databases
-// (db.go via hasMmapShm=false), and only the exclusive lock is used.
-func platformDBLock() dbFileLock { return handleLock{} }
-
 // handleLock is a LockFileEx lock over the whole file. It belongs to the handle,
 // and closing the handle releases it.
 //
@@ -50,3 +45,8 @@ func (handleLock) exclusive(f fileHandle) error {
 	}
 	return nil
 }
+
+// platformDBLock returns the lock of Windows. mmap-backed WAL-index SHM is
+// unavailable there, so any-store forces InProcess=true for file-backed databases
+// (db.go via hasMmapShm=false), and only the exclusive lock is used.
+func platformDBLock() dbFileLock { return handleLock{} }
