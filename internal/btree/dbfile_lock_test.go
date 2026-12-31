@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,23 +20,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// recordLockEnv=1 (make test-record-lock) runs the suite, and the processes it
-// starts, with the DB-file lock of Android.
+// recordLockEnv is the DB-file lock of the suite, and of the processes it starts:
+// 1 the record lock of Android (make test-record-lock), 0 a flock, else the
+// platform's.
 const recordLockEnv = "ANYSTORE_TEST_RECORD_LOCK"
 
 func init() {
-	if os.Getenv(recordLockEnv) == "1" {
-		UseRecordLockForTest(true)
+	if env := os.Getenv(recordLockEnv); env != "" {
+		UseRecordLockForTest(env == "1")
 	}
 }
 
 // eachDBLock runs test with each kind of DB-file lock, whatever the platform's is.
 func eachDBLock(t *testing.T, test func(t *testing.T)) {
-	for name, env := range map[string]string{"flock": "", "record lock": "1"} {
+	for name, env := range map[string]string{"flock": "0", "record lock": "1"} {
 		t.Run(name, func(t *testing.T) {
-			was := dbLock
-			t.Cleanup(func() { dbLock = was })
-			UseRecordLockForTest(env == "1")
+			t.Cleanup(UseRecordLockForTest(env == "1"))
 			t.Setenv(recordLockEnv, env) // for the processes of the test
 			test(t)
 		})
@@ -57,6 +57,15 @@ func eachDBLockAndMode(t *testing.T, test func(t *testing.T, opts Options)) {
 			})
 		}
 	})
+}
+
+// linkOrSkip makes a hard link. Android lets no app and no shell do that.
+func linkOrSkip(t *testing.T, path, link string) {
+	err := os.Link(path, link)
+	if errors.Is(err, os.ErrPermission) {
+		t.Skip(err)
+	}
+	require.NoError(t, err)
 }
 
 // The lock between two processes, and the conversions the pager makes of it.
@@ -155,7 +164,7 @@ func TestDBLock_KeptByAnOpenDatabase(t *testing.T) {
 					case ".symlink":
 						require.NoError(t, os.Symlink(path, path+alias))
 					case ".link":
-						require.NoError(t, os.Link(path, path+alias))
+						linkOrSkip(t, path, path+alias)
 					}
 					look(t, path+alias)
 					if alias != "" {
@@ -211,6 +220,251 @@ func TestDBLock_ConcurrentOpens(t *testing.T) {
 		}
 		require.NoError(t, peer.exclusive())
 	})
+}
+
+// Opens of a file that this process may only read look at its header at once, each
+// for the error of its format: a look is not an open database to another one.
+func TestDBLock_ConcurrentLooks(t *testing.T) {
+	eachDBLock(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "v1.db")
+		require.NoError(t, os.WriteFile(path, append([]byte(sqliteMagic), make([]byte, DefaultPageSize)...), 0o444))
+		looks := map[string]func() error{
+			"look": func() error { return newPager(path, DefaultPageSize, 10, true).headerErrorOfUnwritableFile() },
+		}
+		if os.Geteuid() != 0 { // root may write to it
+			looks["Open"] = func() error { _, err := Open(path, DefaultOptions()); return err }
+		}
+		for name, look := range looks {
+			t.Run(name, func(t *testing.T) {
+				var wg sync.WaitGroup
+				for range 16 {
+					wg.Go(func() {
+						for range 50 {
+							if err := look(); !errors.Is(err, ErrSQLiteFormat) {
+								t.Error(err)
+								return
+							}
+						}
+					})
+				}
+				wg.Wait()
+			})
+		}
+	})
+}
+
+// An open that comes while the process looks whether the file is open as a database
+// waits for the look, and two looks do not take each other for one.
+func TestDBLock_OpenDuringLooks(t *testing.T) {
+	eachDBLockAndMode(t, func(t *testing.T, opts Options) {
+		if !dbLock.perProcess() && opts.InProcess {
+			t.Skip("a flock refuses the open, as that of another process")
+		}
+		path := filepath.Join(t.TempDir(), "test.db")
+		look := func() bool {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Error(err)
+				return true
+			}
+			open, err := OpenAsDatabase(f)
+			if err != nil {
+				t.Error(err)
+			}
+			return open
+		}
+		db, err := testOpen(t, path, opts)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		if dbLock.perProcess() { // one flock is in the way of the other
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					for range 50 {
+						if look() {
+							t.Error("a look has found another one")
+							return
+						}
+					}
+				})
+			}
+			wg.Wait()
+		}
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() {
+				for {
+					select {
+					case <-done:
+						return
+					default:
+						look()
+					}
+				}
+			})
+		}
+		defer wg.Wait()
+		defer close(done)
+		for range 50 {
+			db, err := Open(path, opts)
+			require.NoError(t, err)
+			require.True(t, look())
+			require.NoError(t, db.Close())
+		}
+	})
+}
+
+// A FileLock excludes another one, a database, and what other processes have.
+func TestFileLock(t *testing.T) {
+	eachDBLock(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "lock")
+		require.NoError(t, os.WriteFile(path, nil, 0o666))
+		lock := func() (*FileLock, *os.File, error) {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			require.NoError(t, err)
+			l, err := LockFile(f)
+			return l, f, err
+		}
+		inUse := func() bool {
+			fi, err := os.Stat(path)
+			require.NoError(t, err)
+			return FileInUse(fi)
+		}
+		peer := startLockPeer(t, path)
+		require.False(t, inUse())
+
+		l, f, err := lock()
+		require.NoError(t, err)
+		require.Equal(t, dbLock.perProcess(), inUse())
+		_, _, err = lock()
+		require.ErrorIs(t, err, ErrBusy, "two of one process")
+		require.ErrorIs(t, peer.shared(), ErrBusy, "the refused one has dropped the lock")
+		referDuring(t, f)
+		l.Close()
+		require.False(t, inUse())
+		require.NoError(t, peer.shared(), "the close kept the lock")
+		_, _, err = lock()
+		require.ErrorIs(t, err, ErrBusy, "beside another process")
+		peer.stop()
+
+		db, err := Open(path, DefaultOptions())
+		require.NoError(t, err)
+		_, _, err = lock()
+		require.ErrorIs(t, err, ErrBusy, "beside a database")
+		require.NoError(t, db.Close())
+		l, _, err = lock()
+		require.NoError(t, err)
+		l.Close()
+	})
+}
+
+// A journal that is found beside a database is read, whatever it is: here the file
+// of another database, which keeps its lock.
+func TestDBLock_KeptByAJournalsReader(t *testing.T) {
+	eachDBLockAndMode(t, func(t *testing.T, opts Options) {
+		path := filepath.Join(t.TempDir(), "test.db")
+		db, err := testOpen(t, path, opts)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		other, err := testOpen(t, path+creationJournalSuffix, opts)
+		require.NoError(t, err)
+		defer func() { _ = other.Close() }()
+		createPutRow(t, other, "ns")
+		require.NoError(t, other.Checkpoint(CheckpointTruncate)) // it has a header to read
+
+		db, err = testOpen(t, path, opts)
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		peer := startLockPeer(t, path+creationJournalSuffix)
+		require.ErrorIs(t, peer.exclusive(), ErrBusy)
+		require.NoError(t, other.Close())
+		require.NoError(t, peer.exclusive())
+	})
+}
+
+// A handle whose entry in openDBs is another one's leaves that one's lock alone: the
+// move of its entry was refused (rekeyRegistry), or its entry was dropped
+// (ResetOpenRegistry).
+func TestDBLock_KeptByAHandleWithoutEntry(t *testing.T) {
+	eachDBLock(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "test.db")
+		db, err := testOpen(t, path, DefaultOptions())
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		createPutRow(t, db, "ns")
+		require.NoError(t, db.Checkpoint(CheckpointTruncate))
+		peer := startLockPeer(t, path)
+		handle := func(key string) *pager {
+			f, err := osOpenFile(path, os.O_RDWR, 0)
+			require.NoError(t, err)
+			second, err := osOpenFile(path, os.O_RDONLY, 0)
+			require.NoError(t, err)
+			return &pager{path: path, file: f, registryKey: key, registryPath: path, secondFiles: []fileHandle{second}}
+		}
+
+		p := handle(path)
+		p.unstableVolume = true
+		require.True(t, enterOpenDBs(path, p))
+		require.ErrorIs(t, p.rekeyRegistry(), ErrDatabaseOpen)
+		_, entered := openDBs.Load(path)
+		require.False(t, entered)
+		require.NoError(t, p.closeFile())
+		p.leaveOpenDBs()
+		require.ErrorIs(t, peer.exclusive(), ErrBusy)
+
+		p = handle(db.pager.registryKey)
+		require.NoError(t, p.closeFile())
+		p.leaveOpenDBs()
+		require.ErrorIs(t, peer.exclusive(), ErrBusy)
+
+		require.NoError(t, db.Close())
+		require.NoError(t, peer.exclusive())
+	})
+}
+
+// The busy errors of an open name the holder where there is one to name. Without, the
+// error of an in-process open is ErrInProcessLocked itself (TestDBLock_LiveOwner).
+func TestDBLock_HolderInErrors(t *testing.T) {
+	eachDBLock(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "test.db")
+		f, err := os.Create(path)
+		require.NoError(t, err)
+		defer f.Close()
+		peer := startLockPeer(t, path)
+		require.NoError(t, peer.shared())
+		holder := ""
+		if dbLock.perProcess() {
+			holder = fmt.Sprintf(", held by process %d", peer.pid)
+		}
+		p := newPager(path, DefaultPageSize, 10, true)
+		_, err = p.lockDBForCreate(f, nil)
+		require.ErrorIs(t, err, ErrBusy)
+		require.ErrorContains(t, err, "is locked by another process"+holder)
+		require.NoError(t, peer.exclusive())
+		err = p.lockDBShared(f, nil)
+		require.ErrorIs(t, err, ErrBusy)
+		require.ErrorContains(t, err, "in in-process mode"+holder+")")
+	})
+}
+
+// A lock of an open file description (F_OFD_SETLK) is in the way of a record lock, and
+// has no process to name: the system says -1.
+func TestRecordLock_HolderWithoutProcess(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		t.Skip("a lock of Linux")
+	}
+	const ofdSetlk = 37 // F_OFD_SETLK
+	path := filepath.Join(t.TempDir(), "file")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	defer f.Close()
+	other, err := os.OpenFile(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer other.Close()
+	require.NoError(t, syscall.FcntlFlock(other.Fd(), ofdSetlk, &syscall.Flock_t{Type: syscall.F_WRLCK}))
+	require.ErrorIs(t, recordLock{}.shared(f), ErrBusy)
+	require.Zero(t, recordLock{}.holder(f))
 }
 
 // refer makes a process that has nothing to do with the database refer to the open
@@ -295,6 +549,12 @@ func lockOwner(role, path string, opts Options, referred bool) *exec.Cmd {
 	return c
 }
 
+// killed reports whether a process ended with SIGKILL.
+func killed(state *os.ProcessState) bool {
+	ws, ok := state.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
+}
+
 // TestDBLockOwner_Child is a process that has a database open and is killed, or
 // that opens and closes one again and again.
 func TestDBLockOwner_Child(t *testing.T) {
@@ -331,6 +591,14 @@ func TestDBLockOwner_Child(t *testing.T) {
 		}
 		return
 	}
+	if role == "file lock" {
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o666)
+		require.NoError(t, err)
+		_, err = LockFile(f)
+		require.NoError(t, err)
+		reference(f, 20)
+		die()
+	}
 	testOpenStageHook = func(p *pager, stage string) {
 		if role == "in creation" && stage == "after-page1-sync" {
 			reference(p.file, 20)
@@ -357,7 +625,7 @@ func TestDBLockOwner_Child(t *testing.T) {
 // the database at once, also while something still refers to the dead one's file.
 func TestDBLock_ReleasedByKill(t *testing.T) {
 	eachDBLockAndMode(t, func(t *testing.T, opts Options) {
-		for _, role := range []string{"idle", "in close", "in creation"} {
+		for _, role := range []string{"idle", "in close", "in creation", "file lock"} {
 			for _, referred := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/referred=%v", role, referred), func(t *testing.T) {
 					if referred && !dbLock.perProcess() {
@@ -366,11 +634,18 @@ func TestDBLock_ReleasedByKill(t *testing.T) {
 					path := filepath.Join(t.TempDir(), "test.db")
 					c := lockOwner(role, path, opts, referred)
 					_ = c.Run()
-					ws, ok := c.ProcessState.Sys().(syscall.WaitStatus)
-					require.True(t, ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL, "%v", c.ProcessState)
+					require.True(t, killed(c.ProcessState), "%v", c.ProcessState)
 					row := "row"
-					if role == "in creation" {
+					switch role {
+					case "in creation":
 						row = ""
+					case "file lock":
+						f, err := os.OpenFile(path, os.O_RDWR, 0)
+						require.NoError(t, err)
+						l, err := LockFile(f)
+						require.NoError(t, err)
+						l.Close()
+						return
 					}
 					requireOpensAtOnce(t, path, opts, row)
 				})
@@ -397,7 +672,7 @@ func TestDBLock_LiveOwner(t *testing.T) {
 		_, err = testOpen(t, path, opts)
 		require.ErrorIs(t, err, ErrInProcessLocked)
 		if !dbLock.perProcess() {
-			require.Equal(t, ErrInProcessLocked.Error(), err.Error())
+			require.Same(t, ErrInProcessLocked, err)
 			return
 		}
 		require.ErrorContains(t, err, fmt.Sprintf("held by process %d", c.Process.Pid))
@@ -450,8 +725,8 @@ func TestDBLock_Race(t *testing.T) {
 									}
 									return
 								}
-								if strings.Contains(string(out), "FAIL") {
-									t.Errorf("%s", out)
+								if exit, ok := errors.AsType[*exec.ExitError](err); !ok || !killed(exit.ProcessState) {
+									t.Errorf("not killed: %v: %s", err, out)
 									return
 								}
 							}

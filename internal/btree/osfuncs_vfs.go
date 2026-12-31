@@ -61,6 +61,8 @@ func ResetVFS() {
 // Tests that simulate process crashes (where Close is intentionally skipped)
 // use this to allow a subsequent Open of the same file to succeed.
 func ResetOpenRegistry() {
+	openDBsMu.Lock()
+	defer openDBsMu.Unlock()
 	openDBs.Range(func(k, _ any) bool {
 		openDBs.Delete(k)
 		return true

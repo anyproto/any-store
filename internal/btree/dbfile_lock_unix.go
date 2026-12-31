@@ -39,13 +39,15 @@ func platformDBLock() dbFileLock {
 }
 
 // UseRecordLockForTest makes the databases of this process take record locks, as
-// on Android, or flocks. Tests only: no database may be open.
-func UseRecordLockForTest(on bool) {
+// on Android, or flocks, until restore. Tests only: no database may be open.
+func UseRecordLockForTest(on bool) (restore func()) {
+	was := dbLock
 	if on {
 		dbLock = recordLock{}
 	} else {
 		dbLock = flockLock{}
 	}
+	return func() { dbLock = was }
 }
 
 var errNoLockFile = errors.New("btree: dbfile lock: nil fd")
@@ -96,8 +98,8 @@ func (recordLock) holder(f fileHandle) int {
 		return 0
 	}
 	l := syscall.Flock_t{Type: syscall.F_WRLCK}
-	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &l); err != nil || l.Type == syscall.F_UNLCK {
-		return 0
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &l); err != nil || l.Type == syscall.F_UNLCK || l.Pid <= 0 {
+		return 0 // -1 for a lock of an open file description (F_OFD_SETLK)
 	}
 	return int(l.Pid)
 }

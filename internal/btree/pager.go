@@ -260,6 +260,11 @@ type pager struct {
 	// own (closeSecond). openDBsMu guards them.
 	secondFiles []fileHandle
 
+	// look is set for a pager that is no handle, and only looks at a file under its
+	// lock (headerErrorOfUnwritableFile, OpenAsDatabase). It is closed when the
+	// look has ended: an open of the file waits for that, and is not refused.
+	look chan struct{}
+
 	// fill, if not nil, makes open a VACUUM INTO: it creates the database or
 	// fails, fill writes all of its pages into file, and open returns with the
 	// file closed again (createFilled). No WAL is opened.
@@ -717,7 +722,10 @@ func (p *pager) open() (err error) {
 				// A same-process second open was refused at registration
 				// above: a busy exclusive lock is held by another process
 				// (or, on Windows, by another spelling of this file).
-				return fmt.Errorf("%w%s", ErrInProcessLocked, lockHolder(f))
+				if holder := lockHolder(f); holder != "" {
+					return fmt.Errorf("%w%s", ErrInProcessLocked, holder)
+				}
+				return ErrInProcessLocked
 			}
 			return fmt.Errorf("btree: acquire DB-file exclusive lock: %w", lockErr)
 		}
@@ -1424,12 +1432,9 @@ func (p *pager) headerErrorOfUnwritableFile() error {
 	if err != nil {
 		return nil
 	}
-	p.file = f
-	defer func() {
-		_ = p.closeFile()
-		p.leaveOpenDBs()
-	}()
-	if p.enterProbe() != nil || dbLock.shared(f) != nil {
+	p.file, p.look = f, make(chan struct{})
+	defer p.leaveFile()
+	if p.enterFile() != nil || dbLock.shared(f) != nil {
 		return nil
 	}
 	if _, pending, err := p.creationPending(f); err != nil || pending {
@@ -1634,7 +1639,7 @@ func (p *pager) lockDBForCreate(f fileHandle, busy *beginBusy) (bool, error) {
 			return false, fmt.Errorf("btree: release DB-file lock: %w", err)
 		}
 		if !busy.retry() {
-			return false, fmt.Errorf("%w: database file has no database yet and is locked by another process", ErrBusy)
+			return false, fmt.Errorf("%w: database file has no database yet and is locked by another process%s", ErrBusy, lockHolder(f))
 		}
 		// An unlocked look. A creator at work shows an empty file or a hot
 		// journal until its commit point, so this goes on asking for the
@@ -1882,8 +1887,8 @@ func (p *pager) initNewDB() error {
 // keeps its key, except on a volume where an empty file has none: there the file
 // has another one after a creation in it was rolled back, by this open or by
 // another process. It runs before the WAL opens, so a refusal here has
-// attached nothing. On a refusal the entry under the path stays for the
-// deferred cleanup to remove; the inode entry belongs to the other opener.
+// attached nothing. The inode entry belongs to the other opener then, and this
+// handle has none any more, as one that was refused when it registered (closeFile).
 func (p *pager) rekeyRegistry() error {
 	if p.registryKey == "" || p.registryKey != p.registryPath && !p.unstableVolume || p.file == nil {
 		return nil
@@ -1896,7 +1901,11 @@ func (p *pager) rekeyRegistry() error {
 	if key == p.registryKey {
 		return nil
 	}
-	if !enterOpenDBs(key, p) {
+	entered := enterOpenDBs(key, p)
+	openDBsMu.Lock()
+	defer openDBsMu.Unlock()
+	if !entered {
+		p.leaveOpenDBsLocked()
 		return ErrDatabaseOpen
 	}
 	openDBs.CompareAndDelete(p.registryKey, p)

@@ -1370,6 +1370,10 @@
     ],
     "note": "the directory dirSync syncs: the name the file was opened by, cut at its last separator, not cleaned; / for a file in the root directory, . for a name with no separator"
   },
+  "dbfile_lock.go:*FileLock.Close": {
+    "sqlite": [],
+    "note": ""
+  },
   "dbfile_lock.go:*pager.closeFile": {
     "sqlite": [
       "os_unix.c:unixClose",
@@ -1377,9 +1381,13 @@
     ],
     "note": "unlocks before the close, as unixClose does"
   },
-  "dbfile_lock.go:*pager.enterProbe": {
+  "dbfile_lock.go:*pager.enterFile": {
     "sqlite": [],
-    "note": "no C counterpart: a look at a file under its lock counts as an open of it in this process"
+    "note": "no C counterpart: a file that is locked and not opened as a database counts as open in this process"
+  },
+  "dbfile_lock.go:*pager.leaveFile": {
+    "sqlite": [],
+    "note": "the reverse of enterFile"
   },
   "dbfile_lock.go:*pager.leaveOpenDBs": {
     "sqlite": [
@@ -1387,6 +1395,25 @@
       "os_unix.c:releaseInodeInfo"
     ],
     "note": "the descriptors closeSecond kept are closed, and the entry goes"
+  },
+  "dbfile_lock.go:*pager.leaveOpenDBsLocked": {
+    "sqlite": [
+      "os_unix.c:closePendingFds",
+      "os_unix.c:releaseInodeInfo"
+    ],
+    "note": "leaveOpenDBs under openDBsMu"
+  },
+  "dbfile_lock.go:CloseSecond": {
+    "sqlite": [],
+    "note": "closeSecond for package anystore"
+  },
+  "dbfile_lock.go:FileInUse": {
+    "sqlite": [],
+    "note": "no C counterpart: a copy asks before it opens its lock file or its staging file"
+  },
+  "dbfile_lock.go:LockFile": {
+    "sqlite": [],
+    "note": "no C counterpart: the lock of a copy (CopyToLatestFormat)"
   },
   "dbfile_lock.go:OpenAsDatabase": {
     "sqlite": [],
@@ -1399,17 +1426,32 @@
     ],
     "note": "a descriptor whose close would drop the lock of an open handle is kept until that handle closes"
   },
+  "dbfile_lock.go:closeSecondLocked": {
+    "sqlite": [
+      "os_unix.c:setPendingFd",
+      "os_unix.c:unixClose"
+    ],
+    "note": "closeSecond under openDBsMu"
+  },
   "dbfile_lock.go:enterOpenDBs": {
     "sqlite": [
       "os_unix.c:findInodeInfo"
     ],
-    "note": "the entry of one handle: a second one is refused"
+    "note": "the entry of one handle: a second one is refused, and one that meets a look waits for it"
+  },
+  "dbfile_lock.go:lockFile": {
+    "sqlite": [],
+    "note": ""
   },
   "dbfile_lock.go:lockHolder": {
     "sqlite": [],
     "note": ""
   },
   "dbfile_lock.go:openInThisProcess": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock.go:ownedInThisProcess": {
     "sqlite": [],
     "note": ""
   },
