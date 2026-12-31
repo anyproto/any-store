@@ -222,6 +222,34 @@ func TestDBLock_ConcurrentOpens(t *testing.T) {
 	})
 }
 
+// closeSecond asks whether the file is open and then closes the descriptor. No handle
+// gets its entry, and then its lock, between the two: both hold openDBsMu.
+func TestDBLock_EntryOrCloseSecond(t *testing.T) {
+	defer UseRecordLockForTest(true)()
+	f, err := os.Create(filepath.Join(t.TempDir(), "file"))
+	require.NoError(t, err)
+	p := &pager{registryKey: f.Name()}
+	for name, step := range map[string]func(){
+		"entry":       func() { enterOpenDBs(p.registryKey, p) },
+		"closeSecond": func() { _ = closeSecond(f) },
+	} {
+		done := make(chan struct{})
+		openDBsMu.Lock()
+		go func() {
+			defer close(done)
+			step()
+		}()
+		select {
+		case <-done:
+			t.Errorf("%s does not wait", name)
+		case <-time.After(50 * time.Millisecond):
+		}
+		openDBsMu.Unlock()
+		<-done
+	}
+	p.leaveOpenDBs()
+}
+
 // Opens of a file that this process may only read look at its header at once, each
 // for the error of its format: a look is not an open database to another one.
 func TestDBLock_ConcurrentLooks(t *testing.T) {
