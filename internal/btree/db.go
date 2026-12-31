@@ -22,7 +22,7 @@ import (
 // openDBs tracks database files currently open in this process. It is the sole
 // guard against same-process double-open corruption (two writers each believing
 // they hold the exclusive WAL write lock): in-process SHM locks are
-// instance-local, and a same-process second SHARED flock on the DB file also
+// instance-local, and a same-process second SHARED lock on the DB file also
 // succeeds, so neither backstops this. SQLite coordinates same-process opens
 // through a process-global unixInodeInfo keyed by (dev,ino) (os_unix.c:1282-1349);
 // any-store forbids them instead, but must key on the same FILE IDENTITY rather
@@ -34,6 +34,8 @@ import (
 // takes any lock, opens the WAL or attaches the shm — the point of SQLite's
 // findInodeInfo in fillInUnixFile (os_unix.c:6138); the comment there has why
 // the order matters. pager.close removes the entry after the fd is closed.
+//
+// An entry is added by enterOpenDBs and removed by leaveOpenDBs.
 var openDBs sync.Map
 
 // openRegistryKey returns the key under which a database file is tracked in
@@ -355,7 +357,7 @@ func readInitialHeader(path string) (dbHeader, error) {
 	if err != nil {
 		return h, err
 	}
-	defer f.Close()
+	defer closeSecond(f)
 	info, err := f.Stat()
 	if err != nil {
 		return h, err
@@ -827,6 +829,14 @@ func preparePager(path string, opts *Options) (p *pager, canonicalPath string, e
 		// errors, as sqlite3PagerSharedLock reads the header only once it
 		// holds SHARED (pager.c:5272-5282). The options of a new file are
 		// checked here, before anything is created.
+		//
+		// A file this process has open is refused by p.open() too. Where the
+		// lock is perProcess it is refused before it is opened, as each
+		// descriptor opened here would stay open until the handle closes
+		// (closeSecond).
+		if dbLock.perProcess() && openInThisProcess(path) {
+			return nil, "", ErrDatabaseOpen
+		}
 		existingHeader, herr := readInitialHeader(path)
 		switch {
 		case herr == nil:

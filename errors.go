@@ -198,9 +198,9 @@ var (
 	// the file open. (VacuumInto returns it while the file is created, as above.) Multi-process
 	// access needs a target Go builds with the linux or darwin tag (linux, android, darwin, ios)
 	// on amd64 or arm64; everywhere else a database file belongs to one process at a time, and a
-	// second process is refused at once, without waiting. Nothing was changed. On Windows a second
-	// Open in the same process that names the file by another path (a link) is refused with this
-	// error too.
+	// second process is refused at once, without waiting (on 32-bit Android it waits first, as
+	// for ErrBusy). Nothing was changed. On Windows a second Open in the same process that names
+	// the file by another path (a link) is refused with this error too.
 	//
 	// It is not returned on linux, android, darwin or ios on amd64 or arm64, where a second
 	// process opens the file, nor on js/wasm, wasip1 and plan9, which take no lock on the file:

@@ -12,7 +12,7 @@ import (
 )
 
 // dbLockStallFile runs a hook once, when the database file's descriptor is
-// asked for by the lock call (flockNB): the closer is stopped at its request
+// asked for by the lock call (dbLock.exclusive): the closer is stopped at its request
 // for the exclusive lock.
 type dbLockStallFile struct {
 	File
@@ -20,7 +20,7 @@ type dbLockStallFile struct {
 }
 
 func (f *dbLockStallFile) Fd() uintptr {
-	if f.hook.Load() != nil && calledFrom("btree.flockNB") {
+	if f.hook.Load() != nil && (calledFrom("btree.flockNB") || calledFrom("btree.setRecordLock")) {
 		if h := f.hook.Swap(nil); h != nil {
 			(*h)()
 		}

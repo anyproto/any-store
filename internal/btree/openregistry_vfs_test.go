@@ -698,6 +698,9 @@ func TestOpen_FailedCreationKeepsTheMutexToItsEnd(t *testing.T) {
 // the mutex waits for that lock, because another process had emptied the file when it
 // came. Its busy handler ends that wait, and the first one creates the database.
 func TestOpen_MutexIsHeldByAnOpenThatWaitsForTheFile(t *testing.T) {
+	if dbLock.perProcess() {
+		t.Skip("a flock keeps the two opens of this process apart; such a volume is one of macOS, which has no other lock")
+	}
 	path := filepath.Join(t.TempDir(), "a.db")
 	require.NoError(t, os.WriteFile(path, make([]byte, 40960), 0o600))
 	var second error

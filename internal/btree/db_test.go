@@ -4139,7 +4139,7 @@ func TestOpen_DoubleOpenByInodeIdentity(t *testing.T) {
 	// Create a symlink and a hardlink pointing at the same inode.
 	require.NoError(t, os.Symlink(realPath, symPath))
 	if err := os.Link(realPath, hardPath); err != nil {
-		if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) {
+		if errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, os.ErrPermission) {
 			t.Skipf("no hard links on this filesystem: %v", err)
 		}
 		require.NoError(t, err)

@@ -1,4 +1,4 @@
-.PHONY: build test test-legacy-format cover deps
+.PHONY: build test test-legacy-format test-record-lock cover deps
 SHELL=/bin/bash
 export GOPRIVATE=github.com/anyproto
 export PATH:=deps:$(PATH)
@@ -22,6 +22,10 @@ test:
 # before v2.5.0; existing databases keep it
 test-legacy-format:
 	ANYSTORE_TEST_LEGACY_FORMAT=1 go test ./internal/btree/ . ./test/ $(TAGS)
+
+# the same suites with the database file lock of Android
+test-record-lock:
+	ANYSTORE_TEST_RECORD_LOCK=1 go test ./internal/btree/ . ./test/ $(TAGS)
 
 # statement coverage of the library, counting the test/ suites that drive it
 # from outside the package

@@ -126,7 +126,7 @@ func TestCopyToLatestFormat_ReservedNameAliasOfLiveShm(t *testing.T) {
 				case "symbolic link":
 					require.NoError(t, os.Symlink(shm, reserved))
 				case "hard link":
-					require.NoError(t, os.Link(shm, reserved))
+					linkOrSkip(t, shm, reserved)
 				default:
 					require.NoError(t, os.WriteFile(reserved, []byte("left"), 0o644))
 					replaced := false

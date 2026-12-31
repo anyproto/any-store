@@ -31,7 +31,7 @@ func statThroughOpen(name string) (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer closeSecond(f)
 	return f.Stat()
 }
 
@@ -61,6 +61,8 @@ func ResetVFS() {
 // Tests that simulate process crashes (where Close is intentionally skipped)
 // use this to allow a subsequent Open of the same file to succeed.
 func ResetOpenRegistry() {
+	openDBsMu.Lock()
+	defer openDBsMu.Unlock()
 	openDBs.Range(func(k, _ any) bool {
 		openDBs.Delete(k)
 		return true

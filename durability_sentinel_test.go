@@ -9,12 +9,10 @@ package anystore
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -278,6 +276,7 @@ func testSentinelPeerWrite(t *testing.T, testName, peerMode string, readerCfg *C
 // process that attaches takes the file shared first, so while the lock is
 // held none can attach and commit before the marker is gone.
 type lockProbeSentinel struct {
+	t               *testing.T
 	dbPath          string
 	removed, locked bool
 }
@@ -288,12 +287,8 @@ func (s *lockProbeSentinel) MarkClean()                          {}
 
 func (s *lockProbeSentinel) Remove() {
 	s.removed = true
-	f, err := os.Open(s.dbPath)
-	if err != nil {
-		return
-	}
-	defer func() { _ = f.Close() }()
-	s.locked = errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
+	lock, _ := dbFileLock(s.t, s.dbPath)
+	s.locked = lock == "exclusive"
 }
 
 // The last close removes the sentinel before it releases the database file.
@@ -312,7 +307,7 @@ func TestDurabilitySentinel_LastCloseRemovesItUnderTheFileLock(t *testing.T) {
 	// The handle's sentinel is replaced by the probe.
 	dbi := d.(*db)
 	require.NoError(t, dbi.recoveryController.Stop())
-	probe := &lockProbeSentinel{dbPath: path}
+	probe := &lockProbeSentinel{t: t, dbPath: path}
 	dbi.recoveryController = durability.NewController(durability.Options{Sentinel: probe})
 
 	require.NoError(t, d.Close())

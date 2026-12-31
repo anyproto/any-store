@@ -1370,47 +1370,215 @@
     ],
     "note": "the directory dirSync syncs: the name the file was opened by, cut at its last separator, not cleaned; / for a file in the root directory, . for a name with no separator"
   },
-  "dbfile_lock_other.go:acquireSharedDBLock": {
+  "dbfile_lock.go:*FileLock.Close": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_other.go:downgradeDBLockToShared": {
+  "dbfile_lock.go:*pager.closeFile": {
+    "sqlite": [
+      "os_unix.c:unixClose",
+      "os_unix.c:unixUnlock"
+    ],
+    "note": "unlocks before the close, as unixClose does"
+  },
+  "dbfile_lock.go:*pager.enterFile": {
+    "sqlite": [],
+    "note": "no C counterpart: a file that is locked and not opened as a database counts as open in this process"
+  },
+  "dbfile_lock.go:*pager.leaveFile": {
+    "sqlite": [],
+    "note": "the reverse of enterFile"
+  },
+  "dbfile_lock.go:*pager.leaveOpenDBs": {
+    "sqlite": [
+      "os_unix.c:closePendingFds",
+      "os_unix.c:releaseInodeInfo"
+    ],
+    "note": "the descriptors closeSecond kept are closed, and the entry goes"
+  },
+  "dbfile_lock.go:*pager.leaveOpenDBsLocked": {
+    "sqlite": [
+      "os_unix.c:closePendingFds",
+      "os_unix.c:releaseInodeInfo"
+    ],
+    "note": "leaveOpenDBs under openDBsMu"
+  },
+  "dbfile_lock.go:CloseSecond": {
+    "sqlite": [],
+    "note": "closeSecond for package anystore"
+  },
+  "dbfile_lock.go:FileInUse": {
+    "sqlite": [],
+    "note": "no C counterpart: a copy asks before it opens its lock file or its staging file"
+  },
+  "dbfile_lock.go:LockFile": {
+    "sqlite": [],
+    "note": "no C counterpart: the lock of a copy (CopyToLatestFormat)"
+  },
+  "dbfile_lock.go:OpenAsDatabase": {
+    "sqlite": [],
+    "note": "no C counterpart: CopyToLatestFormat asks it of its staging file"
+  },
+  "dbfile_lock.go:closeSecond": {
+    "sqlite": [
+      "os_unix.c:setPendingFd",
+      "os_unix.c:unixClose"
+    ],
+    "note": "a descriptor whose close would drop the lock of an open handle is kept until that handle closes"
+  },
+  "dbfile_lock.go:closeSecondLocked": {
+    "sqlite": [
+      "os_unix.c:setPendingFd",
+      "os_unix.c:unixClose"
+    ],
+    "note": "closeSecond under openDBsMu"
+  },
+  "dbfile_lock.go:enterOpenDBs": {
+    "sqlite": [
+      "os_unix.c:findInodeInfo"
+    ],
+    "note": "the entry of one handle: a second one is refused, and one that meets a look waits for it"
+  },
+  "dbfile_lock.go:lockFile": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_other.go:tryUpgradeDBLockExclusive": {
+  "dbfile_lock.go:lockHolder": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_other.go:unlockDBFile": {
-    "sqlite": [],
-    "note": "no-op: no cross-process file lock on this target"
-  },
-  "dbfile_lock_unix.go:acquireSharedDBLock": {
+  "dbfile_lock.go:openInThisProcess": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_unix.go:downgradeDBLockToShared": {
+  "dbfile_lock.go:ownedInThisProcess": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_unix.go:flockNB": {
+  "dbfile_lock.go:upgradeDBLock": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_unix.go:tryUpgradeDBLockExclusive": {
+  "dbfile_lock_other.go:noLock.exclusive": {
+    "sqlite": [],
+    "note": "no-op: no cross-process file lock on this target (drift-2026-06-25-07)"
+  },
+  "dbfile_lock_other.go:noLock.holder": {
     "sqlite": [],
     "note": ""
   },
-  "dbfile_lock_unix.go:unlockDBFile": {
+  "dbfile_lock_other.go:noLock.perProcess": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_other.go:noLock.shared": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_other.go:noLock.unlock": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_other.go:platformDBLock": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:UseRecordLockForTest": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:flockLock.exclusive": {
+    "sqlite": [
+      "os_unix.c:flockLock"
+    ],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:flockLock.holder": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:flockLock.perProcess": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:flockLock.shared": {
+    "sqlite": [
+      "os_unix.c:flockLock"
+    ],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:flockLock.unlock": {
     "sqlite": [
       "os_unix.c:flockUnlock"
     ],
-    "note": "drops the flock after a refused upgrade to exclusive (lockDBForCreate)"
+    "note": ""
   },
-  "dbfile_lock_windows.go:unlockDBFile": {
+  "dbfile_lock_unix.go:flockNB": {
+    "sqlite": [
+      "os_unix.c:robust_flock"
+    ],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:platformDBLock": {
+    "sqlite": [],
+    "note": "a record lock on Android, a flock elsewhere (drift-2026-12-30-1); SQLite's unix VFS takes record locks"
+  },
+  "dbfile_lock_unix.go:recordLock.exclusive": {
+    "sqlite": [
+      "os_unix.c:unixLock"
+    ],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:recordLock.holder": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:recordLock.perProcess": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:recordLock.shared": {
+    "sqlite": [
+      "os_unix.c:unixLock"
+    ],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:recordLock.unlock": {
+    "sqlite": [
+      "os_unix.c:unixUnlock"
+    ],
+    "note": ""
+  },
+  "dbfile_lock_unix.go:setRecordLock": {
+    "sqlite": [
+      "os_unix.c:posixUnlock",
+      "os_unix.c:unixFileLock"
+    ],
+    "note": "one lock over the whole file in place of the byte ranges of PENDING_BYTE, RESERVED_BYTE and SHARED_FIRST"
+  },
+  "dbfile_lock_windows.go:handleLock.exclusive": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_windows.go:handleLock.holder": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_windows.go:handleLock.perProcess": {
+    "sqlite": [],
+    "note": ""
+  },
+  "dbfile_lock_windows.go:handleLock.shared": {
     "sqlite": [],
     "note": "no-op: the multi-process lock protocol never runs on Windows"
+  },
+  "dbfile_lock_windows.go:handleLock.unlock": {
+    "sqlite": [],
+    "note": "no-op: closing the handle releases the lock"
+  },
+  "dbfile_lock_windows.go:platformDBLock": {
+    "sqlite": [],
+    "note": ""
   },
   "debug_trace.go:trace": {
     "sqlite": [],

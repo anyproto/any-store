@@ -113,7 +113,7 @@ func (p *pager) hasHotCreationJournal() (bool, error) {
 		}
 		return false, fmt.Errorf("btree: open the creation journal: %w", err)
 	}
-	defer jf.Close()
+	defer closeSecond(jf)
 	info, err := jf.Stat()
 	if err != nil {
 		return false, fmt.Errorf("btree: read the creation journal: %w", err)
@@ -185,7 +185,7 @@ func (p *pager) playbackCreationJournal(f fileHandle) error {
 		var err error
 		journal, err = openBeside(p.path+creationJournalSuffix, os.O_RDONLY, 0)
 		if err == nil {
-			defer journal.Close()
+			defer closeSecond(journal)
 		}
 		if merr := p.unmovedNow(f); merr != nil {
 			return merr

@@ -6,6 +6,7 @@ package anystore
 // lock of an open database that a copy tries on its staging file.
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,9 +44,10 @@ func TestCopyLock_LockFile(t *testing.T) {
 	}
 }
 
-// B opens the lock file A holds and stops before locking it; A leaves,
-// removing the file, and C locks a new file at the path; then B locks the
-// file it opened, which nobody holds and the path no longer names. That
+// B opens the lock file a killed copy has left and stops before locking it;
+// A takes the file over and leaves, removing it, and C locks a new file at the
+// path; then B locks the file it opened, which nobody holds and the path no
+// longer names. That
 // lock excludes nobody: B must find that the path names another file, open
 // it again and be refused by C's lock. (On Windows A's removal fails while
 // B has the file open, so C locks A's file, and B's lock is refused at
@@ -74,9 +76,8 @@ func TestCopyLock_OpenedBeforeItsRemoval(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "copy.db.copy-lock")
 
-			releaseA, err := acquireCopyLock(path)
-			require.NoError(t, err)
-			// The first open after A's is B's: it stops there. C's open and
+			require.NoError(t, os.WriteFile(path, nil, 0o644))
+			// The first open is B's: it stops there. The ones of A and C and
 			// B's next ones go on.
 			var opens atomic.Int32
 			opened, resume := make(chan struct{}), make(chan struct{})
@@ -97,6 +98,8 @@ func TestCopyLock_OpenedBeforeItsRemoval(t *testing.T) {
 				b <- result{release, err}
 			}()
 			<-opened
+			releaseA, err := acquireCopyLock(path)
+			require.NoError(t, err)
 			releaseA()
 			releaseC, err := acquireCopyLock(path)
 			require.NoError(t, err)
@@ -114,8 +117,13 @@ func TestCopyLock_OpenedBeforeItsRemoval(t *testing.T) {
 			assert.ErrorIs(t, r.err, ErrBusy, "B holds the lock while C does")
 			if runtime.GOOS != "windows" {
 				// B's lock of the removed file was granted, and the check
-				// sent B back to the path.
-				assert.Equal(t, int32(3), opens.Load())
+				// sent B back to the path, which it opens again unless C's
+				// record lock would go with the close (btree.FileInUse).
+				want := int32(4)
+				if recordLocks() {
+					want = 3
+				}
+				assert.Equal(t, want, opens.Load())
 			}
 			releaseC()
 			assert.Empty(t, dirNames(t, dir))
@@ -141,7 +149,11 @@ func TestCopyLock_RefusesAlias(t *testing.T) {
 		t.Log("no symbolic link")
 	}
 	hard := filepath.Join(dir, "hardlink.copy-lock")
-	require.NoError(t, os.Link(target, hard))
+	if err := os.Link(target, hard); errors.Is(err, os.ErrPermission) {
+		t.Log("no hard link") // on Android
+	} else {
+		require.NoError(t, err)
+	}
 	if fi, err := os.Lstat(hard); err == nil {
 		if _, ok := linkCount(fi); ok {
 			refused = append(refused, hard)
@@ -210,7 +222,7 @@ func TestCopyLock_NameChangesUnderTheOpen(t *testing.T) {
 }
 
 // stagingOpenAsDatabase finds the lock of an open database in both modes of
-// the database file lock: shared between processes, a shared flock (Windows
+// the database file lock: shared between processes, a shared lock (Windows
 // has no such mode and opens it kept in the process), and kept in the
 // process, an exclusive lock. A closed database and a missing name are
 // free. A directory, a symbolic link and, where the link count is known, a
@@ -243,7 +255,11 @@ func TestStagingOpenAsDatabase(t *testing.T) {
 		t.Log("no symbolic link")
 	}
 	hard := filepath.Join(dir, "hardlink")
-	require.NoError(t, os.Link(target, hard))
+	if err := os.Link(target, hard); errors.Is(err, os.ErrPermission) {
+		t.Log("no hard link") // on Android
+	} else {
+		require.NoError(t, err)
+	}
 	if fi, err := os.Lstat(hard); err == nil {
 		if _, ok := linkCount(fi); ok {
 			refused = append(refused, hard)
@@ -311,4 +327,15 @@ func TestCopyToLatestFormat_StagingOpenAsDatabase(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"x"}, dirNames(t, dir))
 	assertSameDatabase(t, src, openCopy(t, dstPath, nil))
+}
+
+// recordLockEnv is the DB-file lock of the suite, and of the processes it starts:
+// 1 the record lock of Android (make test-record-lock), 0 a flock, else the
+// platform's.
+const recordLockEnv = "ANYSTORE_TEST_RECORD_LOCK"
+
+// recordLocks reports whether this process takes record locks.
+func recordLocks() bool {
+	env := os.Getenv(recordLockEnv)
+	return env == "1" || env == "" && runtime.GOOS == "android"
 }

@@ -114,10 +114,11 @@ type CopyReport struct {
 //
 // One call at a time copies to a dstPath. For the whole call it holds an
 // exclusive lock of the operating system on the file dstPath+".copy-lock"
-// (flock on Unix, LockFileEx on Windows), which the system drops if the
-// process dies. A second call for the same dstPath, from this process or
-// another, does not wait: it returns ErrBusy at once, and touches no file
-// but the copy's lock files. A dstPath that names a file a database at p
+// (flock on Unix, an fcntl record lock on Android, LockFileEx on Windows),
+// which the system drops if the process dies. A second call for the same
+// dstPath, from this process or another, does not wait: it returns ErrBusy
+// at once, and touches no file but the copy's lock files. A dstPath that
+// names a file a database at p
 // keeps beside it (p+"-wal", p+"-wal-shm", p+".lock" or p+"-journal", in
 // any case) is read as p's file once p exists, so a call for it holds
 // p+".copy-lock" too, taken first: a copy to p and a copy to one of those
@@ -139,7 +140,7 @@ type CopyReport struct {
 // name, and its -wal, -wal-shm, .lock and -journal) are removed first: no
 // other copy can be using them while the lock is held. A database open at the
 // staging name is no killed call's: an open database holds a lock of the
-// operating system on its file (a flock on Unix, LockFileEx on Windows), and
+// operating system on its file (internal/btree/dbfile_lock.go), and
 // the call tries that lock, exclusively and without waiting, before it
 // removes anything; if it is held the call returns ErrBusy and removes
 // nothing under the staging name. To try it the call opens the staging file,

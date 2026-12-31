@@ -76,7 +76,8 @@ every collection, document and index of `db`:
   files are never renamed, removed or otherwise written.
 - **One copy at a time to a destination.** For the whole call the copy holds
   an exclusive lock of the operating system on the file
-  `<destination>.copy-lock` (`flock` on Unix, `LockFileEx` on Windows). The
+  `<destination>.copy-lock` (`flock` on Unix, an fcntl record lock on
+  Android, `LockFileEx` on Windows). The
   system drops the lock if the process dies, so a killed copy never blocks
   the next one. A second call for the same destination, from this process or
   another, does not wait: it returns `ErrBusy` at once, and touches no file
@@ -114,9 +115,10 @@ every collection, document and index of `db`:
   Keep nothing of your own under these names; a destination that ends in one
   of them is refused. Two things are not removed. One is an open database at
   `<destination>.copy-staging`: an open database holds a lock of the
-  operating system on its file (`flock` on Unix, `LockFileEx` on Windows),
+  operating system on its file (the same kind as the copy's),
   which the copy tries before it removes anything; if it is held, the call
-  returns `ErrBusy` and removes nothing under the staging name. The other is
+  returns `ErrBusy` and removes nothing under the staging name. One that is
+  open under a lock file's name is kept in the same way. The other is
   anything a copy does not leave at a lock file's name or at the staging
   name. The copy opens a lock file, and `<destination>.copy-staging` to try
   its lock, only if it is a regular file with one link, which is what a copy
