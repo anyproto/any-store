@@ -5,6 +5,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,35 +22,52 @@ import (
 // database closes it with closeSecond or closeFile, and is listed here; one that
 // opens another file is listed too.
 func TestDBFileOpensAreKnown(t *testing.T) {
+	root := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Skip("the sources are not here")
+	}
 	known := map[string][]string{
 		".": { // package anystore
-			"openReserved",   // the copy lock, no database; the staging file, closed by OpenAsDatabase
-			"reserveStaging", // a new file (O_EXCL)
-			"syncDir",        // a directory
+			"openReserved",          // CloseSecond, or by the callers:
+			"acquireCopyLock",       // CloseSecond, FileLock.Close
+			"stagingOpenAsDatabase", // CloseSecond, OpenAsDatabase
+			"reserveStaging",        // a new file (O_EXCL)
+			"syncDir",               // a directory
 		},
 		"internal/btree": {
-			// Of a database:
+			// Of a file that can be a database:
 			"pager.open",                        // closeFile
-			"pager.headerErrorOfUnwritableFile", // closeFile
+			"pager.headerErrorOfUnwritableFile", // leaveFile
 			"readInitialHeader",                 // closeSecond
 			"statThroughOpen",                   // closeSecond
+			"pager.hasHotCreationJournal",       // closeSecond
+			"pager.playbackCreationJournal",     // closeSecond
+			// Of the files beside it, which are written:
+			"openBeside",
+			"pager.openCreationJournal", // deleted before, whatever it was
+			"wal.open",
+			"newPlatformShm",
 			// Not of a database:
-			"openBeside",     // the files beside it
-			"createTempFile", // a new file (O_EXCL)
-			"syncDir",        // a directory
-			"pager.close",    // the log, for debugging
-			"init",           // the trace of a debug build
+			"createTempFile",         // a new file (O_EXCL)
+			"syncDir",                // a directory
+			"pager.close",            // the log, for debugging
+			"debug_trace_on.go:init", // the trace of a debug build
+			// What the others open with:
+			"defaultOpenFile",
+			"osOpenFile",
 		},
 		"internal/durability/sentinel": {
 			"SentinelTracker.MarkDirty", // a new file (O_EXCL)
 		},
 	}
 	opens := map[string]bool{
-		"osOpenFile": true, "os.Open": true, "os.OpenFile": true, "os.Create": true,
-		"os.CreateTemp": true, "os.ReadFile": true, "os.WriteFile": true, "syscall.Open": true,
+		"osOpenFile": true, "openBeside": true, "openReserved": true,
+		"os.Open": true, "os.OpenFile": true, "os.Create": true, "os.CreateTemp": true,
+		"os.ReadFile": true, "os.WriteFile": true, "os.OpenRoot": true, "os.OpenInRoot": true,
+		"syscall.Open": true, "syscall.Openat": true, "syscall.CreateFile": true,
+		"unix.Open": true, "unix.Openat": true, "unix.Openat2": true, "windows.CreateFile": true,
 	}
 
-	root := filepath.Join("..", "..")
 	found := map[string][]string{}
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -75,40 +93,30 @@ func TestDBFileOpensAreKnown(t *testing.T) {
 			return err
 		}
 		dir := filepath.ToSlash(filepath.Dir(rel))
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
-			}
-			name := fn.Name.Name
-			if fn.Recv != nil {
-				recv := fn.Recv.List[0].Type
-				if star, ok := recv.(*ast.StarExpr); ok {
-					recv = star.X
-				}
-				if id, ok := recv.(*ast.Ident); ok {
-					name = id.Name + "." + name
-				}
-			}
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
+		look := func(name string, n ast.Node) {
+			ast.Inspect(n, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				callee := ""
-				switch f := call.Fun.(type) {
-				case *ast.Ident:
-					callee = f.Name
-				case *ast.SelectorExpr:
-					if pkg, ok := f.X.(*ast.Ident); ok {
-						callee = pkg.Name + "." + f.Sel.Name
-					}
-				}
-				if opens[callee] && name != "osOpenFile" && !slices.Contains(found[dir], name) {
+				if ok && opens[calleeName(call)] && !slices.Contains(found[dir], name) {
 					found[dir] = append(found[dir], name)
 				}
 				return true
 			})
+		}
+		for _, decl := range file.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				name := funcName(decl)
+				if name == "init" { // there can be more than one
+					name = d.Name() + ":" + name
+				}
+				look(name, decl)
+			case *ast.GenDecl:
+				for _, spec := range decl.Specs {
+					if v, ok := spec.(*ast.ValueSpec); ok {
+						look(v.Names[0].Name, v)
+					}
+				}
+			}
 		}
 		return nil
 	})
@@ -119,4 +127,32 @@ func TestDBFileOpensAreKnown(t *testing.T) {
 	for dir, names := range known {
 		assert.ElementsMatch(t, names, found[dir], "the functions of %s that open files", dir)
 	}
+}
+
+// calleeName is the name of the function a call names, with its package or variable.
+func calleeName(call *ast.CallExpr) string {
+	switch f := call.Fun.(type) {
+	case *ast.Ident:
+		return f.Name
+	case *ast.SelectorExpr:
+		if pkg, ok := f.X.(*ast.Ident); ok {
+			return pkg.Name + "." + f.Sel.Name
+		}
+	}
+	return ""
+}
+
+// funcName is the name of a function, with the type it is a method of.
+func funcName(fn *ast.FuncDecl) string {
+	if fn.Recv == nil {
+		return fn.Name.Name
+	}
+	recv := fn.Recv.List[0].Type
+	if star, ok := recv.(*ast.StarExpr); ok {
+		recv = star.X
+	}
+	if id, ok := recv.(*ast.Ident); ok {
+		return id.Name + "." + fn.Name.Name
+	}
+	return fn.Name.Name
 }

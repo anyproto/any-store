@@ -8,12 +8,13 @@ import (
 	"github.com/anyproto/any-store/v2/internal/btree"
 )
 
-// recordLockEnv=1 (make test-record-lock) runs the suite, and the processes it
-// starts, with the DB-file lock of Android.
+// recordLockEnv is the DB-file lock of the suite, and of the processes it starts:
+// 1 the record lock of Android (make test-record-lock), 0 a flock, else the
+// platform's.
 const recordLockEnv = "ANYSTORE_TEST_RECORD_LOCK"
 
 func init() {
-	if os.Getenv(recordLockEnv) == "1" {
-		btree.UseRecordLockForTest(true)
+	if env := os.Getenv(recordLockEnv); env != "" {
+		btree.UseRecordLockForTest(env == "1")
 	}
 }
