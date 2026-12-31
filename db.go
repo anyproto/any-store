@@ -251,7 +251,8 @@ type DB interface {
 	// An Open of path by another process, or its VacuumInto, waits while the
 	// copy is written, for the busy timeout at the most, and ends in ErrBusy
 	// then. Where a database is used by one process only, both end in
-	// ErrDBOpenInOtherProcess at once. In this process both end in
+	// ErrDBOpenInOtherProcess at once (on 32-bit Android after the busy timeout).
+	// In this process both end in
 	// ErrDBAlreadyOpen at once. An Open that has waited ends in ErrDatabaseMoved
 	// when the copy has been renamed or removed by then.
 	//

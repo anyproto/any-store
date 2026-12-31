@@ -29,15 +29,14 @@ var (
 
 // acquireCopyLock takes the lock of a copy (CopyToLatestFormat): an
 // exclusive, non-blocking lock of the operating system on the file at path,
-// which it creates if needed. The lock belongs to the open file, so the
-// system drops it when the process dies, however it dies: a killed copy
-// leaves no lock behind, only, at most, an unlocked file. The primitives are
-// flock(LOCK_EX|LOCK_NB) on Unix, LockFileEx with
-// LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY on Windows. A lock
-// another holder has, in this process or another, returns ErrBusy at once.
-// It is a flock on Android too, where the database file lock is a record lock
-// (internal/btree/dbfile_lock_unix.go): a record lock would not exclude two
-// copies of one process.
+// which it creates if needed. It is the lock of an open database on its file
+// (btree.LockFile): a flock on Unix, a record lock on Android, LockFileEx on
+// Windows. The system drops it when the process dies, however it dies: a
+// killed copy leaves no lock behind, only, at most, an unlocked file. (Not so
+// a flock, where something else still refers to the open file; that is why it
+// is no flock on Android, internal/btree/dbfile_lock_unix.go.) A lock another
+// holder has, in this process or another, returns ErrBusy at once. So does a
+// database that is open under the lock file's name.
 //
 // release removes the lock file and drops the lock, so that a finished copy
 // leaves nothing beside its destination. Removing a lock file is safe only
@@ -75,6 +74,9 @@ func acquireCopyLock(path string) (release func(), err error) {
 		if err != nil {
 			return nil, err
 		}
+		if fi != nil && btree.FileInUse(fi) {
+			return nil, ErrBusy
+		}
 		flag := os.O_RDWR
 		if fi == nil {
 			flag |= os.O_CREATE | os.O_EXCL
@@ -87,32 +89,34 @@ func acquireCopyLock(path string) (release func(), err error) {
 		case err != nil:
 			return nil, err
 		case fi != nil && !os.SameFile(fi, opened):
-			// Another copy replaced it since the Lstat. What was opened is a
-			// regular file with no other link (openReserved), so its close
-			// drops no lock of another file.
-			_ = f.Close()
+			// Another copy replaced it since the Lstat, and can hold the lock
+			// of what was opened.
+			btree.CloseSecond(f)
 			continue
 		}
 		if testHookCopyLockOpened != nil {
 			testHookCopyLockOpened()
 		}
-		if err = lockFileExclusive(f); err != nil {
-			_ = f.Close()
+		lock, err := btree.LockFile(f)
+		if errors.Is(err, ErrBusy) {
 			return nil, err
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
 		held, err := withContentStat(f)
 		if err != nil {
 			// Not removed: the path may name another holder's file by now.
-			_ = f.Close()
+			lock.Close()
 			return nil, err
 		}
 		named, nerr := os.Lstat(path)
 		if nerr == nil && copyLockSameFile(held, named) {
-			return func() { releaseCopyLock(f, path) }, nil
+			return func() { releaseCopyLock(lock, path) }, nil
 		}
 		// The holder before us removed the file between our open and our
 		// lock: this lock excludes nobody.
-		_ = f.Close()
+		lock.Close()
 	}
 	// Each attempt met a holder that was just leaving.
 	return nil, ErrBusy
@@ -157,7 +161,8 @@ func withContentStat(f *os.File) (os.FileInfo, error) {
 // processes and exclusive when it is kept in the process. The exclusive lock
 // without waiting, tried here on a descriptor of its own, conflicts with
 // either (btree.OpenAsDatabase, which also knows the databases of this
-// process, whose lock it need not meet). It is released at once; a file whose
+// process, whose lock it need not meet; btree.FileInUse finds them without
+// opening the file). It is released at once; a file whose
 // lock it gets is reported free. A path that names nothing is reported free;
 // no file is created. The file is opened for writing, as the database opens
 // it: a record lock, and flock emulated over NFS, is exclusive only on a
@@ -175,6 +180,9 @@ func stagingOpenAsDatabase(path string) (bool, error) {
 	if fi == nil || err != nil {
 		return false, err
 	}
+	if btree.FileInUse(fi) {
+		return true, nil
+	}
 	f, opened, err := openReserved("staging file", path, os.O_RDWR, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -183,7 +191,7 @@ func stagingOpenAsDatabase(path string) (bool, error) {
 		return false, err
 	}
 	if !os.SameFile(fi, opened) {
-		_ = f.Close()
+		btree.CloseSecond(f)
 		return false, fmt.Errorf("the staging file %s was replaced while the copy looked at it: %w", path, errReservedNameAlias)
 	}
 	return btree.OpenAsDatabase(f)
@@ -258,7 +266,7 @@ func openReserved(what, path string, flag int, perm os.FileMode) (*os.File, os.F
 		err = reservedOwnFile(what, path, opened)
 	}
 	if err != nil {
-		_ = f.Close()
+		btree.CloseSecond(f)
 		return nil, nil, err
 	}
 	return f, opened, nil
